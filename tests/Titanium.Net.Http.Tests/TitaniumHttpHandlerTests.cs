@@ -7014,6 +7014,48 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11KeepsTheReasonPhrase()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<string> wire = ReadHttps11RequestCoreAsync(listener, certificate, cancel.Token, "Fine");
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("Fine", response.ReasonPhrase);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(raw.StartsWith("GET /hello HTTP/1.1\r\n", StringComparison.Ordinal), raw);
+            Assert.AreEqual(1, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11Tls12IsRefusedBeforeTheRequest()
     {
         int seen = 0;
@@ -11787,10 +11829,17 @@ public sealed class TitaniumHttpHandlerTests
         return (connect, request);
     }
 
-    private static async Task<string> ReadHttps11RequestAsync(
+    private static Task<string> ReadHttps11RequestAsync(
         TcpListener listener,
         X509Certificate2 certificate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        ReadHttps11RequestCoreAsync(listener, certificate, cancellationToken, "OK");
+
+    private static async Task<string> ReadHttps11RequestCoreAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken,
+        string reasonPhrase)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
         client.NoDelay = true;
@@ -11824,7 +11873,9 @@ public sealed class TitaniumHttpHandlerTests
                 continue;
             }
 
-            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray(), cancellationToken);
+            await stream.WriteAsync(
+                System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 " + reasonPhrase + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
+                cancellationToken);
             return text;
         }
 
