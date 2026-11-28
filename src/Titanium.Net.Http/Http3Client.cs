@@ -94,8 +94,16 @@ internal static class Http3Client
         return response;
     }
 
-    internal static string Authority(Uri uri) =>
-        uri.IsDefaultPort ? uri.IdnHost : uri.IdnHost + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
+    internal static string Authority(Uri uri)
+    {
+        string host = uri.IdnHost;
+        if (IPAddress.TryParse(host, out IPAddress? address) && address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            host = "[" + host + "]";
+        }
+
+        return uri.IsDefaultPort ? host : host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
+    }
 
     private static ManagedQuicClientConnectionOptions BuildOptions(TitaniumHttpHandler handler, Uri uri, int port)
     {

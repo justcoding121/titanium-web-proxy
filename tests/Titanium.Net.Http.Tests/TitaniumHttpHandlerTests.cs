@@ -109,6 +109,15 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void Http3Ipv6AuthorityUsesBrackets()
+    {
+        Assert.AreEqual("[::1]", Http3Client.Authority(new Uri("https://[::1]/hello")));
+        Assert.AreEqual("[::1]:9", Http3Client.Authority(new Uri("https://user:secret@[::1]:9/hello")));
+        Assert.AreEqual("127.0.0.1:9", Http3Client.Authority(new Uri("https://127.0.0.1:9/hello")));
+        Assert.AreEqual("example.com", Http3Client.Authority(new Uri("https://example.com/hello")));
+    }
+
+    [TestMethod]
     public void AssemblyReferencesTheManagedStackOnly()
     {
         string[] names = typeof(TitaniumHttpHandler).Assembly.GetReferencedAssemblies()
@@ -510,6 +519,53 @@ public sealed class TitaniumHttpHandlerTests
         using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual(3, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3Ipv6AuthorityIsBracketed()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ListenHttp3Async(certificate, IPAddress.IPv6Loopback);
+        string port = listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://user:secret@[::1]:" + port + "/hello")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        byte[]? headers = await ReadFrameAsync(inbound, cancel.Token);
+        Assert.IsNotNull(headers);
+        string authority = string.Empty;
+        foreach ((string name, string value) in QpackDecoder.Decode(headers))
+        {
+            if (name == ":authority")
+            {
+                authority = value;
+            }
+        }
+
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        await ReplyTextAsync(inbound, "ok", cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual("[::1]:" + port, authority);
+        Assert.IsFalse(authority.Contains("user", StringComparison.Ordinal), authority);
+        Assert.IsFalse(authority.Contains("secret", StringComparison.Ordinal), authority);
+        Assert.AreEqual("user:secret", request.RequestUri!.UserInfo);
         Assert.AreEqual(3, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
         await server.DisposeAsync();
@@ -11193,10 +11249,10 @@ public sealed class TitaniumHttpHandlerTests
         return true;
     }
 
-    private static async Task<ManagedQuicListener> ListenHttp3Async(X509Certificate2 certificate) =>
+    private static async Task<ManagedQuicListener> ListenHttp3Async(X509Certificate2 certificate, IPAddress? address = null) =>
         await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
-            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ListenEndPoint = new IPEndPoint(address ?? IPAddress.Loopback, 0),
             AllowManagedStackUnderFips = true,
             ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
             {
