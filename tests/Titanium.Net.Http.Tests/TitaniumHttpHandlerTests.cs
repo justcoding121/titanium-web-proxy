@@ -217,6 +217,44 @@ public sealed class TitaniumHttpHandlerTests
         Assert.AreEqual(9, kept);
     }
 
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http11DisposedHandlerRejectsTheNextRequest()
+    {
+        int hits = 0;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app => app.MapGet("/hello", () =>
+            {
+                Interlocked.Increment(ref hits);
+                return Results.Text("ok");
+            }),
+            null,
+            HttpProtocols.Http1);
+        TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false);
+        string address = "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello";
+        using (HttpRequestMessage first = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        })
+        {
+            using HttpResponseMessage response = await client.SendAsync(first);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync());
+            Assert.AreSame(first, response.RequestMessage);
+        }
+
+        handler.Dispose();
+        handler.Dispose();
+        using HttpRequestMessage second = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await client.SendAsync(second));
+        Assert.AreEqual(1, hits);
+    }
+
     private static Uri Origin(int port) =>
         new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/");
 
