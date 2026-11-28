@@ -4662,6 +4662,69 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2RedirectCopiesACookieHeaderOnlyWhenCookiesAreOff()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2CookieRedirectAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/from";
+            using TitaniumHttpHandler manual = Handler();
+            manual.UseCookies = false;
+            using HttpClient manualClient = new(manual, disposeHandler: false);
+            using HttpRequestMessage manualRequest = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            manualRequest.Headers.TryAddWithoutValidation("Cookie", "sid=manual");
+            using HttpResponseMessage manualResponse = await manualClient.SendAsync(manualRequest, cancel.Token);
+            string copied = await manualResponse.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, manualResponse.StatusCode, copied);
+            Assert.AreEqual("sid=manual", copied);
+            Assert.AreEqual(2, manualResponse.Version.Major);
+            Assert.AreSame(manualRequest, manualResponse.RequestMessage);
+
+            using TitaniumHttpHandler stored = Handler();
+            stored.UseCookies = true;
+            using HttpClient storedClient = new(stored, disposeHandler: false);
+            using HttpRequestMessage storedRequest = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            storedRequest.Headers.TryAddWithoutValidation("Cookie", "sid=manual");
+            using HttpResponseMessage storedResponse = await storedClient.SendAsync(storedRequest, cancel.Token);
+            string omitted = await storedResponse.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, storedResponse.StatusCode, omitted);
+            Assert.AreEqual("none", omitted);
+            Assert.AreEqual(2, storedResponse.Version.Major);
+            Assert.AreSame(storedRequest, storedResponse.RequestMessage);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RedirectDropsAuthorizationWhenTheHostChanges()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5397,6 +5460,51 @@ public sealed class TitaniumHttpHandlerTests
         throw new InvalidOperationException("The HTTP/2 request body did not arrive.");
     }
 
+    private static async Task ServeHttp2CookieRedirectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            await ServeHttp2CookieHopAsync(listener, certificate, clients, streams, cancellationToken);
+            await ServeHttp2CookieHopAsync(listener, certificate, clients, streams, cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task ServeHttp2CookieHopAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        List<TcpClient> clients,
+        List<SslStream> streams,
+        CancellationToken cancellationToken)
+    {
+        (SslStream origin, int originId, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+        await origin.WriteAsync(Http2RedirectTo(originId, "/land", '2'), cancellationToken);
+        await origin.FlushAsync(cancellationToken);
+        (int hopId, byte[] hopHeaders) = await ReadNextHttp2HeadersAsync(origin, ackSettings: false, cancellationToken);
+        string? cookie = ReadHttp2HeaderValue(hopHeaders, "cookie");
+        string body = string.IsNullOrEmpty(cookie) ? "none" : cookie;
+        await origin.WriteAsync(Http2Text(hopId, body), cancellationToken);
+        await origin.FlushAsync(cancellationToken);
+    }
+
     private static async Task<(string? Dropped, string? Landed, string? Kept, string? KeptHop)> ServeHttp2AuthorizationRedirectAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5721,6 +5829,11 @@ public sealed class TitaniumHttpHandlerTests
         if (index == 23)
         {
             return ("authorization", string.Empty);
+        }
+
+        if (index == 32)
+        {
+            return ("cookie", string.Empty);
         }
 
         if (index >= 62 && index - 62 < dynamic.Count)
