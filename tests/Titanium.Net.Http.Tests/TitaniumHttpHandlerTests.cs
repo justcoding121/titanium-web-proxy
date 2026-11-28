@@ -884,6 +884,18 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3UnresolvableHostFailsBeforeAConnection()
+    {
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = Request("https://no-such-host.invalid/hello");
+        Http3ConnectException ex = await Assert.ThrowsExactlyAsync<Http3ConnectException>(async () => await client.SendAsync(request));
+        Assert.AreEqual("The HTTP/3 connection failed before the request was sent.", ex.Message);
+        Assert.IsInstanceOfType<SocketException>(ex.InnerException);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http3RedirectIsFollowedOnTheSameConnection()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();
