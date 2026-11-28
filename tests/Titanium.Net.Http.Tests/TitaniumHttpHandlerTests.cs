@@ -4618,14 +4618,26 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2MisdirectedRequestIsRetriedOverHttp11()
+    {
+        await AssertHttp2StatusIsRetriedOverHttp11(Http2Status421);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2BadRequestIsRetriedOverHttp11()
+    {
+        await AssertHttp2StatusIsRetriedOverHttp11(Http2Status400);
+    }
+
+    private static async Task AssertHttp2StatusIsRetriedOverHttp11(byte[] statusFrame)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         using X509Certificate2 certificate = CreateTlsServerCertificate();
         Task<(SslApplicationProtocol First, SslApplicationProtocol Second, string RequestHeaders, int? ErrorCode)> server =
-            ServeHttp2BadRequestThenHttp11Async(listener, certificate, cancel.Token);
+            ServeHttp2BadRequestThenHttp11Async(listener, certificate, statusFrame, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -4677,6 +4689,7 @@ public sealed class TitaniumHttpHandlerTests
     private static async Task<(SslApplicationProtocol First, SslApplicationProtocol Second, string RequestHeaders, int? ErrorCode)> ServeHttp2BadRequestThenHttp11Async(
         TcpListener listener,
         X509Certificate2 certificate,
+        byte[] statusFrame,
         CancellationToken cancellationToken)
     {
         using TcpClient firstClient = await listener.AcceptTcpClientAsync(cancellationToken);
@@ -4684,7 +4697,7 @@ public sealed class TitaniumHttpHandlerTests
         await using SslStream first = new(firstClient.GetStream());
         SslApplicationProtocol firstProtocol = await AuthenticateServerAsync(first, certificate, cancellationToken);
         await ReadHttp2UntilHeadersAsync(first, cancellationToken);
-        await first.WriteAsync(Http2Status400, cancellationToken);
+        await first.WriteAsync(statusFrame, cancellationToken);
         await first.FlushAsync(cancellationToken);
         Task<int?> trailing = ReadHttp2ErrorCodeAsync(first, cancellationToken);
         (SslApplicationProtocol secondProtocol, string requestHeaders) = await ServeHttp11Async(listener, certificate, cancellationToken);
@@ -4843,6 +4856,8 @@ public sealed class TitaniumHttpHandlerTests
     private static readonly byte[] Http2ServerSettings = [0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
 
     private static readonly byte[] Http2Status400 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8C];
+
+    private static readonly byte[] Http2Status421 = [0, 0, 5, 1, 5, 0, 0, 0, 1, 0x08, 0x03, 0x34, 0x32, 0x31];
 
     [TestMethod]
     [Timeout(60000)]
