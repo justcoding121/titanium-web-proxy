@@ -5163,6 +5163,60 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2UseCookiesFalseLeavesTheContainerUnused()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string?> server = ServeHttp2CookieAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            CookieContainer cookies = new();
+            cookies.Add(uri, new Cookie("session", "one"));
+            using TitaniumHttpHandler handler = Handler();
+            handler.CookieContainer = cookies;
+            handler.UseCookies = false;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, uri)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("ok", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            string? cookie = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsNull(cookie);
+            CookieCollection stored = cookies.GetCookies(uri);
+            Assert.AreEqual(1, stored.Count);
+            Assert.AreEqual("one", stored["session"]?.Value);
+            Assert.IsNull(stored["next"]);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2UsesTargetHostAsTheServerName()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
