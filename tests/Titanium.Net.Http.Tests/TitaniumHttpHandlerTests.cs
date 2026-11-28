@@ -4662,6 +4662,19 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ResponseContentLengthIsReadable()
+    {
+        await AssertHttp2StatusIsReturned(
+            HttpMethod.Get,
+            HttpVersionPolicy.RequestVersionExact,
+            Http2Status200ContentLengthAndBody,
+            HttpStatusCode.OK,
+            "ok",
+            contentLength: 2);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ResponseContentTypeIsReadable()
     {
         await AssertHttp2StatusIsReturned(
@@ -4726,7 +4739,8 @@ public sealed class TitaniumHttpHandlerTests
         string expectedBody,
         string? headerName = null,
         string? headerValue = null,
-        string? contentMediaType = null)
+        string? contentMediaType = null,
+        long? contentLength = null)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4755,6 +4769,11 @@ public sealed class TitaniumHttpHandlerTests
             if (contentMediaType is not null)
             {
                 Assert.AreEqual(contentMediaType, response.Content.Headers.ContentType?.MediaType);
+            }
+
+            if (contentLength is not null)
+            {
+                Assert.AreEqual(contentLength, response.Content.Headers.ContentLength);
             }
 
             Assert.AreEqual(2, response.Version.Major);
@@ -5368,6 +5387,15 @@ public sealed class TitaniumHttpHandlerTests
         0x88,
         0x0F, 0x10,
         0x0A, (byte)'t', (byte)'e', (byte)'x', (byte)'t', (byte)'/', (byte)'p', (byte)'l', (byte)'a', (byte)'i', (byte)'n',
+        0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
+    ];
+
+    private static readonly byte[] Http2Status200ContentLengthAndBody =
+    [
+        0, 0, 5, 1, 0x4, 0, 0, 0, 1,
+        0x88,
+        0x0F, 0x0D,
+        0x01, (byte)'2',
         0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
     ];
 
