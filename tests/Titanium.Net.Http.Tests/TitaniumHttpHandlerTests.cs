@@ -6182,6 +6182,51 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11UnseekablePostIsSentWithContentLength()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<string> wire = ReadHttps11RequestAsync(listener, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using Stream body = new UnseekableReadStream("payload"u8.ToArray());
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/post")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StreamContent(body),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(raw.StartsWith("POST /post HTTP/1.1\r\n", StringComparison.Ordinal), raw);
+            Assert.IsTrue(raw.Contains("\r\nContent-Length: 7\r\n", StringComparison.Ordinal), raw);
+            Assert.IsFalse(raw.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase), raw);
+            Assert.IsTrue(raw.EndsWith("\r\n\r\npayload", StringComparison.Ordinal), raw);
+            Assert.AreSame(request, response.RequestMessage);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11RequestKeepsTheQuery()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(
@@ -10769,6 +10814,64 @@ public sealed class TitaniumHttpHandlerTests
         return System.Text.Encoding.ASCII.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
+    private static async Task<string> ReadHttps11RequestAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        using MemoryStream buffer = new();
+        byte[] chunk = new byte[1024];
+        while (true)
+        {
+            int count = await stream.ReadAsync(chunk, cancellationToken);
+            if (count == 0)
+            {
+                break;
+            }
+
+            buffer.Write(chunk, 0, count);
+            string text = System.Text.Encoding.ASCII.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+            int split = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (split < 0)
+            {
+                continue;
+            }
+
+            string headers = text[..split];
+            string rest = text[(split + 4)..];
+            bool complete = headers.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase)
+                ? rest.Contains("\r\n0\r\n\r\n", StringComparison.Ordinal) || rest.EndsWith("0\r\n\r\n", StringComparison.Ordinal)
+                : RestCoversContentLength(headers, rest);
+            if (!complete)
+            {
+                continue;
+            }
+
+            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray(), cancellationToken);
+            return text;
+        }
+
+        return System.Text.Encoding.ASCII.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+    }
+
+    private static bool RestCoversContentLength(string headers, string rest)
+    {
+        foreach (string line in headers.Split("\r\n"))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(line.AsSpan("Content-Length:".Length).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int length))
+            {
+                return rest.Length >= length;
+            }
+        }
+
+        return true;
+    }
+
     private static async Task<ManagedQuicListener> ListenHttp3Async(X509Certificate2 certificate) =>
         await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
         {
@@ -11148,6 +11251,54 @@ public sealed class TitaniumHttpHandlerTests
         byte[] frame = new byte[payload.Length + 16];
         int written = Http3FrameCodec.Write(frame, type, payload);
         await stream.WriteAsync(frame.AsMemory(0, written), cancellationToken);
+    }
+
+    private sealed class UnseekableReadStream : Stream
+    {
+        private readonly byte[] _bytes;
+        private int _offset;
+
+        public UnseekableReadStream(byte[] bytes) => _bytes = bytes;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            int count = Math.Min(buffer.Length, _bytes.Length - _offset);
+            _bytes.AsSpan(_offset, count).CopyTo(buffer);
+            _offset += count;
+            return count;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class LoopbackServer : IAsyncDisposable
