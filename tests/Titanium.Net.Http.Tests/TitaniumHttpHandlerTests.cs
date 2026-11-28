@@ -4618,6 +4618,13 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ResponseBodyIsReturned()
+    {
+        await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact, Http2Status200AndBody, HttpStatusCode.OK, "ok");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ServerErrorIsReturnedWithoutRetrying()
     {
         await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionOrLower, Http2Status500, HttpStatusCode.InternalServerError);
@@ -4637,7 +4644,10 @@ public sealed class TitaniumHttpHandlerTests
         await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact, Http2Status400, HttpStatusCode.BadRequest);
     }
 
-    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status)
+    private static Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status) =>
+        AssertHttp2StatusIsReturned(method, policy, statusFrame, status, string.Empty);
+
+    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status, string expectedBody)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4656,7 +4666,7 @@ public sealed class TitaniumHttpHandlerTests
             };
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
             Assert.AreEqual(status, response.StatusCode);
-            Assert.AreEqual(string.Empty, await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(expectedBody, await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.AreEqual(2, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             using CancellationTokenSource secondLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
@@ -5173,6 +5183,12 @@ public sealed class TitaniumHttpHandlerTests
     private static readonly byte[] Http2Status400 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8C];
 
     private static readonly byte[] Http2Status500 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8E];
+
+    private static readonly byte[] Http2Status200AndBody =
+    [
+        0, 0, 1, 1, 0x4, 0, 0, 0, 1, 0x88,
+        0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
+    ];
 
     private static readonly byte[] Http2Status421 = [0, 0, 5, 1, 5, 0, 0, 0, 1, 0x08, 0x03, 0x34, 0x32, 0x31];
 
