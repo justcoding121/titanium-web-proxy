@@ -4618,6 +4618,20 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ResponseHeaderIsReadable()
+    {
+        await AssertHttp2StatusIsReturned(
+            HttpMethod.Get,
+            HttpVersionPolicy.RequestVersionExact,
+            Http2Status200HeaderAndBody,
+            HttpStatusCode.OK,
+            "ok",
+            "x-trace",
+            "one");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ResponseBodyIsReturned()
     {
         await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact, Http2Status200AndBody, HttpStatusCode.OK, "ok");
@@ -4647,7 +4661,14 @@ public sealed class TitaniumHttpHandlerTests
     private static Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status) =>
         AssertHttp2StatusIsReturned(method, policy, statusFrame, status, string.Empty);
 
-    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status, string expectedBody)
+    private static async Task AssertHttp2StatusIsReturned(
+        HttpMethod method,
+        HttpVersionPolicy policy,
+        byte[] statusFrame,
+        HttpStatusCode status,
+        string expectedBody,
+        string? headerName = null,
+        string? headerValue = null)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4667,6 +4688,12 @@ public sealed class TitaniumHttpHandlerTests
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
             Assert.AreEqual(status, response.StatusCode);
             Assert.AreEqual(expectedBody, await response.Content.ReadAsStringAsync(cancel.Token));
+            if (headerName is not null)
+            {
+                Assert.IsTrue(response.Headers.TryGetValues(headerName, out IEnumerable<string>? values), headerName);
+                Assert.AreEqual(headerValue, values!.Single());
+            }
+
             Assert.AreEqual(2, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             using CancellationTokenSource secondLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
@@ -5187,6 +5214,15 @@ public sealed class TitaniumHttpHandlerTests
     private static readonly byte[] Http2Status200AndBody =
     [
         0, 0, 1, 1, 0x4, 0, 0, 0, 1, 0x88,
+        0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
+    ];
+
+    private static readonly byte[] Http2Status200HeaderAndBody =
+    [
+        0, 0, 14, 1, 0x4, 0, 0, 0, 1,
+        0x88,
+        0x00, 0x07, (byte)'x', (byte)'-', (byte)'t', (byte)'r', (byte)'a', (byte)'c', (byte)'e',
+        0x03, (byte)'o', (byte)'n', (byte)'e',
         0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
     ];
 
