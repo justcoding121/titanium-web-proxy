@@ -56,6 +56,7 @@ public partial class MainWindow : Window
         LanguageService.AttachWindow(this);
         ApplyShortcutGestures();
         MacOsNativeMenu.AttachIfMac(this, MainMenu);
+        TopmostActivationGuard.Attach(this);
         Closing += OnClosing;
         Opened += OnOpened;
         DataContextChanged += OnDataContextChanged;

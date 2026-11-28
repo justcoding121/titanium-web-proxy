@@ -3358,7 +3358,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     /// </summary>
     public void ApplyAlwaysOnTop(Window window)
     {
-        window.Topmost = _alwaysOnTop;
+        // SetRequested, not a bare assignment: while the window has yielded for an opened folder it is
+        // already not topmost, so a bare false would raise no change and the guard would keep the old
+        // intent and re-float on the next activation.
+        TopmostActivationGuard.SetRequested(window, _alwaysOnTop);
         DialogTopmostSync.SyncOwnedWindows(window);
     }
 

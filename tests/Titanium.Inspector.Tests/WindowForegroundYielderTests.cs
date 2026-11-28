@@ -20,7 +20,10 @@ public class WindowForegroundYielderTests
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
-            window.Show();
+            // Production attaches the guard from the constructor (DialogWorkArea for dialogs,
+            // MainWindow for the shell), so a yielded window keeps its intent.
+            // No Show(): a real window needs the platform loop, which the headless session lacks.
+            TopmostActivationGuard.Attach(window);
             try
             {
                 Window? seen = null;
@@ -33,6 +36,9 @@ public class WindowForegroundYielderTests
                 Assert.IsFalse(
                     window.Topmost,
                     "Always on top must be lifted so the folder window is not behind us.");
+                Assert.IsTrue(
+                    TopmostActivationGuard.RequestedForTests(window),
+                    "The user's choice must survive the yield.");
             }
             finally
             {
@@ -66,25 +72,28 @@ public class WindowForegroundYielderTests
     }
 
     [TestMethod]
-    public async Task Yield_HandsFocusBackToTheOwnerWhenTheButtonIsInADialog()
+    public async Task Yield_StepsEveryWindowAside_NotJustTheClickedOne()
     {
         using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
-            var owner = new Window();
+            // The real shape: a floating main window with a floating dialog over it. One folder open
+            // must not leave the main window floating over the folder.
+            var owner = new Window { Topmost = true };
+            TopmostActivationGuard.Attach(owner);
             owner.Show();
             try
             {
                 var dialog = new Window { Topmost = true };
+                TopmostActivationGuard.Attach(dialog);
                 _ = dialog.ShowDialog(owner);
                 Dispatcher.UIThread.RunJobs();
 
                 WindowForegroundYielder.YieldToOpenedWindowSoon(dialog);
                 Dispatcher.UIThread.RunJobs();
 
-                // The dialog drops its top spot; the app keeps a focused window (its owner).
-                Assert.IsFalse(dialog.Topmost);
-                Assert.IsTrue(owner.IsVisible, "the owner must stay visible, not be closed");
+                Assert.IsFalse(dialog.Topmost, "The dialog must not cover the folder.");
+                Assert.IsFalse(owner.Topmost, "Neither must the main window behind it.");
             }
             finally
             {

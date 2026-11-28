@@ -20,15 +20,14 @@ namespace Titanium.Inspector.Views;
 /// foreground, so the new window is the one the user sees.
 /// </para>
 /// <para>
-/// Always-on-top is lifted for a moment and then restored: the user's setting is preserved, it just
-/// must not cover the folder they asked for.
+/// Always-on-top is lifted and then restored, never after a fixed delay: this window is the one that
+/// asked for the folder, so raising it again on a timer put Inspector back over the folder the user
+/// wanted to see. <see cref="TopmostActivationGuard"/> tracks the same intent and restores it when the
+/// user returns to Inspector, which is the only moment the float is wanted again.
 /// </para>
 /// </remarks>
 internal static class WindowForegroundYielder
 {
-    /// <summary>How long to stay out of the way before restoring Always on top.</summary>
-    private static readonly TimeSpan RestoreDelay = TimeSpan.FromMilliseconds(1500);
-
     /// <summary>Test seam: observes that a yield ran, with the window it acted on.</summary>
     internal static Action<Window?>? YieldedForTests { get; set; }
 
@@ -59,37 +58,8 @@ internal static class WindowForegroundYielder
 
     private static void Apply(Window window)
     {
-        var wasTopmost = window.Topmost;
-
-        // Drop our claim on the top spot so the folder is not behind us.
-        if (wasTopmost)
-        {
-            window.Topmost = false;
-        }
-
-        // A dialog hands focus back to its owner; a plain window has nothing to hand back to, and
-        // deactivating it would leave the app with no focused window.
-        if (window.Owner is { } owner)
-        {
-            window.Activate();
-            owner.Activate();
-        }
-
-        if (wasTopmost)
-        {
-            DispatcherTimer.RunOnce(
-                () =>
-                {
-                    try
-                    {
-                        window.Topmost = true;
-                    }
-                    catch
-                    {
-                        // A closed window cannot be restored; nothing to do.
-                    }
-                },
-                RestoreDelay);
-        }
+        // Step the whole app out of the way, not just the clicked window: the main window is also
+        // floating, and handing focus back to it here would put Inspector over the folder again.
+        TopmostActivationGuard.YieldAll();
     }
 }
