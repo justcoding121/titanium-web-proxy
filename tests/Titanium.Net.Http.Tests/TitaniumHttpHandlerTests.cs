@@ -4662,6 +4662,51 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2RedirectDoesNotCopyTheHostHeader()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2HostRedirectAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/from")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            request.Headers.Host = "evil.example";
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string host = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, host);
+            Assert.AreEqual("127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture), host);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RedirectCopiesACookieHeaderOnlyWhenCookiesAreOff()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5460,6 +5505,39 @@ public sealed class TitaniumHttpHandlerTests
         throw new InvalidOperationException("The HTTP/2 request body did not arrive.");
     }
 
+    private static async Task ServeHttp2HostRedirectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int originId, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            await origin.WriteAsync(Http2RedirectTo(originId, "/land", '2'), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            (int hopId, byte[] hopHeaders) = await ReadNextHttp2HeadersAsync(origin, ackSettings: false, cancellationToken);
+            string authority = ReadHttp2HeaderValue(hopHeaders, ":authority") ?? "missing";
+            await origin.WriteAsync(Http2Text(hopId, authority), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
     private static async Task ServeHttp2CookieRedirectAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5816,6 +5894,11 @@ public sealed class TitaniumHttpHandlerTests
 
     private static (string Name, string Value) LookupHpack(int index, List<(string Name, string Value)> dynamic)
     {
+        if (index == 1)
+        {
+            return (":authority", string.Empty);
+        }
+
         if (index == 2)
         {
             return (":method", "GET");
