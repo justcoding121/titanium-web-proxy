@@ -4618,6 +4618,50 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2PostBodyIsReturned()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<SslApplicationProtocol> server = ServeHttp2EchoAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StringContent("payload"),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("payload", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            Assert.AreEqual(SslApplicationProtocol.Http2, await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ResponseHeaderIsReadable()
     {
         await AssertHttp2StatusIsReturned(
@@ -4956,6 +5000,23 @@ public sealed class TitaniumHttpHandlerTests
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
     }
 
+    private static async Task<SslApplicationProtocol> ServeHttp2EchoAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        string posted = await ReadHttp2RequestBodyAsync(stream, cancellationToken);
+        await stream.WriteAsync(Http2EchoResponse(posted), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return protocol;
+    }
+
     private static async Task<SslApplicationProtocol> ServeOneHttp2StatusAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5098,7 +5159,7 @@ public sealed class TitaniumHttpHandlerTests
         bool acked = false;
         for (int i = 0; i < 20; i++)
         {
-            (byte type, _) = await ReadHttp2FrameAsync(stream, cancellationToken);
+            (byte type, _, _) = await ReadHttp2FrameAsync(stream, cancellationToken);
             if (!acked && type == 4)
             {
                 await stream.WriteAsync(Http2ServerSettings, cancellationToken);
@@ -5121,7 +5182,7 @@ public sealed class TitaniumHttpHandlerTests
         limit.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
-            (byte type, byte[] payload) = await ReadHttp2FrameAsync(stream, limit.Token);
+            (byte type, _, byte[] payload) = await ReadHttp2FrameAsync(stream, limit.Token);
             if (type is not (0x3 or 0x7))
             {
                 return null;
@@ -5145,7 +5206,7 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
-    private static async Task<(byte Type, byte[] Payload)> ReadHttp2FrameAsync(Stream stream, CancellationToken cancellationToken)
+    private static async Task<(byte Type, byte Flags, byte[] Payload)> ReadHttp2FrameAsync(Stream stream, CancellationToken cancellationToken)
     {
         byte[] header = new byte[9];
         await ReadExactAsync(stream, header, cancellationToken);
@@ -5161,7 +5222,63 @@ public sealed class TitaniumHttpHandlerTests
             await ReadExactAsync(stream, payload, cancellationToken);
         }
 
-        return (header[3], payload);
+        return (header[3], header[4], payload);
+    }
+
+    private static async Task<string> ReadHttp2RequestBodyAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        bool acked = false;
+        bool headersSeen = false;
+        bool endStream = false;
+        using MemoryStream body = new();
+        for (int i = 0; i < 20 && !endStream; i++)
+        {
+            (byte type, byte flags, byte[] payload) = await ReadHttp2FrameAsync(stream, cancellationToken);
+            if (!acked && type == 4)
+            {
+                await stream.WriteAsync(Http2ServerSettings, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                acked = true;
+            }
+
+            if (type == 1)
+            {
+                headersSeen = true;
+                endStream = (flags & 0x1) != 0;
+            }
+            else if (headersSeen && type == 0)
+            {
+                body.Write(payload);
+                endStream = (flags & 0x1) != 0;
+            }
+        }
+
+        if (!headersSeen)
+        {
+            throw new InvalidOperationException("The HTTP/2 request headers did not arrive.");
+        }
+
+        return System.Text.Encoding.ASCII.GetString(body.ToArray());
+    }
+
+    private static byte[] Http2EchoResponse(string body)
+    {
+        byte[] data = System.Text.Encoding.ASCII.GetBytes(body);
+        byte[] response = new byte[19 + data.Length];
+        response[2] = 1;
+        response[3] = 1;
+        response[4] = 0x4;
+        response[8] = 1;
+        response[9] = 0x88;
+        response[10] = (byte)((data.Length >> 16) & 0xFF);
+        response[11] = (byte)((data.Length >> 8) & 0xFF);
+        response[12] = (byte)(data.Length & 0xFF);
+        response[14] = 0x1;
+        response[18] = 1;
+        data.CopyTo(response.AsSpan(19));
+        return response;
     }
 
     private static async Task ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
