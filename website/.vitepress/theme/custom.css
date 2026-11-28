@@ -200,6 +200,52 @@
   color: var(--vp-c-brand-1);
 }
 
+/* Beta uses the warning ramp so the version pill, hint line, and section rule
+   all read "prerelease" at a glance instead of matching Stable exactly. */
+.badge-pre--beta {
+  background: var(--vp-c-warning-soft);
+  color: var(--vp-c-warning-1);
+}
+
+.download-channel {
+  position: relative;
+}
+
+.download-channel--beta {
+  margin-top: 3rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+/* A quiet left rule tints the whole beta block without touching the row cards,
+   which would otherwise compete with the Detected highlight. */
+.download-channel--beta::before {
+  content: '';
+  position: absolute;
+  top: 2rem;
+  bottom: 0;
+  left: -1.25rem;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--vp-c-warning-1);
+  opacity: 0.55;
+}
+
+.channel-hint {
+  font-size: 0.9rem;
+  color: var(--vp-c-text-2);
+}
+
+.channel-hint--beta {
+  color: var(--vp-c-warning-1);
+}
+
+/* Applies only to rows the visitor's platform did not match, so it cannot
+   override the Detected left border. */
+.download-channel--beta .download-row:not(.is-detected) {
+  border-color: var(--vp-c-warning-soft);
+}
+
 .vp-muted {
   color: var(--vp-c-text-2);
   font-size: 0.9rem;
