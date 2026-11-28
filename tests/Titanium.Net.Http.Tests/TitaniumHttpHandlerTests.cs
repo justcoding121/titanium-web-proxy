@@ -94,6 +94,21 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void HttpsIdnHostIsPunycode()
+    {
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://b\u00fccher.example/hello");
+        using HttpRequestMessage inner = TitaniumHttpHandler.CreateInnerRequest(
+            request,
+            HttpVersion.Version11,
+            HttpVersionPolicy.RequestVersionExact);
+
+        Assert.AreEqual("http", inner.RequestUri!.Scheme);
+        Assert.AreEqual(443, inner.RequestUri.Port);
+        Assert.AreEqual("xn--bcher-kva.example", inner.Headers.Host);
+        Assert.AreEqual("https", request.RequestUri!.Scheme);
+    }
+
+    [TestMethod]
     public void AssemblyReferencesTheManagedStackOnly()
     {
         string[] names = typeof(TitaniumHttpHandler).Assembly.GetReferencedAssemblies()
