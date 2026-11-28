@@ -4662,6 +4662,51 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2AllowAutoRedirectFalseReturnsTheRedirect()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> server = ServeHttp2RedirectWithoutFollowingAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.AllowAutoRedirect = false;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/from")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.Found, response.StatusCode);
+            Assert.IsTrue(response.Headers.Location?.OriginalString.EndsWith("/land", StringComparison.Ordinal));
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            bool followed = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsFalse(followed);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RedirectDoesNotCopyTheHostHeader()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5503,6 +5548,50 @@ public sealed class TitaniumHttpHandlerTests
         }
 
         throw new InvalidOperationException("The HTTP/2 request body did not arrive.");
+    }
+
+    private static async Task<bool> ServeHttp2RedirectWithoutFollowingAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int originId, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            await origin.WriteAsync(Http2RedirectTo(originId, "/land", '2'), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            using CancellationTokenSource extra = new(TimeSpan.FromMilliseconds(300));
+            bool followed = false;
+            try
+            {
+                while (!followed)
+                {
+                    (byte type, _, _, _) = await ReadHttp2FrameWithStreamAsync(origin, extra.Token);
+                    followed = type == 1;
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+
+            await release.WaitAsync(cancellationToken);
+            return followed;
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
     }
 
     private static async Task ServeHttp2HostRedirectAsync(
