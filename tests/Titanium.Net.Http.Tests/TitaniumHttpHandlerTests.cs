@@ -8067,6 +8067,49 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11ConnectionCloseOpensAnotherConnection()
+    {
+        int connections = 0;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app => app.MapGet("/ping", async context =>
+            {
+                context.Response.Headers.Connection = "close";
+                context.Response.ContentType = "text/plain";
+                await context.Response.WriteAsync("pong");
+            }),
+            () => Interlocked.Increment(ref connections),
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        handler.PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan;
+        handler.PooledConnectionLifetime = Timeout.InfiniteTimeSpan;
+        using HttpClient client = new(handler, disposeHandler: false);
+        string address = "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/ping";
+        using HttpRequestMessage first = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using (HttpResponseMessage firstResponse = await client.SendAsync(first))
+        {
+            Assert.AreEqual(HttpStatusCode.OK, firstResponse.StatusCode);
+            Assert.AreEqual("pong", await firstResponse.Content.ReadAsStringAsync());
+            Assert.AreSame(first, firstResponse.RequestMessage);
+        }
+
+        using HttpRequestMessage second = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage secondResponse = await client.SendAsync(second);
+        Assert.AreEqual(HttpStatusCode.OK, secondResponse.StatusCode);
+        Assert.AreEqual("pong", await secondResponse.Content.ReadAsStringAsync());
+        Assert.AreSame(second, secondResponse.RequestMessage);
+        Assert.AreEqual(2, connections);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11Tls12IsRefusedBeforeTheRequest()
     {
         int seen = 0;
