@@ -4662,6 +4662,69 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2RedirectDropsAuthorizationWhenTheHostChanges()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(string? Dropped, string? Landed, string? Kept, string? KeptHop)> server =
+            ServeHttp2AuthorizationRedirectAsync(listener, certificate, port, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
+            using HttpRequestMessage changed = new(HttpMethod.Get, address + "/drop")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            changed.Headers.TryAddWithoutValidation("Authorization", "Bearer secret");
+            using HttpResponseMessage dropped = await client.SendAsync(changed, cancel.Token);
+            Assert.AreEqual("absent", await dropped.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, dropped.Version.Major);
+            Assert.AreSame(changed, dropped.RequestMessage);
+
+            using TitaniumHttpHandler again = Handler();
+            using HttpClient keepClient = new(again, disposeHandler: false);
+            using HttpRequestMessage same = new(HttpMethod.Get, "https://localhost:" + port.ToString(CultureInfo.InvariantCulture) + "/keep")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            same.Headers.TryAddWithoutValidation("Authorization", "Bearer secret");
+            using HttpResponseMessage kept = await keepClient.SendAsync(same, cancel.Token);
+            Assert.AreEqual("present", await kept.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, kept.Version.Major);
+            Assert.AreSame(same, kept.RequestMessage);
+            release.TrySetResult();
+            (string? droppedAuthorization, string? landedAuthorization, string? keptAuthorization, string? keptHopAuthorization) =
+                await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("Bearer secret", droppedAuthorization);
+            Assert.IsNull(landedAuthorization);
+            Assert.AreEqual("Bearer secret", keptAuthorization);
+            Assert.AreEqual("Bearer secret", keptHopAuthorization);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2TemporaryRedirectKeepsThePostBody()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5334,6 +5397,71 @@ public sealed class TitaniumHttpHandlerTests
         throw new InvalidOperationException("The HTTP/2 request body did not arrive.");
     }
 
+    private static async Task<(string? Dropped, string? Landed, string? Kept, string? KeptHop)> ServeHttp2AuthorizationRedirectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int port,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int originId, byte[] originHeaders) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            string? dropped = ReadHttp2HeaderValue(originHeaders, "authorization");
+            await origin.WriteAsync(Http2RedirectTo(originId, "https://localhost:" + port.ToString(CultureInfo.InvariantCulture) + "/next", '2'), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+
+            (SslStream landedStream, int landedId, byte[] landedHeaders) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            string? landed = ReadHttp2HeaderValue(landedHeaders, "authorization");
+            await landedStream.WriteAsync(Http2Text(landedId, "absent"), cancellationToken);
+            await landedStream.FlushAsync(cancellationToken);
+
+            (SslStream keptStream, int keptId, byte[] keptHeaders) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            string? kept = ReadHttp2HeaderValue(keptHeaders, "authorization");
+            await keptStream.WriteAsync(Http2RedirectTo(keptId, "/see", '2'), cancellationToken);
+            await keptStream.FlushAsync(cancellationToken);
+            (int hopId, byte[] hopHeaders) = await ReadNextHttp2HeadersAsync(keptStream, ackSettings: false, cancellationToken);
+            string? keptHop = ReadHttp2HeaderValue(hopHeaders, "authorization");
+            await keptStream.WriteAsync(Http2Text(hopId, "present"), cancellationToken);
+            await keptStream.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+            return (dropped, landed, kept, keptHop);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task<(SslStream Stream, int StreamId, byte[] Headers)> AcceptHttp2Async(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        List<TcpClient> clients,
+        List<SslStream> streams,
+        CancellationToken cancellationToken)
+    {
+        TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        clients.Add(client);
+        SslStream stream = new(client.GetStream());
+        streams.Add(stream);
+        await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        (int streamId, byte[] headers) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
+        return (stream, streamId, headers);
+    }
+
     private static Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5456,9 +5584,12 @@ public sealed class TitaniumHttpHandlerTests
         return (protocol, firstStream, secondStream);
     }
 
-    private static byte[] Http2Redirect(int streamId, int port, char units = '2')
+    private static byte[] Http2Redirect(int streamId, int port, char units = '2') =>
+        Http2RedirectTo(streamId, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/next", units);
+
+    private static byte[] Http2RedirectTo(int streamId, string location, char units)
     {
-        byte[] url = System.Text.Encoding.ASCII.GetBytes("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/next");
+        byte[] url = System.Text.Encoding.ASCII.GetBytes(location);
         byte[] payload = new byte[5 + 2 + 8 + 1 + url.Length];
         payload[0] = 0x08;
         payload[1] = 0x03;
@@ -5471,6 +5602,16 @@ public sealed class TitaniumHttpHandlerTests
         payload[15] = (byte)url.Length;
         url.CopyTo(payload.AsSpan(16));
         return Http2Frame(1, 0x5, streamId, payload);
+    }
+
+    private static byte[] Http2Text(int streamId, string text)
+    {
+        byte[] headers = Http2Frame(1, 0x4, streamId, [0x88]);
+        byte[] data = Http2Frame(0, 0x1, streamId, System.Text.Encoding.ASCII.GetBytes(text));
+        byte[] response = new byte[headers.Length + data.Length];
+        headers.CopyTo(response, 0);
+        data.CopyTo(response.AsSpan(headers.Length));
+        return response;
     }
 
     private static byte[] Http2EmptyOk(int streamId) => Http2Frame(1, 0x5, streamId, [0x88]);
@@ -5518,6 +5659,45 @@ public sealed class TitaniumHttpHandlerTests
         return method ?? string.Empty;
     }
 
+    private static string? ReadHttp2HeaderValue(byte[] block, string headerName)
+    {
+        List<(string Name, string Value)> dynamic = [];
+        int i = 0;
+        string? found = null;
+        while (i < block.Length)
+        {
+            byte first = block[i];
+            string name;
+            string value;
+            if ((first & 0x80) != 0)
+            {
+                int index = ReadHpackInt(block, ref i, 7);
+                (name, value) = LookupHpack(index, dynamic);
+            }
+            else if ((first & 0x40) != 0)
+            {
+                (name, value) = ReadHpackLiteral(block, ref i, 6, dynamic);
+                dynamic.Insert(0, (name, value));
+            }
+            else if ((first & 0x20) != 0)
+            {
+                _ = ReadHpackInt(block, ref i, 5);
+                continue;
+            }
+            else
+            {
+                (name, value) = ReadHpackLiteral(block, ref i, 4, dynamic);
+            }
+
+            if (name.Equals(headerName, StringComparison.OrdinalIgnoreCase))
+            {
+                found = value;
+            }
+        }
+
+        return found;
+    }
+
     private static (string Name, string Value) ReadHpackLiteral(byte[] block, ref int i, int prefixBits, List<(string Name, string Value)> dynamic)
     {
         int index = ReadHpackInt(block, ref i, prefixBits);
@@ -5536,6 +5716,11 @@ public sealed class TitaniumHttpHandlerTests
         if (index == 3)
         {
             return (":method", "POST");
+        }
+
+        if (index == 23)
+        {
+            return ("authorization", string.Empty);
         }
 
         if (index >= 62 && index - 62 < dynamic.Count)
