@@ -40,10 +40,7 @@ const picks = {
     stable.inspector.appimage?.['linux-arm64'] ?? stable.inspector['linux-arm64'],
     '#stable-inspector',
   ),
-  linuxArmCli: fileOr(
-    stable.cli.appimage?.['linux-arm64'] ?? stable.cli['linux-arm64'],
-    '#stable-cli',
-  ),
+  linuxArmCli: fileOr(stable.cli['linux-arm64'], '#stable-cli'),
 }
 
 // Frozen order and wording: detection adds emphasis, it never reshuffles the list.
@@ -246,26 +243,30 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
     <a href="/docs/cli">CLI guide</a>.
   </p>
   <div class="download-grid">
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'win' }">
       <strong>Windows (64-bit)</strong>
       <a v-if="ch.data.cli['win-x64']" :href="ch.data.cli['win-x64'].url">{{ ch.data.cli['win-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'win'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'mac-arm' }">
       <strong>macOS (Apple silicon)</strong>
       <a v-if="ch.data.cli['osx-arm64']" :href="ch.data.cli['osx-arm64'].url">{{ ch.data.cli['osx-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'mac-arm'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'mac-intel' }">
       <strong>macOS (Intel)</strong>
       <a v-if="ch.data.cli['osx-x64']" :href="ch.data.cli['osx-x64'].url">{{ ch.data.cli['osx-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'linux-x64' }">
       <strong>Linux (64-bit) AppImage</strong>
       <a v-if="ch.data.cli.appimage && ch.data.cli.appimage['linux-x64']" :href="ch.data.cli.appimage['linux-x64'].url">{{ ch.data.cli.appimage['linux-x64'].name }}</a>
       <a v-else-if="ch.data.cli['linux-x64']" :href="ch.data.cli['linux-x64'].url">{{ ch.data.cli['linux-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .deb</strong>
@@ -277,11 +278,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-x64']" :href="ch.data.cli.rpm['linux-x64'].url">{{ ch.data.cli.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'linux-arm' }">
       <strong>Linux (ARM) AppImage</strong>
       <a v-if="ch.data.cli.appimage && ch.data.cli.appimage['linux-arm64']" :href="ch.data.cli.appimage['linux-arm64'].url">{{ ch.data.cli.appimage['linux-arm64'].name }}</a>
       <a v-else-if="ch.data.cli['linux-arm64']" :href="ch.data.cli['linux-arm64'].url">{{ ch.data.cli['linux-arm64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'linux-arm'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .deb</strong>
