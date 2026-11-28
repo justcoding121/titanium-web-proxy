@@ -6307,6 +6307,70 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11ExpiredSetCookieDropsTheStoredCookie()
+    {
+        int hits = 0;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app => app.MapGet("/hello", (HttpContext context) =>
+            {
+                int hit = Interlocked.Increment(ref hits);
+                string incoming = context.Request.Cookies["next"] ?? "none";
+                if (hit == 1)
+                {
+                    context.Response.Cookies.Append("next", "two");
+                }
+                else if (hit == 2)
+                {
+                    context.Response.Cookies.Delete("next");
+                }
+
+                return Results.Text(incoming);
+            }),
+            null,
+            HttpProtocols.Http1);
+        Uri uri = new("https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        CookieContainer cookies = new();
+        using TitaniumHttpHandler handler = Handler();
+        handler.CookieContainer = cookies;
+        handler.UseCookies = true;
+        using HttpClient client = new(handler, disposeHandler: false);
+
+        using (HttpRequestMessage first = new(HttpMethod.Get, uri)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        })
+        {
+            using HttpResponseMessage response = await client.SendAsync(first);
+            Assert.AreEqual("none", await response.Content.ReadAsStringAsync());
+            Assert.AreEqual("two", cookies.GetCookies(uri)["next"]?.Value);
+        }
+
+        using (HttpRequestMessage second = new(HttpMethod.Get, uri)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        })
+        {
+            using HttpResponseMessage response = await client.SendAsync(second);
+            Assert.AreEqual("two", await response.Content.ReadAsStringAsync());
+            Assert.IsNull(cookies.GetCookies(uri)["next"]);
+            Assert.AreSame(second, response.RequestMessage);
+        }
+
+        using HttpRequestMessage third = new(HttpMethod.Get, uri)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage thirdResponse = await client.SendAsync(third);
+        Assert.AreEqual("none", await thirdResponse.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, thirdResponse.Version.Major);
+        Assert.AreSame(third, thirdResponse.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11UseCookiesFalseLeavesTheContainerUnused()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(
