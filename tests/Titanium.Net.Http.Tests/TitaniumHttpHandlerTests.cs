@@ -151,6 +151,44 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void AltSvcCacheHolds256Origins()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        AltSvcCache full = new();
+        for (int port = 1; port <= AltSvcCache.MaxEntries; port++)
+        {
+            full.Note(Origin(port), "h3=\":443\"; ma=60", now);
+        }
+
+        full.Note(Origin(1), "h3=\":7\"; ma=60", now);
+        Assert.IsTrue(full.TryGet(Origin(1), now, out int refreshed));
+        Assert.AreEqual(7, refreshed);
+        Assert.IsTrue(full.TryGet(Origin(2), now, out _));
+
+        full.Note(Origin(AltSvcCache.MaxEntries + 1), "h3=\":9\"; ma=60", now);
+        Assert.IsTrue(full.TryGet(Origin(AltSvcCache.MaxEntries + 1), now, out int replaced));
+        Assert.AreEqual(9, replaced);
+        Assert.IsFalse(full.TryGet(Origin(1), now, out _));
+        Assert.IsFalse(full.TryGet(Origin(2), now, out _));
+
+        AltSvcCache mixed = new();
+        for (int port = 1; port < AltSvcCache.MaxEntries; port++)
+        {
+            mixed.Note(Origin(port), "h3=\":443\"; ma=60", now);
+        }
+
+        mixed.Note(Origin(AltSvcCache.MaxEntries), "h3=\":443\"; ma=60", now.AddMinutes(-2));
+        mixed.Note(Origin(AltSvcCache.MaxEntries + 1), "h3=\":9\"; ma=60", now);
+        Assert.IsTrue(mixed.TryGet(Origin(AltSvcCache.MaxEntries + 1), now, out int kept));
+        Assert.AreEqual(9, kept);
+        Assert.IsTrue(mixed.TryGet(Origin(1), now, out _));
+        Assert.IsFalse(mixed.TryGet(Origin(AltSvcCache.MaxEntries), now, out _));
+    }
+
+    private static Uri Origin(int port) =>
+        new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/");
+
+    [TestMethod]
     [Timeout(60000)]
     public async Task Http3AgainstLoopbackReturnsTheBody()
     {

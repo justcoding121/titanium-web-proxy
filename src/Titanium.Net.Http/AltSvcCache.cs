@@ -5,7 +5,7 @@ namespace Titanium.Net.Http;
 
 /// <summary>
 /// Remembers <c>Alt-Svc: h3</c> for one origin.
-/// The cache holds 256 origins. An entry ends when its <c>ma</c> elapses.
+/// The cache holds 256 origins. A further origin drops expired entries, then replaces the cache when every entry is still live. An entry ends when its <c>ma</c> elapses.
 /// A missing <c>ma</c> lasts 24 hours. <c>ma=0</c> and <c>clear</c> drop the entry.
 /// A different host is ignored.
 /// </summary>
