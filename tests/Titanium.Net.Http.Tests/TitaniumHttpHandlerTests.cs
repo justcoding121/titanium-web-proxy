@@ -4685,6 +4685,13 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2HeadBadRequestIsRetriedOverHttp11()
+    {
+        await AssertHttp2StatusIsRetriedOverHttp11(HttpMethod.Head, Http2Status400, string.Empty);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2MisdirectedRequestIsRetriedOverHttp11()
     {
         await AssertHttp2StatusIsRetriedOverHttp11(Http2Status421);
@@ -4697,7 +4704,10 @@ public sealed class TitaniumHttpHandlerTests
         await AssertHttp2StatusIsRetriedOverHttp11(Http2Status400);
     }
 
-    private static async Task AssertHttp2StatusIsRetriedOverHttp11(byte[] statusFrame)
+    private static Task AssertHttp2StatusIsRetriedOverHttp11(byte[] statusFrame) =>
+        AssertHttp2StatusIsRetriedOverHttp11(HttpMethod.Get, statusFrame, "downgraded");
+
+    private static async Task AssertHttp2StatusIsRetriedOverHttp11(HttpMethod method, byte[] statusFrame, string expectedBody)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4709,7 +4719,7 @@ public sealed class TitaniumHttpHandlerTests
         {
             using TitaniumHttpHandler handler = Handler();
             using HttpClient client = new(handler, disposeHandler: false);
-            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            using HttpRequestMessage request = new(method, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
             {
                 Version = HttpVersion.Version20,
                 VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
@@ -4719,12 +4729,12 @@ public sealed class TitaniumHttpHandlerTests
             (SslApplicationProtocol first, SslApplicationProtocol second, string headers, int? errorCode) =
                 await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
-            Assert.AreEqual("downgraded", body);
+            Assert.AreEqual(expectedBody, body);
             Assert.AreEqual(1, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             Assert.AreEqual(SslApplicationProtocol.Http2, first);
             Assert.AreEqual(SslApplicationProtocol.Http11, second);
-            Assert.IsTrue(headers.StartsWith("GET /scheme HTTP/1.1\r\n", StringComparison.Ordinal), headers);
+            Assert.IsTrue(headers.StartsWith(method.Method + " /scheme HTTP/1.1\r\n", StringComparison.Ordinal), headers);
             if (errorCode is int code)
             {
                 Assert.AreNotEqual(1, code);
