@@ -5950,6 +5950,69 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2LargeUploadAndDownloadMatchTheirHashes()
+    {
+        byte[] upload = Pattern(1024 * 1024);
+        byte[] download = Pattern(1024 * 1024 + 17);
+        string uploadHash = Convert.ToHexString(SHA256.HashData(upload));
+        string downloadHash = Convert.ToHexString(SHA256.HashData(download));
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> server = ServeHttp2HashAsync(listener, certificate, download, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/blob")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new ByteArrayContent(upload),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.IsTrue(response.Headers.TryGetValues("x-upload-sha256", out IEnumerable<string>? hashes));
+            Assert.AreEqual(uploadHash, hashes!.Single());
+            await using Stream body = await response.Content.ReadAsStreamAsync(cancel.Token);
+            using IncrementalHash got = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] chunk = new byte[8192];
+            while (true)
+            {
+                int count = await body.ReadAsync(chunk, cancel.Token);
+                if (count == 0)
+                {
+                    break;
+                }
+
+                got.AppendData(chunk.AsSpan(0, count));
+            }
+
+            Assert.AreEqual(downloadHash, Convert.ToHexString(got.GetHashAndReset()));
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            Assert.AreEqual(uploadHash, await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2IdleConnectionIsReused()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -9301,6 +9364,146 @@ public sealed class TitaniumHttpHandlerTests
 
         int streamId = ((header[5] & 0x7F) << 24) | (header[6] << 16) | (header[7] << 8) | header[8];
         return (header[3], header[4], streamId, payload);
+    }
+
+    private static async Task<string> ServeHttp2HashAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        byte[] download,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        await stream.WriteAsync(Http2Frame(4, 0, 0, [0x00, 0x04, 0x01, 0x00, 0x00, 0x00]), cancellationToken);
+        await stream.WriteAsync(Http2Frame(8, 0, 0, [0x00, 0xFF, 0x00, 0x01]), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        using IncrementalHash received = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        int streamId = 0;
+        bool headersSeen = false;
+        bool endStream = false;
+        int connectionWindow = 65535;
+        int streamWindow = 65535;
+        int initialWindow = 65535;
+        for (int i = 0; i < 256 && !endStream; i++)
+        {
+            (byte type, byte flags, int id, byte[] payload) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+            if (type == 4 && (flags & 0x1) == 0)
+            {
+                ApplyHttp2Settings(payload, ref streamWindow, ref initialWindow);
+                await stream.WriteAsync(Http2Frame(4, 0x1, 0, []), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+            }
+            else if (type == 6 && (flags & 0x1) == 0)
+            {
+                await stream.WriteAsync(Http2Frame(6, 0x1, 0, payload), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+            }
+            else if (type == 8)
+            {
+                ApplyHttp2WindowUpdate(payload, id, streamId, ref connectionWindow, ref streamWindow);
+            }
+            else if (type == 1)
+            {
+                headersSeen = true;
+                streamId = id;
+                endStream = (flags & 0x1) != 0;
+            }
+            else if (headersSeen && type == 0 && id == streamId)
+            {
+                received.AppendData(payload);
+                endStream = (flags & 0x1) != 0;
+            }
+        }
+
+        if (!headersSeen || !endStream)
+        {
+            throw new InvalidOperationException("The HTTP/2 request body did not finish.");
+        }
+
+        string hash = Convert.ToHexString(received.GetHashAndReset());
+        await stream.WriteAsync(Http2Frame(1, 0x4, streamId, EncodeHttp2StatusAndHash(hash)), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        int offset = 0;
+        while (offset < download.Length)
+        {
+            while (connectionWindow == 0 || streamWindow == 0)
+            {
+                (byte type, byte flags, int id, byte[] payload) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+                if (type == 8)
+                {
+                    ApplyHttp2WindowUpdate(payload, id, streamId, ref connectionWindow, ref streamWindow);
+                }
+                else if (type == 6 && (flags & 0x1) == 0)
+                {
+                    await stream.WriteAsync(Http2Frame(6, 0x1, 0, payload), cancellationToken);
+                    await stream.FlushAsync(cancellationToken);
+                }
+            }
+
+            int count = Math.Min(download.Length - offset, Math.Min(16384, Math.Min(connectionWindow, streamWindow)));
+            bool last = offset + count == download.Length;
+            await stream.WriteAsync(Http2Frame(0, last ? (byte)1 : (byte)0, streamId, download.AsSpan(offset, count).ToArray()), cancellationToken);
+            connectionWindow -= count;
+            streamWindow -= count;
+            offset += count;
+        }
+
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return hash;
+    }
+
+    private static void ApplyHttp2Settings(byte[] payload, ref int streamWindow, ref int initialWindow)
+    {
+        for (int i = 0; i + 6 <= payload.Length; i += 6)
+        {
+            int id = (payload[i] << 8) | payload[i + 1];
+            if (id != 4)
+            {
+                continue;
+            }
+
+            int value = (payload[i + 2] << 24) | (payload[i + 3] << 16) | (payload[i + 4] << 8) | payload[i + 5];
+            streamWindow += value - initialWindow;
+            initialWindow = value;
+        }
+    }
+
+    private static void ApplyHttp2WindowUpdate(byte[] payload, int id, int streamId, ref int connectionWindow, ref int streamWindow)
+    {
+        if (payload.Length < 4)
+        {
+            return;
+        }
+
+        int increment = ((payload[0] & 0x7F) << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
+        if (id == 0)
+        {
+            connectionWindow += increment;
+        }
+        else if (streamId == 0 || id == streamId)
+        {
+            streamWindow += increment;
+        }
+    }
+
+    private static byte[] EncodeHttp2StatusAndHash(string hash)
+    {
+        byte[] name = "x-upload-sha256"u8.ToArray();
+        byte[] value = System.Text.Encoding.ASCII.GetBytes(hash);
+        byte[] block = new byte[3 + name.Length + 1 + value.Length];
+        block[0] = 0x88;
+        block[1] = 0x40;
+        block[2] = (byte)name.Length;
+        name.CopyTo(block.AsSpan(3));
+        block[3 + name.Length] = (byte)value.Length;
+        value.CopyTo(block.AsSpan(4 + name.Length));
+        return block;
     }
 
     private static async Task<SslApplicationProtocol> ServeHttp2EchoAsync(
