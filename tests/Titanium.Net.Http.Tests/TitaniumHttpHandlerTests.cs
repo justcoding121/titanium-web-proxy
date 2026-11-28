@@ -4861,6 +4861,53 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2DecompressesGzip()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string?> server = ServeHttp2GzipAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.AutomaticDecompression = DecompressionMethods.GZip;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/gzip")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("hello", body);
+            Assert.AreEqual(0, response.Content.Headers.ContentEncoding.Count);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            string? acceptEncoding = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(acceptEncoding?.Contains("gzip", StringComparison.OrdinalIgnoreCase) == true, acceptEncoding);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RequestReusesTheConnection()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6324,6 +6371,48 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
+    private static async Task<string?> ServeHttp2GzipAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int streamId, byte[] headers) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            string? acceptEncoding = ReadHttp2HeaderValue(headers, "accept-encoding");
+            byte[] payload;
+            using (MemoryStream encoded = new())
+            {
+                using (GZipStream gzip = new(encoded, CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    gzip.Write("hello"u8);
+                }
+
+                payload = encoded.ToArray();
+            }
+
+            await origin.WriteAsync(Http2Gzip(streamId, payload), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+            return acceptEncoding;
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
     private static async Task<(byte[] Headers, bool HeadersEnded, int DataFrames, int DataLength)> ServeHttp2EmptyPostAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -6861,6 +6950,24 @@ public sealed class TitaniumHttpHandlerTests
         return response;
     }
 
+    private static byte[] Http2Gzip(int streamId, byte[] payload)
+    {
+        byte[] headerBlock =
+        [
+            0x88,
+            0x0F, 0x10,
+            0x0A, (byte)'t', (byte)'e', (byte)'x', (byte)'t', (byte)'/', (byte)'p', (byte)'l', (byte)'a', (byte)'i', (byte)'n',
+            0x0F, 0x0B,
+            0x04, (byte)'g', (byte)'z', (byte)'i', (byte)'p',
+        ];
+        byte[] headers = Http2Frame(1, 0x4, streamId, headerBlock);
+        byte[] data = Http2Frame(0, 0x1, streamId, payload);
+        byte[] response = new byte[headers.Length + data.Length];
+        headers.CopyTo(response, 0);
+        data.CopyTo(response.AsSpan(headers.Length));
+        return response;
+    }
+
     private static byte[] Http2EmptyOk(int streamId) => Http2Frame(1, 0x5, streamId, [0x88]);
 
     private static string ReadHttp2Method(byte[] block)
@@ -6979,6 +7086,11 @@ public sealed class TitaniumHttpHandlerTests
         if (index == 4)
         {
             return (":path", "/");
+        }
+
+        if (index == 16)
+        {
+            return ("accept-encoding", string.Empty);
         }
 
         if (index == 23)
