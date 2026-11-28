@@ -6088,6 +6088,59 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11ProxyConnectToIpv6UsesBrackets()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener origin = new(IPAddress.IPv6Loopback, 0);
+        origin.Start();
+        int originPort = ((IPEndPoint)origin.LocalEndpoint!).Port;
+        TcpListener proxy = new(IPAddress.Loopback, 0);
+        proxy.Start();
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<(string Connect, string Request)> wire = AcceptConnectThenHttpsAsync(proxy, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.UseProxy = true;
+            handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture))
+            {
+                BypassProxyOnLocal = false,
+            };
+            using HttpClient client = new(handler, disposeHandler: false);
+            string authority = "[::1]:" + originPort.ToString(CultureInfo.InvariantCulture);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://" + authority + "/hello")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            (string connect, string tunneled) = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(connect.StartsWith("CONNECT " + authority + " HTTP/1.1\r\n", StringComparison.Ordinal), connect);
+            Assert.IsTrue(connect.Contains("\r\nHost: " + authority + "\r\n", StringComparison.Ordinal), connect);
+            Assert.IsTrue(tunneled.StartsWith("GET http://" + authority + "/hello HTTP/1.1\r\n", StringComparison.Ordinal), tunneled);
+            Assert.IsTrue(tunneled.Contains("\r\nHost: " + authority + "\r\n", StringComparison.Ordinal), tunneled);
+            Assert.AreSame(request, response.RequestMessage);
+        }
+        finally
+        {
+            origin.Stop();
+            proxy.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11SendsACallerHeader()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(
@@ -10925,7 +10978,7 @@ public sealed class TitaniumHttpHandlerTests
         return (headers, posted);
     }
 
-    private static async Task<string> ReadHttpHeadersAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private static async Task<string> ReadHttpHeadersAsync(Stream stream, CancellationToken cancellationToken)
     {
         using var buffer = new MemoryStream();
         byte[] chunk = new byte[1024];
@@ -10945,6 +10998,23 @@ public sealed class TitaniumHttpHandlerTests
         }
 
         return System.Text.Encoding.ASCII.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+    }
+
+    private static async Task<(string Connect, string Request)> AcceptConnectThenHttpsAsync(
+        TcpListener proxy,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await proxy.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using NetworkStream network = client.GetStream();
+        string connect = await ReadHttpHeadersAsync(network, cancellationToken);
+        await network.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), cancellationToken);
+        await using SslStream stream = new(network, leaveInnerStreamOpen: true);
+        await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        string request = await ReadHttpHeadersAsync(stream, cancellationToken);
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray(), cancellationToken);
+        return (connect, request);
     }
 
     private static async Task<string> ReadHttps11RequestAsync(
