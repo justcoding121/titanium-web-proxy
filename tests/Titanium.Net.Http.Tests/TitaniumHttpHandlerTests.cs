@@ -4685,6 +4685,13 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2TraceBadRequestIsRetriedOverHttp11()
+    {
+        await AssertHttp2StatusIsRetriedOverHttp11(HttpMethod.Trace, Http2Status400, "downgraded");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2OptionsBadRequestIsRetriedOverHttp11()
     {
         await AssertHttp2StatusIsRetriedOverHttp11(HttpMethod.Options, Http2Status400, "downgraded");
