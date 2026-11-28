@@ -112,7 +112,7 @@ public class DesktopShellAndPathTests
         Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.Windows, out var cmd, out var error));
         Assert.IsNull(error);
         Assert.AreEqual("explorer.exe", cmd.FileName);
-        StringAssert.Contains(cmd.Arguments, Path.GetFullPath(path));
+        Assert.AreEqual("\"" + Path.GetFullPath(path) + "\"", cmd.RawArguments);
     }
 
     [TestMethod]
@@ -122,7 +122,7 @@ public class DesktopShellAndPathTests
         var full = Path.GetFullPath(path);
         Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.OSX, out var cmd, out _));
         Assert.AreEqual("open", cmd.FileName);
-        StringAssert.Contains(cmd.Arguments, full);
+        CollectionAssert.AreEqual(new[] { full }, cmd.ArgumentList.ToArray());
     }
 
     [TestMethod]
@@ -132,7 +132,32 @@ public class DesktopShellAndPathTests
         var full = Path.GetFullPath(path);
         Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.Linux, out var cmd, out _));
         Assert.AreEqual("xdg-open", cmd.FileName);
-        StringAssert.Contains(cmd.Arguments, full);
+        CollectionAssert.AreEqual(new[] { full }, cmd.ArgumentList.ToArray());
+    }
+
+    /// <summary>
+    /// macOS paths routinely contain spaces and apostrophes. The argument must reach <c>open</c> exactly
+    /// as the caller wrote it: a single-quoted string through <c>Arguments</c> used to arrive with the
+    /// quotes still attached, which is why "Open cache folder" did nothing on a Mac.
+    /// </summary>
+    [TestMethod]
+    public void TryBuildOpenDirectory_Unix_PassesThePathLiterally_NoShellQuoting()
+    {
+        var path = "/Users/someone/Library/Application Support/TitaniumInspector/session-cache";
+        var tricky = "/tmp/O'Brien's cache/dir";
+
+        foreach (var candidate in new[] { path, tricky })
+        {
+            Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(candidate, OSPlatform.OSX, out var mac, out _));
+            Assert.IsNull(mac.RawArguments);
+            CollectionAssert.AreEqual(new[] { candidate }, mac.ArgumentList.ToArray());
+            Assert.AreEqual("open", mac.FileName);
+
+            Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(candidate, OSPlatform.Linux, out var linux, out _));
+            Assert.IsNull(linux.RawArguments);
+            CollectionAssert.AreEqual(new[] { candidate }, linux.ArgumentList.ToArray());
+            Assert.AreEqual("xdg-open", linux.FileName);
+        }
     }
 
     [TestMethod]
@@ -141,8 +166,8 @@ public class DesktopShellAndPathTests
         var file = Path.Combine(Path.GetTempPath(), "twp-log", "titanium-inspector.log");
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.Windows, out var cmd, out _));
         Assert.AreEqual("explorer.exe", cmd.FileName);
-        StringAssert.StartsWith(cmd.Arguments, "/select,");
-        StringAssert.Contains(cmd.Arguments, Path.GetFullPath(file));
+        StringAssert.StartsWith(cmd.RawArguments, "/select,\"");
+        StringAssert.Contains(cmd.RawArguments, Path.GetFullPath(file));
     }
 
     [TestMethod]
@@ -152,8 +177,7 @@ public class DesktopShellAndPathTests
         var full = Path.GetFullPath(file);
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.OSX, out var cmd, out _));
         Assert.AreEqual("open", cmd.FileName);
-        StringAssert.StartsWith(cmd.Arguments, "-R ");
-        StringAssert.Contains(cmd.Arguments, full);
+        CollectionAssert.AreEqual(new[] { "-R", full }, cmd.ArgumentList.ToArray());
     }
 
     [TestMethod]
@@ -163,8 +187,8 @@ public class DesktopShellAndPathTests
         var file = Path.Combine(dir, "titanium-inspector.log");
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.Linux, out var cmd, out _));
         Assert.AreEqual("xdg-open", cmd.FileName);
-        StringAssert.Contains(cmd.Arguments, Path.GetFullPath(dir));
-        Assert.IsFalse(cmd.Arguments.Contains("titanium-inspector.log", StringComparison.Ordinal));
+        CollectionAssert.AreEqual(new[] { Path.GetFullPath(dir) }, cmd.ArgumentList.ToArray());
+        Assert.IsFalse(cmd.ArgumentList.Any(a => a.Contains("titanium-inspector.log", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -215,6 +239,54 @@ public class DesktopShellAndPathTests
             Assert.IsFalse(            DesktopShell.TryRevealFileOrOpenDirectory(
                 Path.Combine(Path.GetTempPath(), "twp-reveal.log"), OSPlatform.Windows, out _));
         }
+    }
+
+    /// <summary>
+    /// End-to-end on the machine that has the real shell: a folder whose path contains a space must open.
+    /// This is the "Open cache folder does nothing on Mac" regression — the builder tests alone cannot see
+    /// it, because the defect was in how .NET hands the argv to the child process.
+    /// </summary>
+    [TestMethod]
+    public void TryOpenDirectory_Unix_OpensAFolderWhosePathHasASpace()
+    {
+        var current = DesktopShell.GetCurrentPlatform();
+        if (current != OSPlatform.OSX && current != OSPlatform.Linux)
+        {
+            Assert.Inconclusive("Only meaningful where open/xdg-open exists.");
+            return;
+        }
+
+        var baseDir = Path.Combine(
+            Path.GetTempPath(),
+            "twp shell open " + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(baseDir, "child dir");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // TryOpenDirectory must report the child's real result, not just that Process.Start ran:
+            // the "Open cache folder does nothing" report was a silent success around a failed open.
+            Assert.IsTrue(
+                DesktopShell.TryOpenDirectory(dir, out var error),
+                "TryOpenDirectory failed for a spaced path: " + error);
+            Assert.IsNull(error);
+        }
+        finally
+        {
+            try { Directory.Delete(baseDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    [TestMethod]
+    public void TryOpenDirectory_Unix_SurfacesAChildFailureInsteadOfClaimingSuccess()
+    {
+        var command = DesktopShell.GetCurrentPlatform() == OSPlatform.Windows
+            ? new DesktopShell.ShellCommand("definitely-not-a-real-command-xyz", Array.Empty<string>())
+            : new DesktopShell.ShellCommand("/usr/bin/false", Array.Empty<string>());
+
+        Assert.IsFalse(
+            DesktopShell.TryOpenDirectory(Path.GetTempPath(), command, out var error),
+            "A failing shell command must not be reported as a successful open.");
+        Assert.IsFalse(string.IsNullOrEmpty(error));
     }
 
     [TestMethod]
