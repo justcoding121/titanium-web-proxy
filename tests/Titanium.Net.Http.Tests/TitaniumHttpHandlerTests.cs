@@ -4618,6 +4618,61 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ExactReturnsABadRequestWithoutRetrying()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<SslApplicationProtocol> server = ServeOneHttp2StatusAsync(listener, certificate, Http2Status400, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.AreEqual(string.Empty, await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            using CancellationTokenSource secondLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            secondLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+            bool secondArrived = false;
+            try
+            {
+                using TcpClient extra = await listener.AcceptTcpClientAsync(secondLimit.Token);
+                secondArrived = true;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+            }
+
+            Assert.IsFalse(secondArrived);
+            release.TrySetResult();
+            Assert.AreEqual(SslApplicationProtocol.Http2, await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2MisdirectedRequestIsRetriedOverHttp11()
     {
         await AssertHttp2StatusIsRetriedOverHttp11(Http2Status421);
@@ -4684,6 +4739,24 @@ public sealed class TitaniumHttpHandlerTests
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, critical: false));
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task<SslApplicationProtocol> ServeOneHttp2StatusAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        byte[] statusFrame,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        await ReadHttp2UntilHeadersAsync(stream, cancellationToken);
+        await stream.WriteAsync(statusFrame, cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return protocol;
     }
 
     private static async Task<(SslApplicationProtocol First, SslApplicationProtocol Second, string RequestHeaders, int? ErrorCode)> ServeHttp2BadRequestThenHttp11Async(
