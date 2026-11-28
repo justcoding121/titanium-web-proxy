@@ -3547,6 +3547,60 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11HttpsPostBodyGoesThroughTheTunnel()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
+        {
+            app.MapPost("/hello", static async (HttpRequest httpRequest) =>
+            {
+                using StreamReader reader = new(httpRequest.Body);
+                return Results.Text(await reader.ReadToEndAsync());
+            });
+        });
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<TcpClient> proxyAccepted = proxy.AcceptTcpClientAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = true;
+        handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture));
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = new StringContent("payload"),
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        using TcpClient accepted = await proxyAccepted.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        await using NetworkStream stream = accepted.GetStream();
+        string headers = await ReadHttpHeadersAsync(stream, cancel.Token);
+        string authority = "127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture);
+        Assert.AreEqual("CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n", headers);
+        await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), cancel.Token);
+        using TcpClient origin = new();
+        await origin.ConnectAsync(IPAddress.Loopback, server.Port, cancel.Token);
+        await using NetworkStream originStream = origin.GetStream();
+        Task forward = CopyBytesAsync(stream, originStream, cancel.Token);
+        Task backward = CopyBytesAsync(originStream, stream, cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("payload", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+        cancel.Cancel();
+        try
+        {
+            await Task.WhenAll(forward, backward);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11UseProxyFalseIgnoresTheProxy()
     {
         using var origin = new TcpListener(IPAddress.Loopback, 0);
