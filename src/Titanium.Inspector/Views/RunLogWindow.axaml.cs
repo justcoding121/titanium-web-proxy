@@ -97,9 +97,17 @@ public partial class RunLogWindow : Window
         }
     }
 
-    private void OnOpenFolder(object? sender, RoutedEventArgs e)
+    private async void OnOpenFolder(object? sender, RoutedEventArgs e)
     {
-        InspectorLogFiles.TryOpenLogsFolder(_settings.Current.LoggingFilePath, out _);
+        FolderErrorText.Text = string.Empty;
+        FolderErrorText.IsVisible = false;
+        // Off the UI thread; the error was previously dropped on the floor with out _.
+        var (ok, error) = await InspectorLogFiles.TryOpenLogsFolderAsync(_settings.Current.LoggingFilePath);
+        if (!ok)
+        {
+            FolderErrorText.Text = "Could not open logs folder: " + (error ?? "unknown error");
+            FolderErrorText.IsVisible = true;
+        }
     }
 
     private void OnOpenLogging(object? sender, RoutedEventArgs e) => _openLogging();

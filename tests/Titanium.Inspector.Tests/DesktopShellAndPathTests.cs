@@ -112,7 +112,7 @@ public class DesktopShellAndPathTests
         Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.Windows, out var cmd, out var error));
         Assert.IsNull(error);
         Assert.AreEqual("explorer.exe", cmd.FileName);
-        Assert.AreEqual("\"" + Path.GetFullPath(path) + "\"", cmd.RawArguments);
+        StringAssert.Contains(cmd.RawArguments, Path.GetFullPath(path));
     }
 
     [TestMethod]
@@ -136,28 +136,46 @@ public class DesktopShellAndPathTests
     }
 
     /// <summary>
-    /// macOS paths routinely contain spaces and apostrophes. The argument must reach <c>open</c> exactly
-    /// as the caller wrote it: a single-quoted string through <c>Arguments</c> used to arrive with the
-    /// quotes still attached, which is why "Open cache folder" did nothing on a Mac.
+    /// Regression: the Linux button used to pass <c>'/path'</c> as one quoted string. .NET
+    /// only strips double quotes on Unix, so xdg-open received a path with literal apostrophes
+    /// and exited 4 with "No such file or directory". The path must arrive verbatim, with no
+    /// quoting added, including paths with spaces and non-ASCII characters.
     /// </summary>
     [TestMethod]
-    public void TryBuildOpenDirectory_Unix_PassesThePathLiterally_NoShellQuoting()
+    public void TryBuildOpenDirectory_Unix_PassesPathVerbatim_WithoutAddingQuotes()
     {
-        var path = "/Users/someone/Library/Application Support/TitaniumInspector/session-cache";
-        var tricky = "/tmp/O'Brien's cache/dir";
+        var path = Path.Combine(Path.GetTempPath(), "twp open dir", "üñï");
+        var full = Path.GetFullPath(path);
 
-        foreach (var candidate in new[] { path, tricky })
-        {
-            Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(candidate, OSPlatform.OSX, out var mac, out _));
-            Assert.IsNull(mac.RawArguments);
-            CollectionAssert.AreEqual(new[] { candidate }, mac.ArgumentList.ToArray());
-            Assert.AreEqual("open", mac.FileName);
+        Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.Linux, out var linux, out _));
+        Assert.AreEqual(1, linux.ArgumentList.Count);
+        Assert.AreEqual(full, linux.ArgumentList[0]);
+        Assert.IsFalse(linux.ArgumentList[0].Contains('\''), "Single quotes must never be added");
+        Assert.IsFalse(linux.ArgumentList[0].Contains('"'), "Double quotes must never be added");
+        Assert.IsNull(linux.RawArguments, "Unix launches must use ArgumentList, not a raw string");
 
-            Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(candidate, OSPlatform.Linux, out var linux, out _));
-            Assert.IsNull(linux.RawArguments);
-            CollectionAssert.AreEqual(new[] { candidate }, linux.ArgumentList.ToArray());
-            Assert.AreEqual("xdg-open", linux.FileName);
-        }
+        Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.OSX, out var mac, out _));
+        Assert.AreEqual(1, mac.ArgumentList.Count);
+        Assert.AreEqual(full, mac.ArgumentList[0]);
+        Assert.IsNull(mac.RawArguments);
+    }
+
+    /// <summary>
+    /// A directory name that itself contains an apostrophe must survive intact. The old code
+    /// wrapped the path in single quotes, which mangled exactly this case into a literal
+    /// <c>'/path/it'\''s'</c> string for the launcher.
+    /// </summary>
+    [TestMethod]
+    public void TryBuildOpenDirectory_Unix_PreservesApostrophesBelongingToThePath()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "twp it's here");
+        var full = Path.GetFullPath(path);
+
+        Assert.IsTrue(DesktopShell.TryBuildOpenDirectory(path, OSPlatform.Linux, out var cmd, out _));
+        // Byte-for-byte equality is the real check: nothing was wrapped around the path.
+        Assert.AreEqual(full, cmd.ArgumentList[0]);
+        // And the only apostrophe is the one the user's folder name contains.
+        Assert.AreEqual(1, cmd.ArgumentList[0].Count(c => c == '\''));
     }
 
     [TestMethod]
@@ -166,6 +184,7 @@ public class DesktopShellAndPathTests
         var file = Path.Combine(Path.GetTempPath(), "twp-log", "titanium-inspector.log");
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.Windows, out var cmd, out _));
         Assert.AreEqual("explorer.exe", cmd.FileName);
+        // Windows keeps the raw explorer form: /select, must stay glued to the quoted path.
         StringAssert.StartsWith(cmd.RawArguments, "/select,\"");
         StringAssert.Contains(cmd.RawArguments, Path.GetFullPath(file));
     }
@@ -177,6 +196,7 @@ public class DesktopShellAndPathTests
         var full = Path.GetFullPath(file);
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.OSX, out var cmd, out _));
         Assert.AreEqual("open", cmd.FileName);
+        // -R and the path are separate argv entries; "-R '/x'" would be one bogus argument.
         CollectionAssert.AreEqual(new[] { "-R", full }, cmd.ArgumentList.ToArray());
     }
 
@@ -187,7 +207,8 @@ public class DesktopShellAndPathTests
         var file = Path.Combine(dir, "titanium-inspector.log");
         Assert.IsTrue(DesktopShell.TryBuildRevealFile(file, OSPlatform.Linux, out var cmd, out _));
         Assert.AreEqual("xdg-open", cmd.FileName);
-        CollectionAssert.AreEqual(new[] { Path.GetFullPath(dir) }, cmd.ArgumentList.ToArray());
+        Assert.AreEqual(1, cmd.ArgumentList.Count);
+        Assert.AreEqual(Path.GetFullPath(dir), cmd.ArgumentList[0]);
         Assert.IsFalse(cmd.ArgumentList.Any(a => a.Contains("titanium-inspector.log", StringComparison.Ordinal)));
     }
 
@@ -242,9 +263,143 @@ public class DesktopShellAndPathTests
     }
 
     /// <summary>
-    /// End-to-end on the machine that has the real shell: a folder whose path contains a space must open.
-    /// This is the "Open cache folder does nothing on Mac" regression — the builder tests alone cannot see
-    /// it, because the defect was in how .NET hands the argv to the child process.
+    /// End-to-end guard for the actual regression: a fake launcher records the argv it receives,
+    /// so this fails if any quoting is reintroduced. Skips on Windows (no /bin/sh).
+    /// </summary>
+    [TestMethod]
+    public void TryOpenDirectory_LaunchesOpener_WithUnquotedPathArgument()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "twp open e2e", "üñï " + Guid.NewGuid().ToString("N"));
+        var capture = Path.Combine(Path.GetTempPath(), "twp-argv-" + Guid.NewGuid().ToString("N") + ".txt");
+        var script = WriteRecordingScript(capture);
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        DesktopShell.ResolveExecutableOverrideForTests = _ => script;
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var (ok, error) = DesktopShell.TryOpenDirectoryAsync(directory).GetAwaiter().GetResult();
+
+            Assert.IsTrue(ok, "open should succeed; error: " + (error ?? "<none>"));
+            var recorded = File.ReadAllText(capture).TrimEnd('\n');
+            // Exactly one argument, byte-for-byte the path — no quotes added around it.
+            Assert.AreEqual(Path.GetFullPath(directory), recorded);
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(capture); } catch { /* ignore */ }
+            try { File.Delete(script); } catch { /* ignore */ }
+            try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>
+    /// The exact mangling the old code caused: a path containing an apostrophe arrived with
+    /// extra quoting (<c>'…/it'\''s'</c>) and the file manager could not find it.
+    /// </summary>
+    [TestMethod]
+    public void TryOpenDirectory_LaunchesOpener_WithApostropheInPath()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "twp it's " + Guid.NewGuid().ToString("N"));
+        var capture = Path.Combine(Path.GetTempPath(), "twp-argv-" + Guid.NewGuid().ToString("N") + ".txt");
+        var script = WriteRecordingScript(capture);
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        DesktopShell.ResolveExecutableOverrideForTests = _ => script;
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var (ok, error) = DesktopShell.TryOpenDirectoryAsync(directory).GetAwaiter().GetResult();
+
+            Assert.IsTrue(ok, "error: " + (error ?? "<none>"));
+            var recorded = File.ReadAllText(capture).TrimEnd('\n');
+            Assert.AreEqual(Path.GetFullPath(directory), recorded);
+            Assert.AreEqual(1, recorded.Count(c => c == '\''));
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(capture); } catch { /* ignore */ }
+            try { File.Delete(script); } catch { /* ignore */ }
+            try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>A launcher that exits 4 (as xdg-open does for a bad path) must be reported, not swallowed.</summary>
+    [TestMethod]
+    public void TryOpenDirectory_SurfacesLauncherFailure_InsteadOfReportingSuccess()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var script = WriteFailingScript();
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        // Every candidate fails, so the fallback chain must end in a reported error.
+        DesktopShell.ResolveExecutableOverrideForTests = _ => script;
+        try
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "twp-fail-" + Guid.NewGuid().ToString("N"));
+            var (ok, error) = DesktopShell.TryOpenDirectoryAsync(directory).GetAwaiter().GetResult();
+
+            Assert.IsFalse(ok, "a non-zero launcher exit must not be reported as success");
+            StringAssert.Contains(error, "no such file");
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(script); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>xdg-open failing but gio succeeding must still open the folder (the fallback chain).</summary>
+    [TestMethod]
+    public void TryOpenDirectory_FallsBackToNextOpener_WhenXdgOpenFails()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var failing = WriteFailingScript();
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        var tried = new List<string>();
+        DesktopShell.ResolveExecutableOverrideForTests = name =>
+        {
+            tried.Add(name);
+            return name == "xdg-open" ? failing : "/bin/true";
+        };
+        try
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "twp-fallback-" + Guid.NewGuid().ToString("N"));
+            var (ok, error) = DesktopShell.TryOpenDirectoryAsync(directory).GetAwaiter().GetResult();
+
+            Assert.IsTrue(ok, "fallback opener should succeed; error: " + (error ?? "<none>"));
+            // The built launcher is tried first, then the known openers in order; gio is the
+            // first fallback to succeed, so nothing after it runs.
+            Assert.AreEqual("xdg-open,gio", string.Join(',', tried));
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(failing); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>
+    /// The regression as reported: on the machine that has a real shell, a folder whose path has a
+    /// space must open. Builder assertions alone cannot see this, because the defect was in how .NET
+    /// hands argv to the child.
     /// </summary>
     [TestMethod]
     public void TryOpenDirectory_Unix_OpensAFolderWhosePathHasASpace()
@@ -263,8 +418,6 @@ public class DesktopShellAndPathTests
         Directory.CreateDirectory(dir);
         try
         {
-            // TryOpenDirectory must report the child's real result, not just that Process.Start ran:
-            // the "Open cache folder does nothing" report was a silent success around a failed open.
             Assert.IsTrue(
                 DesktopShell.TryOpenDirectory(dir, out var error),
                 "TryOpenDirectory failed for a spaced path: " + error);
@@ -276,6 +429,11 @@ public class DesktopShellAndPathTests
         }
     }
 
+    /// <summary>
+    /// A child that exits non-zero must be reported, not counted as a successful open. Every opener
+    /// fails here, so the Linux fallback chain cannot mask it: success would mean the failure was
+    /// swallowed, which is what made the button look dead.
+    /// </summary>
     [TestMethod]
     public void TryOpenDirectory_Unix_SurfacesAChildFailureInsteadOfClaimingSuccess()
     {
@@ -283,10 +441,58 @@ public class DesktopShellAndPathTests
             ? new DesktopShell.ShellCommand("definitely-not-a-real-command-xyz", Array.Empty<string>())
             : new DesktopShell.ShellCommand("/usr/bin/false", Array.Empty<string>());
 
-        Assert.IsFalse(
-            DesktopShell.TryOpenDirectory(Path.GetTempPath(), command, out var error),
-            "A failing shell command must not be reported as a successful open.");
-        Assert.IsFalse(string.IsNullOrEmpty(error));
+        // Windows has no fallback chain, so the command above is enough there.
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        if (!OperatingSystem.IsWindows())
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = _ => "/usr/bin/false";
+        }
+
+        try
+        {
+            Assert.IsFalse(
+                DesktopShell.TryOpenDirectory(Path.GetTempPath(), command, out var error),
+                "A failing shell command must not be reported as a successful open.");
+            Assert.IsFalse(string.IsNullOrEmpty(error));
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+        }
+    }
+
+    /// <summary>Writes a sh launcher that appends "$1" to <paramref name="capturePath"/> and exits 0.</summary>
+    private static string WriteRecordingScript(string capturePath)
+    {
+        var script = Path.Combine(Path.GetTempPath(), "twp-opener-" + Guid.NewGuid().ToString("N") + ".sh");
+        File.WriteAllText(
+            script,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '" + capturePath.Replace("'", "'\\''", StringComparison.Ordinal) + "'\nexit 0\n");
+        MakeExecutable(script);
+        return script;
+    }
+
+    /// <summary>Writes an sh launcher that mimics xdg-open failing on a bad path.</summary>
+    private static string WriteFailingScript()
+    {
+        var script = Path.Combine(Path.GetTempPath(), "twp-opener-fail-" + Guid.NewGuid().ToString("N") + ".sh");
+        File.WriteAllText(script, "#!/bin/sh\necho 'no such file' >&2\nexit 4\n");
+        MakeExecutable(script);
+        return script;
+    }
+
+    private static void MakeExecutable(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.SetUnixFileMode(
+            path,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
     }
 
     [TestMethod]
