@@ -4662,6 +4662,56 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2SeeOtherTurnsPostIntoGet()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> server =
+            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StringContent("payload"),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("followed", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            (SslApplicationProtocol protocol, byte[] firstHeaders, byte[] secondHeaders) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(SslApplicationProtocol.Http2, protocol);
+            Assert.IsTrue(firstHeaders.Contains((byte)0x83), Convert.ToHexString(firstHeaders));
+            Assert.IsTrue(secondHeaders.Contains((byte)0x82), Convert.ToHexString(secondHeaders));
+            Assert.IsFalse(secondHeaders.Contains((byte)0x83), Convert.ToHexString(secondHeaders));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RedirectIsFollowedOnHttp2()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5142,6 +5192,56 @@ public sealed class TitaniumHttpHandlerTests
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
     }
 
+    private static async Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int port,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        (int firstStream, byte[] firstHeaders) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
+        await stream.WriteAsync(Http2SeeOther(firstStream, port), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        (int secondStream, byte[] secondHeaders) = await ReadNextHttp2HeadersAsync(stream, ackSettings: false, cancellationToken);
+        await stream.WriteAsync(Http2Followed(secondStream), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return (protocol, firstHeaders, secondHeaders);
+    }
+
+    private static async Task<(int StreamId, byte[] Headers)> ReadNextHttp2HeadersAsync(
+        Stream stream,
+        bool ackSettings,
+        CancellationToken cancellationToken)
+    {
+        bool acked = !ackSettings;
+        for (int i = 0; i < 20; i++)
+        {
+            (byte type, _, int streamId, byte[] payload) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+            if (!acked && type == 4)
+            {
+                await stream.WriteAsync(Http2ServerSettings, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                acked = true;
+            }
+
+            if (type == 1)
+            {
+                return (streamId, payload);
+            }
+        }
+
+        throw new InvalidOperationException("The HTTP/2 request headers did not arrive.");
+    }
+
+    private static byte[] Http2SeeOther(int streamId, int port) => Http2Redirect(streamId, port, '3');
+
     private static async Task<(SslApplicationProtocol Protocol, int FirstStream, int SecondStream)> ServeHttp2RedirectAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5205,7 +5305,7 @@ public sealed class TitaniumHttpHandlerTests
         return (protocol, firstStream, secondStream);
     }
 
-    private static byte[] Http2Redirect(int streamId, int port)
+    private static byte[] Http2Redirect(int streamId, int port, char units = '2')
     {
         byte[] url = System.Text.Encoding.ASCII.GetBytes("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/next");
         byte[] payload = new byte[5 + 2 + 8 + 1 + url.Length];
@@ -5213,7 +5313,7 @@ public sealed class TitaniumHttpHandlerTests
         payload[1] = 0x03;
         payload[2] = (byte)'3';
         payload[3] = (byte)'0';
-        payload[4] = (byte)'2';
+        payload[4] = (byte)units;
         payload[5] = 0x00;
         payload[6] = 8;
         "location"u8.CopyTo(payload.AsSpan(7));
