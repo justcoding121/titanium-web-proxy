@@ -4662,6 +4662,66 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2RedirectIsFollowedOnHttp2()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(SslApplicationProtocol Protocol, int FirstStream, int SecondStream)> server =
+            ServeHttp2RedirectAsync(listener, certificate, port, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("followed", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+            bool extraArrived = false;
+            try
+            {
+                using TcpClient extra = await listener.AcceptTcpClientAsync(extraLimit.Token);
+                extraArrived = true;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+            }
+
+            Assert.IsFalse(extraArrived);
+            release.TrySetResult();
+            (SslApplicationProtocol protocol, int firstStream, int secondStream) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(SslApplicationProtocol.Http2, protocol);
+            Assert.AreNotEqual(firstStream, secondStream);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2TrailerIsReadable()
     {
         await AssertHttp2StatusIsReturned(
@@ -5080,6 +5140,132 @@ public sealed class TitaniumHttpHandlerTests
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, critical: false));
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task<(SslApplicationProtocol Protocol, int FirstStream, int SecondStream)> ServeHttp2RedirectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int port,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        bool acked = false;
+        int firstStream = 0;
+        bool sawHeaders = false;
+        for (int i = 0; i < 20 && !sawHeaders; i++)
+        {
+            (byte type, _, int streamId, _) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+            if (!acked && type == 4)
+            {
+                await stream.WriteAsync(Http2ServerSettings, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                acked = true;
+            }
+
+            if (type == 1)
+            {
+                firstStream = streamId;
+                sawHeaders = true;
+            }
+        }
+
+        if (!sawHeaders)
+        {
+            throw new InvalidOperationException("The HTTP/2 request headers did not arrive.");
+        }
+
+        await stream.WriteAsync(Http2Redirect(firstStream, port), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        int secondStream = 0;
+        sawHeaders = false;
+        for (int i = 0; i < 20 && !sawHeaders; i++)
+        {
+            (byte type, _, int streamId, _) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+            if (type == 1)
+            {
+                secondStream = streamId;
+                sawHeaders = true;
+            }
+        }
+
+        if (!sawHeaders)
+        {
+            throw new InvalidOperationException("The HTTP/2 request headers did not arrive.");
+        }
+
+        await stream.WriteAsync(Http2Followed(secondStream), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return (protocol, firstStream, secondStream);
+    }
+
+    private static byte[] Http2Redirect(int streamId, int port)
+    {
+        byte[] url = System.Text.Encoding.ASCII.GetBytes("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/next");
+        byte[] payload = new byte[5 + 2 + 8 + 1 + url.Length];
+        payload[0] = 0x08;
+        payload[1] = 0x03;
+        payload[2] = (byte)'3';
+        payload[3] = (byte)'0';
+        payload[4] = (byte)'2';
+        payload[5] = 0x00;
+        payload[6] = 8;
+        "location"u8.CopyTo(payload.AsSpan(7));
+        payload[15] = (byte)url.Length;
+        url.CopyTo(payload.AsSpan(16));
+        return Http2Frame(1, 0x5, streamId, payload);
+    }
+
+    private static byte[] Http2Followed(int streamId)
+    {
+        byte[] headers = Http2Frame(1, 0x4, streamId, [0x88]);
+        byte[] data = Http2Frame(0, 0x1, streamId, "followed"u8.ToArray());
+        byte[] response = new byte[headers.Length + data.Length];
+        headers.CopyTo(response, 0);
+        data.CopyTo(response.AsSpan(headers.Length));
+        return response;
+    }
+
+    private static byte[] Http2Frame(byte type, byte flags, int streamId, byte[] payload)
+    {
+        byte[] frame = new byte[9 + payload.Length];
+        frame[0] = (byte)((payload.Length >> 16) & 0xFF);
+        frame[1] = (byte)((payload.Length >> 8) & 0xFF);
+        frame[2] = (byte)(payload.Length & 0xFF);
+        frame[3] = type;
+        frame[4] = flags;
+        frame[5] = (byte)((streamId >> 24) & 0x7F);
+        frame[6] = (byte)((streamId >> 16) & 0xFF);
+        frame[7] = (byte)((streamId >> 8) & 0xFF);
+        frame[8] = (byte)(streamId & 0xFF);
+        payload.CopyTo(frame.AsSpan(9));
+        return frame;
+    }
+
+    private static async Task<(byte Type, byte Flags, int StreamId, byte[] Payload)> ReadHttp2FrameWithStreamAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] header = new byte[9];
+        await ReadExactAsync(stream, header, cancellationToken);
+        int length = (header[0] << 16) | (header[1] << 8) | header[2];
+        if (length is < 0 or > 16384)
+        {
+            throw new IOException("The HTTP/2 frame is too long.");
+        }
+
+        byte[] payload = length == 0 ? [] : new byte[length];
+        if (length > 0)
+        {
+            await ReadExactAsync(stream, payload, cancellationToken);
+        }
+
+        int streamId = ((header[5] & 0x7F) << 24) | (header[6] << 16) | (header[7] << 8) | header[8];
+        return (header[3], header[4], streamId, payload);
     }
 
     private static async Task<SslApplicationProtocol> ServeHttp2EchoAsync(
