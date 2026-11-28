@@ -79,6 +79,21 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void HttpsIpv6DefaultPortHostIsBracketed()
+    {
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://[::1]/hello");
+        using HttpRequestMessage inner = TitaniumHttpHandler.CreateInnerRequest(
+            request,
+            HttpVersion.Version11,
+            HttpVersionPolicy.RequestVersionExact);
+
+        Assert.AreEqual("http", inner.RequestUri!.Scheme);
+        Assert.AreEqual(443, inner.RequestUri.Port);
+        Assert.AreEqual("[::1]", inner.Headers.Host);
+        Assert.AreEqual("https", request.RequestUri!.Scheme);
+    }
+
+    [TestMethod]
     public void AssemblyReferencesTheManagedStackOnly()
     {
         string[] names = typeof(TitaniumHttpHandler).Assembly.GetReferencedAssemblies()
