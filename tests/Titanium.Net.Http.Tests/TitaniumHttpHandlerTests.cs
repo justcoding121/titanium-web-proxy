@@ -4618,6 +4618,234 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2BadRequestIsRetriedOverHttp11()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<(SslApplicationProtocol First, SslApplicationProtocol Second, string RequestHeaders, int? ErrorCode)> server =
+            ServeHttp2BadRequestThenHttp11Async(listener, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            (SslApplicationProtocol first, SslApplicationProtocol second, string headers, int? errorCode) =
+                await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("downgraded", body);
+            Assert.AreEqual(1, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            Assert.AreEqual(SslApplicationProtocol.Http2, first);
+            Assert.AreEqual(SslApplicationProtocol.Http11, second);
+            Assert.IsTrue(headers.StartsWith("GET /scheme HTTP/1.1\r\n", StringComparison.Ordinal), headers);
+            if (errorCode is int code)
+            {
+                Assert.AreNotEqual(1, code);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    private static X509Certificate2 CreateTlsServerCertificate()
+    {
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest request = new("CN=127.0.0.1", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, critical: false));
+        using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task<(SslApplicationProtocol First, SslApplicationProtocol Second, string RequestHeaders, int? ErrorCode)> ServeHttp2BadRequestThenHttp11Async(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient firstClient = await listener.AcceptTcpClientAsync(cancellationToken);
+        firstClient.NoDelay = true;
+        await using SslStream first = new(firstClient.GetStream());
+        SslApplicationProtocol firstProtocol = await AuthenticateServerAsync(first, certificate, cancellationToken);
+        await ReadHttp2UntilHeadersAsync(first, cancellationToken);
+        await first.WriteAsync(Http2Status400, cancellationToken);
+        await first.FlushAsync(cancellationToken);
+        Task<int?> trailing = ReadHttp2ErrorCodeAsync(first, cancellationToken);
+        (SslApplicationProtocol secondProtocol, string requestHeaders) = await ServeHttp11Async(listener, certificate, cancellationToken);
+        return (firstProtocol, secondProtocol, requestHeaders, await trailing);
+    }
+
+    private static async Task<(SslApplicationProtocol Protocol, string RequestHeaders)> ServeHttp11Async(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        string headers = await ReadHeaderTextAsync(stream, cancellationToken);
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndowngraded"u8.ToArray(), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        return (protocol, headers);
+    }
+
+    private static async Task<SslApplicationProtocol> AuthenticateServerAsync(
+        SslStream stream,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        await stream.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13,
+                ApplicationProtocols = new List<SslApplicationProtocol>
+                {
+                    SslApplicationProtocol.Http2,
+                    SslApplicationProtocol.Http11,
+                },
+            },
+            cancellationToken);
+        return stream.NegotiatedApplicationProtocol;
+    }
+
+    private static async Task ReadHttp2UntilHeadersAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        bool acked = false;
+        for (int i = 0; i < 20; i++)
+        {
+            (byte type, _) = await ReadHttp2FrameAsync(stream, cancellationToken);
+            if (!acked && type == 4)
+            {
+                await stream.WriteAsync(Http2ServerSettings, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                acked = true;
+            }
+
+            if (type == 1)
+            {
+                return;
+            }
+        }
+
+        throw new InvalidOperationException("The HTTP/2 request headers did not arrive.");
+    }
+
+    private static async Task<int?> ReadHttp2ErrorCodeAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            (byte type, byte[] payload) = await ReadHttp2FrameAsync(stream, limit.Token);
+            if (type is not (0x3 or 0x7))
+            {
+                return null;
+            }
+
+            int offset = type == 0x7 ? 4 : 0;
+            if (payload.Length < offset + 4)
+            {
+                return null;
+            }
+
+            return (payload[offset] << 24) | (payload[offset + 1] << 16) | (payload[offset + 2] << 8) | payload[offset + 3];
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<(byte Type, byte[] Payload)> ReadHttp2FrameAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] header = new byte[9];
+        await ReadExactAsync(stream, header, cancellationToken);
+        int length = (header[0] << 16) | (header[1] << 8) | header[2];
+        if (length is < 0 or > 16384)
+        {
+            throw new IOException("The HTTP/2 frame is too long.");
+        }
+
+        byte[] payload = length == 0 ? [] : new byte[length];
+        if (length > 0)
+        {
+            await ReadExactAsync(stream, payload, cancellationToken);
+        }
+
+        return (header[3], payload);
+    }
+
+    private static async Task ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        int read = 0;
+        while (read < buffer.Length)
+        {
+            int count = await stream.ReadAsync(buffer[read..], cancellationToken);
+            if (count == 0)
+            {
+                throw new IOException("The connection closed early.");
+            }
+
+            read += count;
+        }
+    }
+
+    private static async Task<string> ReadHeaderTextAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[1024];
+        int length = 0;
+        while (length < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(length, 1), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            length++;
+            if (length >= 4
+                && buffer[length - 4] == (byte)'\r'
+                && buffer[length - 3] == (byte)'\n'
+                && buffer[length - 2] == (byte)'\r'
+                && buffer[length - 1] == (byte)'\n')
+            {
+                return System.Text.Encoding.ASCII.GetString(buffer, 0, length);
+            }
+        }
+
+        throw new IOException("The HTTP/1.1 request headers did not arrive.");
+    }
+
+    private static readonly byte[] Http2ServerSettings = [0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
+
+    private static readonly byte[] Http2Status400 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8C];
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2OrLowerRetriesWhenTheServerRejectsTheScheme()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
