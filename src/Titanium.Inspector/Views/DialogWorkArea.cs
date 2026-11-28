@@ -45,6 +45,7 @@ internal static class DialogWorkArea
         };
         window.PositionChanged += (_, _) => Apply(window);
         AttachExpanderScroll(window);
+        DialogTopmostSync.Attach(window);
     }
 
     /// <summary>

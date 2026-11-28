@@ -3351,8 +3351,16 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         }
     }
 
-    /// <summary>Applies the saved flag to <paramref name="window"/>. Call this from the main window only.</summary>
-    public void ApplyAlwaysOnTop(Window window) => window.Topmost = _alwaysOnTop;
+    /// <summary>
+    /// Applies the saved flag to <paramref name="window"/>. Call this from the main window only.
+    /// Open dialogs follow the owner: macOS keeps a child at its own NSWindow level, so a topmost
+    /// main window would otherwise cover every modal.
+    /// </summary>
+    public void ApplyAlwaysOnTop(Window window)
+    {
+        window.Topmost = _alwaysOnTop;
+        DialogTopmostSync.SyncOwnedWindows(window);
+    }
 
     /// <summary>Keep the main window above other windows. Saved immediately.</summary>
     public bool AlwaysOnTop
