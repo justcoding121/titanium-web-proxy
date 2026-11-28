@@ -6075,6 +6075,51 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11UserInfoStaysOffTheRequest()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<string> wire = ReadHttps11RequestAsync(listener, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://user:secret@127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(raw.StartsWith("GET /hello HTTP/1.1\r\n", StringComparison.Ordinal), raw);
+            Assert.IsTrue(raw.Contains("\r\nHost: 127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "\r\n", StringComparison.Ordinal), raw);
+            Assert.IsFalse(raw.Contains("user", StringComparison.Ordinal), raw);
+            Assert.IsFalse(raw.Contains("secret", StringComparison.Ordinal), raw);
+            Assert.IsFalse(raw.Contains("Authorization:", StringComparison.OrdinalIgnoreCase), raw);
+            Assert.AreEqual("user:secret", request.RequestUri!.UserInfo);
+            Assert.AreSame(request, response.RequestMessage);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11Ipv6LoopbackSendsTheBracketedHost()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
