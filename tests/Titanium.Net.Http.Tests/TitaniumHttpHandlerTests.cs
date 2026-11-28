@@ -5059,6 +5059,57 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2SkipsAClientCertificateWithoutAPrivateKey()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        using X509Certificate2 source = CreateClientCertificate("bare");
+        using X509Certificate2 bare = X509CertificateLoader.LoadCertificate(source.Export(X509ContentType.Cert));
+        using X509Certificate2 kept = CreateClientCertificate("kept");
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> server = ServeHttp2ClientCertificateAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.SslOptions.ClientCertificates = new X509CertificateCollection { bare, kept };
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/who")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.IsTrue(body.Contains("CN=kept", StringComparison.Ordinal), body);
+            Assert.IsFalse(body.Contains("CN=bare", StringComparison.Ordinal), body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            string subject = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(subject.Contains("CN=kept", StringComparison.Ordinal), subject);
+            Assert.IsFalse(subject.Contains("CN=bare", StringComparison.Ordinal), subject);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2UsesTargetHostAsTheServerName()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
