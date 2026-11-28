@@ -4662,6 +4662,55 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2SeeOtherKeepsHead()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> server =
+            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, cancel.Token, emptyBody: true);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Head, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual(string.Empty, body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            (SslApplicationProtocol protocol, byte[] firstHeaders, byte[] secondHeaders) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(SslApplicationProtocol.Http2, protocol);
+            Assert.AreEqual("HEAD", ReadHttp2Method(firstHeaders), Convert.ToHexString(firstHeaders));
+            Assert.AreEqual("HEAD", ReadHttp2Method(secondHeaders), Convert.ToHexString(secondHeaders));
+            Assert.IsFalse(secondHeaders.Contains((byte)0x82), Convert.ToHexString(secondHeaders));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2SeeOtherTurnsPostIntoGet()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5192,12 +5241,21 @@ public sealed class TitaniumHttpHandlerTests
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
     }
 
+    private static Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int port,
+        Task release,
+        CancellationToken cancellationToken) =>
+        ServeHttp2SeeOtherAsync(listener, certificate, port, release, cancellationToken, emptyBody: false);
+
     private static async Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
         TcpListener listener,
         X509Certificate2 certificate,
         int port,
         Task release,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool emptyBody)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
         client.NoDelay = true;
@@ -5209,7 +5267,7 @@ public sealed class TitaniumHttpHandlerTests
         await stream.WriteAsync(Http2SeeOther(firstStream, port), cancellationToken);
         await stream.FlushAsync(cancellationToken);
         (int secondStream, byte[] secondHeaders) = await ReadNextHttp2HeadersAsync(stream, ackSettings: false, cancellationToken);
-        await stream.WriteAsync(Http2Followed(secondStream), cancellationToken);
+        await stream.WriteAsync(emptyBody ? Http2EmptyOk(secondStream) : Http2Followed(secondStream), cancellationToken);
         await stream.FlushAsync(cancellationToken);
         await release.WaitAsync(cancellationToken);
         return (protocol, firstHeaders, secondHeaders);
@@ -5320,6 +5378,121 @@ public sealed class TitaniumHttpHandlerTests
         payload[15] = (byte)url.Length;
         url.CopyTo(payload.AsSpan(16));
         return Http2Frame(1, 0x5, streamId, payload);
+    }
+
+    private static byte[] Http2EmptyOk(int streamId) => Http2Frame(1, 0x5, streamId, [0x88]);
+
+    private static string ReadHttp2Method(byte[] block)
+    {
+        List<(string Name, string Value)> dynamic = [];
+        int i = 0;
+        string? method = null;
+        while (i < block.Length)
+        {
+            byte first = block[i];
+            if ((first & 0x80) != 0)
+            {
+                int index = ReadHpackInt(block, ref i, 7);
+                (string name, string value) = LookupHpack(index, dynamic);
+                if (name == ":method")
+                {
+                    method = value;
+                }
+            }
+            else if ((first & 0x40) != 0)
+            {
+                (string name, string value) = ReadHpackLiteral(block, ref i, 6, dynamic);
+                dynamic.Insert(0, (name, value));
+                if (name == ":method")
+                {
+                    method = value;
+                }
+            }
+            else if ((first & 0x20) != 0)
+            {
+                _ = ReadHpackInt(block, ref i, 5);
+            }
+            else
+            {
+                (string name, string value) = ReadHpackLiteral(block, ref i, 4, dynamic);
+                if (name == ":method")
+                {
+                    method = value;
+                }
+            }
+        }
+
+        return method ?? string.Empty;
+    }
+
+    private static (string Name, string Value) ReadHpackLiteral(byte[] block, ref int i, int prefixBits, List<(string Name, string Value)> dynamic)
+    {
+        int index = ReadHpackInt(block, ref i, prefixBits);
+        string name = index == 0 ? ReadHpackString(block, ref i) : LookupHpack(index, dynamic).Name;
+        string value = ReadHpackString(block, ref i);
+        return (name, value);
+    }
+
+    private static (string Name, string Value) LookupHpack(int index, List<(string Name, string Value)> dynamic)
+    {
+        if (index == 2)
+        {
+            return (":method", "GET");
+        }
+
+        if (index == 3)
+        {
+            return (":method", "POST");
+        }
+
+        if (index >= 62 && index - 62 < dynamic.Count)
+        {
+            return dynamic[index - 62];
+        }
+
+        return ("#" + index.ToString(CultureInfo.InvariantCulture), string.Empty);
+    }
+
+    private static string ReadHpackString(byte[] block, ref int i)
+    {
+        bool huffman = (block[i] & 0x80) != 0;
+        int length = ReadHpackInt(block, ref i, 7);
+        if (i + length > block.Length)
+        {
+            throw new IOException("The HTTP/2 header string is truncated.");
+        }
+
+        string value = huffman
+            ? "huffman:" + Convert.ToHexString(block.AsSpan(i, length))
+            : System.Text.Encoding.ASCII.GetString(block, i, length);
+        i += length;
+        return value;
+    }
+
+    private static int ReadHpackInt(byte[] block, ref int i, int prefixBits)
+    {
+        int mask = (1 << prefixBits) - 1;
+        int value = block[i] & mask;
+        i++;
+        if (value < mask)
+        {
+            return value;
+        }
+
+        int shift = 0;
+        while (i < block.Length)
+        {
+            byte next = block[i++];
+            value += (next & 0x7F) << shift;
+            if ((next & 0x80) == 0)
+            {
+                return value;
+            }
+
+            shift += 7;
+        }
+
+        throw new IOException("The HTTP/2 header integer is truncated.");
     }
 
     private static byte[] Http2Followed(int streamId)
