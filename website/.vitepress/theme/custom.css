@@ -3,6 +3,10 @@
   --vp-c-brand-2: #5b9fd4;
   --vp-c-brand-3: #2b5f8a;
   --vp-c-brand-soft: rgba(91, 159, 212, 0.14);
+  /* Solid backdrop for filled CTAs. Kept dark in both themes so white label
+     text clears 4.5:1 contrast; brand-1/brand-3 are too light in dark mode. */
+  --vp-c-brand-cta: #2b5f8a;
+  --vp-c-brand-cta-hover: #35719f;
   --vp-home-hero-name-color: transparent;
   --vp-home-hero-name-background: linear-gradient(120deg, #5b9fd4 20%, #c0c8d0 80%);
   --vp-home-hero-image-background-image: linear-gradient(135deg, #2b3a4a 0%, #5b9fd4 100%);
@@ -14,6 +18,8 @@
   --vp-c-brand-2: #5b9fd4;
   --vp-c-brand-3: #3d7eb8;
   --vp-c-brand-soft: rgba(126, 184, 224, 0.16);
+  --vp-c-brand-cta: #2b5f8a;
+  --vp-c-brand-cta-hover: #35719f;
 }
 
 .edition-grid {
@@ -86,6 +92,72 @@
 
 .quick-picks-alt {
   font-size: 0.9em;
+}
+
+/* Reserve the banner row so swapping the generic sentence for the detected one
+   cannot shift the list below it. */
+.download-picks__banner {
+  min-height: 2.6em;
+}
+
+.download-picks__detected {
+  font-weight: 600;
+  color: var(--vp-c-brand-1);
+}
+
+.download-picks__version {
+  margin-left: 0.5rem;
+  font-size: 0.85em;
+  color: var(--vp-c-text-2);
+}
+
+.download-picks__reset {
+  margin-left: 0.6rem;
+  font-size: 0.85em;
+  color: var(--vp-c-text-2);
+  text-decoration: underline;
+}
+
+.download-picks__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0.25rem 0 0.75rem;
+  /* Zero height when no platform is known keeps the neutral page unchanged. */
+  min-height: 2.75rem;
+}
+
+/* VitePress `.vp-doc a` outranks a bare class, so the CTA needs a scoped,
+   more specific selector to keep its own colours. */
+.vp-doc .download-picks .download-picks__cta {
+  padding: 0.5rem 1.1rem;
+  font-weight: 600;
+  color: #fff;
+  background: var(--vp-c-brand-cta);
+  border: 1px solid var(--vp-c-brand-cta);
+  border-radius: 8px;
+  text-decoration: none;
+}
+
+.vp-doc .download-picks .download-picks__cta:hover {
+  color: #fff;
+  background: var(--vp-c-brand-cta-hover);
+  border-color: var(--vp-c-brand-cta-hover);
+}
+
+.download-picks__secondary {
+  font-size: 0.9em;
+  color: var(--vp-c-brand-1);
+}
+
+.download-picks__note {
+  margin: -0.5rem 0 0.75rem;
+  font-size: 0.85em;
+}
+
+.download-row.is-detected {
+  border-left: 2px solid var(--vp-c-brand-1);
 }
 
 .download-grid {
@@ -352,6 +424,21 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 0.25rem;
+  }
+
+  .download-picks__actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+
+  .download-picks__cta {
+    text-align: center;
+  }
+
+  .download-picks__reset {
+    display: block;
+    margin: 0.25rem 0 0;
   }
 
   .download-row a,

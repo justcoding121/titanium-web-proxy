@@ -1,8 +1,11 @@
 # Download
 
 <script setup>
+import { computed } from 'vue'
 import { data as links } from './download.data.ts'
 import inspectorScreenshot from '../wiki/images/inspector-screenshot.jpg'
+import DownloadPicks from './.vitepress/theme/components/DownloadPicks.vue'
+import { usePlatform } from './.vitepress/theme/platform'
 
 const channels = [
   { id: 'stable', label: 'Stable', hint: 'Recommended for production', data: links.stable },
@@ -33,22 +36,117 @@ const picks = {
     '#stable-inspector',
   ),
   linuxCli: fileOr(stable.cli['linux-x64'], '#stable-cli'),
+  linuxArmInspector: fileOr(
+    stable.inspector.appimage?.['linux-arm64'] ?? stable.inspector['linux-arm64'],
+    '#stable-inspector',
+  ),
+  linuxArmCli: fileOr(
+    stable.cli.appimage?.['linux-arm64'] ?? stable.cli['linux-arm64'],
+    '#stable-cli',
+  ),
 }
+
+// Frozen order and wording: detection adds emphasis, it never reshuffles the list.
+const pickGroups = [
+  {
+    label: 'Windows:',
+    links: [
+      { text: 'Inspector MSI', href: picks.winInspector },
+      { text: 'CLI zip', href: picks.winCli },
+    ],
+  },
+  {
+    label: 'macOS (Apple silicon):',
+    links: [
+      { text: 'Inspector DMG', href: picks.macArmInspector },
+      { text: 'CLI zip', href: picks.macArmCli },
+    ],
+    alt: {
+      prefix: 'Intel:',
+      links: [
+        { text: 'Inspector', href: picks.macIntelInspector },
+        { text: 'CLI', href: picks.macIntelCli },
+      ],
+    },
+    tail: { text: 'Homebrew', href: '#homebrew-macos-cli' },
+  },
+  {
+    label: 'Linux (64-bit):',
+    links: [
+      { text: 'Inspector AppImage', href: picks.linuxInspector },
+      { text: 'CLI zip', href: picks.linuxCli },
+    ],
+    alt: {
+      links: [{ text: 'deb, rpm, ARM, and Alpine', href: '#stable' }],
+    },
+  },
+]
+
+const linuxNote =
+  'AppImage runs on any distro. Prefer a package manager? .deb, .rpm, and Alpine builds are below.'
+
+const pickTargets = {
+  windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
+  'windows-arm': {
+    label: 'Windows',
+    detail: 'Arm',
+    inspector: picks.winInspector,
+    cli: picks.winCli,
+    note: 'Only an x64 build is published for Windows, so this runs under x64 emulation on Arm.',
+  },
+  'macos-arm': {
+    label: 'macOS',
+    detail: 'Apple silicon',
+    inspector: picks.macArmInspector,
+    cli: picks.macArmCli,
+  },
+  // Arch unreported (Safari, Firefox). Recommend the Apple silicon DMG but do
+  // not claim to have detected a chip.
+  macos: {
+    label: 'macOS',
+    inspector: picks.macArmInspector,
+    cli: picks.macArmCli,
+  },
+  'macos-intel': {
+    label: 'macOS',
+    detail: 'Intel',
+    inspector: picks.macIntelInspector,
+    cli: picks.macIntelCli,
+  },
+  'linux-x64': {
+    label: 'Linux',
+    detail: '64-bit',
+    inspector: picks.linuxInspector,
+    cli: picks.linuxCli,
+    note: linuxNote,
+  },
+  'linux-arm': {
+    label: 'Linux',
+    detail: 'ARM',
+    inspector: picks.linuxArmInspector,
+    cli: picks.linuxArmCli,
+    note: linuxNote,
+  },
+}
+
+// Null until mount, so SSR emits the neutral page and hydration cannot mismatch.
+const platform = usePlatform()
+
+const detectedRow = computed(() => {
+  const p = platform.value
+  if (!p) return null
+  if (p.os === 'windows') return 'win'
+  if (p.os === 'macos') return p.arch === 'x64' ? 'mac-intel' : 'mac-arm'
+  if (p.os === 'linux') return p.arch === 'arm64' ? 'linux-arm' : 'linux-x64'
+  return null
+})
 </script>
 
 Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Prefer the primary installer when available: **Windows MSI**, **macOS DMG**, **Linux AppImage / deb / rpm**. Portable zips work everywhere and are what `titanium update` uses.
 
 Pick **Stable** for production or **Beta** for the newest builds. Then choose Inspector or CLI below.
 
-<div class="custom-block tip quick-picks">
-  <p class="custom-block-title">Quick picks</p>
-  <p>Stable downloads. Beta and the other packages are in the lists below.</p>
-  <ul>
-    <li><strong>Windows:</strong> <a :href="picks.winInspector">Inspector MSI</a> · <a :href="picks.winCli">CLI zip</a></li>
-    <li><strong>macOS (Apple silicon):</strong> <a :href="picks.macArmInspector">Inspector DMG</a> · <a :href="picks.macArmCli">CLI zip</a> <span class="quick-picks-alt">· Intel: <a :href="picks.macIntelInspector">Inspector</a> · <a :href="picks.macIntelCli">CLI</a></span> · <a href="#homebrew-macos-cli">Homebrew</a></li>
-    <li><strong>Linux (64-bit):</strong> <a :href="picks.linuxInspector">Inspector AppImage</a> · <a :href="picks.linuxCli">CLI zip</a> <span class="quick-picks-alt">· <a href="#stable">deb, rpm, ARM, and Alpine</a></span></li>
-  </ul>
-</div>
+<DownloadPicks :groups="pickGroups" :targets="pickTargets" :version="stable.tag" />
 
 <div v-for="ch in channels" :key="ch.id" class="download-channel">
   <h2 :id="ch.id">
@@ -75,29 +173,33 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
     </figcaption>
   </figure>
   <div class="download-grid">
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'win' }">
       <strong>Windows MSI</strong>
       <a v-if="ch.data.inspector.msi" :href="ch.data.inspector.msi.url">{{ ch.data.inspector.msi.name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'win'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'mac-arm' }">
       <strong>macOS (Apple silicon) DMG</strong>
       <a v-if="ch.data.inspector.dmg && ch.data.inspector.dmg['osx-arm64']" :href="ch.data.inspector.dmg['osx-arm64'].url">{{ ch.data.inspector.dmg['osx-arm64'].name }}</a>
       <a v-else-if="ch.data.inspector['osx-arm64']" :href="ch.data.inspector['osx-arm64'].url">{{ ch.data.inspector['osx-arm64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'mac-arm'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'mac-intel' }">
       <strong>macOS (Intel) DMG</strong>
       <a v-if="ch.data.inspector.dmg && ch.data.inspector.dmg['osx-x64']" :href="ch.data.inspector.dmg['osx-x64'].url">{{ ch.data.inspector.dmg['osx-x64'].name }}</a>
       <a v-else-if="ch.data.inspector['osx-x64']" :href="ch.data.inspector['osx-x64'].url">{{ ch.data.inspector['osx-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Intel Macs only.</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'linux-x64' }">
       <strong>Linux (64-bit) AppImage</strong>
       <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-x64']" :href="ch.data.inspector.appimage['linux-x64'].url">{{ ch.data.inspector.appimage['linux-x64'].name }}</a>
       <a v-else-if="ch.data.inspector['linux-x64']" :href="ch.data.inspector['linux-x64'].url">{{ ch.data.inspector['linux-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .deb</strong>
@@ -109,11 +211,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-x64']" :href="ch.data.inspector.rpm['linux-x64'].url">{{ ch.data.inspector.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="{ 'is-detected': ch.id === 'stable' && detectedRow === 'linux-arm' }">
       <strong>Linux (ARM) AppImage</strong>
       <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-arm64']" :href="ch.data.inspector.appimage['linux-arm64'].url">{{ ch.data.inspector.appimage['linux-arm64'].name }}</a>
       <a v-else-if="ch.data.inspector['linux-arm64']" :href="ch.data.inspector['linux-arm64'].url">{{ ch.data.inspector['linux-arm64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span v-if="ch.id === 'stable' && detectedRow === 'linux-arm'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .deb</strong>
