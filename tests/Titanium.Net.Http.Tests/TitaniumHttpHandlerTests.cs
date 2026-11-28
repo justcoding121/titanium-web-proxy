@@ -4751,6 +4751,75 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ExactStillTriesHttp2AfterTheAuthorityIsRemembered()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(SslApplicationProtocol First, SslApplicationProtocol Second, SslApplicationProtocol Third, string RetryHeaders)> server =
+            ServeHttp2BadRequestThenHttp11ThenExactHttp2Async(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            string address = "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme";
+            using HttpRequestMessage first = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            };
+            using HttpResponseMessage firstResponse = await client.SendAsync(first, cancel.Token);
+            Assert.AreEqual("downgraded", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+            using HttpRequestMessage second = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage secondResponse = await client.SendAsync(second, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.BadRequest, secondResponse.StatusCode);
+            Assert.AreEqual(string.Empty, await secondResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, secondResponse.Version.Major);
+            Assert.AreSame(second, secondResponse.RequestMessage);
+            release.TrySetResult();
+            (SslApplicationProtocol firstProtocol, SslApplicationProtocol secondProtocol, SslApplicationProtocol thirdProtocol, string retryHeaders) =
+                await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(SslApplicationProtocol.Http2, firstProtocol);
+            Assert.AreEqual(SslApplicationProtocol.Http11, secondProtocol);
+            Assert.AreEqual(SslApplicationProtocol.Http2, thirdProtocol);
+            Assert.IsTrue(retryHeaders.StartsWith("GET /scheme HTTP/1.1\r\n", StringComparison.Ordinal), retryHeaders);
+            using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+            bool extraArrived = false;
+            try
+            {
+                using TcpClient extra = await listener.AcceptTcpClientAsync(extraLimit.Token);
+                extraArrived = true;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+            }
+
+            Assert.IsFalse(extraArrived);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2TraceBadRequestIsRetriedOverHttp11()
     {
         await AssertHttp2StatusIsRetriedOverHttp11(HttpMethod.Trace, Http2Status400, "downgraded");
@@ -4877,6 +4946,42 @@ public sealed class TitaniumHttpHandlerTests
         Task<int?> trailing = ReadHttp2ErrorCodeAsync(first, cancellationToken);
         (SslApplicationProtocol secondProtocol, string requestHeaders) = await ServeHttp11Async(listener, certificate, cancellationToken);
         return (firstProtocol, secondProtocol, requestHeaders, await trailing);
+    }
+
+    private static async Task<(SslApplicationProtocol First, SslApplicationProtocol Second, SslApplicationProtocol Third, string RetryHeaders)> ServeHttp2BadRequestThenHttp11ThenExactHttp2Async(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient firstClient = await listener.AcceptTcpClientAsync(cancellationToken);
+        firstClient.NoDelay = true;
+        SslStream first = new(firstClient.GetStream());
+        SslApplicationProtocol firstProtocol;
+        SslApplicationProtocol secondProtocol;
+        string retryHeaders;
+        try
+        {
+            firstProtocol = await AuthenticateServerAsync(first, certificate, cancellationToken);
+            await ReadHttp2UntilHeadersAsync(first, cancellationToken);
+            await first.WriteAsync(Http2Status400, cancellationToken);
+            await first.FlushAsync(cancellationToken);
+            (secondProtocol, retryHeaders) = await ServeHttp11Async(listener, certificate, "downgraded", cancellationToken);
+        }
+        finally
+        {
+            await first.DisposeAsync();
+        }
+
+        using TcpClient thirdClient = await listener.AcceptTcpClientAsync(cancellationToken);
+        thirdClient.NoDelay = true;
+        await using SslStream third = new(thirdClient.GetStream());
+        SslApplicationProtocol thirdProtocol = await AuthenticateServerAsync(third, certificate, cancellationToken);
+        await ReadHttp2UntilHeadersAsync(third, cancellationToken);
+        await third.WriteAsync(Http2Status400, cancellationToken);
+        await third.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return (firstProtocol, secondProtocol, thirdProtocol, retryHeaders);
     }
 
     private static async Task<(SslApplicationProtocol First, SslApplicationProtocol Second, SslApplicationProtocol Third, string RetryHeaders, string NextHeaders)> ServeHttp2BadRequestThenTwoHttp11Async(
