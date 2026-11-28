@@ -4662,6 +4662,20 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2TrailerIsReadable()
+    {
+        await AssertHttp2StatusIsReturned(
+            HttpMethod.Get,
+            HttpVersionPolicy.RequestVersionExact,
+            Http2Status200TrailerAndBody,
+            HttpStatusCode.OK,
+            "ok",
+            trailerName: "x-trace",
+            trailerValue: "done");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ResponseKeepsEveryValueOfARepeatedHeader()
     {
         await AssertHttp2StatusIsReturned(
@@ -4755,7 +4769,9 @@ public sealed class TitaniumHttpHandlerTests
         string? headerValue = null,
         string[]? headerValues = null,
         string? contentMediaType = null,
-        long? contentLength = null)
+        long? contentLength = null,
+        string? trailerName = null,
+        string? trailerValue = null)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4796,6 +4812,12 @@ public sealed class TitaniumHttpHandlerTests
             if (contentLength is not null)
             {
                 Assert.AreEqual(contentLength, response.Content.Headers.ContentLength);
+            }
+
+            if (trailerName is not null)
+            {
+                Assert.IsTrue(response.TrailingHeaders.TryGetValues(trailerName, out IEnumerable<string>? trailers), trailerName);
+                Assert.AreEqual(trailerValue, trailers!.Single());
             }
 
             Assert.AreEqual(2, response.Version.Major);
@@ -5430,6 +5452,15 @@ public sealed class TitaniumHttpHandlerTests
         0x00, 0x07, (byte)'x', (byte)'-', (byte)'t', (byte)'r', (byte)'a', (byte)'c', (byte)'e',
         0x03, (byte)'t', (byte)'w', (byte)'o',
         0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
+    ];
+
+    private static readonly byte[] Http2Status200TrailerAndBody =
+    [
+        0, 0, 1, 1, 0x4, 0, 0, 0, 1, 0x88,
+        0, 0, 2, 0, 0, 0, 0, 0, 1, (byte)'o', (byte)'k',
+        0, 0, 14, 1, 0x5, 0, 0, 0, 1,
+        0x00, 0x07, (byte)'x', (byte)'-', (byte)'t', (byte)'r', (byte)'a', (byte)'c', (byte)'e',
+        0x04, (byte)'d', (byte)'o', (byte)'n', (byte)'e',
     ];
 
     private static readonly byte[] Http2Status421 = [0, 0, 5, 1, 5, 0, 0, 0, 1, 0x08, 0x03, 0x34, 0x32, 0x31];
