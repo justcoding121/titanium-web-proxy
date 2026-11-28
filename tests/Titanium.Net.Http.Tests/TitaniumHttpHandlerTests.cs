@@ -4662,6 +4662,20 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ResponseKeepsEveryValueOfARepeatedHeader()
+    {
+        await AssertHttp2StatusIsReturned(
+            HttpMethod.Get,
+            HttpVersionPolicy.RequestVersionExact,
+            Http2Status200RepeatedHeaderAndBody,
+            HttpStatusCode.OK,
+            "ok",
+            headerName: "x-trace",
+            headerValues: ["one", "two"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ResponseContentLengthIsReadable()
     {
         await AssertHttp2StatusIsReturned(
@@ -4739,6 +4753,7 @@ public sealed class TitaniumHttpHandlerTests
         string expectedBody,
         string? headerName = null,
         string? headerValue = null,
+        string[]? headerValues = null,
         string? contentMediaType = null,
         long? contentLength = null)
     {
@@ -4763,7 +4778,14 @@ public sealed class TitaniumHttpHandlerTests
             if (headerName is not null)
             {
                 Assert.IsTrue(response.Headers.TryGetValues(headerName, out IEnumerable<string>? values), headerName);
-                Assert.AreEqual(headerValue, values!.Single());
+                if (headerValues is not null)
+                {
+                    CollectionAssert.AreEqual(headerValues, values!.ToArray());
+                }
+                else
+                {
+                    Assert.AreEqual(headerValue, values!.Single());
+                }
             }
 
             if (contentMediaType is not null)
@@ -5396,6 +5418,17 @@ public sealed class TitaniumHttpHandlerTests
         0x88,
         0x0F, 0x0D,
         0x01, (byte)'2',
+        0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
+    ];
+
+    private static readonly byte[] Http2Status200RepeatedHeaderAndBody =
+    [
+        0, 0, 27, 1, 0x4, 0, 0, 0, 1,
+        0x88,
+        0x00, 0x07, (byte)'x', (byte)'-', (byte)'t', (byte)'r', (byte)'a', (byte)'c', (byte)'e',
+        0x03, (byte)'o', (byte)'n', (byte)'e',
+        0x00, 0x07, (byte)'x', (byte)'-', (byte)'t', (byte)'r', (byte)'a', (byte)'c', (byte)'e',
+        0x03, (byte)'t', (byte)'w', (byte)'o',
         0, 0, 2, 0, 0x1, 0, 0, 0, 1, (byte)'o', (byte)'k',
     ];
 
