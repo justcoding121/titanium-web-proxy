@@ -5008,6 +5008,49 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2UsesTargetHostAsTheServerName()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> server = ServeHttp2TargetHostAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.SslOptions.TargetHost = "app.example";
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            Assert.AreEqual("app.example", await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RequestReusesTheConnection()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6393,6 +6436,41 @@ public sealed class TitaniumHttpHandlerTests
         await stream.FlushAsync(cancellationToken);
         await release.WaitAsync(cancellationToken);
         return subject;
+    }
+
+    private static async Task<string> ServeHttp2TargetHostAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        TaskCompletionSource<string> serverName = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await stream.AuthenticateAsServerAsync(
+            new SslServerAuthenticationOptions
+            {
+                ServerCertificateSelectionCallback = (_, name) =>
+                {
+                    serverName.TrySetResult(name ?? string.Empty);
+                    return certificate;
+                },
+                EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13,
+                ApplicationProtocols = new List<SslApplicationProtocol>
+                {
+                    SslApplicationProtocol.Http2,
+                    SslApplicationProtocol.Http11,
+                },
+            },
+            cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        (int streamId, _) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
+        await stream.WriteAsync(Http2Text(streamId, "ok"), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return await serverName.Task.WaitAsync(cancellationToken);
     }
 
     private static async Task ServeHttp2GoAwayAsync(
