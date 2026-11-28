@@ -5350,6 +5350,44 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11RelativeLocationIsResolvedAgainstTheRequestPath()
+    {
+        string? seen = null;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app =>
+            {
+                app.MapGet("/dir/from", context =>
+                {
+                    context.Response.StatusCode = StatusCodes.Status302Found;
+                    context.Response.Headers.Location = "land";
+                    return Task.CompletedTask;
+                });
+                app.MapGet("/dir/land", (HttpContext context) =>
+                {
+                    seen = context.Request.Path.Value;
+                    return Results.Text("landed");
+                });
+            },
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false);
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/dir/from")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual("landed", body);
+        Assert.AreEqual("/dir/land", seen);
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11RedirectCopiesACookieHeaderOnlyWhenCookiesAreOff()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
