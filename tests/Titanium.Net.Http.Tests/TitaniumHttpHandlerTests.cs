@@ -2932,6 +2932,38 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11HeadSendsTheMethodAndReturnsAnEmptyBody()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            static app => app.MapMethods(
+                "/hello",
+                new[] { "HEAD" },
+                (HttpRequest request) =>
+                {
+                    request.HttpContext.Response.Headers["X-Method"] = request.Method;
+                    return Results.Text("ignored");
+                }),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false);
+        using HttpRequestMessage request = new(HttpMethod.Head, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual(string.Empty, body);
+        Assert.IsTrue(response.Headers.TryGetValues("X-Method", out IEnumerable<string>? methods));
+        Assert.AreEqual("HEAD", methods!.Single());
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11PropertyChangeAfterTheFirstRequestThrows()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
