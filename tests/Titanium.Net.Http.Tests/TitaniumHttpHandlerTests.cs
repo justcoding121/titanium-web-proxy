@@ -2461,6 +2461,57 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3HeadSendsTheMethodAndReturnsAnEmptyBody()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ListenHttp3Async(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Head, "https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        byte[]? requestHeaders = await ReadFrameAsync(inbound, cancel.Token);
+        Assert.IsNotNull(requestHeaders);
+        string method = string.Empty;
+        string path = string.Empty;
+        foreach ((string name, string value) in QpackDecoder.Decode(requestHeaders))
+        {
+            if (name == ":method")
+            {
+                method = value;
+            }
+            else if (name == ":path")
+            {
+                path = value;
+            }
+        }
+
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        byte[] headers = QpackEncoder.Encode([(":status", "200")]);
+        await WriteFrameAsync(inbound, Http3FrameType.Headers, headers, cancel.Token);
+        await inbound.CompleteWritesAsync(cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual(string.Empty, await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual("HEAD", method);
+        Assert.AreEqual("/hello", path);
+        Assert.AreEqual(3, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http3IdleConnectionIsNotReused()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();
