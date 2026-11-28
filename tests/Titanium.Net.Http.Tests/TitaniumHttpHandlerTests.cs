@@ -8249,6 +8249,54 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11UnauthorizedReturnsItsBodyAndChallenge()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<string> wire = ReadHttps11RequestCoreAsync(
+            listener,
+            certificate,
+            cancel.Token,
+            "Unauthorized",
+            rawResponse: "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied");
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.AreEqual("denied", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual("Basic realm=\"origin\"", response.Headers.WwwAuthenticate.ToString());
+            Assert.AreEqual(1, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(raw.Contains("GET /hello HTTP/1.1", StringComparison.Ordinal), raw);
+            Assert.IsFalse(raw.Contains("Authorization:", StringComparison.OrdinalIgnoreCase), raw);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11Tls12IsRefusedBeforeTheRequest()
     {
         int seen = 0;
