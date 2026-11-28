@@ -4908,6 +4908,59 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2GoAwayOpensAnotherConnection()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2GoAwayAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello";
+            using HttpRequestMessage first = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage firstResponse = await client.SendAsync(first, cancel.Token);
+            Assert.AreEqual("ok", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, firstResponse.Version.Major);
+            Assert.AreSame(first, firstResponse.RequestMessage);
+            using HttpRequestMessage second = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage secondResponse = await client.SendAsync(second, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, secondResponse.StatusCode);
+            Assert.AreEqual("ok", await secondResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, secondResponse.Version.Major);
+            Assert.AreSame(second, secondResponse.RequestMessage);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RequestReusesTheConnection()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6262,6 +6315,41 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
+    private static async Task ServeHttp2GoAwayAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int streamId, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            byte[] response = Http2Text(streamId, "ok");
+            byte[] goAway = Http2GoAway(streamId);
+            byte[] both = new byte[response.Length + goAway.Length];
+            response.CopyTo(both, 0);
+            goAway.CopyTo(both.AsSpan(response.Length));
+            await origin.WriteAsync(both, cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await ServeOneHttp2OkAsync(listener, certificate, clients, streams, cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
     private static async Task ServeHttp2TwoConnectionsAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -6948,6 +7036,16 @@ public sealed class TitaniumHttpHandlerTests
         headers.CopyTo(response, 0);
         data.CopyTo(response.AsSpan(headers.Length));
         return response;
+    }
+
+    private static byte[] Http2GoAway(int lastStreamId)
+    {
+        byte[] payload = new byte[8];
+        payload[0] = (byte)((lastStreamId >> 24) & 0x7F);
+        payload[1] = (byte)((lastStreamId >> 16) & 0xFF);
+        payload[2] = (byte)((lastStreamId >> 8) & 0xFF);
+        payload[3] = (byte)(lastStreamId & 0xFF);
+        return Http2Frame(7, 0, 0, payload);
     }
 
     private static byte[] Http2Gzip(int streamId, byte[] payload)
