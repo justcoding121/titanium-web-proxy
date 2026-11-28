@@ -8704,6 +8704,67 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11ExpectationFailedIsReturned()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        Task<string> wire = ReadExpectationFailedAsync(listener, certificate, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/post")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StringContent("payload"),
+            };
+            request.Headers.ExpectContinue = true;
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.ExpectationFailed, response.StatusCode);
+            Assert.AreEqual("no", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(1, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsTrue(raw.Contains("POST /post HTTP/1.1", StringComparison.Ordinal), raw);
+            Assert.IsTrue(raw.Contains("Expect: 100-continue", StringComparison.OrdinalIgnoreCase), raw);
+            Assert.IsFalse(raw.Contains("payload", StringComparison.Ordinal), raw);
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await wire.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+
+        static async Task<string> ReadExpectationFailedAsync(
+            TcpListener listener,
+            X509Certificate2 certificate,
+            CancellationToken cancellationToken)
+        {
+            using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+            client.NoDelay = true;
+            await using SslStream stream = new(client.GetStream());
+            await AuthenticateServerAsync(stream, certificate, cancellationToken);
+            string headers = await ReadHttpHeadersAsync(stream, cancellationToken);
+            await stream.WriteAsync(
+                "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"u8.ToArray(),
+                cancellationToken);
+            return headers;
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11Tls12IsRefusedBeforeTheRequest()
     {
         int seen = 0;
