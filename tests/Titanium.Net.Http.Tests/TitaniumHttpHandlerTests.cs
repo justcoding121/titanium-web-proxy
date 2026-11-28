@@ -3432,6 +3432,55 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2OrLowerWithAProxyFailsBeforeAConnection()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        using TcpListener origin = new(IPAddress.Loopback, 0);
+        origin.Start();
+        int originPort = ((IPEndPoint)origin.LocalEndpoint!).Port;
+        using TcpListener proxy = new(IPAddress.Loopback, 0);
+        proxy.Start();
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint!).Port;
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = true;
+        handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture));
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + originPort.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
+        HttpRequestException ex = await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await client.SendAsync(request, cancel.Token));
+        Assert.IsTrue(HasMessage(ex, "RequestVersionExact"), ex.ToString());
+        Assert.IsTrue(HasMessage(ex, "unable to establish HTTP/2 connection"), ex.ToString());
+        using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+        Task<TcpClient> proxyAccept = proxy.AcceptTcpClientAsync(extraLimit.Token).AsTask();
+        Task<TcpClient> originAccept = origin.AcceptTcpClientAsync(extraLimit.Token).AsTask();
+        bool arrived = false;
+        try
+        {
+            using TcpClient proxyClient = await proxyAccept;
+            arrived = true;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+        }
+
+        try
+        {
+            using TcpClient originClient = await originAccept;
+            arrived = true;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+        }
+
+        Assert.IsFalse(arrived);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11ProxyRefusalFailsBeforeTheTlsHandshake()
     {
         using var origin = new TcpListener(IPAddress.Loopback, 0);
