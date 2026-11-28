@@ -131,6 +131,14 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void SslOptionsRejectsNull()
+    {
+        using TitaniumHttpHandler handler = Handler();
+        ArgumentNullException ex = Assert.ThrowsExactly<ArgumentNullException>(() => handler.SslOptions = null!);
+        Assert.AreEqual("value", ex.ParamName);
+    }
+
+    [TestMethod]
     [Timeout(60000)]
     public async Task Http3AgainstLoopbackReturnsTheBody()
     {
