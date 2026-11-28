@@ -4618,7 +4618,19 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2PostReturnsABadRequestWithoutRetrying()
+    {
+        await AssertHttp2StatusIsReturned(HttpMethod.Post, HttpVersionPolicy.RequestVersionOrLower);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ExactReturnsABadRequestWithoutRetrying()
+    {
+        await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact);
+    }
+
+    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
@@ -4630,10 +4642,10 @@ public sealed class TitaniumHttpHandlerTests
         {
             using TitaniumHttpHandler handler = Handler();
             using HttpClient client = new(handler, disposeHandler: false);
-            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            using HttpRequestMessage request = new(method, "https://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint!).Port.ToString(CultureInfo.InvariantCulture) + "/scheme")
             {
                 Version = HttpVersion.Version20,
-                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                VersionPolicy = policy,
             };
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
             Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
