@@ -4662,6 +4662,76 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2IdleConnectionIsReused()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(int FirstStream, int SecondStream)> server = ServeHttp2ReuseAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.PooledConnectionLifetime = Timeout.InfiniteTimeSpan;
+            handler.PooledConnectionIdleTimeout = TimeSpan.FromMilliseconds(200);
+            using HttpClient client = new(handler, disposeHandler: false);
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello";
+            using HttpRequestMessage first = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage firstResponse = await client.SendAsync(first, cancel.Token);
+            Assert.AreEqual("ok", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, firstResponse.Version.Major);
+            Assert.AreSame(first, firstResponse.RequestMessage);
+            await Task.Delay(TimeSpan.FromMilliseconds(500), cancel.Token);
+            using HttpRequestMessage second = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage secondResponse = await client.SendAsync(second, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, secondResponse.StatusCode);
+            Assert.AreEqual("ok", await secondResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, secondResponse.Version.Major);
+            Assert.AreSame(second, secondResponse.RequestMessage);
+            using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+            bool extraArrived = false;
+            try
+            {
+                using TcpClient extra = await listener.AcceptTcpClientAsync(extraLimit.Token);
+                extraArrived = true;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+            }
+
+            Assert.IsFalse(extraArrived);
+            release.TrySetResult();
+            (int firstStream, int secondStream) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreNotEqual(firstStream, secondStream);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2ConnectionLifetimeOpensAnotherConnection()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
