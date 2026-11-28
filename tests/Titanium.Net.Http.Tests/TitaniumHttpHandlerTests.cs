@@ -4049,6 +4049,119 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11SecondOriginWaitsWhileTheFirstRequestIsOutstanding()
+    {
+        TaskCompletionSource firstStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource firstRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int firstConnections = 0;
+        int secondConnections = 0;
+        await using LoopbackServer firstServer = await LoopbackServer.StartAsync(
+            app => app.MapGet("/hold", async () =>
+            {
+                firstStarted.TrySetResult();
+                await firstRelease.Task;
+                return Results.Text("one");
+            }),
+            () => Interlocked.Increment(ref firstConnections));
+        await using LoopbackServer secondServer = await LoopbackServer.StartAsync(
+            app => app.MapGet("/hold", async () =>
+            {
+                secondStarted.TrySetResult();
+                await secondRelease.Task;
+                return Results.Text("two");
+            }),
+            () => Interlocked.Increment(ref secondConnections));
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        List<TcpClient> clients = [];
+        List<Task> copies = [];
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.UseProxy = true;
+            handler.MaxConnectionsPerServer = 1;
+            handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture));
+            using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+
+            async Task OpenAsync(int port)
+            {
+                TcpClient accepted = await proxy.AcceptTcpClientAsync(cancel.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                clients.Add(accepted);
+                NetworkStream stream = accepted.GetStream();
+                string headers = await ReadHttpHeadersAsync(stream, cancel.Token);
+                string connect = "CONNECT 127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + " HTTP/1.1\r\n";
+                Assert.IsTrue(headers.StartsWith(connect, StringComparison.Ordinal), headers);
+                await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), cancel.Token);
+                TcpClient origin = new();
+                clients.Add(origin);
+                await origin.ConnectAsync(IPAddress.Loopback, port, cancel.Token);
+                NetworkStream originStream = origin.GetStream();
+                copies.Add(CopyBytesAsync(stream, originStream, cancel.Token));
+                copies.Add(CopyBytesAsync(originStream, stream, cancel.Token));
+            }
+
+            string firstAddress = "https://127.0.0.1:" + firstServer.Port.ToString(CultureInfo.InvariantCulture) + "/hold";
+            string secondAddress = "https://127.0.0.1:" + secondServer.Port.ToString(CultureInfo.InvariantCulture) + "/hold";
+            using HttpRequestMessage first = new(HttpMethod.Get, firstAddress)
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            Task<HttpResponseMessage> firstPending = client.SendAsync(first, cancel.Token);
+            await OpenAsync(firstServer.Port);
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            using HttpRequestMessage second = new(HttpMethod.Get, secondAddress)
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            Task<HttpResponseMessage> secondPending = client.SendAsync(second, cancel.Token);
+            Task<TcpClient> secondAccept = proxy.AcceptTcpClientAsync(cancel.Token).AsTask();
+            await Task.Delay(TimeSpan.FromMilliseconds(400), cancel.Token);
+            Assert.IsFalse(secondAccept.IsCompleted);
+            Assert.IsFalse(secondPending.IsCompleted);
+            Assert.AreEqual(1, firstConnections);
+            Assert.AreEqual(0, secondConnections);
+            firstRelease.TrySetResult();
+            using HttpResponseMessage firstResponse = await firstPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("one", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreSame(first, firstResponse.RequestMessage);
+            await cancel.CancelAsync();
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await secondPending);
+            try
+            {
+                await secondAccept;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+        finally
+        {
+            firstRelease.TrySetResult();
+            secondRelease.TrySetResult();
+            await cancel.CancelAsync();
+            try
+            {
+                await Task.WhenAll(copies).WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException)
+            {
+            }
+
+            foreach (TcpClient clientSocket in clients)
+            {
+                clientSocket.Dispose();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11UseProxyFalseIgnoresTheProxy()
     {
         using var origin = new TcpListener(IPAddress.Loopback, 0);
