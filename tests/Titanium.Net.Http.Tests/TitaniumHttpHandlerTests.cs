@@ -4788,6 +4788,79 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2MaxConnectionsPerServerKeepsTwoRequestsOnOneConnection()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource firstHeaders = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<(int FirstStream, int SecondStream)> streamsSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2TwoInFlightAsync(listener, certificate, firstHeaders, streamsSeen, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.MaxConnectionsPerServer = 1;
+            using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello";
+            using HttpRequestMessage first = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            Task<HttpResponseMessage> firstPending = client.SendAsync(first, cancel.Token);
+            await firstHeaders.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            using HttpRequestMessage second = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            Task<HttpResponseMessage> secondPending = client.SendAsync(second, cancel.Token);
+            (int firstStream, int secondStream) = await streamsSeen.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreNotEqual(firstStream, secondStream);
+            using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+            bool extraArrived = false;
+            try
+            {
+                using TcpClient extra = await listener.AcceptTcpClientAsync(extraLimit.Token);
+                extraArrived = true;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+            }
+
+            Assert.IsFalse(extraArrived);
+            using HttpResponseMessage firstResponse = await firstPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            using HttpResponseMessage secondResponse = await secondPending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("ok", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual("ok", await secondResponse.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, firstResponse.Version.Major);
+            Assert.AreEqual(2, secondResponse.Version.Major);
+            Assert.AreSame(first, firstResponse.RequestMessage);
+            Assert.AreSame(second, secondResponse.RequestMessage);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RequestReusesTheConnection()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6203,6 +6276,42 @@ public sealed class TitaniumHttpHandlerTests
         }
         finally
         {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task ServeHttp2TwoInFlightAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        TaskCompletionSource firstHeaders,
+        TaskCompletionSource<(int FirstStream, int SecondStream)> streamsSeen,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int firstStream, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            firstHeaders.TrySetResult();
+            (int secondStream, _) = await ReadNextHttp2HeadersAsync(origin, ackSettings: false, cancellationToken);
+            streamsSeen.TrySetResult((firstStream, secondStream));
+            await origin.WriteAsync(Http2Text(firstStream, "ok"), cancellationToken);
+            await origin.WriteAsync(Http2Text(secondStream, "ok"), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            firstHeaders.TrySetResult();
             foreach (SslStream stream in streams)
             {
                 await stream.DisposeAsync();
