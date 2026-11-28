@@ -52,6 +52,9 @@ public static class DesktopShell
     /// <summary>Test seam: substitutes the executable used for a launcher name.</summary>
     internal static Func<string, string>? ResolveExecutableOverrideForTests { get; set; }
 
+    /// <summary>Test seam: observes that a launcher was started, with its process id.</summary>
+    internal static Action<int>? LaunchedForTests { get; set; }
+
     public static bool TryBuildOpenDirectory(
         string? directory,
         OSPlatform platform,
@@ -138,16 +141,27 @@ public static class DesktopShell
     }
 
     public static bool TryOpenDirectory(string? directory, out string? error) =>
-        TryOpenDirectory(directory, GetCurrentPlatform(), out error);
+        TryOpenDirectory(directory, GetCurrentPlatform(), onOpened: null, out error);
 
-    public static bool TryOpenDirectory(string? directory, OSPlatform platform, out string? error)
+    public static bool TryOpenDirectory(string? directory, OSPlatform platform, out string? error) =>
+        TryOpenDirectory(directory, platform, onOpened: null, out error);
+
+    /// <summary>
+    /// Opens <paramref name="directory"/>. <paramref name="onOpened"/> runs after the launcher
+    /// accepts the request, so the caller can step its own window back and let the folder be seen.
+    /// </summary>
+    public static bool TryOpenDirectory(
+        string? directory,
+        OSPlatform platform,
+        Action? onOpened,
+        out string? error)
     {
         if (!TryBuildOpenDirectory(directory, platform, out var command, out error))
         {
             return false;
         }
 
-        return TryStartCreating(directory, platform, command, out error);
+        return TryStartCreating(directory, platform, command, onOpened, out error);
     }
 
     /// <summary>
@@ -155,16 +169,18 @@ public static class DesktopShell
     /// platform builder, so a test can force a child that fails.
     /// </summary>
     internal static bool TryOpenDirectory(string? directory, ShellCommand command, out string? error) =>
-        TryStartCreating(directory, GetCurrentPlatform(), command, out error);
+        TryStartCreating(directory, GetCurrentPlatform(), command, onOpened: null, out error);
 
     /// <summary>
     /// Same call, completed off the UI thread. The launcher round trip can take seconds when the
     /// desktop is slow to answer, and the old synchronous call froze the window it was clicked in.
     /// </summary>
-    public static Task<(bool Ok, string? Error)> TryOpenDirectoryAsync(string? directory) =>
+    public static Task<(bool Ok, string? Error)> TryOpenDirectoryAsync(
+        string? directory,
+        Action? onOpened = null) =>
         Task.Run(() =>
         {
-            var ok = TryOpenDirectory(directory, out var error);
+            var ok = TryOpenDirectory(directory, GetCurrentPlatform(), onOpened, out var error);
             return (ok, error);
         });
 
@@ -172,6 +188,7 @@ public static class DesktopShell
         string? directory,
         OSPlatform platform,
         ShellCommand command,
+        Action? onOpened,
         out string? error)
     {
         error = null;
@@ -188,22 +205,32 @@ public static class DesktopShell
         }
 
         return platform == OSPlatform.Linux
-            ? LaunchLinuxOpeners(full, command, out error)
-            : Launch(command, trustExitCode: platform != OSPlatform.Windows, out error);
+            ? LaunchLinuxOpeners(full, command, onOpened, out error)
+            : Launch(command, platform != OSPlatform.Windows, onOpened, out error);
     }
 
     public static bool TryRevealFileOrOpenDirectory(string? filePath, out string? error) =>
-        TryRevealFileOrOpenDirectory(filePath, GetCurrentPlatform(), out error);
+        TryRevealFileOrOpenDirectory(filePath, GetCurrentPlatform(), onOpened: null, out error);
+
+    public static bool TryRevealFileOrOpenDirectory(string? filePath, OSPlatform platform, out string? error) =>
+        TryRevealFileOrOpenDirectory(filePath, platform, onOpened: null, out error);
 
     /// <summary>Same call, completed off the UI thread; see <see cref="TryOpenDirectoryAsync"/>.</summary>
-    public static Task<(bool Ok, string? Error)> TryRevealFileOrOpenDirectoryAsync(string? filePath) =>
+    public static Task<(bool Ok, string? Error)> TryRevealFileOrOpenDirectoryAsync(
+        string? filePath,
+        Action? onOpened = null) =>
         Task.Run(() =>
         {
-            var ok = TryRevealFileOrOpenDirectory(filePath, out var error);
+            var ok = TryRevealFileOrOpenDirectory(
+                filePath, GetCurrentPlatform(), onOpened, out var error);
             return (ok, error);
         });
 
-    public static bool TryRevealFileOrOpenDirectory(string? filePath, OSPlatform platform, out string? error)
+    private static bool TryRevealFileOrOpenDirectory(
+        string? filePath,
+        OSPlatform platform,
+        Action? onOpened,
+        out string? error)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
@@ -237,8 +264,8 @@ public static class DesktopShell
         // Linux has no portable reveal, so TryBuildRevealFile returns a folder open; route it through
         // the same opener fallback rather than a single xdg-open attempt.
         return platform == OSPlatform.Linux
-            ? LaunchLinuxOpeners(directory, command, out error)
-            : Launch(command, trustExitCode: platform != OSPlatform.Windows, out error);
+            ? LaunchLinuxOpeners(directory, command, onOpened, out error)
+            : Launch(command, platform != OSPlatform.Windows, onOpened, out error);
     }
 
     public static OSPlatform GetCurrentPlatform()
@@ -266,7 +293,11 @@ public static class DesktopShell
     /// that succeeds. xdg-open reports a bad path as a non-zero exit, which was previously ignored
     /// entirely, and it can be missing or broken on minimal desktops.
     /// </summary>
-    private static bool LaunchLinuxOpeners(string full, ShellCommand primary, out string? error)
+    private static bool LaunchLinuxOpeners(
+        string full,
+        ShellCommand primary,
+        Action? onOpened,
+        out string? error)
     {
         error = null;
         var lastError = (string?)null;
@@ -278,7 +309,7 @@ public static class DesktopShell
                 continue;
             }
 
-            if (Launch(candidate, trustExitCode: true, out var candidateError))
+            if (Launch(candidate, trustExitCode: true, onOpened, out var candidateError))
             {
                 return true;
             }
@@ -309,7 +340,10 @@ public static class DesktopShell
     /// False for <c>explorer.exe</c>, which returns 1 even when it opened the folder successfully, so
     /// Windows keeps its previous behavior: launch success is the only signal there.
     /// </param>
-    private static bool Launch(ShellCommand command, bool trustExitCode, out string? error)
+    /// <param name="onOpened">
+    /// Invoked once the launcher accepts the request, so the caller can yield the foreground.
+    /// </param>
+    private static bool Launch(ShellCommand command, bool trustExitCode, Action? onOpened, out string? error)
     {
         error = null;
         var executable = ResolveExecutable(command.FileName);
@@ -352,9 +386,12 @@ public static class DesktopShell
             return false;
         }
 
+        LaunchedForTests?.Invoke(process.Id);
+
         if (!trustExitCode)
         {
             // Windows: explorer.exe detaches immediately; its exit code is meaningless.
+            NotifyOpened(onOpened);
             return true;
         }
 
@@ -368,11 +405,13 @@ public static class DesktopShell
             {
                 // Handed off to the file manager (or waiting on a portal dialog). Deliberately left
                 // undisposed: the stderr read is still in flight, and the child exits on its own.
+                NotifyOpened(onOpened);
                 return true;
             }
 
             if (process.ExitCode == 0)
             {
+                NotifyOpened(onOpened);
                 return true;
             }
 
@@ -400,6 +439,19 @@ public static class DesktopShell
                     // best-effort
                 }
             }
+        }
+    }
+
+    /// <summary>Reports a successful open. A throw here must not turn it into a failure.</summary>
+    private static void NotifyOpened(Action? onOpened)
+    {
+        try
+        {
+            onOpened?.Invoke();
+        }
+        catch
+        {
+            // Yielding the foreground is cosmetic; the folder is open either way.
         }
     }
 

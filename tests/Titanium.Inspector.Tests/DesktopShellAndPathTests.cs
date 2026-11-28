@@ -334,6 +334,72 @@ public class DesktopShellAndPathTests
         }
     }
 
+    /// <summary>
+    /// A successful open must report back so the caller can move its own window out of the way;
+    /// otherwise the folder can sit behind the dialog the button was clicked in.
+    /// </summary>
+    [TestMethod]
+    public void TryOpenDirectory_InvokesOnOpened_OnlyWhenTheOpenSucceeded()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "twp-onopened-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        var calls = 0;
+        try
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = _ => "/bin/true";
+            DesktopShell.TryOpenDirectory(directory, DesktopShell.GetCurrentPlatform(), () => calls++, out var error);
+            Assert.IsNull(error);
+            Assert.AreEqual(1, calls, "a successful open must notify the caller exactly once");
+
+            calls = 0;
+            DesktopShell.ResolveExecutableOverrideForTests = _ => "/usr/bin/false";
+            DesktopShell.TryOpenDirectory(directory, DesktopShell.GetCurrentPlatform(), () => calls++, out _);
+            Assert.AreEqual(0, calls, "a failed open must not ask the caller to yield the foreground");
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>A throwing callback must not turn a successful open into a reported failure.</summary>
+    [TestMethod]
+    public void TryOpenDirectory_OnOpenedThrowing_DoesNotFailTheOpen()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Unix launcher script test.");
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "twp-onopened-throw-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        try
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = _ => "/bin/true";
+            var ok = DesktopShell.TryOpenDirectory(
+                directory,
+                DesktopShell.GetCurrentPlatform(),
+                () => throw new InvalidOperationException("boom"),
+                out var error);
+
+            Assert.IsTrue(ok, "the folder is open; error: " + (error ?? "<none>"));
+            Assert.IsNull(error);
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
     /// <summary>A launcher that exits 4 (as xdg-open does for a bad path) must be reported, not swallowed.</summary>
     [TestMethod]
     public void TryOpenDirectory_SurfacesLauncherFailure_InsteadOfReportingSuccess()

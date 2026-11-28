@@ -101,8 +101,11 @@ public partial class RunLogWindow : Window
     {
         FolderErrorText.Text = string.Empty;
         FolderErrorText.IsVisible = false;
-        // Off the UI thread; the error was previously dropped on the floor with out _.
-        var (ok, error) = await InspectorLogFiles.TryOpenLogsFolderAsync(_settings.Current.LoggingFilePath);
+        // Off the UI thread; the error was previously dropped on the floor with out _. The callback
+        // steps this window aside so the folder is not hidden behind it.
+        var (ok, error) = await InspectorLogFiles.TryOpenLogsFolderAsync(
+            _settings.Current.LoggingFilePath,
+            () => WindowForegroundYielder.YieldToOpenedWindowSoon(this));
         if (!ok)
         {
             FolderErrorText.Text = "Could not open logs folder: " + (error ?? "unknown error");

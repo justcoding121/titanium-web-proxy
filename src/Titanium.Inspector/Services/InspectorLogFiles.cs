@@ -224,7 +224,18 @@ public static class InspectorLogFiles
     }
 
     /// <summary>Opens the log folder in the OS file manager. Creates it if missing.</summary>
-    public static bool TryOpenLogsFolder(string? configuredFolder, out string? error)
+    public static bool TryOpenLogsFolder(string? configuredFolder, out string? error) =>
+        TryOpenLogsFolder(configuredFolder, onOpened: null, out error);
+
+    /// <summary>
+    /// Opens the log folder. <paramref name="onOpened"/> runs once the launcher accepts the request,
+    /// so the caller can step its own window back and let the folder be seen. Creates the folder if
+    /// missing.
+    /// </summary>
+    public static bool TryOpenLogsFolder(
+        string? configuredFolder,
+        Action? onOpened,
+        out string? error)
     {
         var folder = ResolveFolder(configuredFolder);
         if (!TryEnsureFolder(folder, out error))
@@ -232,17 +243,19 @@ public static class InspectorLogFiles
             return false;
         }
 
-        return DesktopShell.TryOpenDirectory(folder, out error);
+        return DesktopShell.TryOpenDirectory(folder, DesktopShell.GetCurrentPlatform(), onOpened, out error);
     }
 
     /// <summary>
     /// Same as <see cref="TryOpenLogsFolder"/> but off the UI thread, so a slow desktop
     /// launcher cannot freeze the settings window.
     /// </summary>
-    public static Task<(bool Ok, string? Error)> TryOpenLogsFolderAsync(string? configuredFolder) =>
+    public static Task<(bool Ok, string? Error)> TryOpenLogsFolderAsync(
+        string? configuredFolder,
+        Action? onOpened = null) =>
         Task.Run(() =>
         {
-            var ok = TryOpenLogsFolder(configuredFolder, out var error);
+            var ok = TryOpenLogsFolder(configuredFolder, onOpened, out var error);
             return (ok, error);
         });
 

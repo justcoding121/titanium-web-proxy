@@ -136,9 +136,11 @@ public partial class SessionRetentionWindow : Window
     {
         StatusText.Text = string.Empty;
         var path = SessionBodyDiskCache.GetDefaultDirectory();
-        // Off the UI thread: the launcher hand-off can take seconds on Linux when the
-        // desktop is slow to answer, and the old synchronous call froze the window.
-        var (ok, error) = await DesktopShell.TryOpenDirectoryAsync(path);
+        // Off the UI thread: the launcher hand-off can take seconds on Linux when the desktop is
+        // slow to answer, and the old synchronous call froze the window. The callback steps this
+        // window aside so the folder is not hidden behind it.
+        var (ok, error) = await DesktopShell.TryOpenDirectoryAsync(
+            path, () => WindowForegroundYielder.YieldToOpenedWindowSoon(this));
         if (!ok)
         {
             StatusText.Text = "Could not open cache folder: " + (error ?? "unknown error");
