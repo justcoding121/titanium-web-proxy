@@ -3757,6 +3757,49 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11CleartextUserInfoStaysOffTheProxyRequest()
+    {
+        using var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        int originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<TcpClient> originAccepted = origin.AcceptTcpClientAsync(cancel.Token).AsTask();
+        Task<TcpClient> proxyAccepted = proxy.AcceptTcpClientAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = true;
+        handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture))
+        {
+            BypassProxyOnLocal = false,
+        };
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        string host = "127.0.0.1:" + originPort.ToString(CultureInfo.InvariantCulture);
+        using HttpRequestMessage request = new(HttpMethod.Get, "http://user:secret@" + host + "/hello")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        using TcpClient accepted = await proxyAccepted.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        await using NetworkStream stream = accepted.GetStream();
+        string headers = await ReadHttpHeadersAsync(stream, cancel.Token);
+        Assert.AreEqual("GET http://" + host + "/hello HTTP/1.1\r\nHost: " + host + "\r\n\r\n", headers);
+        Assert.IsFalse(headers.Contains("user", StringComparison.Ordinal), headers);
+        Assert.IsFalse(headers.Contains("secret", StringComparison.Ordinal), headers);
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy"u8.ToArray(), cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("proxy", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual("user:secret", request.RequestUri!.UserInfo);
+        Assert.AreSame(request, response.RequestMessage);
+        Assert.IsFalse(originAccepted.IsCompleted);
+        origin.Stop();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11BypassOnLocalReachesTheOrigin()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
