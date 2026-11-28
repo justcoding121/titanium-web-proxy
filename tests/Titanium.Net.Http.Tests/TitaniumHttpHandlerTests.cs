@@ -4618,26 +4618,33 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ServerErrorIsReturnedWithoutRetrying()
+    {
+        await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionOrLower, Http2Status500, HttpStatusCode.InternalServerError);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2PostReturnsABadRequestWithoutRetrying()
     {
-        await AssertHttp2StatusIsReturned(HttpMethod.Post, HttpVersionPolicy.RequestVersionOrLower);
+        await AssertHttp2StatusIsReturned(HttpMethod.Post, HttpVersionPolicy.RequestVersionOrLower, Http2Status400, HttpStatusCode.BadRequest);
     }
 
     [TestMethod]
     [Timeout(60000)]
     public async Task Http2ExactReturnsABadRequestWithoutRetrying()
     {
-        await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact);
+        await AssertHttp2StatusIsReturned(HttpMethod.Get, HttpVersionPolicy.RequestVersionExact, Http2Status400, HttpStatusCode.BadRequest);
     }
 
-    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy)
+    private static async Task AssertHttp2StatusIsReturned(HttpMethod method, HttpVersionPolicy policy, byte[] statusFrame, HttpStatusCode status)
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
         TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         using X509Certificate2 certificate = CreateTlsServerCertificate();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task<SslApplicationProtocol> server = ServeOneHttp2StatusAsync(listener, certificate, Http2Status400, release.Task, cancel.Token);
+        Task<SslApplicationProtocol> server = ServeOneHttp2StatusAsync(listener, certificate, statusFrame, release.Task, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -4648,7 +4655,7 @@ public sealed class TitaniumHttpHandlerTests
                 VersionPolicy = policy,
             };
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
-            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.AreEqual(status, response.StatusCode);
             Assert.AreEqual(string.Empty, await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.AreEqual(2, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
@@ -5164,6 +5171,8 @@ public sealed class TitaniumHttpHandlerTests
     private static readonly byte[] Http2ServerSettings = [0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
 
     private static readonly byte[] Http2Status400 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8C];
+
+    private static readonly byte[] Http2Status500 = [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8E];
 
     private static readonly byte[] Http2Status421 = [0, 0, 5, 1, 5, 0, 0, 0, 1, 0x08, 0x03, 0x34, 0x32, 0x31];
 
