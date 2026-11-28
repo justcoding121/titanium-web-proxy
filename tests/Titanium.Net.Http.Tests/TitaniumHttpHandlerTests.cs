@@ -6149,6 +6149,39 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11ExpectContinueReachesTheOrigin()
+    {
+        string? expect = null;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app => app.MapPost("/post", async (HttpRequest request) =>
+            {
+                expect = request.Headers.Expect.ToString();
+                using StreamReader reader = new(request.Body);
+                string posted = await reader.ReadToEndAsync();
+                return Results.Text(posted);
+            }),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false);
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/post")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = new StringContent("payload"),
+        };
+        request.Headers.ExpectContinue = true;
+        using HttpResponseMessage response = await client.SendAsync(request);
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+        Assert.AreEqual("payload", body);
+        Assert.IsTrue(expect?.Contains("100-continue", StringComparison.OrdinalIgnoreCase) == true, expect);
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11RequestKeepsTheQuery()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(
