@@ -3385,6 +3385,60 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11BypassListReachesTheOrigin()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(static app =>
+        {
+            app.MapGet("/hello", () => Results.Text("listed"));
+        });
+        using TcpListener proxy = new(IPAddress.Loopback, 0);
+        proxy.Start();
+        int proxyPort = ((IPEndPoint)proxy.LocalEndpoint!).Port;
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = true;
+        handler.Proxy = new WebProxy("http://127.0.0.1:" + proxyPort.ToString(CultureInfo.InvariantCulture))
+        {
+            BypassProxyOnLocal = false,
+            BypassList = ["127\\.0\\.0\\.1"],
+        };
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        Task<TcpClient> proxyAccepted = proxy.AcceptTcpClientAsync(cancel.Token).AsTask();
+        Task winner = await Task.WhenAny(pending, proxyAccepted).WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        if (winner == proxyAccepted)
+        {
+            using TcpClient accepted = await proxyAccepted;
+            Assert.Fail("The proxy accepted a connection.");
+        }
+
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("listed", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+        using CancellationTokenSource extraLimit = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        extraLimit.CancelAfter(TimeSpan.FromMilliseconds(300));
+        bool arrived = false;
+        try
+        {
+            using TcpClient proxyClient = await proxy.AcceptTcpClientAsync(extraLimit.Token);
+            arrived = true;
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+        }
+
+        Assert.IsFalse(arrived);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11UseProxyFalseIgnoresTheProxy()
     {
         using var origin = new TcpListener(IPAddress.Loopback, 0);
