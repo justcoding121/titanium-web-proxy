@@ -4662,6 +4662,55 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2TemporaryRedirectKeepsThePostBody()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(SslApplicationProtocol Protocol, byte[] SecondHeaders, byte[] SecondBody)> server =
+            ServeHttp2TemporaryRedirectAsync(listener, certificate, port, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/scheme")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StringContent("payload"),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("followed", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            (SslApplicationProtocol protocol, byte[] secondHeaders, byte[] secondBody) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(SslApplicationProtocol.Http2, protocol);
+            Assert.AreEqual("POST", ReadHttp2Method(secondHeaders), Convert.ToHexString(secondHeaders));
+            Assert.AreEqual("payload", System.Text.Encoding.ASCII.GetString(secondBody));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2SeeOtherKeepsHead()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5239,6 +5288,50 @@ public sealed class TitaniumHttpHandlerTests
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, critical: false));
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task<(SslApplicationProtocol Protocol, byte[] SecondHeaders, byte[] SecondBody)> ServeHttp2TemporaryRedirectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int port,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        SslApplicationProtocol protocol = await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        (int firstStream, _) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
+        await stream.WriteAsync(Http2Redirect(firstStream, port, '7'), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        (int secondStream, byte[] secondHeaders) = await ReadNextHttp2HeadersAsync(stream, ackSettings: false, cancellationToken);
+        byte[] secondBody = await ReadHttp2DataUntilEndAsync(stream, cancellationToken);
+        await stream.WriteAsync(Http2Followed(secondStream), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        return (protocol, secondHeaders, secondBody);
+    }
+
+    private static async Task<byte[]> ReadHttp2DataUntilEndAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using MemoryStream body = new();
+        for (int i = 0; i < 20; i++)
+        {
+            (byte type, byte flags, _, byte[] payload) = await ReadHttp2FrameWithStreamAsync(stream, cancellationToken);
+            if (type == 0)
+            {
+                body.Write(payload);
+            }
+
+            if ((flags & 0x1) != 0)
+            {
+                return body.ToArray();
+            }
+        }
+
+        throw new InvalidOperationException("The HTTP/2 request body did not arrive.");
     }
 
     private static Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
