@@ -5217,6 +5217,55 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2BodyReadStopsWhenCancelled()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2OpenBodyAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/slow")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            await using Stream body = await response.Content.ReadAsStreamAsync(cancel.Token);
+            using CancellationTokenSource readCancel = new();
+            ValueTask<int> read = body.ReadAsync(new byte[8], readCancel.Token);
+            readCancel.Cancel();
+            long started = Environment.TickCount64;
+            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await read);
+            Assert.IsTrue(Environment.TickCount64 - started < 2000);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2UsesTargetHostAsTheServerName()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6903,6 +6952,35 @@ public sealed class TitaniumHttpHandlerTests
         finally
         {
             firstHeaders.TrySetResult();
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task ServeHttp2OpenBodyAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int streamId, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            await origin.WriteAsync(Http2Frame(1, 0x4, streamId, [0x88]), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
             foreach (SslStream stream in streams)
             {
                 await stream.DisposeAsync();
