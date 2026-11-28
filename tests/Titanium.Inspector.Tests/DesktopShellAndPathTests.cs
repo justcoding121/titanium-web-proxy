@@ -349,22 +349,31 @@ public class DesktopShellAndPathTests
         var directory = Path.Combine(Path.GetTempPath(), "twp-onopened-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        // Scripts, not /bin/true and /usr/bin/false: macOS runners do not have those paths, so a
+        // hard-coded system binary makes the test fail there instead of exercising the behavior.
+        var succeeding = WriteRecordingScript(Path.Combine(Path.GetTempPath(), "twp-noop-" + Guid.NewGuid().ToString("N") + ".txt"));
+        var failing = WriteFailingScript();
         var calls = 0;
         try
         {
-            DesktopShell.ResolveExecutableOverrideForTests = _ => "/bin/true";
+            DesktopShell.ResolveExecutableOverrideForTests = _ => succeeding;
             DesktopShell.TryOpenDirectory(directory, DesktopShell.GetCurrentPlatform(), () => calls++, out var error);
             Assert.IsNull(error);
             Assert.AreEqual(1, calls, "a successful open must notify the caller exactly once");
 
             calls = 0;
-            DesktopShell.ResolveExecutableOverrideForTests = _ => "/usr/bin/false";
+            DesktopShell.ResolveExecutableOverrideForTests = _ => failing;
             DesktopShell.TryOpenDirectory(directory, DesktopShell.GetCurrentPlatform(), () => calls++, out _);
             Assert.AreEqual(0, calls, "a failed open must not ask the caller to yield the foreground");
         }
         finally
         {
             DesktopShell.ResolveExecutableOverrideForTests = previous;
+            foreach (var temp in new[] { succeeding, failing })
+            {
+                try { File.Delete(temp); } catch { /* ignore */ }
+            }
+
             try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
         }
     }
@@ -381,9 +390,10 @@ public class DesktopShellAndPathTests
         var directory = Path.Combine(Path.GetTempPath(), "twp-onopened-throw-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        var succeeding = WriteRecordingScript(Path.Combine(Path.GetTempPath(), "twp-noop-" + Guid.NewGuid().ToString("N") + ".txt"));
         try
         {
-            DesktopShell.ResolveExecutableOverrideForTests = _ => "/bin/true";
+            DesktopShell.ResolveExecutableOverrideForTests = _ => succeeding;
             var ok = DesktopShell.TryOpenDirectory(
                 directory,
                 DesktopShell.GetCurrentPlatform(),
@@ -396,6 +406,7 @@ public class DesktopShellAndPathTests
         finally
         {
             DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(succeeding); } catch { /* ignore */ }
             try { Directory.Delete(directory, recursive: true); } catch { /* ignore */ }
         }
     }
@@ -432,18 +443,22 @@ public class DesktopShellAndPathTests
     [TestMethod]
     public void TryOpenDirectory_FallsBackToNextOpener_WhenXdgOpenFails()
     {
-        if (OperatingSystem.IsWindows())
+        // Linux-only: macOS and Windows have a single launcher, so there is no chain to walk. A
+        // Windows-only guard made this fail on macOS runners.
+        if (DesktopShell.GetCurrentPlatform() != OSPlatform.Linux)
         {
-            Assert.Inconclusive("Unix launcher script test.");
+            Assert.Inconclusive("The opener fallback chain is Linux-only.");
         }
 
         var failing = WriteFailingScript();
+        var succeeding = WriteRecordingScript(Path.Combine(Path.GetTempPath(), "twp-noop-" + Guid.NewGuid().ToString("N") + ".txt"));
         var previous = DesktopShell.ResolveExecutableOverrideForTests;
         var tried = new List<string>();
         DesktopShell.ResolveExecutableOverrideForTests = name =>
         {
             tried.Add(name);
-            return name == "xdg-open" ? failing : "/bin/true";
+            // A script rather than /bin/true: macOS runners do not ship that path.
+            return name == "xdg-open" ? failing : succeeding;
         };
         try
         {
@@ -459,21 +474,22 @@ public class DesktopShellAndPathTests
         {
             DesktopShell.ResolveExecutableOverrideForTests = previous;
             try { File.Delete(failing); } catch { /* ignore */ }
+            try { File.Delete(succeeding); } catch { /* ignore */ }
         }
     }
 
     /// <summary>
-    /// The regression as reported: on the machine that has a real shell, a folder whose path has a
-    /// space must open. Builder assertions alone cannot see this, because the defect was in how .NET
-    /// hands argv to the child.
+    /// The regression as reported: a folder whose path has a space must open. Runs against a fake
+    /// launcher, never the desktop's real one — CI has no user to tolerate a Finder window, and on a
+    /// macOS runner <c>open</c>/<c>xdg-open</c> may be missing, which would fall through the whole
+    /// Linux opener chain with a multi-second exit timeout each.
     /// </summary>
     [TestMethod]
     public void TryOpenDirectory_Unix_OpensAFolderWhosePathHasASpace()
     {
-        var current = DesktopShell.GetCurrentPlatform();
-        if (current != OSPlatform.OSX && current != OSPlatform.Linux)
+        if (OperatingSystem.IsWindows())
         {
-            Assert.Inconclusive("Only meaningful where open/xdg-open exists.");
+            Assert.Inconclusive("Unix launcher script test.");
             return;
         }
 
@@ -481,6 +497,10 @@ public class DesktopShellAndPathTests
             Path.GetTempPath(),
             "twp shell open " + Guid.NewGuid().ToString("N"));
         var dir = Path.Combine(baseDir, "child dir");
+        var capture = Path.Combine(Path.GetTempPath(), "twp-argv-" + Guid.NewGuid().ToString("N") + ".txt");
+        var script = WriteRecordingScript(capture);
+        var previous = DesktopShell.ResolveExecutableOverrideForTests;
+        DesktopShell.ResolveExecutableOverrideForTests = _ => script;
         Directory.CreateDirectory(dir);
         try
         {
@@ -488,9 +508,15 @@ public class DesktopShellAndPathTests
                 DesktopShell.TryOpenDirectory(dir, out var error),
                 "TryOpenDirectory failed for a spaced path: " + error);
             Assert.IsNull(error);
+
+            // Proves the spaced path reached the launcher intact, not just that the call returned true.
+            Assert.AreEqual(Path.GetFullPath(dir), File.ReadAllText(capture).TrimEnd('\n'));
         }
         finally
         {
+            DesktopShell.ResolveExecutableOverrideForTests = previous;
+            try { File.Delete(capture); } catch { /* ignore */ }
+            try { File.Delete(script); } catch { /* ignore */ }
             try { Directory.Delete(baseDir, recursive: true); } catch { /* ignore */ }
         }
     }
@@ -507,12 +533,12 @@ public class DesktopShellAndPathTests
             ? new DesktopShell.ShellCommand("definitely-not-a-real-command-xyz", Array.Empty<string>())
             : new DesktopShell.ShellCommand("/usr/bin/false", Array.Empty<string>());
 
-        // Windows has no fallback chain, so the command above is enough there.
+        // Pin the executable on every platform: unmapped, the Linux fallback chain would still walk its
+        // opener list looking for a working file manager, which no CI runner should be asked to do.
         var previous = DesktopShell.ResolveExecutableOverrideForTests;
-        if (!OperatingSystem.IsWindows())
-        {
-            DesktopShell.ResolveExecutableOverrideForTests = _ => "/usr/bin/false";
-        }
+        DesktopShell.ResolveExecutableOverrideForTests = _ => OperatingSystem.IsWindows()
+            ? "definitely-not-a-real-command-xyz"
+            : "/usr/bin/false";
 
         try
         {
