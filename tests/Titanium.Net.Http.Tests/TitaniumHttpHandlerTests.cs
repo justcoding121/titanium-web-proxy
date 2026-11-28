@@ -2433,6 +2433,34 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3NotFoundIsReturnedWithItsBody()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ListenHttp3Async(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = Request("https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/missing");
+        Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        string path = await ReadRequestPathAsync(inbound, cancel.Token);
+        byte[] headers = QpackEncoder.Encode([(":status", "404")]);
+        await WriteFrameAsync(inbound, Http3FrameType.Headers, headers, cancel.Token);
+        await WriteFrameAsync(inbound, Http3FrameType.Data, "missing"u8.ToArray(), cancel.Token);
+        await inbound.CompleteWritesAsync(cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.AreEqual("missing", await response.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreEqual("/missing", path);
+        Assert.AreEqual(3, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http3IdleConnectionIsNotReused()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();
