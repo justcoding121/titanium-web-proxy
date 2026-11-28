@@ -5110,6 +5110,59 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2SendsAndStoresACookie()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string?> server = ServeHttp2CookieAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            CookieContainer cookies = new();
+            cookies.Add(uri, new Cookie("session", "one"));
+            using TitaniumHttpHandler handler = Handler();
+            handler.CookieContainer = cookies;
+            handler.UseCookies = true;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, uri)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("ok", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            string? cookie = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("session=one", cookie);
+            CookieCollection stored = cookies.GetCookies(uri);
+            Assert.AreEqual("one", stored["session"]?.Value);
+            Assert.AreEqual("two", stored["next"]?.Value);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2UsesTargetHostAsTheServerName()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -6808,6 +6861,37 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
+    private static async Task<string?> ServeHttp2CookieAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int streamId, byte[] headers) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            string? cookie = ReadHttp2HeaderValue(headers, "cookie");
+            await origin.WriteAsync(Http2SetCookie(streamId), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+            return cookie;
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
     private static async Task<string?> ServeHttp2GzipAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -7381,6 +7465,23 @@ public sealed class TitaniumHttpHandlerTests
     {
         byte[] headers = Http2Frame(1, 0x4, streamId, [0x88]);
         byte[] data = Http2Frame(0, 0x1, streamId, System.Text.Encoding.ASCII.GetBytes(text));
+        byte[] response = new byte[headers.Length + data.Length];
+        headers.CopyTo(response, 0);
+        data.CopyTo(response.AsSpan(headers.Length));
+        return response;
+    }
+
+    private static byte[] Http2SetCookie(int streamId)
+    {
+        byte[] value = "next=two"u8.ToArray();
+        byte[] headerBlock = new byte[4 + value.Length];
+        headerBlock[0] = 0x88;
+        headerBlock[1] = 0x0F;
+        headerBlock[2] = 0x28;
+        headerBlock[3] = (byte)value.Length;
+        value.CopyTo(headerBlock.AsSpan(4));
+        byte[] headers = Http2Frame(1, 0x4, streamId, headerBlock);
+        byte[] data = Http2Frame(0, 0x1, streamId, "ok"u8.ToArray());
         byte[] response = new byte[headers.Length + data.Length];
         headers.CopyTo(response, 0);
         data.CopyTo(response.AsSpan(headers.Length));
