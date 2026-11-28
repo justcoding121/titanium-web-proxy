@@ -4662,6 +4662,55 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2PostSendsTheContentType()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(byte[] Headers, byte[] Body)> server = ServeHttp2PostAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/post")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new StringContent("payload"),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("ok", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            (byte[] headers, byte[] posted) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            string contentType = ReadHttp2HeaderValue(headers, "content-type") ?? string.Empty;
+            Assert.AreEqual("POST", ReadHttp2Method(headers), Convert.ToHexString(headers));
+            Assert.IsTrue(contentType.Contains("text/plain", StringComparison.OrdinalIgnoreCase), contentType + " " + Convert.ToHexString(headers));
+            Assert.AreEqual("payload", System.Text.Encoding.ASCII.GetString(posted));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2RequestJoinsARepeatedHeader()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5748,7 +5797,7 @@ public sealed class TitaniumHttpHandlerTests
                 body.Write(payload);
             }
 
-            if ((flags & 0x1) != 0)
+            if (type is 0 or 1 && (flags & 0x1) != 0)
             {
                 return body.ToArray();
             }
@@ -5786,6 +5835,37 @@ public sealed class TitaniumHttpHandlerTests
 
             await release.WaitAsync(cancellationToken);
             return followed;
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task<(byte[] Headers, byte[] Body)> ServeHttp2PostAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, int originId, byte[] headers) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            byte[] posted = await ReadHttp2DataUntilEndAsync(origin, cancellationToken);
+            await origin.WriteAsync(Http2Text(originId, "ok"), cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+            return (headers, posted);
         }
         finally
         {
@@ -6354,6 +6434,11 @@ public sealed class TitaniumHttpHandlerTests
         if (index == 23)
         {
             return ("authorization", string.Empty);
+        }
+
+        if (index == 31)
+        {
+            return ("content-type", string.Empty);
         }
 
         if (index == 32)
