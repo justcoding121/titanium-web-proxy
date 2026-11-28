@@ -4662,6 +4662,68 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2RedirectLimitStopsALongerChain()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(string First, string Second, string? Third, string Landed)> server =
+            ServeHttp2RedirectLimitAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/a";
+            using TitaniumHttpHandler handler = Handler();
+            handler.MaxAutomaticRedirections = 1;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage limited = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            HttpRequestException ex = await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await client.SendAsync(limited, cancel.Token));
+            Assert.AreEqual("The redirect limit was reached.", ex.Message);
+
+            using TitaniumHttpHandler longer = Handler();
+            longer.MaxAutomaticRedirections = 2;
+            using HttpClient again = new(longer, disposeHandler: false);
+            using HttpRequestMessage allowed = new(HttpMethod.Get, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await again.SendAsync(allowed, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("landed", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreSame(allowed, response.RequestMessage);
+            release.TrySetResult();
+            (string first, string second, string? third, string landed) = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("/a", first);
+            Assert.AreEqual("/b", second);
+            Assert.IsNull(third);
+            Assert.AreEqual("/c", landed);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2AllowAutoRedirectFalseReturnsTheRedirect()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -5594,6 +5656,80 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
+    private static async Task<(string First, string Second, string? Third, string Landed)> ServeHttp2RedirectLimitAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (string first, string second, string? third) = await ServeHttp2RedirectChainAsync(listener, certificate, clients, streams, expectThird: false, cancellationToken);
+            (_, _, string? landedPath) = await ServeHttp2RedirectChainAsync(listener, certificate, clients, streams, expectThird: true, cancellationToken);
+            await release.WaitAsync(cancellationToken);
+            return (first, second, third, landedPath ?? string.Empty);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task<(string First, string Second, string? Third)> ServeHttp2RedirectChainAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        List<TcpClient> clients,
+        List<SslStream> streams,
+        bool expectThird,
+        CancellationToken cancellationToken)
+    {
+        (SslStream origin, int originId, byte[] firstHeaders) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+        string first = ReadHttp2HeaderValue(firstHeaders, ":path") ?? string.Empty;
+        await origin.WriteAsync(Http2RedirectTo(originId, "/b", '2'), cancellationToken);
+        await origin.FlushAsync(cancellationToken);
+        (int secondId, byte[] secondHeaders) = await ReadNextHttp2HeadersAsync(origin, ackSettings: false, cancellationToken);
+        string second = ReadHttp2HeaderValue(secondHeaders, ":path") ?? string.Empty;
+        await origin.WriteAsync(Http2RedirectTo(secondId, "/c", '2'), cancellationToken);
+        await origin.FlushAsync(cancellationToken);
+        if (!expectThird)
+        {
+            using CancellationTokenSource extra = new(TimeSpan.FromMilliseconds(300));
+            string? third = null;
+            try
+            {
+                while (third is null)
+                {
+                    (byte type, _, _, byte[] payload) = await ReadHttp2FrameWithStreamAsync(origin, extra.Token);
+                    if (type == 1)
+                    {
+                        third = ReadHttp2HeaderValue(payload, ":path") ?? string.Empty;
+                    }
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is OperationCanceledException or IOException)
+            {
+            }
+
+            return (first, second, third);
+        }
+
+        (int thirdId, byte[] thirdHeaders) = await ReadNextHttp2HeadersAsync(origin, ackSettings: false, cancellationToken);
+        string landed = ReadHttp2HeaderValue(thirdHeaders, ":path") ?? string.Empty;
+        await origin.WriteAsync(Http2Text(thirdId, "landed"), cancellationToken);
+        await origin.FlushAsync(cancellationToken);
+        return (first, second, landed);
+    }
+
     private static async Task ServeHttp2HostRedirectAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -5996,6 +6132,11 @@ public sealed class TitaniumHttpHandlerTests
         if (index == 3)
         {
             return (":method", "POST");
+        }
+
+        if (index == 4)
+        {
+            return (":path", "/");
         }
 
         if (index == 23)
