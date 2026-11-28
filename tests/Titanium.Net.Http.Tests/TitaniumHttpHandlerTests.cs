@@ -198,6 +198,25 @@ public sealed class TitaniumHttpHandlerTests
         Assert.IsFalse(cache.TryGet(uri, now, out _));
     }
 
+    [TestMethod]
+    public void AltSvcAuthorityChoosesThePort()
+    {
+        AltSvcCache cache = new();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        Uri v4 = new("https://127.0.0.1:1234/tcp");
+        cache.Note(v4, "h3=\"127.0.0.1\"; ma=60", now);
+        Assert.IsTrue(cache.TryGet(v4, now, out int omitted));
+        Assert.AreEqual(443, omitted);
+
+        Uri v6 = new("https://[::1]:1234/tcp");
+        cache.Note(v6, "h3=\"[::1]:9\"; ma=60", now);
+        Assert.IsTrue(cache.TryGet(v6, now, out int matched));
+        Assert.AreEqual(9, matched);
+        cache.Note(v6, "h3=\"[::2]:8\"; ma=60", now);
+        Assert.IsTrue(cache.TryGet(v6, now, out int kept));
+        Assert.AreEqual(9, kept);
+    }
+
     private static Uri Origin(int port) =>
         new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/");
 

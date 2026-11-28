@@ -6,7 +6,7 @@ namespace Titanium.Net.Http;
 /// <summary>
 /// Remembers <c>Alt-Svc: h3</c> for one origin.
 /// The cache holds 256 origins. A further origin drops expired entries, then replaces the cache when every entry is still live. An entry ends when its <c>ma</c> elapses.
-/// A missing <c>ma</c> lasts 24 hours. <c>ma=0</c> and <c>clear</c> drop the entry. In one header, clear followed by h3 keeps the advertised port, and h3 followed by clear drops the entry.
+/// A missing <c>ma</c> lasts 24 hours. <c>ma=0</c> and <c>clear</c> drop the entry. In one header, clear followed by h3 keeps the advertised port, and h3 followed by clear drops the entry. An authority with a host and no port uses 443. An IPv6 authority in brackets matches the origin, and a different address leaves the entry in place.
 /// A different host is ignored.
 /// </summary>
 internal sealed class AltSvcCache
