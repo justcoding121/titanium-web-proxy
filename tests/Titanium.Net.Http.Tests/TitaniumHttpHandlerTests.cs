@@ -139,6 +139,18 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void AltSvcMissingMaLasts24Hours()
+    {
+        AltSvcCache cache = new();
+        Uri uri = new("https://127.0.0.1:1234/tcp");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        cache.Note(uri, "h3=\":443\"", now);
+        Assert.IsTrue(cache.TryGet(uri, now.AddSeconds(AltSvcCache.DefaultMaxAgeSeconds).AddTicks(-1), out int port));
+        Assert.AreEqual(443, port);
+        Assert.IsFalse(cache.TryGet(uri, now.AddSeconds(AltSvcCache.DefaultMaxAgeSeconds), out _));
+    }
+
+    [TestMethod]
     [Timeout(60000)]
     public async Task Http3AgainstLoopbackReturnsTheBody()
     {
@@ -2111,6 +2123,62 @@ public sealed class TitaniumHttpHandlerTests
         Assert.AreEqual("stayed", await thirdResponse.Content.ReadAsStringAsync(cancel.Token));
         Assert.AreNotEqual(3, thirdResponse.Version.Major);
         Assert.AreSame(third, thirdResponse.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3AltSvcMissingMaUsesTheAdvertisedPort()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        int quicPort = listener.LocalEndPoint.Port;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(app =>
+        {
+            app.MapGet("/tcp", (HttpResponse response) =>
+            {
+                response.Headers.Append("Alt-Svc", "h3=\":" + quicPort.ToString(CultureInfo.InvariantCulture) + "\"");
+                return "tcp";
+            });
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using TitaniumHttpHandler handler = Handler();
+        handler.EnableAltSvc = true;
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        string address = "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/tcp";
+        using HttpRequestMessage first = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrHigher,
+        };
+        using HttpResponseMessage firstResponse = await client.SendAsync(first, cancel.Token);
+        Assert.AreEqual("tcp", await firstResponse.Content.ReadAsStringAsync(cancel.Token));
+
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using HttpRequestMessage second = new(HttpMethod.Get, address)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrHigher,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(second, cancel.Token);
+        ManagedQuicConnection quic = await accepted;
+        await ReplyAsync(quic, cancel.Token);
+        using HttpResponseMessage secondResponse = await pending;
+        Assert.AreEqual(HttpStatusCode.OK, secondResponse.StatusCode);
+        Assert.AreEqual(new Version(3, 0), secondResponse.Version);
+        Assert.AreEqual("ok", await secondResponse.Content.ReadAsStringAsync(cancel.Token));
+        Assert.AreSame(second, secondResponse.RequestMessage);
+        await quic.DisposeAsync();
     }
 
     [TestMethod]
