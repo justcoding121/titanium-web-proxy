@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -22,8 +24,11 @@ internal sealed partial class TlsEngine
 
     private static ReadOnlySpan<byte> DowngradeTls11 => [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00];
 
-    private readonly ushort[] _offered = new ushort[16];
+    private readonly ushort[] _offered = new ushort[32];
     private int _offeredCount;
+    private byte[]? _profileRetry;
+    private IPrivateKeyShare? _extraShare;
+    private ushort _extraGroup;
     private bool _certificateAllowsP256;
     private IPrivateKeyShare? _share;
     private readonly byte[] _clientRandom = new byte[32];
@@ -45,6 +50,8 @@ internal sealed partial class TlsEngine
 
     internal string[]? ApplicationProtocols { get; set; }
 
+    internal TlsFingerprintProfile? FingerprintProfile { get; set; }
+
     internal bool OfferStatusRequest { get; set; }
 
     internal SslPolicyErrors ServerCertificateErrors { get; private set; }
@@ -63,6 +70,9 @@ internal sealed partial class TlsEngine
     private ushort _generatedGroup;
     private int _publicLength = 32;
     private ushort _selectedCipher;
+    private HashAlgorithmName _hash = HashAlgorithmName.SHA256;
+    private TlsAeadSuite _aead = TlsAeadSuite.Aes128Gcm;
+    private int _keyLength = 16;
     private bool _hrrSeen;
     private bool _certificateRequested;
     private bool _pskSelected;
@@ -77,6 +87,7 @@ internal sealed partial class TlsEngine
 
         _disposed = true;
         _share?.Dispose();
+        _extraShare?.Dispose();
         _read?.Dispose();
         _write?.Dispose();
         _clientHandshakeSecret?.Dispose();
@@ -121,6 +132,12 @@ internal sealed partial class TlsEngine
         }
 
         EnsureShare();
+        if (FingerprintProfile is not null && !DatagramTransport)
+        {
+            WriteProfileHello(output);
+            return;
+        }
+
         byte[]? hello = BuildClientHello();
         if (hello is null && _psk is not null)
         {
@@ -256,7 +273,8 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (hello.CipherSuite != CipherAes128GcmSha256 || (_hrrSeen && hello.CipherSuite != _selectedCipher))
+        if (!Suite(hello.CipherSuite, out HashAlgorithmName negotiatedHash, out TlsAeadSuite negotiatedAead, out int negotiatedKey)
+            || (_hrrSeen && hello.CipherSuite != _selectedCipher))
         {
             Fail(output, AlertIllegalParameter);
             return;
@@ -283,9 +301,20 @@ internal sealed partial class TlsEngine
             _psk = null;
         }
 
+        _hash = negotiatedHash;
+        _aead = negotiatedAead;
+        _keyLength = negotiatedKey;
+        if (negotiatedHash != HashAlgorithmName.SHA256)
+        {
+            _transcript!.Retarget(negotiatedHash);
+            _schedule!.Dispose();
+            _schedule = new TlsKeySchedule(negotiatedHash);
+            _schedule.InitializeEarly(_psk ?? ReadOnlySpan<byte>.Empty);
+        }
+
         _selectedCipher = hello.CipherSuite;
         _transcript!.Append(message);
-        Span<byte> hash = stackalloc byte[32];
+        Span<byte> hash = stackalloc byte[48];
         _transcript.CurrentHash(hash);
         _schedule!.AdvanceToHandshake(secret);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -299,24 +328,25 @@ internal sealed partial class TlsEngine
     {
         _clientHandshakeSecret?.Dispose();
         _serverHandshakeSecret?.Dispose();
-        _clientHandshakeSecret = new SecretBuffer(32);
-        _serverHandshakeSecret = new SecretBuffer(32);
-        _schedule!.HandshakeTrafficSecret(true, transcriptHash, _clientHandshakeSecret.Span);
-        _schedule.HandshakeTrafficSecret(false, transcriptHash, _serverHandshakeSecret.Span);
+        int hashLength = HashLength;
+        _clientHandshakeSecret = new SecretBuffer(hashLength);
+        _serverHandshakeSecret = new SecretBuffer(hashLength);
+        _schedule!.HandshakeTrafficSecret(true, transcriptHash[..hashLength], _clientHandshakeSecret.Span);
+        _schedule.HandshakeTrafficSecret(false, transcriptHash[..hashLength], _serverHandshakeSecret.Span);
         if (DatagramTransport)
         {
             _alertsEncrypted = true;
             return;
         }
 
-        Span<byte> key = stackalloc byte[16];
+        Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, _serverHandshakeSecret.Span, key, iv);
+        TlsKeySchedule.DeriveTrafficKeys(_hash, _serverHandshakeSecret.Span, key[.._keyLength], iv);
         _read?.Dispose();
-        _read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
-        TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, _clientHandshakeSecret.Span, key, iv);
+        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret.Span, key[.._keyLength], iv);
         _write?.Dispose();
-        _write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
         _alertsEncrypted = true;
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
@@ -457,15 +487,16 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        Span<byte> hash = stackalloc byte[32];
-        Span<byte> expected = stackalloc byte[32];
-        Span<byte> finishedKey = stackalloc byte[32];
+        int hashLength = HashLength;
+        Span<byte> hash = stackalloc byte[48];
+        Span<byte> expected = stackalloc byte[48];
+        Span<byte> finishedKey = stackalloc byte[48];
         _transcript!.CurrentHash(hash);
-        TlsKeySchedule.FinishedKey(HashAlgorithmName.SHA256, _serverHandshakeSecret!.Span, finishedKey);
-        HMACSHA256.HashData(finishedKey, hash, expected);
+        TlsKeySchedule.FinishedKey(_hash, _serverHandshakeSecret!.Span, finishedKey[..hashLength]);
+        Mac(_hash, finishedKey[..hashLength], hash[..hashLength], expected[..hashLength]);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(finishedKey);
-        if (!CryptographicOperations.FixedTimeEquals(expected, verifyData))
+        if (!CryptographicOperations.FixedTimeEquals(expected[..hashLength], verifyData))
         {
             Fail(output, AlertDecryptError);
             return;
@@ -474,13 +505,13 @@ internal sealed partial class TlsEngine
         _transcript.Append(message);
         _transcript.CurrentHash(hash);
         _schedule!.AdvanceToMaster();
-        Span<byte> clientApp = stackalloc byte[32];
-        Span<byte> serverApp = stackalloc byte[32];
-        Span<byte> exporter = stackalloc byte[32];
-        _schedule.ApplicationTrafficSecret(true, hash, clientApp);
-        _schedule.ApplicationTrafficSecret(false, hash, serverApp);
-        _schedule.ExporterMaster(hash, exporter);
-        RememberTrafficSecrets(clientApp, serverApp, exporter);
+        Span<byte> clientApp = stackalloc byte[48];
+        Span<byte> serverApp = stackalloc byte[48];
+        Span<byte> exporter = stackalloc byte[48];
+        _schedule.ApplicationTrafficSecret(true, hash[..hashLength], clientApp[..hashLength]);
+        _schedule.ApplicationTrafficSecret(false, hash[..hashLength], serverApp[..hashLength]);
+        _schedule.ExporterMaster(hash[..hashLength], exporter[..hashLength]);
+        RememberTrafficSecrets(clientApp[..hashLength], serverApp[..hashLength], exporter[..hashLength]);
         ReadOnlySpan<byte> clientCertificate = default;
         ReadOnlySpan<byte> clientVerify = default;
         byte[]? certificateMessage = null;
@@ -512,11 +543,11 @@ internal sealed partial class TlsEngine
             _transcript.CurrentHash(hash);
         }
 
-        TlsKeySchedule.FinishedKey(HashAlgorithmName.SHA256, _clientHandshakeSecret!.Span, finishedKey);
-        HMACSHA256.HashData(finishedKey, hash, expected);
+        TlsKeySchedule.FinishedKey(_hash, _clientHandshakeSecret!.Span, finishedKey[..hashLength]);
+        Mac(_hash, finishedKey[..hashLength], hash[..hashLength], expected[..hashLength]);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(finishedKey);
-        SendClientFinished(output, expected, clientApp, serverApp, clientCertificate, clientVerify);
+        SendClientFinished(output, expected[..hashLength], clientApp[..hashLength], serverApp[..hashLength], clientCertificate, clientVerify);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(clientApp);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -524,8 +555,8 @@ internal sealed partial class TlsEngine
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(exporter);
         _transcript.CurrentHash(hash);
-        _resumptionMaster = new SecretBuffer(32);
-        _schedule.ResumptionMaster(hash, _resumptionMaster.Span);
+        _resumptionMaster = new SecretBuffer(hashLength);
+        _schedule.ResumptionMaster(hash[..hashLength], _resumptionMaster.Span);
         State = TlsEngineState.Connected;
         _endOfRecord = true;
         output.AddEvent(TlsEventKind.HandshakeCompleted);
@@ -553,8 +584,8 @@ internal sealed partial class TlsEngine
         }
 
         _ticketsStored++;
-        var psk = new byte[32];
-        TlsKeySchedule.ResumptionPsk(HashAlgorithmName.SHA256, _resumptionMaster.Span, nonce, psk);
+        var psk = new byte[HashLength];
+        TlsKeySchedule.ResumptionPsk(_hash, _resumptionMaster.Span, nonce, psk);
         _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(ticket.ToArray(), lifetime, ageAdd, nonce.ToArray(), psk, _selectedCipher, Now()));
     }
 
@@ -592,11 +623,13 @@ internal sealed partial class TlsEngine
 
     private void SendClientFinished(TlsOutput output, ReadOnlySpan<byte> verifyData, ReadOnlySpan<byte> clientApp, ReadOnlySpan<byte> serverApp, ReadOnlySpan<byte> clientCertificate, ReadOnlySpan<byte> clientVerify)
     {
-        Span<byte> finished = stackalloc byte[4 + 32];
+        Span<byte> finished = stackalloc byte[4 + 48];
         finished[0] = (byte)HandshakeType.Finished;
-        finished[3] = 32;
+        finished[1] = (byte)(verifyData.Length >> 16);
+        finished[2] = (byte)(verifyData.Length >> 8);
+        finished[3] = (byte)verifyData.Length;
         verifyData.CopyTo(finished[4..]);
-        _transcript!.Append(finished);
+        _transcript!.Append(finished[..(4 + verifyData.Length)]);
         if (DatagramTransport)
         {
             if (!clientCertificate.IsEmpty)
@@ -609,15 +642,15 @@ internal sealed partial class TlsEngine
                 output.AddDatagram(2, clientVerify);
             }
 
-            output.AddDatagram(2, finished);
+            output.AddDatagram(2, finished[..(4 + verifyData.Length)]);
             return;
         }
 
-        Span<byte> key = stackalloc byte[16];
+        Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, _clientHandshakeSecret!.Span, key, iv);
+        TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret!.Span, key[.._keyLength], iv);
         _write?.Dispose();
-        _write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
         output.AddBytes([20, 3, 3, 0, 1, 1]);
         if (!clientCertificate.IsEmpty)
         {
@@ -629,13 +662,13 @@ internal sealed partial class TlsEngine
             ProtectHandshakeRecord(output, clientVerify);
         }
 
-        ProtectHandshakeRecord(output, finished);
+        ProtectHandshakeRecord(output, finished[..(4 + verifyData.Length)]);
         _write.Dispose();
         _read?.Dispose();
-        TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, serverApp, key, iv);
-        _read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
-        TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, clientApp, key, iv);
-        _write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        TlsKeySchedule.DeriveTrafficKeys(_hash, serverApp, key[.._keyLength], iv);
+        _read = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+        TlsKeySchedule.DeriveTrafficKeys(_hash, clientApp, key[.._keyLength], iv);
+        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -647,6 +680,186 @@ internal sealed partial class TlsEngine
         var encrypted = new byte[plaintext.Length + 64];
         int written = _write!.Protect(22, plaintext, encrypted);
         output.AddBytes(encrypted.AsSpan(0, written));
+    }
+
+    private void WriteProfileHello(TlsOutput output)
+    {
+        TlsFingerprintProfile profile = FingerprintProfile!;
+        var shares = new Dictionary<ushort, byte[]>();
+        AddProfileShares(shares, profile.Fidelity);
+        var context = new ClientHelloContext
+        {
+            ServerName = _serverName,
+            ApplicationProtocols = ApplicationProtocols,
+            KeyShares = shares,
+            HelloRetryState = _profileRetry,
+        };
+        var flight = new ArrayBufferWriter<byte>();
+        try
+        {
+            profile.BuildClientHello(context, flight);
+        }
+        catch (InvalidOperationException)
+        {
+            Fail(output, AlertInternalError);
+            return;
+        }
+        catch (TlsProtocolViolation)
+        {
+            Fail(output, AlertInternalError);
+            return;
+        }
+
+        _profileRetry = context.HelloRetryState;
+        if (!TryJoinHandshake(flight.WrittenSpan, out byte[] handshake) || !RememberProfileHello(handshake))
+        {
+            Fail(output, AlertInternalError);
+            return;
+        }
+
+        _transcript!.Append(handshake);
+        output.AddBytes(flight.WrittenSpan);
+    }
+
+    private void AddProfileShares(Dictionary<ushort, byte[]> shares, TlsFingerprintFidelity fidelity)
+    {
+        if (fidelity == TlsFingerprintFidelity.ReducedFipsPolicy)
+        {
+            EnsureShare();
+            return;
+        }
+
+        if (_shareGroup != (ushort)NamedGroup.X25519)
+        {
+            _shareGroup = (ushort)NamedGroup.X25519;
+        }
+
+        EnsureShare();
+        byte[] x25519 = new byte[_publicLength];
+        _share!.WritePublicKey(x25519);
+        shares[(ushort)NamedGroup.X25519] = x25519;
+        if (fidelity != TlsFingerprintFidelity.Full)
+        {
+            return;
+        }
+
+        if (_extraShare is null || _extraGroup != (ushort)NamedGroup.X25519MlKem768)
+        {
+            _extraShare?.Dispose();
+            IKeyExchangeGroup hybrid = KeyExchangeGroups.Create(NamedGroup.X25519MlKem768);
+            _extraShare = hybrid.GenerateKeyShare(_entropy);
+            _extraGroup = (ushort)NamedGroup.X25519MlKem768;
+        }
+
+        byte[] hybridPublic = new byte[HybridKeyExchange.ClientShareLength];
+        _extraShare.WritePublicKey(hybridPublic);
+        shares[_extraGroup] = hybridPublic;
+    }
+
+    private static bool TryJoinHandshake(ReadOnlySpan<byte> flight, out byte[] handshake)
+    {
+        handshake = [];
+        var joined = new ArrayBufferWriter<byte>();
+        int offset = 0;
+        if (flight.IsEmpty)
+        {
+            return false;
+        }
+
+        while (offset < flight.Length)
+        {
+            if (flight.Length - offset < 5 || flight[offset] != 22)
+            {
+                return false;
+            }
+
+            int length = (flight[offset + 3] << 8) | flight[offset + 4];
+            if (length <= 0 || flight.Length - offset < 5 + length)
+            {
+                return false;
+            }
+
+            joined.Write(flight.Slice(offset + 5, length));
+            offset += 5 + length;
+        }
+
+        handshake = joined.WrittenSpan.ToArray();
+        return handshake.Length > 0;
+    }
+
+    private bool RememberProfileHello(ReadOnlySpan<byte> handshake)
+    {
+        if (handshake.Length < 44 || handshake[0] != (byte)HandshakeType.ClientHello)
+        {
+            return false;
+        }
+
+        handshake.Slice(6, 32).CopyTo(_clientRandom);
+        int sessionLength = handshake[38];
+        if (sessionLength != _legacySessionId.Length || handshake.Length < 39 + sessionLength + 2)
+        {
+            return false;
+        }
+
+        handshake.Slice(39, sessionLength).CopyTo(_legacySessionId);
+        int pos = 39 + sessionLength;
+        if (!TryReadU16(handshake, pos, out int cipherBytes))
+        {
+            return false;
+        }
+
+        pos += 2 + cipherBytes;
+        if ((uint)pos >= (uint)handshake.Length)
+        {
+            return false;
+        }
+
+        int compression = handshake[pos];
+        pos += 1 + compression;
+        if (!TryReadU16(handshake, pos, out int extensionBytes))
+        {
+            return false;
+        }
+
+        pos += 2;
+        int end = pos + extensionBytes;
+        if (end != handshake.Length)
+        {
+            return false;
+        }
+
+        _offeredCount = 0;
+        while (pos < end)
+        {
+            if (!TryReadU16(handshake, pos, out int type) || !TryReadU16(handshake, pos + 2, out int body))
+            {
+                return false;
+            }
+
+            if (_offeredCount == _offered.Length)
+            {
+                return false;
+            }
+
+            _offered[_offeredCount++] = (ushort)type;
+            pos += 4 + body;
+        }
+
+        return pos == end;
+    }
+
+    private int HashLength => _hash == HashAlgorithmName.SHA384 ? 48 : 32;
+
+    private static bool TryReadU16(ReadOnlySpan<byte> bytes, int offset, out int value)
+    {
+        value = 0;
+        if (offset < 0 || bytes.Length - offset < 2)
+        {
+            return false;
+        }
+
+        value = (bytes[offset] << 8) | bytes[offset + 1];
+        return true;
     }
 
     private byte[]? BuildClientHello()
@@ -881,6 +1094,15 @@ internal sealed partial class TlsEngine
             return false;
         }
 
+        if (group == _extraGroup && _extraShare is not null && group != _shareGroup)
+        {
+            _share?.Dispose();
+            _share = _extraShare;
+            _extraShare = null;
+            _shareGroup = group;
+            _generatedGroup = group;
+        }
+
         if (group != _shareGroup)
         {
             secret = [];
@@ -901,13 +1123,14 @@ internal sealed partial class TlsEngine
     private bool VerifyServerSignature(ushort scheme, ReadOnlySpan<byte> signature)
     {
         using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(_leaf!);
-        Span<byte> hash = stackalloc byte[32];
+        int hashLength = HashLength;
+        Span<byte> hash = stackalloc byte[48];
         _transcript!.CurrentHash(hash);
-        Span<byte> content = stackalloc byte[64 + 33 + 1 + 32];
+        Span<byte> content = stackalloc byte[64 + 33 + 1 + 48];
         content[..64].Fill(0x20);
         "TLS 1.3, server CertificateVerify"u8.CopyTo(content[64..]);
-        hash.CopyTo(content[(64 + 33 + 1)..]);
-        return TlsCertificateVerifier.Verify(certificate, scheme, content, signature);
+        hash[..hashLength].CopyTo(content[(64 + 33 + 1)..]);
+        return TlsCertificateVerifier.Verify(certificate, scheme, content[..(64 + 33 + 1 + hashLength)], signature);
     }
 
     private bool ClientOfferedGroup(ushort group)

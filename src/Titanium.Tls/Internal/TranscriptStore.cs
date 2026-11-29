@@ -12,8 +12,8 @@ internal sealed class TranscriptStore : IDisposable
 {
     internal const int MaxTranscriptBytes = 256 * 1024;
 
-    private readonly HashAlgorithmName _hash;
-    private readonly int _hashLength;
+    private HashAlgorithmName _hash;
+    private int _hashLength;
     private byte[] _buffer;
     private int _length;
     private IncrementalHash _running;
@@ -28,6 +28,24 @@ internal sealed class TranscriptStore : IDisposable
     }
 
     internal int Length => _length;
+
+    internal void Retarget(HashAlgorithmName hash)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_hash == hash)
+        {
+            return;
+        }
+
+        _hash = hash;
+        _hashLength = TlsHkdf.HashLength(hash);
+        _running.Dispose();
+        _running = IncrementalHash.CreateHash(hash);
+        if (_length > 0)
+        {
+            _running.AppendData(_buffer.AsSpan(0, _length));
+        }
+    }
 
     internal void Append(ReadOnlySpan<byte> message)
     {

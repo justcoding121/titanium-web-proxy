@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // QuicStreamType is the BCL name. The platform listener starts only off Windows, and only when TITANIUM_QUIC_PLATFORM_LISTENER is 1.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -24,6 +25,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Http3;
+using Titanium.Tls;
 using Titanium.Quic;
 
 namespace Titanium.Net.Http.Tests;
@@ -387,6 +389,100 @@ public sealed class TitaniumHttpHandlerTests
 
         Assert.IsFalse(proxyAccepted);
         await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http11ClientHelloMatchesTheProfileJa4()
+    {
+        await AssertProfileJa4Async(HttpVersion.Version11, ["http/1.1"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2ClientHelloMatchesTheProfileJa4()
+    {
+        await AssertProfileJa4Async(HttpVersion.Version20, ["h2", "http/1.1"]);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http11GetSucceedsWithTheChromeProfile()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            static app => app.MapGet("/hello", () => Results.Text("ok")),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = false;
+        handler.FingerprintProfile = TlsFingerprintProfiles.Chrome;
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("ok", await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    private static async Task AssertProfileJa4Async(Version version, string[] alpn)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Assert.AreNotEqual(0, port);
+        Assert.IsFalse(port is 8000 or 8866 or 9080 or 9464);
+        using TitaniumHttpHandler handler = Handler();
+        handler.UseProxy = false;
+        ChromeFingerprintProfile profile = TlsFingerprintProfiles.Chrome;
+        handler.FingerprintProfile = profile;
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+        {
+            Version = version,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        Task<HttpResponseMessage> pending = client.SendAsync(request);
+        using TcpClient accepted = await listener.AcceptTcpClientAsync();
+        await using NetworkStream stream = accepted.GetStream();
+        byte[] flight = new byte[16384];
+        int got = 0;
+        while (got < 5)
+        {
+            int count = await stream.ReadAsync(flight.AsMemory(got));
+            Assert.IsTrue(count > 0);
+            got += count;
+        }
+
+        int record = 5 + ((flight[3] << 8) | flight[4]);
+        Assert.IsTrue(record <= flight.Length);
+        while (got < record)
+        {
+            int count = await stream.ReadAsync(flight.AsMemory(got, record - got));
+            Assert.IsTrue(count > 0);
+            got += count;
+        }
+
+        var reference = new ArrayBufferWriter<byte>();
+        var shares = new Dictionary<ushort, byte[]> { [0x001D] = new byte[32] };
+        if (profile.Fidelity == TlsFingerprintFidelity.Full)
+        {
+            shares[0x11EC] = new byte[1216];
+        }
+
+        profile.BuildClientHello(new ClientHelloContext
+        {
+            ServerName = "127.0.0.1",
+            ApplicationProtocols = alpn,
+            KeyShares = shares,
+        }, reference);
+        Assert.AreEqual(HandlerJa4.Fingerprint(reference.WrittenSpan), HandlerJa4.Fingerprint(flight.AsSpan(0, record)));
+        accepted.Close();
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await pending);
     }
 
     [TestMethod]

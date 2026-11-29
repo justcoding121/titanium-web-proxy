@@ -562,6 +562,7 @@ public sealed class TlsStream : Stream
             OfferStatusRequest = true,
             AlgorithmPolicy = policy,
             DeferSealedAlerts = true,
+            FingerprintProfile = _options.FingerprintProfile,
         };
         if (options.LocalCertificateSelectionCallback is { } select)
         {

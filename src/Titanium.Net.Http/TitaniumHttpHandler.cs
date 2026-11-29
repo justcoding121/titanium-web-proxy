@@ -101,7 +101,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         set => _sslOptions = value ?? throw new ArgumentNullException(nameof(value));
     }
 
-    /// <summary>Gets or sets the fingerprint profile passed to <see cref="TlsStream"/>. Null uses the built-in hello.</summary>
+    /// <summary>Gets or sets the fingerprint profile passed to <see cref="TlsStream"/>. Null uses the built-in hello. A profile replaces the TCP ClientHello, and that hello's JA4 matches the profile for the same server name and ALPN. QUIC keeps the built-in hello.</summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
     /// <summary>Gets or sets the QUIC options used for an HTTP/3 connection. Null uses the defaults. <see cref="ManagedQuicClientConnectionOptions.LocalEndPoint"/> is the local UDP address. When <see cref="ConnectTimeout"/> is infinite, <see cref="ManagedQuicClientConnectionOptions.HandshakeTimeout"/> stops a silent handshake.</summary>
