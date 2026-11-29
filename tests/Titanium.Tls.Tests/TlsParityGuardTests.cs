@@ -19,8 +19,8 @@ namespace Titanium.Tls.Tests;
 [DoNotParallelize]
 public sealed class TlsParityGuardTests
 {
-    // Measured 220456 bytes on this PC after the handshake buffers are released, plus 10 percent.
-    private const long HandshakeBudgetBytes = 242502;
+    // Measured 181400 bytes on this PC with the handshake output, flight writers and receive buffer pooled, plus 10 percent.
+    private const long HandshakeBudgetBytes = 199540;
 
     [TestMethod]
     [TestCategory("Perf")]
