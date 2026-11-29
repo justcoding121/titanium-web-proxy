@@ -270,25 +270,39 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal async ValueTask FlushAsync()
     {
-        byte[][] packets = Drain();
-        if (packets.Length == 0)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
+        ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        try
         {
-            return;
-        }
+            while (true)
+            {
+                int count = Drain(buffer, slices, out bool more);
+                if (count == 0)
+                {
+                    return;
+                }
 
-        if (packets.Length == 1)
+                if (count == 1)
+                {
+                    await _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token).ConfigureAwait(false);
+                }
+
+                if (!more)
+                {
+                    return;
+                }
+            }
+        }
+        finally
         {
-            await _transport.SendAsync(packets[0], RemoteEndPoint, _stop.Token).ConfigureAwait(false);
-            return;
+            // Datagrams are ciphertext. The slices hold references to the buffer, so they are cleared for the collector.
+            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices, clearArray: true);
+            ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        var batch = new ReadOnlyMemory<byte>[packets.Length];
-        for (int i = 0; i < packets.Length; i++)
-        {
-            batch[i] = packets[i];
-        }
-
-        await _transport.SendBatchAsync(batch, RemoteEndPoint, _stop.Token).ConfigureAwait(false);
     }
 
     internal void AddStream(ManagedQuicStream stream)
@@ -378,38 +392,45 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    private byte[][] Drain()
+    private const int DrainBufferBytes = 65536;
+
+    private const int DrainSlices = 64;
+
+    // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
+    private const int DrainRoom = 2048;
+
+    /// <summary>Polls datagrams into one buffer and records one slice per datagram. <paramref name="more"/> is true when the batch stopped for space.</summary>
+    private int Drain(byte[] buffer, ReadOnlyMemory<byte>[] slices, out bool more)
     {
+        more = false;
         lock (_gate)
         {
             if (_disposed)
             {
-                return [];
+                return 0;
             }
 
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-            var packets = new List<byte[]>();
-            try
+            int count = 0;
+            int offset = 0;
+            while (true)
             {
-                while (true)
+                if (count == slices.Length || buffer.Length - offset < DrainRoom)
                 {
-                    int count = _core.PollTransmit(TimeProvider.System.GetUtcNow(), buffer, out _);
-                    if (count <= 0)
-                    {
-                        break;
-                    }
-
-                    var copy = new byte[count];
-                    buffer.AsSpan(0, count).CopyTo(copy);
-                    packets.Add(copy);
+                    more = true;
+                    break;
                 }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
+
+                int written = _core.PollTransmit(TimeProvider.System.GetUtcNow(), buffer.AsSpan(offset), out _);
+                if (written <= 0)
+                {
+                    break;
+                }
+
+                slices[count++] = buffer.AsMemory(offset, written);
+                offset += written;
             }
 
-            return packets.ToArray();
+            return count;
         }
     }
 
