@@ -63,6 +63,18 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>Describes the connection close state for test diagnostics.</summary>
+    internal string CloseDiagnostics()
+    {
+        lock (_gate)
+        {
+            return "closed=" + _core.IsClosed
+                + " error=0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture)
+                + " statelessReset=" + _core.ClosedByStatelessReset
+                + " detail=" + _core.HandshakeCloseDetail();
+        }
+    }
+
     internal void StartClientLoop() => _loop = RunClientAsync(_stop.Token);
 
     internal void SetRemote(IPEndPoint remote) => RemoteEndPoint = remote;

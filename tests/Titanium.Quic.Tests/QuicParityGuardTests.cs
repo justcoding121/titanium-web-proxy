@@ -94,7 +94,11 @@ public sealed class QuicParityGuardTests
         while (offset < count)
         {
             int read = await stream.ReadAsync(buffer.AsMemory(offset, count - offset), cancellationToken);
-            Assert.AreNotEqual(0, read);
+            if (read == 0)
+            {
+                Assert.Fail("stream " + stream.Id + " read 0 bytes at offset " + offset + " of " + count + "; " + stream.CloseDiagnostics());
+            }
+
             offset += read;
         }
     }

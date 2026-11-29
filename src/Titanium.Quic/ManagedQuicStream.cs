@@ -148,6 +148,8 @@ public sealed class ManagedQuicStream : Stream
         base.Dispose(disposing);
     }
 
+    internal string CloseDiagnostics() => _session.CloseDiagnostics();
+
     internal void Notify()
     {
         TaskCompletionSource<bool> current;
