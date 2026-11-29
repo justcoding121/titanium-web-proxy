@@ -112,8 +112,123 @@ public class WafV2Tests
             Assert.AreEqual(0, WafPatternLinter.Lint(rule.Pattern!, ignoreCase: true).Count, rule.Id);
             Assert.IsNotNull(rule.CompiledRegex, rule.Id);
             Assert.IsTrue(WafPatternLinter.IsNonBacktracking(rule.CompiledRegex!), $"{rule.Id} should be NonBacktracking");
-            Assert.AreEqual(Regex.InfiniteMatchTimeout, rule.CompiledRegex!.MatchTimeout, rule.Id);
+            Assert.AreEqual(WafRule.NonBacktrackingMatchTimeout, rule.CompiledRegex!.MatchTimeout, rule.Id);
         }
+    }
+
+    /// <summary>
+    /// A linear rule has no wall-clock budget only while a 64 KiB scan stays under 250 ms.
+    /// Above that, <see cref="WafRule.NonBacktrackingMatchTimeout"/> must be a 1 s backstop
+    /// instead of <see cref="Regex.InfiniteMatchTimeout"/>.
+    /// </summary>
+    [TestMethod]
+    public void LinearRules_StayUnder250ms_OrUseAOneSecondBackstop()
+    {
+        var pattern = HeavyAlternation(120);
+        Assert.IsTrue(pattern.Length <= WafPatternLinter.MaxPatternLength, pattern.Length.ToString());
+        Assert.AreEqual(0, WafPatternLinter.Lint(pattern).Count, pattern);
+        var adversarial = new string('n', WafScannerScanChars);
+        var user = WafRule.Build(new WafRule.Spec
+        {
+            Id = "user-heavy",
+            Targets = WafTargets.Query,
+            Regex = pattern,
+            Paranoia = 1,
+        });
+
+        var elapsed = TimeSpan.Zero;
+        foreach (var rule in WafRulePack.Rules.Where(r => r.CompiledRegex is not null && WafPatternLinter.IsNonBacktracking(r.CompiledRegex)))
+        {
+            var one = TimeOneMatch(rule, adversarial);
+            if (one > elapsed)
+            {
+                elapsed = one;
+            }
+        }
+
+        var userElapsed = TimeOneMatch(user, adversarial);
+        if (userElapsed > elapsed)
+        {
+            elapsed = userElapsed;
+        }
+        var timeout = user.CompiledRegex!.MatchTimeout;
+        if (elapsed < TimeSpan.FromMilliseconds(250))
+        {
+            Assert.AreEqual(Regex.InfiniteMatchTimeout, WafRule.NonBacktrackingMatchTimeout);
+            Assert.AreEqual(Regex.InfiniteMatchTimeout, timeout);
+        }
+        else
+        {
+            Assert.AreEqual(TimeSpan.FromSeconds(1), WafRule.NonBacktrackingMatchTimeout);
+            Assert.AreEqual(TimeSpan.FromSeconds(1), timeout);
+        }
+    }
+
+    /// <summary>
+    /// The 50 ms budget counted lazy automaton construction as a miss. <c>a{1,800}b</c> matches
+    /// 800 a's followed by b, and that first match exceeds 50 ms, so the old budget reported a miss.
+    /// </summary>
+    [TestMethod]
+    public void ColdLinearRule_StillMatches_WhenFiftyMillisecondsTimesOut()
+    {
+        const string pattern = "a{1,800}b";
+        var input = new string('a', 800) + "b";
+        Assert.AreEqual(0, WafPatternLinter.Lint(pattern).Count, pattern);
+        var timedOut = false;
+        try
+        {
+            var cold = new Regex(
+                pattern,
+                RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+                TimeSpan.FromMilliseconds(50));
+            _ = cold.IsMatch(input);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            timedOut = true;
+        }
+
+        Assert.IsTrue(timedOut, "This pattern's first match must exceed a 50 ms budget.");
+        var rule = WafRule.Build(new WafRule.Spec
+        {
+            Id = "cold-build",
+            Targets = WafTargets.Query,
+            Regex = pattern,
+            Paranoia = 1,
+        });
+        var timeouts = 0;
+        Assert.IsTrue(rule.Matches(input, ref timeouts), "construction must not be reported as a miss");
+        Assert.AreEqual(0, timeouts);
+    }
+
+    private const int WafScannerScanChars = 64 * 1024;
+
+    private static TimeSpan TimeOneMatch(WafRule rule, string value)
+    {
+        var timeouts = 0;
+        var sw = Stopwatch.StartNew();
+        _ = rule.Matches(value, ref timeouts);
+        sw.Stop();
+        return sw.Elapsed;
+    }
+
+    /// <summary>A 1024-character-budget alternation with a counted repeat. Linear, and it matches <c>n000</c>.</summary>
+    private static string HeavyAlternation(int count)
+    {
+        var sb = new StringBuilder("(?:");
+        for (var i = 0; i < count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append('|');
+            }
+
+            sb.Append('n');
+            sb.Append(i.ToString("000"));
+        }
+
+        sb.Append("){1,30}");
+        return sb.ToString();
     }
 
     [TestMethod]

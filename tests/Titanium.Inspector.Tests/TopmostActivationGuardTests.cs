@@ -174,4 +174,62 @@ public class TopmostActivationGuardTests
             }
         }, CancellationToken.None);
     }
+
+    /// <summary>
+    /// The folder never took focus (portal prompt, another workspace, launcher still handing off).
+    /// Nothing activated or deactivated, so the float comes back. A plain timer while inactive must not.
+    /// </summary>
+    [TestMethod]
+    public async Task Yield_RestoresTheFloat_WhenNothingTakesFocus()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        await session.Dispatch(() =>
+        {
+            Action? fire = null;
+            TopmostActivationGuard.ScheduleFocusTimeoutForTests = callback => fire = callback;
+            var window = new Window { Topmost = true };
+            TopmostActivationGuard.Attach(window);
+            try
+            {
+                TopmostActivationGuard.Yield(window);
+                Assert.IsFalse(window.Topmost);
+                Assert.IsNotNull(fire);
+                fire!();
+                Assert.IsTrue(window.Topmost, "The folder did not come forward, so Always on top returns.");
+            }
+            finally
+            {
+                TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+                window.Close();
+            }
+        }, CancellationToken.None);
+    }
+
+    [TestMethod]
+    public async Task Yield_DoesNotRestore_WhileAnotherWindowHasFocus()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        await session.Dispatch(() =>
+        {
+            Action? fire = null;
+            TopmostActivationGuard.ScheduleFocusTimeoutForTests = callback => fire = callback;
+            var window = new Window { Topmost = true };
+            TopmostActivationGuard.Attach(window);
+            try
+            {
+                TopmostActivationGuard.Yield(window);
+                TopmostActivationGuard.DeactivateForTests();
+                Assert.IsNotNull(fire);
+                fire!();
+                Assert.IsFalse(
+                    window.Topmost,
+                    "Focus left Inspector. Restoring now would cover the folder.");
+            }
+            finally
+            {
+                TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+                window.Close();
+            }
+        }, CancellationToken.None);
+    }
 }

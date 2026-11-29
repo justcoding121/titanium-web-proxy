@@ -138,7 +138,12 @@ const detectedRow = computed(() => {
   const p = platform.value
   if (!p) return null
   if (p.os === 'windows') return 'win'
-  if (p.os === 'macos') return p.arch === 'x64' ? 'mac-intel' : 'mac-arm'
+  // No chip hint (Safari, Firefox): do not badge the Apple silicon row as Detected.
+  if (p.os === 'macos') {
+    if (p.arch === 'x64') return 'mac-intel'
+    if (p.arch === 'arm64') return 'mac-arm'
+    return null
+  }
   if (p.os === 'linux') return p.arch === 'arm64' ? 'linux-arm' : 'linux-x64'
   return null
 })

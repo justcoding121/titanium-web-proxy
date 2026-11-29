@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Threading;
 
 namespace Titanium.Inspector.Views;
 
@@ -10,8 +11,9 @@ namespace Titanium.Inspector.Views;
 /// On macOS "topmost" is <c>NSFloatingWindowLevel</c>, which floats above <em>every</em> application.
 /// So a topmost Inspector covered the Finder window that "Open cache folder" / "Open logs folder" had
 /// just opened. The window that asks for a folder therefore yields (<see cref="Yield"/>) and the
-/// intent is restored here the next time Inspector is activated — not on a timer, which put
-/// Inspector back on top of the folder while the user was still looking at it.
+/// intent is restored here the next time Inspector is activated. A timer must not put Inspector
+/// back on top while another app has the focus. If nothing takes focus within
+/// <see cref="FocusLostRestoreDelay"/>, the folder never opened in front, so the float comes back.
 /// </para>
 /// <para>
 /// This also covers plain app switching: click Finder, Inspector stops floating, click back and the
@@ -22,6 +24,21 @@ namespace Titanium.Inspector.Views;
 internal static class TopmostActivationGuard
 {
     private static readonly List<Guard> Guards = new();
+
+    private static int _yieldGeneration;
+
+    private static bool _focusMovedSinceYield;
+
+    private static DispatcherTimer? _focusTimer;
+
+    /// <summary>
+    /// How long to wait for another window to take focus after a yield. Past this, the folder
+    /// did not come forward, so Always on top is restored.
+    /// </summary>
+    internal static TimeSpan FocusLostRestoreDelay { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Test seam: captures the restore callback instead of waiting on the clock.</summary>
+    internal static Action<Action>? ScheduleFocusTimeoutForTests { get; set; }
 
     /// <summary>Keeps <paramref name="window"/>'s Always-on-top intent and restores it on activation.</summary>
     public static void Attach(Window window)
@@ -37,13 +54,25 @@ internal static class TopmostActivationGuard
             }
         };
 
-        // Deactivation is deliberately not used: opening a dialog deactivates the main window while
-        // the user is still working in Inspector, and that must not drop the float. Yielding is an
-        // explicit request from a folder open instead.
+        // Deactivation does not drop the float: opening a dialog deactivates the main window while
+        // the user is still working in Inspector. It does mean focus moved, so the "folder never
+        // took focus" restore must not fire and cover that other window.
+        window.Deactivated += (_, _) => NoteFocusMoved();
         // Activation restores every window: focus usually lands on one of them (often the dialog),
         // and the main window behind it must come back up too.
-        window.Activated += (_, _) => RestoreAll();
-        window.Closed += (_, _) => Guards.Remove(guard);
+        window.Activated += (_, _) =>
+        {
+            NoteFocusMoved();
+            RestoreAll();
+        };
+        window.Closed += (_, _) =>
+        {
+            Guards.Remove(guard);
+            if (Guards.Count == 0)
+            {
+                CancelFocusTimeout();
+            }
+        };
 
         Guards.Add(guard);
 
@@ -86,6 +115,7 @@ internal static class TopmostActivationGuard
 
         guard.Requested = guard.Requested || window.Topmost;
         guard.Apply(topmost: false);
+        ArmFocusTimeout();
     }
 
     /// <summary>
@@ -107,6 +137,8 @@ internal static class TopmostActivationGuard
                 Guards.Remove(guard);
             }
         }
+
+        ArmFocusTimeout();
     }
 
     /// <summary>
@@ -135,7 +167,64 @@ internal static class TopmostActivationGuard
     {
         _ = window;
         // Any window activating restores the whole app, matching the real handler.
+        NoteFocusMoved();
         RestoreAll();
+    }
+
+    /// <summary>Test seam: another window took focus, so the delayed restore must not run.</summary>
+    internal static void DeactivateForTests() => NoteFocusMoved();
+
+    private static void NoteFocusMoved() => _focusMovedSinceYield = true;
+
+    private static void CancelFocusTimeout()
+    {
+        _yieldGeneration++;
+        _focusTimer?.Stop();
+        _focusTimer = null;
+    }
+
+    /// <summary>
+    /// Restores the float only when no Inspector window is activated or deactivated before the
+    /// delay. A deactivation means something else has the focus; restoring then would cover it.
+    /// The tick runs on the UI thread. A thread-pool timer would write <c>Topmost</c> off-thread.
+    /// </summary>
+    private static void ArmFocusTimeout()
+    {
+        _focusMovedSinceYield = false;
+        var generation = ++_yieldGeneration;
+        _focusTimer?.Stop();
+        _focusTimer = null;
+
+        void Fire()
+        {
+            if (generation != _yieldGeneration || _focusMovedSinceYield)
+            {
+                return;
+            }
+
+            RestoreAll();
+        }
+
+        if (ScheduleFocusTimeoutForTests is { } schedule)
+        {
+            schedule(Fire);
+            return;
+        }
+
+        var timer = new DispatcherTimer { Interval = FocusLostRestoreDelay };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (!ReferenceEquals(_focusTimer, timer))
+            {
+                return;
+            }
+
+            _focusTimer = null;
+            Fire();
+        };
+        _focusTimer = timer;
+        timer.Start();
     }
 
     private static void ApplyDirect(Window window, bool topmost)
