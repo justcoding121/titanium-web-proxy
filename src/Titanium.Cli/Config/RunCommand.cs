@@ -1134,6 +1134,10 @@ internal static class RunCommand
               --managed-stack [true|false]
                              Use Titanium's TLS and QUIC stacks. Also reads TITANIUM_MANAGED_STACK
                              (1, true, 0, or false). The flag wins, then the variable, then the config file.
+                             Fingerprint shaping and terminating QUIC from raw datagrams need these stacks.
+                             The platform APIs do not expose the ClientHello layout or those datagrams.
+                             While FIPS mode is on, startup refuses the stacks unless
+                             TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1. They are not a FIPS-validated module.
 
             Starts the proxy and blocks until Ctrl+C, SIGTERM, or the service manager stops it.
             With server.admin enabled, /readyz answers 503 as soon as a stop is requested, then the

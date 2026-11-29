@@ -13,6 +13,8 @@ Desktop debugger for HTTP and HTTPS traffic. Decrypt HTTPS (man-in-the-middle / 
 
 HTTPS stays encrypted (opaque tunnels) until **Decrypt HTTPS** is on.
 
+Inspector keeps the platform TLS and QUIC stacks. A later default that turns the managed stacks on waits on the throughput comparison against the platform stack. `TITANIUM_MANAGED_STACK=0` is the kill switch for that later default. The stacks are not a FIPS-validated module.
+
 ### Bind address
 
 Toolbar **Bind address** is an IP (or alias), not a hostname except `localhost`. Edit it only while the proxy is stopped.

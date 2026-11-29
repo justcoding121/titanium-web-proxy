@@ -64,6 +64,8 @@ helm install titanium deploy/helm/titanium -n proxy --create-namespace -f my-val
 
 Gateway API and Manager charts follow the same paths (`titanium-gateway`, `titanium-manager`).
 
+`managedStack.enabled` defaults to false on the proxy chart and the Gateway data plane. The managed stacks are not a FIPS-validated module, so those charts keep the platform stack.
+
 An empty image tag is the chart `appVersion`. Chart `1.0.9` ships `appVersion: 8.0.9`, so a beta install sets the tag or the pods pull `:8.0.9`:
 
 | Chart | Tag values |
