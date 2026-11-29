@@ -331,20 +331,64 @@ public sealed class TlsStream : Stream
         try
         {
             EnsureAuthenticated();
-            if (buffer.Length == 0)
+            ThrowIfBroken();
+            while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
             {
-                await WaitForRecordAsync(cancellationToken).ConfigureAwait(false);
-                return 0;
-            }
-
-            while (_engine!.PlaintextAvailable == 0)
-            {
-                if (_readClosed)
+                if (_inboundUsed >= _inboundCount)
                 {
-                    return 0;
+                    int read;
+                    try
+                    {
+                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
                 }
 
-                await PullAsync(cancellationToken).ConfigureAwait(false);
+                _pull.Clear();
+                _engine.Advance(Unconsumed(), out int consumed, _pull);
+                _inboundUsed += consumed;
+                if (_pull.Bytes.Length > 0)
+                {
+                    await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (_engine.HasDeferredAlert)
+                {
+                    await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                NoteReadEvents(_pull);
+                if (_engine.KeyUpdateResponseNeeded)
+                {
+                    await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
+                {
+                    int read;
+                    try
+                    {
+                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
+                }
+            }
+
+            if (buffer.Length == 0 || _engine!.PlaintextAvailable == 0)
+            {
+                return 0;
             }
 
             return _engine.ReadPlaintext(buffer.Span);
@@ -353,6 +397,27 @@ public sealed class TlsStream : Stream
         {
             _readLock.Release();
         }
+    }
+
+    private ValueTask<int> BeginSocketRead(CancellationToken cancellationToken)
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException("The TLS record is larger than the receive buffer.");
+        }
+
+        return _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken);
+    }
+
+    private void NoteSocketRead(int read)
+    {
+        if (read == 0)
+        {
+            throw EndWithoutNotify();
+        }
+
+        _inboundCount += read;
     }
 
     /// <inheritdoc />
@@ -380,9 +445,32 @@ public sealed class TlsStream : Stream
     /// <inheritdoc />
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
         if (buffer.Length == 0 && !_disposed && _authenticated && !_shutdown && !_broken)
         {
             return default;
+        }
+
+        if (buffer.Length is > 0 and <= TlsRecordProtector.MaxPlaintext
+            && _authenticated
+            && !_disposed
+            && !_broken
+            && !_shutdown
+            && _writeLock.Wait(0, CancellationToken.None))
+        {
+            try
+            {
+                WriteLocked(buffer.Span);
+                return default;
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
 
         return WriteAsyncSlow(buffer, cancellationToken);
@@ -1071,7 +1159,11 @@ public sealed class TlsStream : Stream
                 await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
             }
 
-            await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+            if (_engine.HasDeferredAlert)
+            {
+                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             NoteReadEvents(_pull);
             if (_engine.KeyUpdateResponseNeeded)
             {

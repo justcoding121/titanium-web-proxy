@@ -48,8 +48,7 @@ internal sealed partial class TlsEngine
         _plaintextOffset += count;
         if (_plaintextOffset == _plaintextLength)
         {
-            ArrayPool<byte>.Shared.Return(_plaintext, clearArray: true);
-            _plaintext = null;
+            CryptographicOperations.ZeroMemory(_plaintext.AsSpan(0, _plaintextLength));
             _plaintextLength = 0;
             _plaintextOffset = 0;
         }
