@@ -1,4 +1,9 @@
 using System;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
@@ -61,6 +66,100 @@ public sealed class ServerHandshakeTests
         }, output);
         Assert.AreEqual("localhost", seen);
         Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+    }
+
+    [TestMethod]
+    public void ZeroLengthRecordWhileWaitingForFinishedCloses()
+    {
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        using X509Certificate2 certificate = Certificate();
+        server.Resume(_ => new TlsServerSelection { Certificate = certificate }, output);
+        Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+        var alert = new TlsOutput();
+        byte[] empty = [23, 3, 3, 0, 0];
+        server.Advance(empty, out _, alert);
+        output = alert;
+        Assert.AreEqual(TlsEngineState.Closed, server.State);
+        Assert.IsTrue(output.Bytes.Length > 0, "a zero-length record must produce an alert");
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task ZeroLengthRecordOnTheSocketWritesAnAlert()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task<Exception?> serverTask = Task.Run(async () =>
+        {
+            using TcpClient accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = new TlsStream(accepted.GetStream());
+            try
+            {
+                await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                });
+                return null;
+            }
+            catch (Exception error)
+            {
+                return error;
+            }
+        });
+
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        var flight = new TlsOutput();
+        client.Advance([], out _, flight);
+        using var tcp = new TcpClient();
+        tcp.Connect(IPAddress.Loopback, port);
+        NetworkStream raw = tcp.GetStream();
+        raw.ReadTimeout = 500;
+        raw.Write(flight.Bytes);
+        var buffer = new byte[8192];
+        int received = 0;
+        while (true)
+        {
+            try
+            {
+                int n = raw.Read(buffer, 0, buffer.Length);
+                if (n <= 0)
+                {
+                    break;
+                }
+
+                received += n;
+            }
+            catch (IOException)
+            {
+                break;
+            }
+        }
+
+        Assert.IsTrue(received > 0, "the server must answer the ClientHello");
+        raw.Write(new byte[] { 23, 3, 3, 0, 0 });
+        raw.ReadTimeout = 2000;
+        int alertBytes;
+        try
+        {
+            alertBytes = raw.Read(buffer, 0, buffer.Length);
+        }
+        catch (IOException error)
+        {
+            Exception? pending = serverTask.IsCompleted ? await serverTask : null;
+            Assert.Fail($"no alert arrived ({pending?.GetType().Name}: {pending?.Message}): {error.Message}");
+            return;
+        }
+
+        Assert.IsTrue(alertBytes > 0);
+        Exception? serverError = await serverTask;
+        Assert.IsInstanceOfType<TlsAlertException>(serverError);
     }
 
     [TestMethod]

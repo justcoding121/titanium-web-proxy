@@ -743,9 +743,9 @@ public sealed class TlsStream : Stream
             write(output.Bytes);
         }
 
-        SealDeferredAlertSync();
+        WriteDeferredAlert();
         Apply(output, write);
-        SealDeferredAlertSync();
+        WriteDeferredAlert();
         FinishDrive();
         return consumed;
     }
@@ -761,9 +761,9 @@ public sealed class TlsStream : Stream
             await _inner.WriteAsync(flight, cancellationToken).ConfigureAwait(false);
         }
 
-        await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
         await ApplyAsync(output, cancellationToken).ConfigureAwait(false);
-        await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
         FinishDrive();
         return consumed;
     }
@@ -881,7 +881,7 @@ public sealed class TlsStream : Stream
                         write(resumed.Bytes);
                     }
 
-                    SealDeferredAlertSync();
+                    WriteDeferredAlert();
                     _engine.ReleaseServerCheck();
                     throw;
                 }
@@ -892,7 +892,7 @@ public sealed class TlsStream : Stream
                     write(resumed.Bytes);
                 }
 
-                SealDeferredAlertSync();
+                WriteDeferredAlert();
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
@@ -911,7 +911,7 @@ public sealed class TlsStream : Stream
                         write(resumed.Bytes);
                     }
 
-                    SealDeferredAlertSync();
+                    WriteDeferredAlert();
                     _engine.ReleaseClientCheck();
                     throw;
                 }
@@ -922,7 +922,7 @@ public sealed class TlsStream : Stream
                     write(resumed.Bytes);
                 }
 
-                SealDeferredAlertSync();
+                WriteDeferredAlert();
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.ClientHelloReceived)
@@ -939,7 +939,7 @@ public sealed class TlsStream : Stream
                     write(resumed.Bytes);
                 }
 
-                SealDeferredAlertSync();
+                WriteDeferredAlert();
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.PeerAlert)
@@ -970,7 +970,7 @@ public sealed class TlsStream : Stream
                         await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
                     }
 
-                    await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
                     _engine.ReleaseServerCheck();
                     throw;
                 }
@@ -981,7 +981,7 @@ public sealed class TlsStream : Stream
                     await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
                 }
 
-                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
@@ -1000,7 +1000,7 @@ public sealed class TlsStream : Stream
                         await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
                     }
 
-                    await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
                     _engine.ReleaseClientCheck();
                     throw;
                 }
@@ -1011,7 +1011,7 @@ public sealed class TlsStream : Stream
                     await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
                 }
 
-                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.ClientHelloReceived)
@@ -1030,7 +1030,7 @@ public sealed class TlsStream : Stream
                     await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
                 }
 
-                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
                 NoteCompleted(resumed);
             }
             else if (ev.Kind == TlsEventKind.PeerAlert)
@@ -1050,14 +1050,7 @@ public sealed class TlsStream : Stream
         _writeLock.Wait();
         try
         {
-            if (!_engine.HasDeferredAlert)
-            {
-                return;
-            }
-
-            int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
-            _engine.ClearDeferredAlert();
-            _inner.Write(_encrypt.AsSpan(0, written));
+            WriteDeferredAlert();
         }
         finally
         {
@@ -1075,26 +1068,45 @@ public sealed class TlsStream : Stream
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_engine.HasDeferredAlert)
-            {
-                return;
-            }
-
-            int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
-            _engine.ClearDeferredAlert();
-            try
-            {
-                await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                _broken = true;
-                throw;
-            }
+            await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    // The handshake already holds the write lock. Taking it again deadlocks,
+    // so the alert never reaches the socket.
+    private void WriteDeferredAlert()
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
+        _engine.ClearDeferredAlert();
+        _inner.Write(_encrypt.AsSpan(0, written));
+    }
+
+    private async Task WriteDeferredAlertAsync(CancellationToken cancellationToken)
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
+        _engine.ClearDeferredAlert();
+        try
+        {
+            await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _broken = true;
+            throw;
         }
     }
 
