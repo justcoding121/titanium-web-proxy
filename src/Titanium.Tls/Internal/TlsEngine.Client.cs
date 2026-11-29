@@ -531,7 +531,7 @@ internal sealed partial class TlsEngine
                 certificateMessage = CertificateMessage(LocalCertificate.RawData);
                 _transcript.Append(certificateMessage);
                 _transcript.CurrentHash(hash);
-                verifyMessage = SignClientCertificate(hash);
+                verifyMessage = SignClientCertificate(hash[..hashLength]);
                 _transcript.Append(verifyMessage);
                 clientCertificate = certificateMessage;
                 clientVerify = verifyMessage;
@@ -609,7 +609,7 @@ internal sealed partial class TlsEngine
     private byte[] SignClientCertificate(ReadOnlySpan<byte> hash)
     {
         ECDsa key = CertificateKeys.Ecdsa(LocalCertificate!)!;
-        Span<byte> content = stackalloc byte[64 + 33 + 1 + 32];
+        Span<byte> content = stackalloc byte[64 + 33 + 1 + hash.Length];
         content[..64].Fill(0x20);
         "TLS 1.3, client CertificateVerify"u8.CopyTo(content[64..]);
         content[64 + 33] = 0;
