@@ -1,3 +1,5 @@
+using Avalonia.Controls;
+using Avalonia.Headless;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 using Titanium.Inspector.ViewModels;
@@ -53,6 +55,44 @@ public class AlwaysOnTopTests
         vm.ResetSettingsCommand.Execute(null);
         Assert.IsFalse(vm.AlwaysOnTop);
         Assert.IsFalse(new SettingsService(path).Current.AlwaysOnTop);
+    }
+
+    [TestMethod]
+    public async Task ApplyAlwaysOnTop_WritesTheSavedFlagOntoTheWindow()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        var dir = Path.Combine(Path.GetTempPath(), "ti-top-win-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var settings = new SettingsService(Path.Combine(dir, "settings.json"));
+        settings.Current.AutoStartCapture = false;
+        var vm = NewVm(settings, new ScriptedInspectorDialogs());
+        try
+        {
+            await session.Dispatch(Apply, CancellationToken.None);
+
+            void Apply()
+            {
+                var window = new Window();
+                try
+                {
+                    vm.AlwaysOnTop = true;
+                    vm.ApplyAlwaysOnTop(window);
+                    Assert.IsTrue(window.Topmost);
+
+                    vm.AlwaysOnTop = false;
+                    vm.ApplyAlwaysOnTop(window);
+                    Assert.IsFalse(window.Topmost);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     private static MainWindowViewModel NewVm(SettingsService settings, ScriptedInspectorDialogs dialogs)
