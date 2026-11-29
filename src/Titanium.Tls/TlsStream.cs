@@ -28,7 +28,7 @@ public sealed class TlsStream : Stream
     private SslClientAuthenticationOptions? _clientOptions;
     private SslServerAuthenticationOptions? _serverOptions;
     private byte[]? _inboundStorage;
-    private byte[] _inbound => _inboundStorage ??= new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+    private byte[] _inbound => _inboundStorage ??= InboundBufferPool.Rent();
     private int _inboundCount;
     private int _inboundUsed;
     private bool _authenticated;
@@ -553,6 +553,7 @@ public sealed class TlsStream : Stream
             await _readLock.WaitAsync().ConfigureAwait(false);
             await _writeLock.WaitAsync().ConfigureAwait(false);
             _engine?.Dispose();
+            ReleaseInbound();
             _readLock.Release();
             _writeLock.Release();
             _readLock.Dispose();
@@ -576,6 +577,7 @@ public sealed class TlsStream : Stream
             _readLock.Wait();
             _writeLock.Wait();
             _engine?.Dispose();
+            ReleaseInbound();
             _readLock.Release();
             _writeLock.Release();
             _readLock.Dispose();
@@ -862,7 +864,13 @@ public sealed class TlsStream : Stream
 
     private void ReleaseInbound()
     {
+        byte[]? storage = _inboundStorage;
         _inboundStorage = null;
+        if (storage is not null)
+        {
+            InboundBufferPool.Return(storage);
+        }
+
         _inboundCount = 0;
         _inboundUsed = 0;
     }
