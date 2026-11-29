@@ -73,17 +73,17 @@ public sealed class QuicHandshakeEdgeTests
         using var seen = new QuicConnectionCore();
         named.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), serverName: "example.test");
         byte[] buffer = new byte[8192];
-        Assert.AreEqual(4096, named.PollTransmit(Now, buffer, out PathInfo sent));
+        Assert.AreEqual(1200, named.PollTransmit(Now, buffer, out PathInfo sent));
         seen.StartServer(serverId, certificate, Limits(serverId, idleMs: 60_000, server: true));
-        seen.HandleDatagram(Now, buffer.AsSpan(0, 4096), sent);
+        seen.HandleDatagram(Now, buffer.AsSpan(0, 1200), sent);
         Assert.AreEqual("example.test", seen.PendingServerName);
 
         using var plain = new QuicConnectionCore();
         plain.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false));
-        Assert.AreEqual(4096, plain.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(1200, plain.PollTransmit(Now, buffer, out _));
         using var blank = new QuicConnectionCore();
         blank.StartClient(path, clientId, serverId, Limits(clientId, idleMs: 0, server: false), serverName: "");
-        Assert.AreEqual(4096, blank.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(1200, blank.PollTransmit(Now, buffer, out _));
     }
 
     [TestMethod]

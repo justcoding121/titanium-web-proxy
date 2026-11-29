@@ -895,7 +895,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ReadOnlySpan<byte> bytes = output.Bytes.Slice(offset, length);
             if (level == 0)
             {
-                StageCrypto(QuicPacketKind.Initial, _initialSend, ref _sentInitial, bytes, _client && _pnInitial == 0 ? 4096 : 0, corrupt: false);
+                StageCrypto(QuicPacketKind.Initial, _initialSend, ref _sentInitial, bytes, _client && _pnInitial == 0 ? 1200 : 0, corrupt: false);
             }
             else if (level == 2)
             {
@@ -957,7 +957,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        SealAndStage(kind, protector, payload, 0, probe: true, countCongestion: countCongestion);
+        SealAndStage(kind, protector, payload, kind == QuicPacketKind.Initial ? 1200 : 0, probe: true, countCongestion: countCongestion);
     }
 
     private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true)
@@ -1786,7 +1786,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _loss.DiscardInitial();
         if (_initialFlight is not null && _initialSend is not null)
         {
-            SealAndStage(QuicPacketKind.Initial, _initialSend, _initialFlight, 4096, probe: true);
+            SealAndStage(QuicPacketKind.Initial, _initialSend, _initialFlight, 1200, probe: true);
         }
     }
 
