@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Plus.Security;
 using Titanium.Plus.Security.Waf;
@@ -111,6 +112,7 @@ public class WafV2Tests
             Assert.AreEqual(0, WafPatternLinter.Lint(rule.Pattern!, ignoreCase: true).Count, rule.Id);
             Assert.IsNotNull(rule.CompiledRegex, rule.Id);
             Assert.IsTrue(WafPatternLinter.IsNonBacktracking(rule.CompiledRegex!), $"{rule.Id} should be NonBacktracking");
+            Assert.AreEqual(Regex.InfiniteMatchTimeout, rule.CompiledRegex!.MatchTimeout, rule.Id);
         }
     }
 
