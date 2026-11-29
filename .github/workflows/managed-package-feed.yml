@@ -1,0 +1,48 @@
+name: managed-package-feed
+
+# Packs the managed libraries and builds the three samples from that local feed.
+# The packages are not published.
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - beta
+      - stable
+    paths:
+      - src/Titanium.Managed.Common.props
+      - src/Titanium.Tls/**
+      - src/Titanium.Quic/**
+      - src/Titanium.Quic.UdpOffload/**
+      - src/Titanium.Http3/**
+      - src/Titanium.Net.Http/**
+      - src/Titanium.Net.Compatibility/**
+      - samples/HttpClientManagedStack/**
+      - samples/TlsStreamEcho/**
+      - samples/QuicEcho/**
+      - tools/managed-stack/pack-and-build-samples.ps1
+      - .github/workflows/managed-package-feed.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-package-feed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Pack and build the samples from the local feed
+        shell: pwsh
+        run: ./tools/managed-stack/pack-and-build-samples.ps1

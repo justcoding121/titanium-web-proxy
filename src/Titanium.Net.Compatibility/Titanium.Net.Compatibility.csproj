@@ -4,6 +4,7 @@
     <RootNamespace>Titanium.Net.Compatibility</RootNamespace>
     <Description>SslStream-shaped and QUIC-shaped adapters over the managed TLS and QUIC stacks.</Description>
     <PackageId>Titanium.Net.Compatibility</PackageId>
+    <PackageTags>tls;quic;managed</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Titanium.Tls\Titanium.Tls.csproj" />

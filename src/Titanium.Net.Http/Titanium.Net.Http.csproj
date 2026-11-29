@@ -4,6 +4,7 @@
     <RootNamespace>Titanium.Net.Http</RootNamespace>
     <Description>HTTP client handler that uses the managed TLS stack.</Description>
     <PackageId>Titanium.Net.Http</PackageId>
+    <PackageTags>http;http3;tls;quic;managed</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Titanium.Tls\Titanium.Tls.csproj" />

@@ -6,8 +6,12 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <IsPackable>false</IsPackable>
+    <ManagedPackageVersion Condition="'$(ManagedPackageVersion)' == ''">0.1.0-preview.1</ManagedPackageVersion>
   </PropertyGroup>
-  <ItemGroup>
+  <ItemGroup Condition="'$(UseManagedPackages)' != 'true'">
     <ProjectReference Include="..\..\src\Titanium.Net.Http\Titanium.Net.Http.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(UseManagedPackages)' == 'true'">
+    <PackageReference Include="Titanium.Net.Http" Version="$(ManagedPackageVersion)" />
   </ItemGroup>
 </Project>

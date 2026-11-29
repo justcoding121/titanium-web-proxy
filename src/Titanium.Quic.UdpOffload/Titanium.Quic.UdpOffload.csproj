@@ -4,6 +4,7 @@
     <RootNamespace>Titanium.Quic.UdpOffload</RootNamespace>
     <Description>UDP socket offload for Titanium.Quic. Sockets only.</Description>
     <PackageId>Titanium.Quic.UdpOffload</PackageId>
+    <PackageTags>quic;udp;managed</PackageTags>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyOriginatorKeyFile>..\Titanium.Quic\StrongNameKey.snk</AssemblyOriginatorKeyFile>
   </PropertyGroup>

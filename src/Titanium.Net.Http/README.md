@@ -16,4 +16,8 @@ dotnet run --project samples/HttpClientManagedStack -- https://example.com/
 
 HTTP/1.1 must succeed for a zero exit code. HTTP/3 is still attempted, and the program reports a failure when that server does not accept QUIC.
 
+## Limits
+
+The inner handler sends `:scheme http` on HTTP/2. A 400 or 421 on a replay-safe request is retried once over HTTP/1.1 when a lower version is allowed. HTTP/3 has no server push, no 0-RTT, and no extended CONNECT. An HTTP/3 body stays compressed when `AutomaticDecompression` is set. The client Initial offers `TLS_AES_128_GCM_SHA256`.
+
 The package is experimental. It is not a FIPS-validated module. While FIPS mode is on, `SendAsync` throws unless `AllowManagedStackUnderFips` is set or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`.

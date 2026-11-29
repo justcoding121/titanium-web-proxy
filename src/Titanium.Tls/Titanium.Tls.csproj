@@ -4,6 +4,7 @@
     <RootNamespace>Titanium.Tls</RootNamespace>
     <Description>Managed TLS 1.3 for .NET.</Description>
     <PackageId>Titanium.Tls</PackageId>
+    <PackageTags>tls;tls13;managed</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="5.6.0">

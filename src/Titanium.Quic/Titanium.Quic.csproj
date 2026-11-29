@@ -4,6 +4,7 @@
     <RootNamespace>Titanium.Quic</RootNamespace>
     <Description>Managed QUIC v1 for .NET.</Description>
     <PackageId>Titanium.Quic</PackageId>
+    <PackageTags>quic;http3;managed</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Titanium.Tls\Titanium.Tls.csproj" />
