@@ -817,13 +817,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             InspectorUxTrace.Event("Proxy.OrphanClearFailed", Truncate(ex.Message, 120));
         }
 
-        if (_settings.Current.PendingPostUpdateTrustCheck)
-        {
-            _settings.Current.PendingPostUpdateTrustCheck = false;
-            _settings.Save();
-            _ = ReverifyDecryptTrustInBackgroundAsync();
-        }
-
         if (!_launchAutoStartCapture)
         {
             return;
@@ -3994,6 +3987,17 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         Capturing = true;
         RefreshEndpointAndBindUi();
+
+        // A completed in-app update asks for one Root-store reverify. StartAsync has now loaded the
+        // root PFX, so trust is measurable. Running this before the proxy existed compared no
+        // thumbprint at all, reported "not trusted", and switched Decrypt off with an error toast
+        // on the first launch (and first Decrypt click) after an update.
+        if (_settings.Current.PendingPostUpdateTrustCheck)
+        {
+            _settings.Current.PendingPostUpdateTrustCheck = false;
+            _settings.Save();
+            _ = ReverifyDecryptTrustInBackgroundAsync();
+        }
 
         var wantSystemProxy = _reenableSystemProxyOnStart || AutoSystemProxyOnStart;
         _reenableSystemProxyOnStart = false;

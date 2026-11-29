@@ -1810,6 +1810,15 @@ public sealed class InterceptionService : IDisposable
             return IsRootTrusted;
         }
 
+        // Nothing loaded yet (before StartAsync / after Stop) means the answer is unknown, not
+        // "untrusted". Reporting false here used to switch Decrypt off and toast an error on the
+        // first launch after an in-app update, because the re-check ran before the root PFX loaded.
+        if (RootCertificate is null)
+        {
+            InspectorUxTrace.Event("RefreshTrustState.NoRoot", $"known={IsRootTrusted}");
+            return IsRootTrusted;
+        }
+
         // Windows Root store presence is trust, in the user store or the machine store.
         // A machine-wide root is already trusted for every user; do not require a second user copy.
         if (OperatingSystem.IsWindows())
