@@ -67,10 +67,27 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void SetRemote(IPEndPoint remote) => RemoteEndPoint = remote;
 
+    /// <summary>True once the owner disposed this session. A listener drops such a session instead of driving it.</summary>
+    internal bool IsDisposed
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed;
+            }
+        }
+    }
+
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now)
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _core.HandleDatagram(now, datagram, path);
             ObserveHandshake();
         }
@@ -112,6 +129,11 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             if (_core.NextTimeout() is DateTimeOffset due && due <= now)
             {
                 _core.HandleTimeout(now);
@@ -124,7 +146,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
-            return _core.NextTimeout();
+            return _disposed ? null : _core.NextTimeout();
         }
     }
 
@@ -289,15 +311,25 @@ internal sealed class QuicConnectionSession : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        // The flag and the core change together under the gate. A listener that still tracks this
+        // session sees the flag instead of driving a core whose keys are gone.
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         _stop.Cancel();
         DisposeTransport();
-        _core.Dispose();
+        lock (_gate)
+        {
+            _core.Dispose();
+        }
+
         _stop.Dispose();
     }
 
@@ -338,6 +370,11 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return [];
+            }
+
             byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
             var packets = new List<byte[]>();
             try

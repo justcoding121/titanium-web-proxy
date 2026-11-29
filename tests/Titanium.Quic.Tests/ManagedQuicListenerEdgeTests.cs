@@ -210,6 +210,33 @@ public sealed class ManagedQuicListenerEdgeTests
     }
 
     [TestMethod]
+    public async Task ADisposedConnectionDoesNotStopTheListener()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.FromSeconds(5));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> acceptedFirst = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection first = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+        ManagedQuicConnection firstServer = await acceptedFirst;
+
+        // The server leaves a packet in flight and disposes the connection. The client is still
+        // open, so its acknowledgement and every timer on the listener's side reach a core whose
+        // keys are gone. That must not end the receive loop.
+        await using (ManagedQuicStream stream = await firstServer.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cancel.Token))
+        {
+            await stream.WriteAsync(new byte[200_000], cancel.Token);
+        }
+
+        await firstServer.DisposeAsync();
+        await Task.Delay(3000, cancel.Token);
+
+        Task<ManagedQuicConnection> acceptedSecond = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection second = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+        await using ManagedQuicConnection secondServer = await acceptedSecond;
+        Assert.IsTrue(secondServer.HandshakeCompleted);
+    }
+
+    [TestMethod]
     public async Task JunkIsIgnoredAndDisposeCancelsTheWait()
     {
         using X509Certificate2 certificate = Certificate();

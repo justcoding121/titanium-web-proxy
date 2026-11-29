@@ -297,6 +297,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return;
         }
 
+        if (tracked.Session.IsDisposed)
+        {
+            // The owner disposed this connection. A late datagram for it is dropped, and it must
+            // not reach a core whose keys are gone, or the exception ends the receive loop.
+            Forget(key, tracked);
+            return;
+        }
+
         if (created)
         {
             tracked.Session.SetRemote(remote);
@@ -369,6 +377,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         for (int i = 0; i < tracked.Length; i++)
         {
+            if (tracked[i].Session.IsDisposed)
+            {
+                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                continue;
+            }
+
             tracked[i].Session.Timeout(now);
             await tracked[i].Session.FlushAsync().ConfigureAwait(false);
             tracked[i].Session.NotifyStreams();
@@ -379,6 +393,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             else
             {
                 Publish(tracked[i]);
+            }
+        }
+    }
+
+    private void Forget(string key, Tracked tracked)
+    {
+        lock (_gate)
+        {
+            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
+            {
+                _connections.Remove(key);
             }
         }
     }
