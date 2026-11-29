@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Titanium.Tls.Tests;
+
+/// <summary>
+///     Allocation and idle-memory gates for the managed TLS stack. The unit job skips <c>TestCategory=Perf</c>.
+/// </summary>
+[TestClass]
+[DoNotParallelize]
+public sealed class TlsParityGuardTests
+{
+    // Replaced after D2 with the measured handshake allocation plus 10 percent.
+    private const long HandshakeBudgetBytes = 0;
+
+    [TestMethod]
+    [TestCategory("Perf")]
+    [Ignore("D2: handshake buffers are still eager large-object allocations. Set HandshakeBudgetBytes to the measured total plus 10 percent and remove this ignore.")]
+    public async Task Handshake_StaysWithinBudgetAndOffTheLargeObjectHeap()
+    {
+        using X509Certificate2 certificate = Certificate();
+        for (int i = 0; i < 50; i++)
+        {
+            await using Pair pair = await Pair.OpenManaged(certificate);
+        }
+
+        int gen2 = GC.CollectionCount(2);
+        long before = GC.GetTotalAllocatedBytes(precise: true);
+        await using (Pair measured = await Pair.OpenManaged(certificate))
+        {
+            _ = measured;
+        }
+
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        Assert.IsTrue(allocated <= HandshakeBudgetBytes, "allocated " + allocated + " bytes, budget " + HandshakeBudgetBytes);
+        Assert.AreEqual(gen2, GC.CollectionCount(2), "a handshake allocation reached the large object heap");
+    }
+
+    [TestMethod]
+    [TestCategory("Perf")]
+    public async Task SteadyStateRecord_AllocatesNothingPerCycle()
+    {
+        byte[] payload = new byte[1024];
+        byte[] clientReceived = new byte[1024];
+        byte[] serverReceived = new byte[1024];
+        using X509Certificate2 certificate = Certificate();
+        await using Pair pair = await Pair.OpenManaged(certificate);
+        for (int i = 0; i < 2; i++)
+        {
+            await Exchange(pair, payload, clientReceived, serverReceived);
+        }
+
+        long before = GC.GetTotalAllocatedBytes(precise: true);
+        for (int i = 0; i < 1000; i++)
+        {
+            await Exchange(pair, payload, clientReceived, serverReceived);
+        }
+
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        Assert.IsTrue(allocated / 1000 <= 0, "allocated " + allocated + " bytes across 1000 records");
+    }
+
+    [TestMethod]
+    [TestCategory("Perf")]
+    [Timeout(180000)]
+    public async Task IdleConnections_UseNoMoreMemoryThanThePlatformStack()
+    {
+        const int count = 200;
+        using X509Certificate2 certificate = Certificate();
+        long platform = await BytesPerConnection(managed: false, certificate, count);
+        long managed = await BytesPerConnection(managed: true, certificate, count);
+        Assert.IsTrue(managed <= platform, "managed " + managed + " bytes per idle connection, platform " + platform);
+    }
+
+    private static async Task<long> BytesPerConnection(bool managed, X509Certificate2 certificate, int count)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        long before = GC.GetTotalMemory(forceFullCollection: true);
+        List<IDisposable> held = await OpenMany(managed, certificate, count);
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            long after = GC.GetTotalMemory(forceFullCollection: true);
+            return (after - before) / count;
+        }
+        finally
+        {
+            foreach (IDisposable item in held)
+            {
+                item.Dispose();
+            }
+        }
+    }
+
+    private static async Task<List<IDisposable>> OpenMany(bool managed, X509Certificate2 certificate, int count)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Assert.AreNotEqual(8000, port);
+        Assert.AreNotEqual(8866, port);
+        Assert.AreNotEqual(9080, port);
+        Assert.AreNotEqual(9464, port);
+        Task<List<IDisposable>> servers = AcceptServers(listener, certificate, managed, count);
+        var clients = new List<IDisposable>(count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var tcp = new TcpClient();
+                clients.Add(tcp);
+                await tcp.ConnectAsync(IPAddress.Loopback, port);
+                clients.Add(await AuthenticateClient(tcp.GetStream(), managed));
+            }
+
+            clients.AddRange(await servers);
+            return clients;
+        }
+        catch
+        {
+            listener.Stop();
+            foreach (IDisposable item in clients)
+            {
+                item.Dispose();
+            }
+
+            try
+            {
+                foreach (IDisposable item in await servers)
+                {
+                    item.Dispose();
+                }
+            }
+            catch (SocketException)
+            {
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task<List<IDisposable>> AcceptServers(TcpListener listener, X509Certificate2 certificate, bool managed, int count)
+    {
+        var held = new List<IDisposable>(count * 2);
+        for (int i = 0; i < count; i++)
+        {
+            TcpClient tcp = await listener.AcceptTcpClientAsync();
+            held.Add(tcp);
+            held.Add(await AuthenticateServer(tcp.GetStream(), certificate, managed));
+        }
+
+        return held;
+    }
+
+    private static async Task<System.IO.Stream> AuthenticateClient(System.IO.Stream inner, bool managed)
+    {
+        var options = new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            EnabledSslProtocols = SslProtocols.Tls13,
+            RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+        };
+        if (!managed)
+        {
+            var ssl = new SslStream(inner, leaveInnerStreamOpen: false);
+            await ssl.AuthenticateAsClientAsync(options);
+            return ssl;
+        }
+
+        var stream = new TlsStream(inner);
+        await stream.AuthenticateAsClientAsync(options);
+        return stream;
+    }
+
+    private static async Task<System.IO.Stream> AuthenticateServer(System.IO.Stream inner, X509Certificate2 certificate, bool managed)
+    {
+        var options = new SslServerAuthenticationOptions
+        {
+            ServerCertificate = certificate,
+            EnabledSslProtocols = SslProtocols.Tls13,
+        };
+        if (!managed)
+        {
+            var ssl = new SslStream(inner, leaveInnerStreamOpen: false);
+            await ssl.AuthenticateAsServerAsync(options);
+            return ssl;
+        }
+
+        var stream = new TlsStream(inner);
+        await stream.AuthenticateAsServerAsync(options);
+        return stream;
+    }
+
+    private static async Task Exchange(Pair pair, byte[] payload, byte[] clientReceived, byte[] serverReceived)
+    {
+        Task server = ReadAndWrite(pair.Server, serverReceived, payload);
+        await pair.Client.WriteAsync(payload);
+        int offset = 0;
+        while (offset < clientReceived.Length)
+        {
+            int count = await pair.Client.ReadAsync(clientReceived.AsMemory(offset));
+            Assert.AreNotEqual(0, count);
+            offset += count;
+        }
+
+        await server;
+    }
+
+    private static async Task ReadAndWrite(System.IO.Stream stream, byte[] received, byte[] payload)
+    {
+        int offset = 0;
+        while (offset < payload.Length)
+        {
+            int count = await stream.ReadAsync(received.AsMemory(offset, payload.Length - offset));
+            Assert.AreNotEqual(0, count);
+            offset += count;
+        }
+
+        await stream.WriteAsync(payload);
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, critical: false));
+        using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+    }
+
+    private sealed class Pair : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly TcpClient _clientTcp;
+        private readonly TcpClient _serverTcp;
+
+        private Pair(TcpListener listener, TcpClient clientTcp, TcpClient serverTcp, System.IO.Stream client, System.IO.Stream server)
+        {
+            _listener = listener;
+            _clientTcp = clientTcp;
+            _serverTcp = serverTcp;
+            Client = client;
+            Server = server;
+        }
+
+        internal System.IO.Stream Client { get; }
+
+        internal System.IO.Stream Server { get; }
+
+        internal static async Task<Pair> OpenManaged(X509Certificate2 certificate)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task<TcpClient> accepted = listener.AcceptTcpClientAsync();
+            var clientTcp = new TcpClient();
+            await clientTcp.ConnectAsync(IPAddress.Loopback, port);
+            TcpClient serverTcp = await accepted;
+            var client = new TlsStream(clientTcp.GetStream());
+            var server = new TlsStream(serverTcp.GetStream());
+            Task serverAuth = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                EnabledSslProtocols = SslProtocols.Tls13,
+            });
+            await client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            });
+            await serverAuth;
+            return new Pair(listener, clientTcp, serverTcp, client, server);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Client.DisposeAsync();
+            await Server.DisposeAsync();
+            _clientTcp.Dispose();
+            _serverTcp.Dispose();
+            _listener.Stop();
+        }
+    }
+}
