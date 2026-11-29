@@ -24,6 +24,7 @@ public sealed class TlsStream : Stream
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength];
     private readonly TlsOutput _pull = new();
+    private TlsOutput? _resume;
     private TlsEngine? _engine;
     private SslClientAuthenticationOptions? _clientOptions;
     private SslServerAuthenticationOptions? _serverOptions;
@@ -737,7 +738,7 @@ public sealed class TlsStream : Stream
 
     private int Pump(Action<ReadOnlySpan<byte>> write)
     {
-        var output = new TlsOutput();
+        TlsOutput output = _pull;
         _engine!.Advance(Unconsumed(), out int consumed, output);
         _inboundUsed += consumed;
         if (output.Bytes.Length > 0)
@@ -754,13 +755,12 @@ public sealed class TlsStream : Stream
 
     private async Task<int> PumpAsync(CancellationToken cancellationToken)
     {
-        var output = new TlsOutput();
+        TlsOutput output = _pull;
         _engine!.Advance(Unconsumed(), out int consumed, output);
         _inboundUsed += consumed;
         if (output.Bytes.Length > 0)
         {
-            byte[] flight = output.Bytes.ToArray();
-            await _inner.WriteAsync(flight, cancellationToken).ConfigureAwait(false);
+            await _inner.WriteAsync(output.WrittenMemory, cancellationToken).ConfigureAwait(false);
         }
 
         await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
@@ -771,6 +771,11 @@ public sealed class TlsStream : Stream
     }
 
     private bool _releasedAfterHandshake;
+
+    // The output of a decision the handshake paused for. It is separate from the pump output because
+    // the pump events are still being walked while the engine resumes. Reused across decisions and
+    // dropped with the other handshake scratch.
+    private TlsOutput ResumeOutput() => _resume ??= new TlsOutput();
 
     private void FinishDrive()
     {
@@ -791,6 +796,8 @@ public sealed class TlsStream : Stream
             {
                 _releasedAfterHandshake = true;
                 _pull.Release();
+                _resume?.Release();
+                _resume = null;
                 _engine.ReleaseIdleBuffers();
                 if (_inboundUsed >= _inboundCount)
                 {
@@ -906,7 +913,7 @@ public sealed class TlsStream : Stream
             TlsEvent ev = output.Event(i);
             if (ev.Kind == TlsEventKind.ServerCertificateReceived)
             {
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 try
                 {
                     TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
@@ -936,7 +943,7 @@ public sealed class TlsStream : Stream
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
             {
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 try
                 {
                     TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
@@ -971,7 +978,7 @@ public sealed class TlsStream : Stream
                     throw new InvalidOperationException("The selection callback requires AuthenticateAsServerAsync.");
                 }
 
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
                 if (resumed.Bytes.Length > 0)
                 {
@@ -995,7 +1002,7 @@ public sealed class TlsStream : Stream
             TlsEvent ev = output.Event(i);
             if (ev.Kind == TlsEventKind.ServerCertificateReceived)
             {
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 try
                 {
                     TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
@@ -1006,7 +1013,7 @@ public sealed class TlsStream : Stream
                     _engine!.Resume(false, resumed);
                     if (resumed.Bytes.Length > 0)
                     {
-                        await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
+                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
                     }
 
                     await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
@@ -1017,7 +1024,7 @@ public sealed class TlsStream : Stream
                 _engine.ReleaseServerCheck();
                 if (resumed.Bytes.Length > 0)
                 {
-                    await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
                 }
 
                 await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
@@ -1025,7 +1032,7 @@ public sealed class TlsStream : Stream
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
             {
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 try
                 {
                     TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
@@ -1036,7 +1043,7 @@ public sealed class TlsStream : Stream
                     _engine!.Resume(false, resumed);
                     if (resumed.Bytes.Length > 0)
                     {
-                        await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
+                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
                     }
 
                     await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
@@ -1047,7 +1054,7 @@ public sealed class TlsStream : Stream
                 _engine.ReleaseClientCheck();
                 if (resumed.Bytes.Length > 0)
                 {
-                    await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
                 }
 
                 await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
@@ -1062,11 +1069,11 @@ public sealed class TlsStream : Stream
                     _serverOptions = chosen;
                 }
 
-                var resumed = new TlsOutput();
+                TlsOutput resumed = ResumeOutput();
                 _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
                 if (resumed.Bytes.Length > 0)
                 {
-                    await _inner.WriteAsync(resumed.Bytes.ToArray(), cancellationToken).ConfigureAwait(false);
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
                 }
 
                 await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);

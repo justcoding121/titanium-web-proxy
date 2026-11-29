@@ -39,6 +39,8 @@ internal sealed partial class TlsEngine
     private SecretBuffer? _serverHandshakeSecret;
     private SecretBuffer? _resumptionMaster;
     private byte[]? _leaf;
+    private PooledBufferWriter? _flightWriter;
+    private PooledBufferWriter? _joinWriter;
 
     internal X509Certificate2Collection? TrustAnchors { get; set; }
 
@@ -87,6 +89,7 @@ internal sealed partial class TlsEngine
         }
 
         _disposed = true;
+        ReleaseFlightWriters();
         _share?.Dispose();
         _extraShare?.Dispose();
         _read?.Dispose();
@@ -710,7 +713,8 @@ internal sealed partial class TlsEngine
             HelloRetryState = _profileRetry,
             AnswersHelloRetry = _hrrSeen,
         };
-        var flight = new ArrayBufferWriter<byte>();
+        PooledBufferWriter flight = _flightWriter ??= new PooledBufferWriter();
+        flight.Clear();
         try
         {
             profile.BuildClientHello(context, flight);
@@ -782,10 +786,11 @@ internal sealed partial class TlsEngine
         shares[_extraGroup] = hybridPublic;
     }
 
-    private static bool TryJoinHandshake(ReadOnlySpan<byte> flight, out byte[] handshake)
+    private bool TryJoinHandshake(ReadOnlySpan<byte> flight, out byte[] handshake)
     {
         handshake = [];
-        var joined = new ArrayBufferWriter<byte>();
+        PooledBufferWriter joined = _joinWriter ??= new PooledBufferWriter();
+        joined.Clear();
         int offset = 0;
         if (flight.IsEmpty)
         {

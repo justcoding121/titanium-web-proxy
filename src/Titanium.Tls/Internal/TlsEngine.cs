@@ -88,7 +88,9 @@ internal sealed class TlsOutput
     {
         if (_bytes.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _length));
+            // A socket keeps a reference to the last buffer a write used. Returning the buffer to the
+            // shared pool means that reference costs an idle connection nothing.
+            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
             _bytes = [];
         }
 
@@ -151,7 +153,7 @@ internal sealed class TlsOutput
             size *= 2;
         }
 
-        byte[] next = new byte[size];
+        byte[] next = ArrayPool<byte>.Shared.Rent(size);
         if (_length > 0)
         {
             _bytes.AsSpan(0, _length).CopyTo(next);
@@ -159,7 +161,7 @@ internal sealed class TlsOutput
 
         if (_bytes.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _length));
+            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
         }
 
         _bytes = next;
@@ -602,7 +604,44 @@ internal sealed partial class TlsEngine : IDisposable
         _body = next;
     }
 
-    internal void ReleaseIdleBuffers() => ReleaseHandshakeBuffers();
+    internal void ReleaseIdleBuffers()
+    {
+        if (State == TlsEngineState.Connected && !DatagramTransport)
+        {
+            ReleaseHandshakeState();
+        }
+
+        ReleaseHandshakeBuffers();
+    }
+
+    // After the handshake only the application secrets, the exporter, the resumption master and the record
+    // protectors are needed. The key shares, the handshake traffic secrets, the key schedule and the
+    // transcript hash (a native handle plus its buffered bytes) are dead weight for every idle connection.
+    // A datagram transport keeps them because QUIC copies the handshake secrets out later.
+    private void ReleaseHandshakeState()
+    {
+        ReleaseFlightWriters();
+        _share?.Dispose();
+        _share = null;
+        _extraShare?.Dispose();
+        _extraShare = null;
+        _clientHandshakeSecret?.Dispose();
+        _clientHandshakeSecret = null;
+        _serverHandshakeSecret?.Dispose();
+        _serverHandshakeSecret = null;
+        _schedule?.Dispose();
+        _schedule = null;
+        _transcript?.Dispose();
+        _transcript = null;
+    }
+
+    private void ReleaseFlightWriters()
+    {
+        _flightWriter?.Release();
+        _flightWriter = null;
+        _joinWriter?.Release();
+        _joinWriter = null;
+    }
 
     private void ReleaseHandshakeBuffers()
     {
