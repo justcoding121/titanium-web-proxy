@@ -1647,6 +1647,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
+        // A packet number is assigned when a packet is staged, so a packet staged beyond what the
+        // window will release stays in the queue while ACK-only packets staged later take higher
+        // numbers and leave first. Stage only what the window still has room for, counting what
+        // is already staged and unsent.
+        long held = StagedCountedBytes();
         IReadOnlyList<Outgoing> ready = _flow.TakeReady();
         Span<byte> frame = stackalloc byte[1040];
         for (int i = 0; i < ready.Count; i++)
@@ -1667,11 +1672,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     Data = outgoing.Data.AsSpan(sent, chunk),
                 };
                 int count = QuicFrameWriter.Write(in stream, default, frame);
-                if (count == 0 || !_loss.Allows(count + 64) || SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0) == 0)
+                if (count == 0 || !_loss.Allows(held + count + 64))
                 {
                     ReturnUnsent(ready, i, sent);
                     return;
                 }
+
+                int stagedBytes = SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
+                if (stagedBytes == 0)
+                {
+                    ReturnUnsent(ready, i, sent);
+                    return;
+                }
+
+                held += stagedBytes;
 
                 if (lastByte)
                 {

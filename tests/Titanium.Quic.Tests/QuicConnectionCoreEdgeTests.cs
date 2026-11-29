@@ -115,9 +115,7 @@ public sealed class QuicConnectionCoreEdgeTests
 
         Assert.AreEqual(11000L, core.BytesInFlight);
 
-        // An exempt packet does not touch the window. It goes out before data that the window
-        // holds, because a packet number is assigned when a packet is staged: sending it after
-        // would put a higher number on the wire first and the peer would reject the older ones.
+        // An exempt packet does not touch the window, so it goes out whether or not the window holds data.
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[50], track: true, exempt: true, number: 12, payload: [1]));
         long flight = core.BytesInFlight;
         Assert.AreEqual(50, core.PollTransmit(Now, buffer, out _));
@@ -126,7 +124,8 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, number: 11, payload: [1]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
-        Assert.AreEqual(Now + TimeSpan.FromMilliseconds(333), core.NextTimeout());        Assert.IsFalse(core.HandleTimeout(Now + TimeSpan.FromMilliseconds(333)));
+        Assert.AreEqual(Now + TimeSpan.FromMilliseconds(333), core.NextTimeout());
+        Assert.IsFalse(core.HandleTimeout(Now + TimeSpan.FromMilliseconds(333)));
         Assert.AreEqual(Now + TimeSpan.FromMilliseconds(666), core.NextTimeout());
 
         // A probe exists to get out while the window is closed.
@@ -148,7 +147,7 @@ public sealed class QuicConnectionCoreEdgeTests
     }
 
     [TestMethod]
-    public void AnExemptPacketWaitsBehindDataTheWindowHolds()
+    public void AnExemptPacketLeavesWhileTheWindowHoldsData()
     {
         var core = new QuicConnectionCore();
         var buffer = new byte[65535];
@@ -169,10 +168,13 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
         long flight = core.BytesInFlight;
 
-        // The ACK-only packet has the higher number, so it must not overtake the blocked data.
+        // The ACK-only packet carries the higher number and still leaves. Two peers that both hold
+        // data behind a closed window open each other's window only through ACKs, so an ACK that
+        // waited behind that data would stall both directions.
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[40], track: true, exempt: true, number: 11, payload: [1]));
-        Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(40, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
+        Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
     }
 
     [TestMethod]

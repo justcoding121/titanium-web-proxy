@@ -89,7 +89,7 @@ internal sealed class QuicLossRecovery
     internal List<ulong> LostPmtu { get; } = [];
 
     // A gap above the reassembly cap closes the connection, so flight stays inside that cap.
-    internal bool Allows(int bytes)
+    internal bool Allows(long bytes)
     {
         long window = _controller.CongestionWindow;
         if (window > QuicFlow.ReassemblyCap)
