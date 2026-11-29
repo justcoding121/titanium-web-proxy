@@ -7,7 +7,7 @@ Titanium.Tls is a TLS 1.3 implementation whose state machine is C#. Record prote
 - A `ProxyServer` in the library leaves `UseManagedTlsStack` and `UseManagedQuicStack` false.
 - `titanium run` leaves them false unless `--managed-stack` or `TITANIUM_MANAGED_STACK` says otherwise.
 - The proxy and Gateway charts set `server.managedStack: false`.
-- Inspector constructs a `ProxyServer` and does not set the flags, so it stays on the platform stack. A later change can turn Inspector on by default. That change waits on the throughput comparison against the platform stack.
+- Inspector has a TLS stack switch in Advanced. It defaults to the platform stacks. Choosing the managed stacks sets both flags before the proxy starts. FIPS mode, and `TITANIUM_MANAGED_STACK=0`, keep the platform stacks and show the reason. The managed option becomes the default only after the throughput comparison against the platform stack passes.
 
 Assigning either flag after `Start` throws. Reading the flags after `Start` is allowed.
 

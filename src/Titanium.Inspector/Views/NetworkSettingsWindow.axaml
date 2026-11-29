@@ -83,6 +83,13 @@
                      AutomationProperties.AutomationId="NetworkTlsLegacyWarning" />
           <CheckBox x:Name="ReuseCheck" Content="{loc:Loc network.reuse}"
                     AutomationProperties.AutomationId="NetworkReuseConnections" />
+          <TextBlock FontWeight="SemiBold" Text="{loc:Loc network.tlsStack}" />
+          <RadioButton x:Name="ManagedStackRadio" GroupName="TlsStack" Content="{loc:Loc network.stackManaged}"
+                       AutomationProperties.AutomationId="NetworkStackManaged" />
+          <RadioButton x:Name="PlatformStackRadio" GroupName="TlsStack" Content="{loc:Loc network.stackPlatform}"
+                       AutomationProperties.AutomationId="NetworkStackPlatform" />
+          <TextBlock x:Name="StackForcedText" Opacity="0.75" TextWrapping="Wrap"
+                     AutomationProperties.AutomationId="NetworkStackForced" />
         </StackPanel>
       </Expander>
     </StackPanel>
