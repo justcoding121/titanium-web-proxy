@@ -57,7 +57,7 @@ public sealed class QuicCubicComparisonTests
 
         sim.DropCount = dropOnce;
         DateTimeOffset started = time;
-        bool delivered = Run(client, server, sim, ref time, static (left, right) => right.ReceivedStream.Length >= PayloadBytes);
+        bool delivered = Run(client, server, sim, ref time, static (left, right) => right.ReceivedStreamLength >= PayloadBytes);
         if (!delivered || client.IsClosed || server.IsClosed)
         {
             return -1;

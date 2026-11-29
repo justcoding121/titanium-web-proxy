@@ -262,6 +262,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool StreamSendBlocked => _flow.SendBlocked;
 
+    internal int ReceivedStreamLength => _flow.ReceivedCount;
+
     internal byte[] ReceivedStream => _flow.Received;
 
     internal int ResetsDelivered => _flow.ResetsDelivered;
@@ -616,11 +618,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     return false;
                 }
 
-                byte[] received = _flow.Received;
-                if (ReceivedStreamByte is null && received.Length > 0)
-                {
-                    ReceivedStreamByte = received[0];
-                }
+                ReceivedStreamByte ??= _flow.FirstDelivered;
 
                 continue;
             }

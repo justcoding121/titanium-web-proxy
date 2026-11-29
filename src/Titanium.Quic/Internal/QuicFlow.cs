@@ -27,8 +27,6 @@ internal sealed class QuicFlow
 
     private readonly Dictionary<ulong, StreamFlow> _streams = [];
 
-    private readonly List<byte> _received = [];
-
     private ulong _nextLocalBidi;
 
     private ulong _nextLocalUni;
@@ -73,7 +71,45 @@ internal sealed class QuicFlow
 
     internal int StopsDelivered { get; private set; }
 
-    internal byte[] Received => _received.ToArray();
+    internal byte? FirstDelivered { get; private set; }
+
+    internal int ReceivedCount
+    {
+        get
+        {
+            int count = 0;
+            foreach (StreamFlow stream in _streams.Values)
+            {
+                count += stream.Delivered.Count;
+            }
+
+            return count;
+        }
+    }
+
+    internal byte[] Received
+    {
+        get
+        {
+            int count = ReceivedCount;
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var all = new byte[count];
+            int offset = 0;
+            foreach (StreamFlow stream in _streams.Values)
+            {
+                for (int i = 0; i < stream.Delivered.Count; i++)
+                {
+                    all[offset++] = stream.Delivered[i];
+                }
+            }
+
+            return all;
+        }
+    }
 
     internal void SetLocal(QuicTransportParameters parameters, bool client)
     {
@@ -109,9 +145,10 @@ internal sealed class QuicFlow
 
         StreamFlow stream = Open(streamId);
         int before = stream.Pending.Count;
-        foreach (byte value in data)
+        stream.Pending.EnsureCapacity(before + data.Length);
+        for (int i = 0; i < data.Length; i++)
         {
-            stream.Pending.Add(value);
+            stream.Pending.Add(data[i]);
         }
 
         Flush();
@@ -262,8 +299,12 @@ internal sealed class QuicFlow
 
         if (ready.Length > 0)
         {
+            if (FirstDelivered is null)
+            {
+                FirstDelivered = ready[0];
+            }
+
             stream.Delivered.AddRange(ready);
-            _received.AddRange(ready);
         }
 
         if (fin)
@@ -679,13 +720,19 @@ internal sealed class QuicReassembly
 
         if (offset == _cursor)
         {
-            var delivered = new List<byte>(data.Length);
-            foreach (byte value in data)
+            _cursor = end;
+            if (_pieces.Count == 0)
             {
-                delivered.Add(value);
+                ready = data.ToArray();
+                return true;
             }
 
-            _cursor = end;
+            var delivered = new List<byte>(data.Length);
+            for (int i = 0; i < data.Length; i++)
+            {
+                delivered.Add(data[i]);
+            }
+
             Drain(delivered);
             ready = delivered.ToArray();
             return true;

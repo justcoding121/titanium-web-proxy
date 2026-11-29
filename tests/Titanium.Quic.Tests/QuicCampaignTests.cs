@@ -217,7 +217,7 @@ public sealed class QuicCampaignTests
         arrange(sim);
         Assert.AreEqual(payload.Length, client.SendStream(0, payload));
         int need = payload.Length;
-        Assert.IsTrue(Run(client, server, sim, ref time, (left, right) => right.ReceivedStream.Length >= need));
+        Assert.IsTrue(Run(client, server, sim, ref time, (left, right) => right.ReceivedStreamLength >= need));
         Assert.IsFalse(client.IsClosed);
         Assert.IsFalse(server.IsClosed);
         return server.ReceivedStream[..payload.Length];
