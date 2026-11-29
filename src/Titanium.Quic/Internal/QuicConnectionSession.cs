@@ -105,16 +105,18 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal void ExtendReadWindow(ulong streamId, int consumed)
+    /// <summary>Raises the flow-control window after the application read. Returns true when credit was staged and needs a flush.</summary>
+    internal bool ExtendReadWindow(ulong streamId, int consumed)
     {
         lock (_gate)
         {
             if (!_core.TryExtendReadWindow(streamId, consumed, out ulong streamLimit, out ulong connectionLimit))
             {
-                return;
+                return false;
             }
 
             _core.GrantStreamCredit(streamId, streamLimit, connectionLimit);
+            return true;
         }
     }
 
