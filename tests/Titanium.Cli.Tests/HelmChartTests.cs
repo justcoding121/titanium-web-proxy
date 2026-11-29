@@ -40,6 +40,16 @@ public class HelmChartTests
     }
 
     [TestMethod]
+    public void ManagedStack_DefaultsOff()
+    {
+        var stream = new YamlStream();
+        using var reader = new StreamReader(Path.Combine(ChartDir, "values.yaml"));
+        stream.Load(reader);
+        var enabled = ((YamlScalarNode)((YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["managedStack"])["enabled"]).Value;
+        Assert.AreEqual("false", enabled, "the proxy chart must keep the platform stack unless the operator turns managedStack.enabled on");
+    }
+
+    [TestMethod]
     public void RenderedSnapshots_ContainADeployment()
     {
         foreach (var relative in new[]
