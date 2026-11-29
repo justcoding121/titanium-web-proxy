@@ -7,12 +7,23 @@ namespace Titanium.Inspector.Tests;
 
 /// <summary>
 /// Always on top is <c>NSFloatingWindowLevel</c> on macOS, which floats above every app, so a topmost
-/// Inspector covered the Finder window it had just opened. Yielding lifts the float for good (no
-/// timer) and the user's choice returns when they come back to Inspector.
+/// Inspector covered the Finder window it had just opened. Yielding lifts the float, and the user's
+/// choice returns when they come back to Inspector, or when nothing takes focus.
 /// </summary>
 [TestClass]
 public class TopmostActivationGuardTests
 {
+    [TestInitialize]
+    public void KeepTheFocusTimerOffTheHeadlessDispatcher()
+    {
+        // A real DispatcherTimer outlives a window that was never shown (Close does not raise Closed)
+        // and Avalonia's headless session throws while disposing that dispatcher.
+        TopmostActivationGuard.ScheduleFocusTimeoutForTests = static _ => { };
+    }
+
+    [TestCleanup]
+    public void ClearTheFocusTimerSeam() => TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+
     [TestMethod]
     public async Task Yield_DropsTheFloat_AndComingBackRestoresTheUsersChoice()
     {
