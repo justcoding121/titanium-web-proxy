@@ -258,6 +258,38 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
             await request.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        // A plain HTTP/1.1 request has no version fallback. Send it here so the call does not pass through another async method.
+        if (!WantsHttp3(request)
+            && !(EnableAltSvc && IsHttps(request) && request.VersionPolicy == HttpVersionPolicy.RequestVersionOrHigher))
+        {
+            VersionChoice choice = Choose(request);
+            if (!choice.UsedH2 && !choice.CanFallBack)
+            {
+                HttpRequestMessage innerRequest = CreateInnerRequest(request, choice.Version, choice.Policy);
+                HttpResponseMessage direct;
+                try
+                {
+                    direct = await _inner.SendAsync(innerRequest, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    innerRequest.Content = null;
+                    innerRequest.Dispose();
+                }
+
+                direct.RequestMessage = request;
+                if (!_followRedirects || request.RequestUri is null || !IsRedirect(direct.StatusCode))
+                {
+                    NoteAltSvc(request, direct);
+                    return direct;
+                }
+
+                direct = await FollowRedirectsAsync(request, direct, cancellationToken).ConfigureAwait(false);
+                NoteAltSvc(request, direct);
+                return direct;
+            }
+        }
+
         HttpResponseMessage response = await SendOnceAsync(request, cancellationToken).ConfigureAwait(false);
         response = await FollowRedirectsAsync(request, response, cancellationToken).ConfigureAwait(false);
         NoteAltSvc(request, response);
@@ -523,7 +555,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     private void RequireFips()
     {
-        if (!FipsEnvironment.IsEnabled() || AllowManagedStackUnderFips || OverrideIsSet())
+        if (AllowManagedStackUnderFips || OverrideIsSet() || !FipsEnvironment.IsEnabled())
         {
             return;
         }
