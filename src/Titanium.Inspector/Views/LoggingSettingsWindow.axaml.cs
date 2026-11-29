@@ -138,13 +138,17 @@ public partial class LoggingSettingsWindow : Window
         }
     }
 
-    private void OnOpenFolder(object? sender, RoutedEventArgs e)
+    private async void OnOpenFolder(object? sender, RoutedEventArgs e)
     {
         StatusText.Text = string.Empty;
         var path = string.IsNullOrWhiteSpace(PathBox.Text)
             ? InspectorLogFiles.DefaultFolder()
             : PathBox.Text.Trim();
-        if (!InspectorLogFiles.TryOpenLogsFolder(path, out var error))
+        // Off the UI thread; see DesktopShell.TryOpenDirectoryAsync. The callback steps this window
+        // aside so the folder is not hidden behind it.
+        var (ok, error) = await InspectorLogFiles.TryOpenLogsFolderAsync(
+            path, () => WindowForegroundYielder.YieldToOpenedWindowSoon(this));
+        if (!ok)
         {
             StatusText.Text = "Could not open log folder: " + (error ?? "unknown error");
         }

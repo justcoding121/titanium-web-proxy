@@ -31,6 +31,29 @@ if (@($args).Count -lt 1 -or $args[0] -ne '--self-test') {
     throw 'usage: dot-source invoke-leg.ps1, or invoke-leg.ps1 --self-test'
 }
 
+function Restore-CallerLifecycleEnforce {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    if ([string]::IsNullOrEmpty($CallerEnforce)) {
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+    } else {
+        $env:LIFECYCLE_ENFORCE = $CallerEnforce
+    }
+}
+
+function Assert-LifecycleEnforceMatchesCaller {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    $now = $env:LIFECYCLE_ENFORCE
+    $nowEmpty = [string]::IsNullOrEmpty($now)
+    $wantEmpty = [string]::IsNullOrEmpty($CallerEnforce)
+    if ($nowEmpty -ne $wantEmpty -or (-not $nowEmpty -and $now -ne $CallerEnforce)) {
+        throw "self-test: LIFECYCLE_ENFORCE is '$now' after restore; caller had '$CallerEnforce'"
+    }
+}
+
+# The Windows product-smoke step runs this file in-process. Deleting
+# LIFECYCLE_ENFORCE here used to turn every later enforce.ps1 call into an advisory.
+$callerEnforce = $env:LIFECYCLE_ENFORCE
+$env:LIFECYCLE_ENFORCE = 'true'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('smoke-leg-' + [guid]::NewGuid().ToString('n'))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
@@ -50,7 +73,6 @@ try {
 
     Invoke-SmokeLeg { & $passScript }
 
-    $env:LIFECYCLE_ENFORCE = 'true'
     $enforce = Join-Path $PSScriptRoot 'enforce.ps1'
     $threw = $false
     try {
@@ -76,9 +98,22 @@ exit `$LASTEXITCODE
     }
     if (-not $threw) { throw 'self-test: retry.ps1 assertion failure left the step green' }
 
+    # A forgotten clear must fail the restore check. Setting the variable to
+    # true and then asserting it is true cannot see this.
+    Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+    $mutationFailed = $false
+    try {
+        Assert-LifecycleEnforceMatchesCaller -CallerEnforce 'true'
+    } catch {
+        if ($_.Exception.Message -notmatch 'after restore') { throw }
+        $mutationFailed = $true
+    }
+    if (-not $mutationFailed) { throw 'self-test: clearing LIFECYCLE_ENFORCE stayed green' }
+
     Write-Host 'invoke-leg self-test ok'
 } finally {
-    Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+    Restore-CallerLifecycleEnforce -CallerEnforce $callerEnforce
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+Assert-LifecycleEnforceMatchesCaller -CallerEnforce $callerEnforce
 exit 0

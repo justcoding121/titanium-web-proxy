@@ -66,7 +66,7 @@ Gateway API and Manager charts follow the same paths (`titanium-gateway`, `titan
 
 `managedStack.enabled` defaults to false on the proxy chart and the Gateway data plane. The managed stacks are not a FIPS-validated module, so those charts keep the platform stack.
 
-An empty image tag is the chart `appVersion`. Chart `1.0.9` ships `appVersion: 8.0.9`, so a beta install sets the tag or the pods pull `:8.0.9`:
+An empty image tag is the chart `appVersion`. Chart `1.0.10` ships `appVersion: 8.0.10`, so a beta install sets the tag or the pods pull `:8.0.10`:
 
 | Chart | Tag values |
 |-------|------------|

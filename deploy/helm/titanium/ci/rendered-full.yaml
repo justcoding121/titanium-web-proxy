@@ -5,10 +5,10 @@ kind: NetworkPolicy
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 spec:
   podSelector:
@@ -49,10 +49,10 @@ kind: PodDisruptionBudget
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 spec:
   maxUnavailable: 1
@@ -67,10 +67,10 @@ kind: ServiceAccount
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 automountServiceAccountToken: false
 ---
@@ -80,10 +80,10 @@ kind: Secret
 metadata:
   name: rel-titanium-admin
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 type: Opaque
 data:
@@ -95,10 +95,10 @@ kind: ConfigMap
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 data:
   twp.yaml: |
@@ -146,10 +146,10 @@ kind: Service
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: proxy
 spec:
@@ -169,10 +169,10 @@ kind: Service
 metadata:
   name: rel-titanium-admin
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: admin
 spec:
@@ -192,10 +192,10 @@ kind: Deployment
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 spec:
   strategy:
@@ -212,10 +212,10 @@ spec:
       annotations:
         checksum/config: 489d0106cf5860921f8860752375ff25af56a30159224197ff5d5a90718fb101
       labels:
-        helm.sh/chart: titanium-1.0.9
+        helm.sh/chart: titanium-1.0.10
         app.kubernetes.io/name: titanium
         app.kubernetes.io/instance: rel
-        app.kubernetes.io/version: "8.0.9"
+        app.kubernetes.io/version: "8.0.10"
         app.kubernetes.io/managed-by: Helm
     spec:
       serviceAccountName: rel-titanium
@@ -230,7 +230,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: titanium
-          image: "ghcr.io/justcoding121/titanium-web-proxy:8.0.9"
+          image: "ghcr.io/justcoding121/titanium-web-proxy:8.0.10"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -323,10 +323,10 @@ kind: HorizontalPodAutoscaler
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
 spec:
   scaleTargetRef:
@@ -355,10 +355,10 @@ kind: ServiceMonitor
 metadata:
   name: rel-titanium
   labels:
-    helm.sh/chart: titanium-1.0.9
+    helm.sh/chart: titanium-1.0.10
     app.kubernetes.io/name: titanium
     app.kubernetes.io/instance: rel
-    app.kubernetes.io/version: "8.0.9"
+    app.kubernetes.io/version: "8.0.10"
     app.kubernetes.io/managed-by: Helm
     release: prometheus
 spec:

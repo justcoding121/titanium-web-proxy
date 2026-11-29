@@ -122,6 +122,7 @@ jobs:
           bash -n tools/packaging/smoke/kind-chart-common.sh
           bash -n tools/packaging/smoke/kind-chart-lifecycle.sh
           bash -n tools/packaging/smoke/manager-state-volume.sh
+          bash tools/packaging/smoke/helm-static.sh --self-test
 
   packages-windows:
     name: packages (windows-2025)

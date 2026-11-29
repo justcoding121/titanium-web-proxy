@@ -1445,7 +1445,10 @@ internal static class SmokeApp
         var feedUrl = feed.ManifestUrl;
         Console.WriteLine($"update-under-decrypt feed={feedUrl} bind={port}");
 
-        var app = await InspectorProcess.StartAsync(exe, port, updateFeedUrl: feedUrl);
+        // A closed proxy in the environment is the proof that loopback update traffic
+        // bypasses it. The system proxy alone bypasses local addresses, so removing
+        // the bypass would still reach the feed.
+        var app = await InspectorProcess.StartAsync(exe, port, updateFeedUrl: feedUrl, closedProxy: "http://127.0.0.1:1");
         try
         {
             await TrustRootAsync();
@@ -1459,7 +1462,7 @@ internal static class SmokeApp
                 await app.QuitAsync();
                 await app.DisposeAsync();
                 PatchDecrypt(true);
-                app = await InspectorProcess.StartAsync(exe, port, updateFeedUrl: feedUrl);
+                app = await InspectorProcess.StartAsync(exe, port, updateFeedUrl: feedUrl, closedProxy: "http://127.0.0.1:1");
                 if (!await WaitProxyAsync(port, TimeSpan.FromSeconds(25)))
                     return Fail(1, "update-under-decrypt: proxy off after relaunch. " + ProxySnapshot());
                 if (!await WaitDecryptStableAsync(TimeSpan.FromSeconds(12), settle: TimeSpan.FromSeconds(4)))
@@ -1502,7 +1505,9 @@ internal static class SmokeApp
         }
         finally
         {
+            StopDetachedUpdateHelpers();
             await app.DisposeAsync();
+            StopInspectorProcesses();
         }
     }
 
@@ -1604,8 +1609,10 @@ internal static class SmokeApp
         }
         finally
         {
+            StopDetachedUpdateHelpers();
             if (!app.HasExited)
                 await app.DisposeAsync();
+            StopInspectorProcesses();
         }
     }
 
@@ -1766,6 +1773,57 @@ internal static class SmokeApp
     }
 
     /// <summary>
+    ///     The in-app updater detaches apply-update.ps1 / apply-update.sh, waits for this process
+    ///     to exit, then relaunches TitaniumInspector. That second process restores WinINET while
+    ///     the next smoke phase is enabling the system proxy, so the phase sees ProxyEnable=0.
+    ///     Kill the helper before the parent exits, and kill any relaunch that already happened.
+    /// </summary>
+    private static void StopDetachedUpdateHelpers()
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                // Exclude this powershell: its command line also contains the script name.
+                RunCapture(
+                    "powershell.exe",
+                    "-NoProfile -NonInteractive -Command \""
+                    + "$me = $PID; "
+                    + "Get-CimInstance Win32_Process -Filter \\\"Name = 'powershell.exe' OR Name = 'pwsh.exe'\\\" | "
+                    + "Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -like '*apply-update.ps1*' } | "
+                    + "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\"",
+                    20000);
+                return;
+            }
+
+            RunCapture("pkill", "-f apply-update.sh", 8000);
+        }
+        catch
+        {
+            // The next phase still refuses to start on top of a live Inspector.
+        }
+    }
+
+    private static void StopInspectorProcesses()
+    {
+        foreach (var process in Process.GetProcessesByName("TitaniumInspector"))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // already gone
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
     ///     Windows-only: start capturing, then either leave running (graceful) or kill (orphan)
     ///     and require the caller to uninstall. This command only prepares state and prints the
     ///     bind port; assertions live in the workflow after msiexec /x.
@@ -1777,6 +1835,9 @@ internal static class SmokeApp
             return Fail(2, "uninstall-proxy-clear is Windows-only");
         var exe = Require(opt.Exe, "--exe");
         var mode = opt.Mode ?? "graceful";
+        // A previous in-app apply may still be relaunching Inspector and restoring WinINET.
+        StopDetachedUpdateHelpers();
+        StopInspectorProcesses();
         var port = FreePort();
         WriteFreshSettings(port, decrypt: false);
         var app = await InspectorProcess.StartAsync(exe, port);
@@ -1784,7 +1845,9 @@ internal static class SmokeApp
         {
             if (!await app.CaptureIsListeningAsync())
                 return Fail(1, "uninstall-proxy-clear: capture did not start");
-            if (!await WaitProxyAsync(port, TimeSpan.FromSeconds(20)))
+            // The capture listener is allowed 45s. A 20s proxy wait expired once
+            // on a slow runner while msiexec /i was still bringing the proxy up.
+            if (!await WaitProxyAsync(port, TimeSpan.FromSeconds(45)))
                 return Fail(1, "uninstall-proxy-clear: system proxy not on. " + ProxySnapshot());
 
             if (string.Equals(mode, "orphan", StringComparison.OrdinalIgnoreCase))
@@ -1989,13 +2052,37 @@ internal static class SmokeApp
                     var path = ctx.Request.Url?.AbsolutePath.TrimStart('/') ?? "release-manifest.json";
                     if (string.IsNullOrEmpty(path))
                         path = "release-manifest.json";
-                    var isManifest = path.Equals("release-manifest.json", StringComparison.OrdinalIgnoreCase);
+                    // The feed directory is flat. A request path with a directory
+                    // segment (including "..") must not be combined onto _dir.
+                    var name = Path.GetFileName(path);
+                    if (string.IsNullOrEmpty(name)
+                        || !string.Equals(name, path, StringComparison.Ordinal)
+                        || name is "." or ".."
+                        || name.IndexOfAny(['/', '\\', ':']) >= 0)
+                    {
+                        ctx.Response.StatusCode = 404;
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    var root = Path.GetFullPath(_dir);
+                    var file = Path.GetFullPath(Path.Combine(root, name));
+                    var rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    if (!file.StartsWith(rootPrefix, OperatingSystem.IsWindows()
+                            ? StringComparison.OrdinalIgnoreCase
+                            : StringComparison.Ordinal))
+                    {
+                        ctx.Response.StatusCode = 404;
+                        ctx.Response.Close();
+                        continue;
+                    }
+
+                    var isManifest = name.Equals("release-manifest.json", StringComparison.OrdinalIgnoreCase);
                     if (isManifest)
                         Interlocked.Increment(ref _hits);
                     else
                         Interlocked.Increment(ref _assetHits);
 
-                    var file = Path.Combine(_dir, path);
                     if (File.Exists(file))
                     {
                         var bytes = await File.ReadAllBytesAsync(file);
@@ -2597,7 +2684,8 @@ internal sealed class InspectorProcess : IAsyncDisposable
         string exe,
         int port,
         string? updateFeedUrl = null,
-        bool autoApplyUpdate = false)
+        bool autoApplyUpdate = false,
+        string? closedProxy = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -2615,6 +2703,15 @@ internal sealed class InspectorProcess : IAsyncDisposable
         psi.Environment["TITANIUM_UPDATE_FEED"] = updateFeedUrl ?? "";
         if (autoApplyUpdate)
             psi.Environment["TITANIUM_UPDATE_AUTO_APPLY"] = "1";
+        if (!string.IsNullOrEmpty(closedProxy))
+        {
+            psi.Environment["HTTP_PROXY"] = closedProxy;
+            psi.Environment["HTTPS_PROXY"] = closedProxy;
+            psi.Environment["http_proxy"] = closedProxy;
+            psi.Environment["https_proxy"] = closedProxy;
+            psi.Environment["NO_PROXY"] = "";
+            psi.Environment["no_proxy"] = "";
+        }
         var proc = Process.Start(psi) ?? throw new InvalidOperationException("Inspector did not start: " + exe);
         proc.OutputDataReceived += static (_, _) => { };
         proc.ErrorDataReceived += static (_, _) => { };

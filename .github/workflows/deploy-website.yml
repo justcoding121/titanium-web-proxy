@@ -49,6 +49,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Download platform detection
+        run: node --experimental-strip-types --test website/platform-detect.test.ts
+
       - name: Capability tests and relative links
         shell: bash
         run: |
