@@ -10053,6 +10053,51 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http11DeflateStaysCompressedWhenDecompressionIsOff()
+    {
+        byte[] payload;
+        using (MemoryStream encoded = new())
+        {
+            using (DeflateStream deflate = new(encoded, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                deflate.Write("hello"u8);
+            }
+
+            payload = encoded.ToArray();
+        }
+
+        string? acceptEncoding = null;
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            app => app.MapGet("/deflate", async context =>
+            {
+                acceptEncoding = context.Request.Headers.AcceptEncoding.ToString();
+                context.Response.Headers.ContentEncoding = "deflate";
+                context.Response.ContentType = "text/plain";
+                context.Response.ContentLength = payload.Length;
+                await context.Response.Body.WriteAsync(payload);
+            }),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        Assert.AreEqual(DecompressionMethods.None, handler.AutomaticDecompression);
+        using HttpClient client = new(handler, disposeHandler: false);
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/deflate")
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        byte[] body = await response.Content.ReadAsByteArrayAsync();
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        CollectionAssert.AreEqual(payload, body);
+        Assert.AreEqual("deflate", string.Join(", ", response.Content.Headers.ContentEncoding));
+        Assert.AreEqual("", acceptEncoding);
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http11DecompressesDeflate()
     {
         byte[] payload;
