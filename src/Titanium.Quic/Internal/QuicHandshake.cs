@@ -1667,52 +1667,92 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // is already staged and unsent.
         long held = StagedCountedBytes();
         IReadOnlyList<Outgoing> ready = _flow.TakeReady();
-        Span<byte> frame = stackalloc byte[1040];
-        for (int i = 0; i < ready.Count; i++)
+        if (ready.Count == 0)
         {
-            Outgoing outgoing = ready[i];
-            long at = outgoing.Offset;
-            long end = outgoing.Offset + outgoing.Length;
-            while (at < end)
+            return;
+        }
+
+        // A full packet is the path's largest datagram (1200 until a probe validates more) less the
+        // short header, the AEAD tag, and the STREAM frame header. The frame is written into one
+        // rented buffer of exactly the frame size the packet can carry.
+        int maxDatagram = _mtu.Ceiling;
+        int frameRoom = maxDatagram - ShortPacketOverhead(DestinationId().Length);
+        if (frameRoom <= StreamFrameHeaderMaximum)
+        {
+            ReturnUnsent(ready, 0, ready[0].Offset);
+            return;
+        }
+
+        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        int used = 0;
+        try
+        {
+            for (int i = 0; i < ready.Count; i++)
             {
-                // Frame straight out of the stream's pooled block, so no intermediate array holds
-                // the payload. A frame never spans two blocks because the writer needs one span.
-                int chunk = (int)Math.Min(Math.Min(1000L, end - at), outgoing.UntilBlockEnd(at));
-                bool lastByte = at + chunk == end && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
-                var stream = new QuicFrame
+                Outgoing outgoing = ready[i];
+                long at = outgoing.Offset;
+                long end = outgoing.Offset + outgoing.Length;
+                while (at < end)
                 {
-                    Kind = QuicFrameKind.Stream,
-                    StreamId = outgoing.StreamId,
-                    Offset = (ulong)at,
-                    HasLength = true,
-                    Fin = lastByte,
-                    Data = outgoing.Slice(at, chunk),
-                };
-                int count = QuicFrameWriter.Write(in stream, default, frame);
-                if (count == 0 || !_loss.Allows(held + count + 64))
-                {
-                    ReturnUnsent(ready, i, at);
-                    return;
+                    // Frame straight out of the stream's pooled block, so no intermediate array holds
+                    // the payload. A frame never spans two blocks because the writer needs one span.
+                    int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
+                    int chunk = (int)Math.Min(Math.Min(frameRoom - header, end - at), outgoing.UntilBlockEnd(at));
+                    bool lastByte = at + chunk == end && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
+                    var stream = new QuicFrame
+                    {
+                        Kind = QuicFrameKind.Stream,
+                        StreamId = outgoing.StreamId,
+                        Offset = (ulong)at,
+                        HasLength = true,
+                        Fin = lastByte,
+                        Data = outgoing.Slice(at, chunk),
+                    };
+                    int count = QuicFrameWriter.Write(in stream, default, frame.AsSpan(0, frameRoom));
+                    used = count;
+                    if (count == 0 || !_loss.Allows(held + count + 64))
+                    {
+                        ReturnUnsent(ready, i, at);
+                        return;
+                    }
+
+                    int stagedBytes = SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, count), 0);
+                    CryptographicOperations.ZeroMemory(frame.AsSpan(0, count));
+                    used = 0;
+                    if (stagedBytes == 0)
+                    {
+                        ReturnUnsent(ready, i, at);
+                        return;
+                    }
+
+                    held += stagedBytes;
+
+                    if (lastByte)
+                    {
+                        _flow.ClearFinish(outgoing.StreamId);
+                    }
+
+                    at += chunk;
                 }
-
-                int stagedBytes = SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
-                if (stagedBytes == 0)
-                {
-                    ReturnUnsent(ready, i, at);
-                    return;
-                }
-
-                held += stagedBytes;
-
-                if (lastByte)
-                {
-                    _flow.ClearFinish(outgoing.StreamId);
-                }
-
-                at += chunk;
             }
         }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, used));
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
+
+    // Type byte, a stream id and an offset of up to eight bytes each, and a two-byte length for a full frame.
+    private const int StreamFrameHeaderMaximum = 1 + 8 + 8 + 2;
+
+    // First byte, the destination connection id, a two-byte packet number, and the 16-byte AEAD tag.
+    private static int ShortPacketOverhead(int destinationIdLength) => 1 + destinationIdLength + 2 + 16;
+
+    // The writer leaves the offset out at zero, and a full frame always carries a two-byte length.
+    private static int StreamFrameHeaderSize(ulong streamId, ulong offset) => 1 + VarIntSize(streamId) + (offset == 0 ? 0 : VarIntSize(offset)) + 2;
+
+    private static int VarIntSize(ulong value) => value < 64 ? 1 : value < 16384 ? 2 : value < 1073741824 ? 4 : 8;
 
     private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)
     {
