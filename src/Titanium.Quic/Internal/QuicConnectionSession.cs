@@ -283,7 +283,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         if (_core.IsClosed && !_core.HandshakeComplete)
         {
-            _handshake.TrySetException(new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed before the handshake completed."));
+            _handshake.TrySetException(new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed before the handshake completed (" + _core.HandshakeCloseDetail() + ")."));
         }
     }
 
@@ -372,7 +372,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
         else if (_core.IsClosed)
         {
-            _handshake.TrySetException(new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed before the handshake completed."));
+            _handshake.TrySetException(new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed before the handshake completed (" + _core.HandshakeCloseDetail() + ")."));
         }
     }
 

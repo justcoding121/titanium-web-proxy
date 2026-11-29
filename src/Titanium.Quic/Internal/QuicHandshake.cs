@@ -112,6 +112,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal ulong CloseError { get; private set; }
 
+    internal bool PeerClosed { get; private set; }
+
+    internal bool ApplicationClose { get; private set; }
+
+    internal ulong TriggeringFrame { get; private set; }
+
+    internal string? CloseReason { get; private set; }
+
     internal byte[]? ReceivedInitialToken { get; private set; }
 
     internal byte[]? IssuedNewToken { get; private set; }
@@ -595,6 +603,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             {
                 // An application close is how a finished transfer ends. Keepalives after it
                 // are undecryptable on the next connection that reuses an empty connection id.
+                NotePeerClose(frame);
                 MarkClosed(frame.ErrorCode, send: false);
                 return false;
             }
@@ -1060,6 +1069,55 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     internal void Close(ulong error) => MarkClosed(error, send: true);
+
+    internal string HandshakeCloseDetail()
+    {
+        string code = "0x" + CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+        string alert = CloseError is >= 0x100 and <= 0x1ff
+            ? " alert " + (CloseError - 0x100).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : "";
+        if (!PeerClosed)
+        {
+            return "local transport " + code + alert;
+        }
+
+        string kind = ApplicationClose
+            ? "peer application " + code
+            : "peer transport " + code + " frame 0x" + TriggeringFrame.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+        return CloseReason is null ? kind + alert : kind + alert + " reason " + CloseReason;
+    }
+
+    private void NotePeerClose(in QuicFrame frame)
+    {
+        if (IsClosed)
+        {
+            return;
+        }
+
+        PeerClosed = true;
+        ApplicationClose = frame.ApplicationClose;
+        TriggeringFrame = frame.TriggeringFrame;
+        CloseReason = ReasonText(frame.Data);
+    }
+
+    private static string? ReasonText(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty)
+        {
+            return null;
+        }
+
+        int count = Math.Min(data.Length, 80);
+        for (int i = 0; i < count; i++)
+        {
+            if (data[i] is < 0x20 or > 0x7e)
+            {
+                return null;
+            }
+        }
+
+        return System.Text.Encoding.ASCII.GetString(data[..count]);
+    }
 
     private void MarkClosed(ulong error, bool send)
     {

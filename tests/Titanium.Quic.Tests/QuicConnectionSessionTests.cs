@@ -86,7 +86,7 @@ public sealed class QuicConnectionSessionTests
         Assert.IsTrue(session.IsClosed);
         session.SignalClosedHandshake();
         Assert.IsTrue(session.Handshake.IsFaulted);
-        Assert.AreEqual("The connection closed before the handshake completed.", session.Handshake.Exception!.InnerException!.Message);
+        Assert.AreEqual("The connection closed before the handshake completed (local transport 0x0).", session.Handshake.Exception!.InnerException!.Message);
         QuicException closed = Assert.ThrowsExactly<QuicException>(() => session.Send(0, [1]));
         Assert.AreEqual(QuicError.ConnectionAborted, closed.QuicError);
         Assert.AreEqual("The connection closed with error 0x0.", closed.Message);
