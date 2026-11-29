@@ -1,4 +1,4 @@
-#pragma warning disable CA1416 // QuicStreamType is the BCL name. These tests do not start the platform QUIC stack.
+#pragma warning disable CA1416 // QuicStreamType is the BCL name. The platform listener starts only off Windows, and only when TITANIUM_QUIC_PLATFORM_LISTENER is 1.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -419,6 +419,44 @@ public sealed class TitaniumHttpHandlerTests
         using HttpResponseMessage response = await client.SendAsync(request);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("ok", await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(3, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3PostReachesAPlatformQuicServer()
+    {
+        bool allowed = !OperatingSystem.IsWindows()
+            && string.Equals(Environment.GetEnvironmentVariable("TITANIUM_QUIC_PLATFORM_LISTENER"), "1", StringComparison.Ordinal);
+        if (!allowed)
+        {
+            return;
+        }
+
+        Assert.IsTrue(QuicListener.IsSupported, "Platform QUIC is not supported on this machine.");
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            static app => app.MapPost("/echo", async (HttpRequest incoming) =>
+            {
+                using StreamReader reader = new(incoming.Body, System.Text.Encoding.ASCII, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+                string body = await reader.ReadToEndAsync();
+                return Results.Text(body);
+            }),
+            null,
+            HttpProtocols.Http3);
+        Assert.AreNotEqual(0, server.Port);
+        Assert.IsFalse(server.Port is 8000 or 8866 or 9080 or 9464);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/echo")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Content = new StringContent("payload", System.Text.Encoding.ASCII),
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("payload", await response.Content.ReadAsStringAsync());
         Assert.AreEqual(3, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
     }
