@@ -220,6 +220,53 @@ public sealed class ServerHandshakeTests
         Assert.AreEqual(TlsEngineState.Connected, client.State, groupId.ToString());
     }
 
+    // A Schannel server without X25519 answers the Chrome hello with a HelloRetryRequest for P-256
+    // and its own cipher preference, TLS_AES_256_GCM_SHA384. RFC 8446 section 4.1.4 lets the
+    // retry name any suite the hello offered, and section 4.4.1 hashes the first hello with that suite.
+    [DataTestMethod]
+    [DataRow((ushort)0x1301, TlsFingerprintFidelity.ReducedNoPostQuantum)]
+    [DataRow((ushort)0x1302, TlsFingerprintFidelity.ReducedNoPostQuantum)]
+    [DataRow((ushort)0x1303, TlsFingerprintFidelity.ReducedNoPostQuantum)]
+    [DataRow((ushort)0x1302, TlsFingerprintFidelity.Full)]
+    [DataRow((ushort)0x1303, TlsFingerprintFidelity.Full)]
+    public void ChromeProfileFinishesAHelloRetryThatNamesTheServerCipher(ushort cipher, TlsFingerprintFidelity fidelity)
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        client.FingerprintProfile = new ChromeFingerprintProfile(new SystemEntropy(), fidelity);
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection
+        {
+            Certificate = certificate,
+            Groups = [NamedGroup.Secp256r1],
+            CipherSuites = [cipher],
+        }, output);
+        Assert.AreEqual(0xCF, output.Bytes[11]);
+        for (int i = 0; i < 4 && client.State != TlsEngineState.Connected; i++)
+        {
+            byte[] toClient = output.Bytes.ToArray();
+            client.Advance(toClient, out _, output);
+            Assert.AreNotEqual(TlsEngineState.Closed, client.State, cipher.ToString("x4") + " closed the client: " + Convert.ToHexString(output.Bytes.ToArray()));
+            if (client.State == TlsEngineState.WaitCertificateDecision)
+            {
+                client.Resume(true, output);
+            }
+
+            byte[] toServer = output.Bytes.ToArray();
+            if (toServer.Length > 0)
+            {
+                server.Advance(toServer, out _, output);
+                Assert.AreNotEqual(TlsEngineState.Closed, server.State, cipher.ToString("x4") + " closed the server: " + Convert.ToHexString(output.Bytes.ToArray()));
+            }
+        }
+
+        Assert.AreEqual(TlsEngineState.Connected, client.State, cipher.ToString("x4"));
+        Assert.AreEqual(TlsEngineState.Connected, server.State, cipher.ToString("x4"));
+    }
+
     [TestMethod]
     public void NoCommonCipherOrGroupFails()
     {

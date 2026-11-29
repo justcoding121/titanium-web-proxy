@@ -156,6 +156,21 @@ public sealed class ClientHandshakeTests
         AssertAlert(output, 47);
     }
 
+    [DataTestMethod]
+    [DataRow((ushort)0x1302)]
+    [DataRow((ushort)0x1303)]
+    [DataRow((ushort)0xC02B)]
+    [DataRow((ushort)0x0000)]
+    public void HelloRetryNamingACipherTheHelloDidNotOfferIsIllegal(ushort cipher)
+    {
+        using var client = new TlsEngine(TlsRole.Client);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        byte[] session = SessionId(output.Bytes.ToArray());
+        client.Advance(Record(HelloRetry(session, 0x0017, cookie: null, cipher)), out _, output);
+        AssertAlert(output, 47);
+    }
+
     [TestMethod]
     public void HelloRetryForAnUnlistedGroupIsIllegal()
     {
@@ -731,7 +746,7 @@ public sealed class ClientHandshakeTests
         return offset;
     }
 
-    private static byte[] HelloRetry(byte[] session, ushort group, byte[]? cookie)
+    private static byte[] HelloRetry(byte[] session, ushort group, byte[]? cookie, ushort cipher = 0x1301)
     {
         var random = new byte[32];
         Convert.FromHexString("CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C").CopyTo(random);
@@ -743,8 +758,8 @@ public sealed class ClientHandshakeTests
         body.AddRange(random);
         body.Add(32);
         body.AddRange(session);
-        body.Add(0x13);
-        body.Add(0x01);
+        body.Add((byte)(cipher >> 8));
+        body.Add((byte)cipher);
         body.Add(0);
         var extensions = new System.Collections.Generic.List<byte>();
         AddExtension(extensions, 0x002B, [0x03, 0x04]);

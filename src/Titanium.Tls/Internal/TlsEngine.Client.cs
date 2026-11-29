@@ -367,9 +367,18 @@ internal sealed partial class TlsEngine
         }
 
         bool tls13 = TryServerVersion(hello, out byte versionAlert, out _);
-        if (hello.CipherSuite != CipherAes128GcmSha256 || !tls13)
+        if (!tls13)
         {
             Fail(output, versionAlert == 0 ? AlertIllegalParameter : versionAlert);
+            return;
+        }
+
+        // RFC 8446 section 4.1.4: the retry names the suite the server picked, and it must be one the hello offered.
+        if (!OfferedCipher(hello.CipherSuite)
+            || !Suite(hello.CipherSuite, out HashAlgorithmName retryHash, out _, out _)
+            || (_psk is not null && hello.CipherSuite != CipherAes128GcmSha256))
+        {
+            Fail(output, AlertIllegalParameter);
             return;
         }
 
@@ -401,7 +410,9 @@ internal sealed partial class TlsEngine
         }
 
         _cookie = hasCookie ? cookie.ToArray() : null;
-        _transcript!.ReplaceWithMessageHash();
+        // RFC 8446 section 4.4.1: the message_hash entry uses the hash of the suite the retry selected.
+        _transcript!.Retarget(retryHash);
+        _transcript.ReplaceWithMessageHash();
         _transcript.Append(message);
         WriteClientHello(output, helloRetry: true);
         if (State == TlsEngineState.Closed)
