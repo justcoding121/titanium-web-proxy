@@ -40,6 +40,19 @@ internal static class X25519
         Curve25519Field x3 = x1;
         Curve25519Field z3 = Curve25519Field.One;
         uint swap = 0;
+        Curve25519Field a = default;
+        Curve25519Field aa = default;
+        Curve25519Field b = default;
+        Curve25519Field bb = default;
+        Curve25519Field e = default;
+        Curve25519Field c = default;
+        Curve25519Field d = default;
+        Curve25519Field da = default;
+        Curve25519Field cb = default;
+        Curve25519Field sum = default;
+        Curve25519Field difference = default;
+        Curve25519Field scaled = default;
+        Curve25519Field combined = default;
         for (int bit = 254; bit >= 0; bit--)
         {
             uint current = (uint)((clamped[bit >> 3] >> (bit & 7)) & 1);
@@ -48,21 +61,24 @@ internal static class X25519
             Curve25519Field.ConditionalSwap(ref z2, ref z3, swap);
             swap = current;
 
-            Curve25519Field a = x2 + z2;
-            Curve25519Field aa = a.Square();
-            Curve25519Field b = x2 - z2;
-            Curve25519Field bb = b.Square();
-            Curve25519Field e = aa - bb;
-            Curve25519Field c = x3 + z3;
-            Curve25519Field d = x3 - z3;
-            Curve25519Field da = d * a;
-            Curve25519Field cb = c * b;
-            Curve25519Field sum = da + cb;
-            Curve25519Field difference = da - cb;
-            x3 = sum.Square();
-            z3 = x1 * difference.Square();
-            x2 = aa * bb;
-            z2 = e * (aa + (e * A24));
+            Curve25519Field.Add(ref a, in x2, in z2);
+            Curve25519Field.Square(ref aa, in a);
+            Curve25519Field.Sub(ref b, in x2, in z2);
+            Curve25519Field.Square(ref bb, in b);
+            Curve25519Field.Sub(ref e, in aa, in bb);
+            Curve25519Field.Add(ref c, in x3, in z3);
+            Curve25519Field.Sub(ref d, in x3, in z3);
+            Curve25519Field.Mul(ref da, in d, in a);
+            Curve25519Field.Mul(ref cb, in c, in b);
+            Curve25519Field.Add(ref sum, in da, in cb);
+            Curve25519Field.Sub(ref difference, in da, in cb);
+            Curve25519Field.Square(ref x3, in sum);
+            Curve25519Field.Square(ref difference, in difference);
+            Curve25519Field.Mul(ref z3, in x1, in difference);
+            Curve25519Field.Mul(ref x2, in aa, in bb);
+            Curve25519Field.MulSmall(ref scaled, in e, A24);
+            Curve25519Field.Add(ref combined, in aa, in scaled);
+            Curve25519Field.Mul(ref z2, in e, in combined);
         }
 
         Curve25519Field.ConditionalSwap(ref x2, ref x3, swap);

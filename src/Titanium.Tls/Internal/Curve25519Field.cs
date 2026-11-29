@@ -6,6 +6,9 @@ namespace Titanium.Tls;
 
 /// <summary>
 /// The prime field 2^255 - 19 as five 51-bit limbs. X25519 and Ed25519 share it.
+/// After <c>Carry</c> each limb is below 2^52. Add and Sub stay below 2^54
+/// (Sub adds a multiple of the prime first). Multiply and square inputs are at most 2^54,
+/// so a precomputed <c>19 * limb</c> still fits in 64 bits.
 /// </summary>
 internal struct Curve25519Field
 {
@@ -21,6 +24,11 @@ internal struct Curve25519Field
     internal static Curve25519Field Zero => default;
 
     internal static Curve25519Field One => new() { _z0 = 1 };
+
+    internal static Curve25519Field FromLimbs(ulong z0, ulong z1, ulong z2, ulong z3, ulong z4)
+    {
+        return new Curve25519Field { _z0 = z0, _z1 = z1, _z2 = z2, _z3 = z3, _z4 = z4 };
+    }
 
     internal static Curve25519Field FromUInt64(ulong value)
     {
@@ -104,44 +112,166 @@ internal struct Curve25519Field
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Curve25519Field Square()
     {
-        ulong a0 = _z0;
-        ulong a1 = _z1;
-        ulong a2 = _z2;
-        ulong a3 = _z3;
-        ulong a4 = _z4;
-        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
-        Product(ref z0, ref z0h, a0, a0);
-        Product(ref z0, ref z0h, a1, a4, 38);
-        Product(ref z0, ref z0h, a2, a3, 38);
-        Product(ref z1, ref z1h, a0, a1, 2);
-        Product(ref z1, ref z1h, a2, a4, 38);
-        Product(ref z1, ref z1h, a3, a3, 19);
-        Product(ref z2, ref z2h, a0, a2, 2);
-        Product(ref z2, ref z2h, a1, a1);
-        Product(ref z2, ref z2h, a3, a4, 38);
-        Product(ref z3, ref z3h, a0, a3, 2);
-        Product(ref z3, ref z3h, a1, a2, 2);
-        Product(ref z3, ref z3h, a4, a4, 19);
-        Product(ref z4, ref z4h, a0, a4, 2);
-        Product(ref z4, ref z4h, a1, a3, 2);
-        Product(ref z4, ref z4h, a2, a2);
-        return CarryWide(z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+        Curve25519Field result = default;
+        Square(ref result, in this);
+        return result;
     }
 
     internal Curve25519Field Invert()
     {
-        // a^(2^255 - 21). The exponent is public. Bits 2 and 4 are clear; the rest below bit 255 are set.
-        Curve25519Field result = One;
-        for (int bit = 254; bit >= 0; bit--)
-        {
-            result = result.Square();
-            if (bit is not 2 and not 4)
-            {
-                result *= this;
-            }
-        }
-
+        // z^(2^255 - 21), the public exponent p - 2. 254 squares and 11 multiplies.
+        Curve25519Field z2 = default;
+        Curve25519Field z9 = default;
+        Curve25519Field z11 = default;
+        Curve25519Field z2_5 = default;
+        Curve25519Field z2_10 = default;
+        Curve25519Field z2_20 = default;
+        Curve25519Field z2_40 = default;
+        Curve25519Field z2_50 = default;
+        Curve25519Field z2_100 = default;
+        Curve25519Field z2_200 = default;
+        Curve25519Field z2_250 = default;
+        Curve25519Field result = default;
+        Square(ref z2, in this);
+        SquareTimes(ref z9, in z2, 2);
+        Mul(ref z9, in z9, in this);
+        Mul(ref z11, in z2, in z9);
+        Square(ref z2_5, in z11);
+        Mul(ref z2_5, in z2_5, in z9);
+        SquareTimes(ref z2_10, in z2_5, 5);
+        Mul(ref z2_10, in z2_10, in z2_5);
+        SquareTimes(ref z2_20, in z2_10, 10);
+        Mul(ref z2_20, in z2_20, in z2_10);
+        SquareTimes(ref z2_40, in z2_20, 20);
+        Mul(ref z2_40, in z2_40, in z2_20);
+        SquareTimes(ref z2_50, in z2_40, 10);
+        Mul(ref z2_50, in z2_50, in z2_10);
+        SquareTimes(ref z2_100, in z2_50, 50);
+        Mul(ref z2_100, in z2_100, in z2_50);
+        SquareTimes(ref z2_200, in z2_100, 100);
+        Mul(ref z2_200, in z2_200, in z2_100);
+        SquareTimes(ref z2_250, in z2_200, 50);
+        Mul(ref z2_250, in z2_250, in z2_50);
+        SquareTimes(ref result, in z2_250, 5);
+        Mul(ref result, in result, in z11);
         return result;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Add(ref Curve25519Field result, in Curve25519Field left, in Curve25519Field right)
+    {
+        result._z0 = left._z0 + right._z0;
+        result._z1 = left._z1 + right._z1;
+        result._z2 = left._z2 + right._z2;
+        result._z3 = left._z3 + right._z3;
+        result._z4 = left._z4 + right._z4;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Sub(ref Curve25519Field result, in Curve25519Field left, in Curve25519Field right)
+    {
+        result._z0 = (left._z0 + 0xFFFFFFFFFFFDAUL) - right._z0;
+        result._z1 = (left._z1 + 0xFFFFFFFFFFFFEUL) - right._z1;
+        result._z2 = (left._z2 + 0xFFFFFFFFFFFFEUL) - right._z2;
+        result._z3 = (left._z3 + 0xFFFFFFFFFFFFEUL) - right._z3;
+        result._z4 = (left._z4 + 0xFFFFFFFFFFFFEUL) - right._z4;
+    }
+
+    internal static void Mul(ref Curve25519Field result, in Curve25519Field left, in Curve25519Field right)
+    {
+        ulong b0 = right._z0;
+        ulong b1 = right._z1;
+        ulong b2 = right._z2;
+        ulong b3 = right._z3;
+        ulong b4 = right._z4;
+        ulong b1_19 = b1 * 19;
+        ulong b2_19 = b2 * 19;
+        ulong b3_19 = b3 * 19;
+        ulong b4_19 = b4 * 19;
+        ulong a0 = left._z0;
+        ulong a1 = left._z1;
+        ulong a2 = left._z2;
+        ulong a3 = left._z3;
+        ulong a4 = left._z4;
+        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
+        Accum(ref z0, ref z0h, a0, b0);
+        Accum(ref z0, ref z0h, a1, b4_19);
+        Accum(ref z0, ref z0h, a2, b3_19);
+        Accum(ref z0, ref z0h, a3, b2_19);
+        Accum(ref z0, ref z0h, a4, b1_19);
+        Accum(ref z1, ref z1h, a0, b1);
+        Accum(ref z1, ref z1h, a1, b0);
+        Accum(ref z1, ref z1h, a2, b4_19);
+        Accum(ref z1, ref z1h, a3, b3_19);
+        Accum(ref z1, ref z1h, a4, b2_19);
+        Accum(ref z2, ref z2h, a0, b2);
+        Accum(ref z2, ref z2h, a1, b1);
+        Accum(ref z2, ref z2h, a2, b0);
+        Accum(ref z2, ref z2h, a3, b4_19);
+        Accum(ref z2, ref z2h, a4, b3_19);
+        Accum(ref z3, ref z3h, a0, b3);
+        Accum(ref z3, ref z3h, a1, b2);
+        Accum(ref z3, ref z3h, a2, b1);
+        Accum(ref z3, ref z3h, a3, b0);
+        Accum(ref z3, ref z3h, a4, b4_19);
+        Accum(ref z4, ref z4h, a0, b4);
+        Accum(ref z4, ref z4h, a1, b3);
+        Accum(ref z4, ref z4h, a2, b2);
+        Accum(ref z4, ref z4h, a3, b1);
+        Accum(ref z4, ref z4h, a4, b0);
+        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+    }
+
+    internal static void Square(ref Curve25519Field result, in Curve25519Field value)
+    {
+        ulong a0 = value._z0;
+        ulong a1 = value._z1;
+        ulong a2 = value._z2;
+        ulong a3 = value._z3;
+        ulong a4 = value._z4;
+        ulong a0_2 = a0 << 1;
+        ulong a1_2 = a1 << 1;
+        ulong a3_19 = a3 * 19;
+        ulong a3_38 = a3 * 38;
+        ulong a4_19 = a4 * 19;
+        ulong a4_38 = a4 * 38;
+        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
+        Accum(ref z0, ref z0h, a0, a0);
+        Accum(ref z0, ref z0h, a1, a4_38);
+        Accum(ref z0, ref z0h, a2, a3_38);
+        Accum(ref z1, ref z1h, a0_2, a1);
+        Accum(ref z1, ref z1h, a2, a4_38);
+        Accum(ref z1, ref z1h, a3, a3_19);
+        Accum(ref z2, ref z2h, a0_2, a2);
+        Accum(ref z2, ref z2h, a1, a1);
+        Accum(ref z2, ref z2h, a3, a4_38);
+        Accum(ref z3, ref z3h, a0_2, a3);
+        Accum(ref z3, ref z3h, a1_2, a2);
+        Accum(ref z3, ref z3h, a4, a4_19);
+        Accum(ref z4, ref z4h, a0_2, a4);
+        Accum(ref z4, ref z4h, a1_2, a3);
+        Accum(ref z4, ref z4h, a2, a2);
+        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+    }
+
+    internal static void MulSmall(ref Curve25519Field result, in Curve25519Field value, ulong small)
+    {
+        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
+        Accum(ref z0, ref z0h, value._z0, small);
+        Accum(ref z1, ref z1h, value._z1, small);
+        Accum(ref z2, ref z2h, value._z2, small);
+        Accum(ref z3, ref z3h, value._z3, small);
+        Accum(ref z4, ref z4h, value._z4, small);
+        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+    }
+
+    private static void SquareTimes(ref Curve25519Field result, in Curve25519Field value, int count)
+    {
+        Square(ref result, in value);
+        for (int i = 1; i < count; i++)
+        {
+            Square(ref result, in result);
+        }
     }
 
     internal static void ConditionalSwap(ref Curve25519Field left, ref Curve25519Field right, uint swap)
@@ -158,11 +288,7 @@ internal struct Curve25519Field
     public static Curve25519Field operator +(Curve25519Field left, Curve25519Field right)
     {
         Curve25519Field sum = default;
-        sum._z0 = left._z0 + right._z0;
-        sum._z1 = left._z1 + right._z1;
-        sum._z2 = left._z2 + right._z2;
-        sum._z3 = left._z3 + right._z3;
-        sum._z4 = left._z4 + right._z4;
+        Add(ref sum, in left, in right);
         return sum;
     }
 
@@ -170,55 +296,23 @@ internal struct Curve25519Field
     public static Curve25519Field operator -(Curve25519Field left, Curve25519Field right)
     {
         Curve25519Field difference = default;
-        difference._z0 = (left._z0 + 0xFFFFFFFFFFFDAUL) - right._z0;
-        difference._z1 = (left._z1 + 0xFFFFFFFFFFFFEUL) - right._z1;
-        difference._z2 = (left._z2 + 0xFFFFFFFFFFFFEUL) - right._z2;
-        difference._z3 = (left._z3 + 0xFFFFFFFFFFFFEUL) - right._z3;
-        difference._z4 = (left._z4 + 0xFFFFFFFFFFFFEUL) - right._z4;
+        Sub(ref difference, in left, in right);
         return difference;
     }
 
     public static Curve25519Field operator *(Curve25519Field left, ulong small)
     {
-        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
-        Product(ref z0, ref z0h, left._z0, small);
-        Product(ref z1, ref z1h, left._z1, small);
-        Product(ref z2, ref z2h, left._z2, small);
-        Product(ref z3, ref z3h, left._z3, small);
-        Product(ref z4, ref z4h, left._z4, small);
-        return CarryWide(z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+        Curve25519Field result = default;
+        MulSmall(ref result, in left, small);
+        return result;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Curve25519Field operator *(Curve25519Field left, Curve25519Field right)
     {
-        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
-        Product(ref z0, ref z0h, left._z0, right._z0);
-        Product(ref z1, ref z1h, left._z0, right._z1);
-        Product(ref z1, ref z1h, left._z1, right._z0);
-        Product(ref z2, ref z2h, left._z0, right._z2);
-        Product(ref z2, ref z2h, left._z1, right._z1);
-        Product(ref z2, ref z2h, left._z2, right._z0);
-        Product(ref z3, ref z3h, left._z0, right._z3);
-        Product(ref z3, ref z3h, left._z1, right._z2);
-        Product(ref z3, ref z3h, left._z2, right._z1);
-        Product(ref z3, ref z3h, left._z3, right._z0);
-        Product(ref z4, ref z4h, left._z0, right._z4);
-        Product(ref z4, ref z4h, left._z1, right._z3);
-        Product(ref z4, ref z4h, left._z2, right._z2);
-        Product(ref z4, ref z4h, left._z3, right._z1);
-        Product(ref z4, ref z4h, left._z4, right._z0);
-        Product(ref z0, ref z0h, left._z1, right._z4, 19);
-        Product(ref z0, ref z0h, left._z2, right._z3, 19);
-        Product(ref z0, ref z0h, left._z3, right._z2, 19);
-        Product(ref z0, ref z0h, left._z4, right._z1, 19);
-        Product(ref z1, ref z1h, left._z2, right._z4, 19);
-        Product(ref z1, ref z1h, left._z3, right._z3, 19);
-        Product(ref z1, ref z1h, left._z4, right._z2, 19);
-        Product(ref z2, ref z2h, left._z3, right._z4, 19);
-        Product(ref z2, ref z2h, left._z4, right._z3, 19);
-        Product(ref z3, ref z3h, left._z4, right._z4, 19);
-        return CarryWide(z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+        Curve25519Field result = default;
+        Mul(ref result, in left, in right);
+        return result;
     }
 
     private static Curve25519Field CarryFull(Curve25519Field value)
@@ -253,83 +347,67 @@ internal struct Curve25519Field
         return result;
     }
 
-    private static Curve25519Field CarryWide(
+    private static void Carry(
+        ref Curve25519Field result,
         ulong z0, ulong z0h, ulong z1, ulong z1h, ulong z2, ulong z2h, ulong z3, ulong z3h, ulong z4, ulong z4h)
     {
-        Propagate(ref z0, ref z0h, ref z1, ref z1h);
-        Propagate(ref z1, ref z1h, ref z2, ref z2h);
-        Propagate(ref z2, ref z2h, ref z3, ref z3h);
-        Propagate(ref z3, ref z3h, ref z4, ref z4h);
-        Wrap(ref z4, ref z4h, ref z0, ref z0h);
-        Propagate(ref z0, ref z0h, ref z1, ref z1h);
-        Propagate(ref z1, ref z1h, ref z2, ref z2h);
-        Propagate(ref z2, ref z2h, ref z3, ref z3h);
-        Propagate(ref z3, ref z3h, ref z4, ref z4h);
-        Wrap(ref z4, ref z4h, ref z0, ref z0h);
-        Propagate(ref z0, ref z0h, ref z1, ref z1h);
+        ulong carry = Shift51(z0, z0h);
+        z0 &= LimbMask;
+        AddCarry(ref z1, ref z1h, carry);
+        carry = Shift51(z1, z1h);
+        z1 &= LimbMask;
+        AddCarry(ref z2, ref z2h, carry);
+        carry = Shift51(z2, z2h);
+        z2 &= LimbMask;
+        AddCarry(ref z3, ref z3h, carry);
+        carry = Shift51(z3, z3h);
+        z3 &= LimbMask;
+        AddCarry(ref z4, ref z4h, carry);
+        carry = Shift51(z4, z4h);
+        z4 &= LimbMask;
+        z0 += carry * 19;
+        carry = z0 >> LimbBits;
+        z0 &= LimbMask;
+        z1 += carry;
+        carry = z1 >> LimbBits;
+        z1 &= LimbMask;
+        z2 += carry;
+        carry = z2 >> LimbBits;
+        z2 &= LimbMask;
+        z3 += carry;
+        carry = z3 >> LimbBits;
+        z3 &= LimbMask;
+        z4 += carry;
+        carry = z4 >> LimbBits;
+        z4 &= LimbMask;
+        z0 += carry * 19;
+        carry = z0 >> LimbBits;
+        z0 &= LimbMask;
+        z1 += carry;
 
-        Curve25519Field result = default;
         result._z0 = z0;
         result._z1 = z1;
         result._z2 = z2;
         result._z3 = z3;
         result._z4 = z4;
-        return result;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Product(ref ulong lo, ref ulong hi, ulong left, ulong right)
+    private static ulong Shift51(ulong lo, ulong hi) => (lo >> LimbBits) | (hi << (64 - LimbBits));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddCarry(ref ulong lo, ref ulong hi, ulong carry)
+    {
+        lo += carry;
+        hi += lo < carry ? 1UL : 0UL;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Accum(ref ulong lo, ref ulong hi, ulong left, ulong right)
     {
         ulong high = Math.BigMul(left, right, out ulong low);
-        ulong sum = lo + low;
-        hi += high + CarryBit(lo, low, sum);
-        lo = sum;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Product(ref ulong lo, ref ulong hi, ulong left, ulong right, ulong scale)
-    {
-        ulong high = Math.BigMul(left, right, out ulong low);
-        ulong scaledHigh = Math.BigMul(low, scale, out ulong scaledLow);
-        _ = Math.BigMul(high, scale, out ulong highScaleLow);
-        ulong sum = lo + scaledLow;
-        ulong carry = CarryBit(lo, scaledLow, sum);
-        ulong mid = scaledHigh + highScaleLow;
-        ulong midCarry = CarryBit(scaledHigh, highScaleLow, mid);
-        ulong hiSum = hi + mid + carry;
-        lo = sum;
-        hi = hiSum + midCarry;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Propagate(ref ulong lo, ref ulong hi, ref ulong next, ref ulong nextHi)
-    {
-        ulong carry = (lo >> LimbBits) | (hi << (64 - LimbBits));
-        ulong carryHi = hi >> LimbBits;
-        lo &= LimbMask;
-        hi = 0;
-        ulong sum = next + carry;
-        nextHi += carryHi + CarryBit(next, carry, sum);
-        next = sum;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Wrap(ref ulong lo, ref ulong hi, ref ulong next, ref ulong nextHi)
-    {
-        ulong carry = (lo >> LimbBits) | (hi << (64 - LimbBits));
-        ulong carryHi = hi >> LimbBits;
-        lo &= LimbMask;
-        hi = 0;
-        ulong high = Math.BigMul(carry, 19, out ulong low);
-        _ = Math.BigMul(carryHi, 19, out ulong carryHiLow);
-        ulong sum = next + low;
-        nextHi += high + carryHiLow + CarryBit(next, low, sum);
-        next = sum;
-    }
-
-    private static ulong CarryBit(ulong left, ulong right, ulong sum)
-    {
-        return ((left & right) | ((left | right) & ~sum)) >> 63;
+        lo += low;
+        hi += high + (lo < low ? 1UL : 0UL);
     }
 
     private static ulong Load(ReadOnlySpan<byte> bytes, int offset)

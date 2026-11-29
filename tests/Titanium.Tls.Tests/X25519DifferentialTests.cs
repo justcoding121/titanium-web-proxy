@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Security.Cryptography;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -20,6 +21,60 @@ public sealed class X25519DifferentialTests
         AssertMatches(10_000);
     }
 
+    [TestMethod]
+    public void ScalarMultMatchesBigIntegerOnExtremeAndRandomPairs()
+    {
+        AssertBigInteger(new byte[32], new byte[32]);
+        byte[] ones = new byte[32];
+        Array.Fill(ones, (byte)0xFF);
+        AssertBigInteger(ones, ones);
+        byte[] scalar = new byte[32];
+        byte[] point = new byte[32];
+        var random = new Random(7748);
+        for (int i = 0; i < 64; i++)
+        {
+            random.NextBytes(scalar);
+            random.NextBytes(point);
+            AssertBigInteger(scalar, point);
+        }
+    }
+
+    [TestMethod]
+    public void MaxBoundLimbsMatchBigInteger()
+    {
+        const ulong max = (1UL << 54) - 1;
+        ulong r0 = max;
+        ulong r1 = max - 19;
+        ulong r2 = max / 3;
+        ulong r3 = 1;
+        ulong r4 = max;
+        Curve25519Field left = Curve25519Field.FromLimbs(max, max, max, max, max);
+        Curve25519Field right = Curve25519Field.FromLimbs(r0, r1, r2, r3, r4);
+        BigInteger leftValue = Limbs(max, max, max, max, max);
+        BigInteger rightValue = Limbs(r0, r1, r2, r3, r4);
+        Curve25519Field product = default;
+        Curve25519Field.Mul(ref product, in left, in right);
+        AssertField(product, leftValue * rightValue);
+        Curve25519Field square = default;
+        Curve25519Field.Square(ref square, in left);
+        AssertField(square, leftValue * leftValue);
+    }
+
+    [TestMethod]
+    [TestCategory("Slow")]
+    [Timeout(900000)]
+    public void ScalarMultMatchesBigIntegerOnOneHundredThousandPairs()
+    {
+        byte[] scalar = new byte[32];
+        byte[] point = new byte[32];
+        for (int i = 0; i < 100_000; i++)
+        {
+            RandomNumberGenerator.Fill(scalar);
+            RandomNumberGenerator.Fill(point);
+            AssertBigInteger(scalar, point);
+        }
+    }
+
     private static void AssertMatches(int pairs)
     {
         byte[] scalar = new byte[32];
@@ -35,5 +90,103 @@ public sealed class X25519DifferentialTests
             Org.BouncyCastle.Math.EC.Rfc7748.X25519.ScalarMult(scalar, 0, point, 0, theirs, 0);
             Assert.IsTrue(ours.AsSpan().SequenceEqual(theirs), $"pair {i}");
         }
+    }
+
+    private static void AssertBigInteger(byte[] scalar, byte[] point)
+    {
+        byte[] ours = new byte[32];
+        X25519.ScalarMult(scalar, point, ours);
+        byte[] theirs = ReferenceLadder(scalar, point);
+        Assert.IsTrue(ours.AsSpan().SequenceEqual(theirs));
+    }
+
+    private static void AssertField(Curve25519Field value, BigInteger expected)
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        value.ToBytes(bytes);
+        Assert.IsTrue(bytes.SequenceEqual(Encode(expected)));
+    }
+
+    private static BigInteger Limbs(ulong z0, ulong z1, ulong z2, ulong z3, ulong z4)
+    {
+        return new BigInteger(z0)
+            + (new BigInteger(z1) << 51)
+            + (new BigInteger(z2) << 102)
+            + (new BigInteger(z3) << 153)
+            + (new BigInteger(z4) << 204);
+    }
+
+    private static byte[] ReferenceLadder(ReadOnlySpan<byte> scalar, ReadOnlySpan<byte> uCoordinate)
+    {
+        Span<byte> clamped = stackalloc byte[32];
+        scalar.CopyTo(clamped);
+        clamped[0] &= 248;
+        clamped[31] &= 127;
+        clamped[31] |= 64;
+        Span<byte> uBytes = stackalloc byte[32];
+        uCoordinate.CopyTo(uBytes);
+        uBytes[31] &= 127;
+        BigInteger prime = (BigInteger.One << 255) - 19;
+        BigInteger x1 = Decode(uBytes);
+        BigInteger x2 = BigInteger.One;
+        BigInteger z2 = BigInteger.Zero;
+        BigInteger x3 = x1;
+        BigInteger z3 = BigInteger.One;
+        int swap = 0;
+        for (int bit = 254; bit >= 0; bit--)
+        {
+            int current = (clamped[bit >> 3] >> (bit & 7)) & 1;
+            swap ^= current;
+            if (swap != 0)
+            {
+                (x2, x3) = (x3, x2);
+                (z2, z3) = (z3, z2);
+            }
+
+            swap = current;
+            BigInteger a = Mod(x2 + z2, prime);
+            BigInteger aa = Mod(a * a, prime);
+            BigInteger b = Mod(x2 - z2, prime);
+            BigInteger bb = Mod(b * b, prime);
+            BigInteger e = Mod(aa - bb, prime);
+            BigInteger c = Mod(x3 + z3, prime);
+            BigInteger d = Mod(x3 - z3, prime);
+            BigInteger da = Mod(d * a, prime);
+            BigInteger cb = Mod(c * b, prime);
+            BigInteger x3n = Mod((da + cb) * (da + cb), prime);
+            BigInteger z3n = Mod(x1 * Mod((da - cb) * (da - cb), prime), prime);
+            BigInteger x2n = Mod(aa * bb, prime);
+            BigInteger z2n = Mod(e * Mod(aa + (121665 * e), prime), prime);
+            x2 = x2n;
+            z2 = z2n;
+            x3 = x3n;
+            z3 = z3n;
+        }
+
+        BigInteger result = Mod(x2 * BigInteger.ModPow(z2, prime - 2, prime), prime);
+        return Encode(result);
+    }
+
+    private static BigInteger Decode(ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> little = stackalloc byte[33];
+        bytes.CopyTo(little);
+        return new BigInteger(little, isUnsigned: true, isBigEndian: false);
+    }
+
+    private static byte[] Encode(BigInteger value)
+    {
+        BigInteger prime = (BigInteger.One << 255) - 19;
+        value = Mod(value, prime);
+        byte[] raw = value.ToByteArray(isUnsigned: true, isBigEndian: false);
+        var encoded = new byte[32];
+        raw.AsSpan(0, Math.Min(32, raw.Length)).CopyTo(encoded);
+        return encoded;
+    }
+
+    private static BigInteger Mod(BigInteger value, BigInteger prime)
+    {
+        value %= prime;
+        return value.Sign < 0 ? value + prime : value;
     }
 }
