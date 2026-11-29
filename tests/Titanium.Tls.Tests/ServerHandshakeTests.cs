@@ -229,9 +229,24 @@ public sealed class ServerHandshakeTests
     }
 
     [TestMethod]
-    public void RsaCertificateWithoutAMatchingSchemeFails()
+    public void RsaCertificateIsAcceptedWhenPssIsOffered()
     {
         using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var client = new TlsEngine(TlsRole.Client);
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = certificate }, output);
+        Assert.AreEqual(TlsEngineState.WaitFinished, server.State);
+    }
+
+    [TestMethod]
+    public void RsaCertificateBelow2048Fails()
+    {
+        using var rsa = RSA.Create(1024);
         var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         AssertAlert(certificate, new TlsServerSelection { Certificate = certificate }, 40);
