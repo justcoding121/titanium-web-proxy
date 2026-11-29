@@ -7,12 +7,23 @@ namespace Titanium.Inspector.Tests;
 
 /// <summary>
 /// Always on top is <c>NSFloatingWindowLevel</c> on macOS, which floats above every app, so a topmost
-/// Inspector covered the Finder window it had just opened. Yielding lifts the float for good (no
-/// timer) and the user's choice returns when they come back to Inspector.
+/// Inspector covered the Finder window it had just opened. Yielding lifts the float, and the user's
+/// choice returns when they come back to Inspector, or when nothing takes focus.
 /// </summary>
 [TestClass]
 public class TopmostActivationGuardTests
 {
+    [TestInitialize]
+    public void KeepTheFocusTimerOffTheHeadlessDispatcher()
+    {
+        // A real DispatcherTimer outlives a window that was never shown (Close does not raise Closed)
+        // and Avalonia's headless session throws while disposing that dispatcher.
+        TopmostActivationGuard.ScheduleFocusTimeoutForTests = static _ => { };
+    }
+
+    [TestCleanup]
+    public void ClearTheFocusTimerSeam() => TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+
     [TestMethod]
     public async Task Yield_DropsTheFloat_AndComingBackRestoresTheUsersChoice()
     {
@@ -171,6 +182,64 @@ public class TopmostActivationGuardTests
             finally
             {
                 main.Close();
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// The folder never took focus (portal prompt, another workspace, launcher still handing off).
+    /// Nothing activated or deactivated, so the float comes back. A plain timer while inactive must not.
+    /// </summary>
+    [TestMethod]
+    public async Task Yield_RestoresTheFloat_WhenNothingTakesFocus()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        await session.Dispatch(() =>
+        {
+            Action? fire = null;
+            TopmostActivationGuard.ScheduleFocusTimeoutForTests = callback => fire = callback;
+            var window = new Window { Topmost = true };
+            TopmostActivationGuard.Attach(window);
+            try
+            {
+                TopmostActivationGuard.Yield(window);
+                Assert.IsFalse(window.Topmost);
+                Assert.IsNotNull(fire);
+                fire!();
+                Assert.IsTrue(window.Topmost, "The folder did not come forward, so Always on top returns.");
+            }
+            finally
+            {
+                TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+                window.Close();
+            }
+        }, CancellationToken.None);
+    }
+
+    [TestMethod]
+    public async Task Yield_DoesNotRestore_WhileAnotherWindowHasFocus()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        await session.Dispatch(() =>
+        {
+            Action? fire = null;
+            TopmostActivationGuard.ScheduleFocusTimeoutForTests = callback => fire = callback;
+            var window = new Window { Topmost = true };
+            TopmostActivationGuard.Attach(window);
+            try
+            {
+                TopmostActivationGuard.Yield(window);
+                TopmostActivationGuard.DeactivateForTests();
+                Assert.IsNotNull(fire);
+                fire!();
+                Assert.IsFalse(
+                    window.Topmost,
+                    "Focus left Inspector. Restoring now would cover the folder.");
+            }
+            finally
+            {
+                TopmostActivationGuard.ScheduleFocusTimeoutForTests = null;
+                window.Close();
             }
         }, CancellationToken.None);
     }

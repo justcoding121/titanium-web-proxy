@@ -36,6 +36,47 @@ sys.exit(1 if missing or mismatch else 0)
 PY
 }
 
+# The published client emits the apply script. When that script names done_path it
+# writes apply.done only after the overlay. A marker file is copied earlier, and
+# `titanium version` still works with the old DLL, so neither is completion.
+# Clients that cannot write apply.done are polled by hash instead.
+wait_for_overlay() {
+  local apply_done="$1"
+  local apply_script="$2"
+  local install_dir="$3"
+  local candidate_zip="$4"
+  local done_limit="${WAIT_DONE_SECONDS:-90}"
+  local hash_limit="${WAIT_HASH_SECONDS:-30}"
+  local i writes_done=0
+  for i in $(seq 1 "$done_limit"); do
+    if [[ -f "$apply_script" ]] && grep -q 'done_path' "$apply_script"; then
+      writes_done=1
+      break
+    fi
+    # The script is emitted before the copy. Don't spend the whole budget looking for it.
+    if [[ "$i" -ge 5 ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$writes_done" -eq 1 ]]; then
+    for _ in $(seq 1 "$done_limit"); do
+      if [[ -f "$apply_done" ]] && grep -qF 'ok version=' "$apply_done" 2>/dev/null; then
+        return 0
+      fi
+      sleep 1
+    done
+    return 1
+  fi
+  for _ in $(seq 1 "$hash_limit"); do
+    if assert_files_match "$candidate_zip" "$install_dir"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 self_test() {
   if ! command -v python3 >/dev/null 2>&1; then
     echo "ASSERT: python3 required for cli-upgrade-from-published self-test" >&2
@@ -69,6 +110,42 @@ PY
     echo "ASSERT: self-test hash compare should fail on a mismatch" >&2
     exit 1
   fi
+  # Lagging overlay: done_path means a marker must not finish the wait.
+  local lag="$tmp/lag"
+  mkdir -p "$lag/install"
+  printf 'stale\n' >"$lag/install/a.txt"
+  printf 'done_path=/tmp/apply.done\n' >"$lag/apply.sh"
+  printf 'cli-upgrade-from-published-99\n' >"$lag/install/smoke-marker.txt"
+  (
+    sleep 1
+    cp "$tmp/src/a.txt" "$lag/install/a.txt"
+    printf 'ok version=99.0.0-smoke relaunch_rc=0\n' >"$lag/apply.done"
+  ) &
+  local lag_pid=$!
+  if ! WAIT_DONE_SECONDS=5 WAIT_HASH_SECONDS=2 wait_for_overlay \
+      "$lag/apply.done" "$lag/apply.sh" "$lag/install" "$tmp/c.zip"; then
+    echo "ASSERT: self-test lagging overlay should pass once apply.done is written" >&2
+    kill "$lag_pid" 2>/dev/null || true
+    exit 1
+  fi
+  wait "$lag_pid" || true
+  if [[ ! -f "$lag/apply.done" ]]; then
+    echo "ASSERT: self-test returned before apply.done" >&2
+    exit 1
+  fi
+  assert_files_match "$tmp/c.zip" "$lag/install"
+
+  # No done_path, and the DLL never matches: the marker must not count as success.
+  local stuck="$tmp/stuck"
+  mkdir -p "$stuck/install"
+  printf 'stale\n' >"$stuck/install/a.txt"
+  printf 'cp -a "$src" "$dest"\n' >"$stuck/apply.sh"
+  if WAIT_DONE_SECONDS=3 WAIT_HASH_SECONDS=2 wait_for_overlay \
+      "$stuck/apply.done" "$stuck/apply.sh" "$stuck/install" "$tmp/c.zip"; then
+    echo "ASSERT: self-test must fail when the DLL never matches" >&2
+    exit 1
+  fi
+
   rm -rf "$tmp"
   echo "cli-upgrade-from-published self-test ok (feed=$feed_port)"
 }
@@ -233,25 +310,15 @@ if [[ "$rc" -ne 0 ]]; then
   exit 1
 fi
 
-# Wait for the detached apply to finish. Prefer apply.done from candidate
-# clients; fall back to marker + runnable binary for older published clients
-# that still write identity in the parent before StartDetached.
+# Wait for the detached apply to finish. A script that names done_path is not
+# done until apply.done says so. Older clients that cannot write it are polled
+# by hash for 30s; the marker alone is not success.
 apply_done="${TMPDIR:-/tmp}/TitaniumCli-update/apply.done"
 apply_script="${TMPDIR:-/tmp}/TitaniumCli-update/apply-cli-update.sh"
 applied=0
-for _ in $(seq 1 90); do
-  if [[ -f "$apply_done" ]] && grep -qF "ok version=" "$apply_done" 2>/dev/null; then
-    applied=1
-    break
-  fi
-  if [[ -f "$old/$marker_name" ]] && grep -qF "$marker_value" "$old/$marker_name" 2>/dev/null; then
-    if "$bin" version >/dev/null 2>&1; then
-      applied=1
-      break
-    fi
-  fi
-  sleep 1
-done
+if wait_for_overlay "$apply_done" "$apply_script" "$old" "$feed/cli.zip"; then
+  applied=1
+fi
 if [[ -f "$apply_done" ]]; then
   cat "$apply_done"
 fi

@@ -67,11 +67,21 @@ const target = computed(() =>
 
 const isMobile = computed(() => platform.value?.os === 'mobile')
 
+/** macOS without an arch hint is a suggestion, not a detection. */
+const archKnown = computed(() => {
+  const p = platform.value
+  if (!p) return false
+  if (p.os === 'macos') return p.arch === 'arm64' || p.arch === 'x64'
+  return p.os === 'windows' || p.os === 'linux'
+})
+
 const detectedLabel = computed(() => {
   const t = target.value
   if (!t) return null
   return t.detail ? `${t.label} · ${t.detail}` : t.label
 })
+
+const bannerKind = computed(() => (archKnown.value ? 'Detected' : 'Suggested'))
 </script>
 
 <template>
@@ -84,7 +94,7 @@ const detectedLabel = computed(() => {
         are below.
       </template>
       <template v-else-if="detectedLabel">
-        <span class="download-picks__detected">Detected: {{ detectedLabel }}</span>
+        <span class="download-picks__detected">{{ bannerKind }}: {{ detectedLabel }}</span>
         <span v-if="version" class="download-picks__version">{{ version }}</span>
         <a class="download-picks__reset" href="#stable-inspector">Not your platform?</a>
       </template>
