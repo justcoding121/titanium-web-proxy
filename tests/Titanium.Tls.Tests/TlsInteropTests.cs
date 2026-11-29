@@ -170,6 +170,7 @@ public sealed class TlsInteropTests
     }
 
     [TestMethod]
+    [TestCategory("Slow")]
     [Timeout(14400000)]
     public async Task SeededSampleAgreesWithOpenSsl()
     {
