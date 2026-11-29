@@ -126,15 +126,8 @@ internal static class TopmostActivationGuard
     /// <summary>Test seam: observes the intent tracked for <paramref name="window"/>.</summary>
     internal static bool RequestedForTests(Window window)
     {
-        foreach (var guard in Guards)
-        {
-            if (ReferenceEquals(guard.Window, window))
-            {
-                return guard.Requested;
-            }
-        }
-
-        return window.Topmost;
+        var guard = Guards.Find(g => ReferenceEquals(g.Window, window));
+        return guard is null ? window.Topmost : guard.Requested;
     }
 
     /// <summary>Test seam: headless windows never raise the platform activation callback.</summary>

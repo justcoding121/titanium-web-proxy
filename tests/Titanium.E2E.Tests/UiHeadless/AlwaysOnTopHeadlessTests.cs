@@ -43,10 +43,12 @@ public class AlwaysOnTopHeadlessTests
             dialog = new SimpleConfirmDialog();
             _ = dialog.ShowDialog(fx.Window);
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            // Topmost is thread-affine once the platform window exists. macOS rejects the read
+            // from the test thread; Windows headless often does not.
+            Assert.IsTrue(dialog.Topmost, "A modal must share the topmost main window's level.");
         });
 
         Assert.IsNotNull(dialog);
-        Assert.IsTrue(dialog!.Topmost, "A modal must share the topmost main window's level.");
 
         await fx.DispatchAsync(() =>
         {

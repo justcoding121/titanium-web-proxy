@@ -47,19 +47,14 @@ internal static class WindowForegroundYielder
             try
             {
                 YieldedForTests?.Invoke(requestingWindow);
-                Apply(requestingWindow);
+                // Step the whole app out of the way, not just the clicked window: the main window is
+                // also floating, and handing focus back to it here would put Inspector over the folder.
+                TopmostActivationGuard.YieldAll();
             }
             catch
             {
                 // Cosmetic: a failure here must not turn a successful open into an error.
             }
         });
-    }
-
-    private static void Apply(Window window)
-    {
-        // Step the whole app out of the way, not just the clicked window: the main window is also
-        // floating, and handing focus back to it here would put Inspector over the folder again.
-        TopmostActivationGuard.YieldAll();
     }
 }

@@ -105,7 +105,18 @@ public class WindowForegroundYielderTests
     [TestMethod]
     public void Yield_IgnoresANullWindow()
     {
-        // Must not throw; the caller passes whatever window it has.
-        WindowForegroundYielder.YieldToOpenedWindowSoon(null);
+        var calls = 0;
+        var previous = WindowForegroundYielder.YieldedForTests;
+        WindowForegroundYielder.YieldedForTests = _ => calls++;
+        try
+        {
+            // A missing window is not a yield, and it must not throw.
+            WindowForegroundYielder.YieldToOpenedWindowSoon(null);
+            Assert.AreEqual(0, calls);
+        }
+        finally
+        {
+            WindowForegroundYielder.YieldedForTests = previous;
+        }
     }
 }
