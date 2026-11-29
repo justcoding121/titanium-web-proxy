@@ -392,6 +392,11 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    // Timers that are all due at once are handled in one pass. More back-to-back passes than this mean a stuck deadline.
+    internal const int MaxImmediateTimeouts = 16;
+
+    internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
+
     private const int DrainBufferBytes = 65536;
 
     private const int DrainSlices = 64;
@@ -450,6 +455,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var wait = new QuicReceiveWait(cancellationToken);
+        int immediate = 0;
         try
         {
             await FlushAsync().ConfigureAwait(false);
@@ -462,19 +468,23 @@ internal sealed class QuicConnectionSession : IDisposable
                 if (due is DateTimeOffset deadline)
                 {
                     TimeSpan delay = deadline - now;
-                    if (delay <= TimeSpan.Zero)
+                    if (delay > TimeSpan.Zero)
                     {
+                        immediate = 0;
+                        armed = delay;
+                    }
+                    else if (immediate < MaxImmediateTimeouts)
+                    {
+                        // The core moves its next deadline past now, so the next pass reads a future one.
+                        immediate++;
                         Timeout(now);
                         await FlushAsync().ConfigureAwait(false);
-                        if (!_transport.DatagramPending)
-                        {
-                            await Task.Delay(1, cancellationToken).ConfigureAwait(false);
-                            continue;
-                        }
+                        continue;
                     }
                     else
                     {
-                        armed = delay;
+                        // A deadline that never advances would spin here. A datagram still wakes this wait.
+                        armed = StuckTimerRetry;
                     }
                 }
 
@@ -482,6 +492,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
+                    immediate = 0;
                     PathInfo path = PathOf(LocalEndPoint, RemoteEndPoint);
                     Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
                     NotifyStreams();

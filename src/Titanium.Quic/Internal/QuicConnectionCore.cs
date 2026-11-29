@@ -220,6 +220,12 @@ internal sealed partial class QuicConnectionCore
 
     internal DateTimeOffset? NextTimeout()
     {
+        // A connection that timed out or took a stateless reset sends nothing more, so no timer can still be due.
+        if (IdleTimedOut || ClosedByStatelessReset)
+        {
+            return null;
+        }
+
         DateTimeOffset? soonest = _loss.Timeout;
         Consider(PaceDeadline(), ref soonest);
         Consider(_idleDeadline, ref soonest);
@@ -271,6 +277,8 @@ internal sealed partial class QuicConnectionCore
         {
             IdleTimedOut = true;
             IsClosed = true;
+            _idleDeadline = null;
+            _keepAliveDeadline = null;
             return true;
         }
 

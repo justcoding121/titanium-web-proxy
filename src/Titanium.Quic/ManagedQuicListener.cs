@@ -219,6 +219,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var wait = new QuicReceiveWait(cancellationToken);
+        int immediate = 0;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -228,15 +229,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 TimeSpan? armed = null;
                 if (waitFor <= TimeSpan.Zero)
                 {
-                    await OnTimeoutAsync(now).ConfigureAwait(false);
-                    if (!_transport.DatagramPending)
+                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
                     {
-                        await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                        // Each session moves its next deadline past now, so the next pass reads a future one.
+                        immediate++;
+                        await OnTimeoutAsync(now).ConfigureAwait(false);
                         continue;
                     }
+
+                    // A deadline that never advances would spin here. A datagram still wakes this wait.
+                    armed = QuicConnectionSession.StuckTimerRetry;
                 }
                 else if (waitFor < TimeSpan.MaxValue)
                 {
+                    immediate = 0;
                     armed = waitFor;
                 }
 
@@ -244,6 +250,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
+                    immediate = 0;
                     var copy = new byte[received.Count];
                     buffer.AsSpan(0, received.Count).CopyTo(copy);
                     await OnDatagramAsync(copy, received.Remote, cancellationToken).ConfigureAwait(false);
