@@ -2,6 +2,66 @@ Parity work for the managed TLS and QUIC stacks. A direct fix is a cause already
 
 The unit and full-test jobs exclude `TestCategory=Perf` until the managed-stack workflow runs that category. Run the guards with `--filter TestCategory=Perf`.
 
+## Parity cells, three operating systems
+
+Re-measurement on 2026-11-29 at `4ddf70612`, after D1 through D4. Three Release BenchmarkDotNet runs per OS, median of the three run medians. A ratio is the platform median divided by the managed median on every cell, including bulk. `PASS` is `>= 1.00`; `PASS (noise)` is `0.98..<1.00` with overlapping 99.9% intervals; anything else is `FAIL`.
+
+The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-run exports are under `src/Titanium.Tls/design/perf-baselines/<machine>/` and `src/Titanium.Quic/design/perf-baselines/<machine>/`. "Before" is the 2026-11-27 run of the same cell on this PC for the Windows rows, and the `linuxmini.md` figures for the QUIC rows; the TLS comparisons had not been run on linuxmini or macmini before, so those before cells are blank.
+
+| OS | Cell | Before | Now | 99.9% overlap | Verdict |
+| --- | --- | ---: | ---: | --- | --- |
+| Windows | TLS full handshake, loopback | 0.75 | 1.13 | yes | `PASS` |
+| Windows | TLS full handshake, in-memory | 0.69 | 1.17 | yes | `PASS` |
+| Windows | TLS resumed handshake, loopback | 1.25 | 2.09 | no | `PASS` |
+| Windows | TLS resumed handshake, in-memory | 1.23 | 1.61 | no | `PASS` |
+| Windows | TLS 256 MiB, loopback, 16 KiB writes | 0.99 | 0.99 | yes | `PASS (noise)` |
+| Windows | TLS 256 MiB, loopback, 64 KiB writes | 1.01 | 1.01 | yes | `PASS` |
+| Windows | TLS 256 MiB, in-memory, 16 KiB writes | 1.13 | 1.31 | yes | `PASS` |
+| Windows | TLS 256 MiB, in-memory, 64 KiB writes | 1.14 | 1.37 | yes | `PASS` |
+| Windows | TLS 100-byte exchange, loopback | 1.15 | 1.13 | yes | `PASS` |
+| Windows | TLS 1 KiB exchange, loopback | 1.47 | 1.08 | yes | `PASS` |
+| Windows | TLS 100-byte exchange, in-memory | 1.11 | 1.26 | yes | `PASS` |
+| Windows | TLS 1 KiB exchange, in-memory | 1.05 | 1.17 | yes | `PASS` |
+| Windows | QUIC handshake, small, bulk | — | — | — | managed-only, no platform listener on Windows |
+| linuxmini | TLS full handshake, loopback | — | 0.74 | yes | `FAIL` |
+| linuxmini | TLS full handshake, in-memory | — | 0.69 | no | `FAIL` |
+| linuxmini | TLS resumed handshake, loopback | — | 0.81 | yes | `FAIL` |
+| linuxmini | TLS resumed handshake, in-memory | — | 0.62 | yes | `FAIL` |
+| linuxmini | TLS 256 MiB, loopback, 16 KiB writes | — | 1.06 | yes | `PASS` |
+| linuxmini | TLS 256 MiB, loopback, 64 KiB writes | — | 0.68 | no | `FAIL` |
+| linuxmini | TLS 256 MiB, in-memory, 16 KiB writes | — | 1.19 | yes | `PASS` |
+| linuxmini | TLS 256 MiB, in-memory, 64 KiB writes | — | 2.17 | no | `PASS` |
+| linuxmini | TLS 100-byte exchange, loopback | — | 1.13 | no | `PASS` |
+| linuxmini | TLS 1 KiB exchange, loopback | — | 1.10 | no | `PASS` |
+| linuxmini | TLS 100-byte exchange, in-memory | — | 0.97 | yes | `FAIL` |
+| linuxmini | TLS 1 KiB exchange, in-memory | — | 0.99 | yes | `PASS (noise)` |
+| linuxmini | QUIC handshake, loopback | 0.661 | 0.68 | no | `FAIL` |
+| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.434 | 0.35 | no | `FAIL` |
+| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.068 | 0.07 | no | `FAIL` |
+| macmini | all TLS and QUIC cells | — | — | — | managed-only: the platform TLS provider refuses TLS 1.3, and no platform QUIC listener was started |
+
+Twelve of the twelve Windows TLS cells pass. linuxmini passes six of twelve TLS cells and none of the three QUIC cells. macmini contributes managed-only numbers and no parity verdicts.
+
+Of the twenty-seven cells that carry a platform reference, eighteen pass and nine fail. One of the eighteen passes in the noise band: Windows loopback 16 KiB bulk at 0.99, with overlapping intervals, and linuxmini in-memory 1 KiB exchange at 0.99 the same way. The nine failures are the four linuxmini TLS handshake rows at 0.74, 0.69, 0.81, and 0.62; the linuxmini loopback 64 KiB bulk row at 0.68; the linuxmini in-memory 100-byte exchange at 0.97; and the three linuxmini QUIC rows at 0.68, 0.35, and 0.07.
+
+### What the two linuxmini TLS bulk rows mean
+
+The platform 256 MiB cell on linuxmini moves between two modes and the managed cell does not, so the loopback rows at 16 KiB (1.06) and 64 KiB (0.68) writes are one unstable platform reference rather than two independent results. Across the three main runs and three extra bulk-only runs the platform medians at 16 KiB writes were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms; the managed medians were 154.9 to 156.8 ms in all six. At 64 KiB writes the platform medians were 100.7, 105.6, 109.0, 97.2, 107.2, and 107.5 ms against 154.5 to 156.8 ms managed. The in-memory 64 KiB row shows the same split (120.2, 120.1, and 121.9 ms platform against 54.1 to 55.8 ms managed), while in-memory 16 KiB is the one bulk size where the platform is consistently faster (66.1 to 66.5 ms against 54.3 to 55.9 ms). Take the 16 KiB rows as the bulk evidence and treat the 64 KiB rows as a reference that needs a longer platform sample before anyone acts on them.
+
+### What the linuxmini handshake rows mean
+
+The platform handshake on linuxmini is about 0.87 ms, which is 2.7 times faster than the same cell on this PC (2.39 ms in-memory), while the managed handshake is 1.28 ms against 2.03 ms. The managed win on Windows is therefore a slower platform reference, not a faster managed stack: the managed handshake is 1.9 times faster on linuxmini than on Windows and the platform handshake is 2.7 times faster. The 0.69 to 0.81 ratios are the honest cross-OS verdict and the Windows 1.13 to 1.17 rows should not be read as evidence that the managed handshake is at parity in general.
+
+The platform's resumed handshake is not faster than its own full handshake on linuxmini (1.047 against 1.042 ms on loopback, 0.877 against 0.875 ms in-memory), so the platform half of the resumed cells may not be resuming at all. The managed half does resume: the benchmark throws if `AcceptedResumption` is false.
+
+### macmini platform TLS
+
+Every platform TLS cell on macmini failed in setup with `PlatformNotSupportedException: The requested security protocol is not supported`, raised from `System.Net.SslProtocolsValidation.ValidateContiguous` when `SslStream` is asked for `SslProtocols.Tls13`. A standalone probe on that machine confirmed the platform stack cannot complete TLS 1.3 at all, including against an OpenSSL 3.5.9 `s_server -tls1_3`; it negotiates TLS 1.2 when neither side forces 1.3. The managed stack speaks only TLS 1.3, so a TLS 1.2 platform cell would not be a peer. The platform TLS comparison stays on Windows and linuxmini.
+
+### Where the remaining gap is
+
+The managed QUIC gaps on linuxmini are handshake 0.68, small 0.35, and bulk 0.07. Across D3 and D4 the handshake went from 0.355 to 0.68 and the bulk cell from 0.012 to 0.07, and managed bulk still allocates about 355 KB per 64 KiB against 68 KB platform. The small cell moved the wrong way between the D3 run (0.434) and this one (0.35). The linuxmini TLS gap is the handshake, at 0.69 to 0.81, plus the in-memory 100-byte exchange at 0.97. Those four TLS cells and the three QUIC cells are what the playbook entries below are for.
+
 ## Direct (certain)
 
 Before numbers are the measurements already on record. After is filled when the fix is re-measured (3 runs, median).

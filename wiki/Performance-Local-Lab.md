@@ -9,6 +9,11 @@ Playbook (harness, dumps, stage timing, Memory techniques) stays on [Performance
 - [Local Windows lab (developer laptop)](#user-content-local-windows-lab-developer-laptop)
 - [Local saturation control (laptop)](#user-content-local-saturation-control-laptop)
 - [Editions (CLI / Plus stress)](#user-content-editions-cli--plus-stress)
+- [Managed TLS on this PC](#user-content-managed-tls-on-this-pc)
+- [Managed TLS on linuxmini](#user-content-managed-tls-on-linuxmini)
+- [Managed TLS on macmini](#user-content-managed-tls-on-macmini)
+- [Managed QUIC on linuxmini](#user-content-managed-quic-on-linuxmini)
+- [Managed QUIC on this PC and on macmini](#user-content-managed-quic-on-this-pc-and-on-macmini)
 
 ## Local Windows lab (developer laptop)
 
@@ -263,31 +268,98 @@ These rows are `TlsStream` against `SslStream` on this machine, not the laptop t
 | CPU | AMD Ryzen 5 7640HS, 6 cores / 12 threads |
 | RAM | 13.8 GiB |
 | SDK / runtime | .NET SDK 10.0.404, runtime 10.0.15 |
-| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations. The runner switched the power plan to High performance for the timed job and restored Balanced afterwards. |
+| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations. Three Release runs; the medians below are the median of the three run medians. The runner switched the power plan to High performance for the timed job and restored Balanced afterwards. |
 | Handshake | ECDSA P-256, X25519, AES-128-GCM. Both peers are in one process. The certificate callback accepts the self-signed leaf. |
 
-A ratio is managed throughput divided by platform throughput, from medians. Above 1.00 the managed stack is faster. JSON exports are in `src/Titanium.Tls/design/perf-baselines/`.
+A ratio is managed throughput divided by platform throughput, from medians. Above 1.00 the managed stack is faster. The re-measurement on 2026-11-29 is after D2. Per-run JSON exports are in `src/Titanium.Tls/design/perf-baselines/local-windows/`.
 
 | Cell | Platform median | Managed median | Ratio | Gate |
 | --- | ---: | ---: | ---: | --- |
-| Full handshake, loopback | 3.405 ms | 4.545 ms | 0.75 | 0.90, missed |
-| Full handshake, in-memory | 2.638 ms | 3.803 ms | 0.69 | 0.90, missed |
-| Resumed handshake, loopback | 3.528 ms | 2.823 ms | 1.25 | not a resumption gate: the platform cell was not faster than its full handshake |
-| Resumed handshake, in-memory | 2.806 ms | 2.287 ms | 1.23 | same limit; the error bar is wider than the gap |
-| 256 MiB, loopback, 16 KiB writes | 271.2 ms | 273.9 ms | 0.99 | median is above 0.95; the error-bar bound is about 0.93 |
-| 256 MiB, loopback, 64 KiB writes | 271.0 ms | 269.3 ms | 1.01 | 0.95, met |
-| 256 MiB, in-memory, 16 KiB writes | 83.7 ms | 73.8 ms | 1.13 | 0.95 on the median |
-| 256 MiB, in-memory, 64 KiB writes | 80.6 ms | 70.9 ms | 1.14 | 0.95 on the median |
-| 100-byte exchange, loopback | 35.1 µs | 30.6 µs | 1.15 | within 3 percent, met |
-| 1 KiB exchange, loopback | 48.6 µs | 33.2 µs | 1.47 | within 3 percent, met |
+| Full handshake, loopback | 3.248 ms | 2.878 ms | 1.13 | 0.90, met |
+| Full handshake, in-memory | 2.389 ms | 2.033 ms | 1.17 | 0.90, met |
+| Resumed handshake, loopback | 3.227 ms | 1.544 ms | 2.09 | not a resumption gate: the platform cell was not faster than its full handshake |
+| Resumed handshake, in-memory | 2.386 ms | 1.481 ms | 1.61 | same limit |
+| 256 MiB, loopback, 16 KiB writes | 268.9 ms | 270.9 ms | 0.99 | 0.95 on the median; the 99.9% intervals overlap |
+| 256 MiB, loopback, 64 KiB writes | 271.4 ms | 269.3 ms | 1.01 | 0.95, met |
+| 256 MiB, in-memory, 16 KiB writes | 79.81 ms | 61.15 ms | 1.31 | 0.95 on the median |
+| 256 MiB, in-memory, 64 KiB writes | 79.30 ms | 57.85 ms | 1.37 | 0.95 on the median |
+| 100-byte exchange, loopback | 31.77 µs | 28.16 µs | 1.13 | within 3 percent, met |
+| 1 KiB exchange, loopback | 32.37 µs | 29.87 µs | 1.08 | within 3 percent, met |
+| 100-byte exchange, in-memory | 14.58 µs | 11.60 µs | 1.26 | within 3 percent, met |
+| 1 KiB exchange, in-memory | 14.57 µs | 12.41 µs | 1.17 | within 3 percent, met |
+
+The 2026-11-27 run of the same cells on the earlier tree had the two full handshakes at 0.75 and 0.69, so both gates that the first run missed now pass here. Those old exports are still in `src/Titanium.Tls/design/perf-baselines/` and are a record of that run, not of this one. Read the Windows handshake rows next to the linuxmini rows below before drawing a conclusion: the platform handshake on this PC is 2.7 times slower than the platform handshake on linuxmini, while the managed handshake is only 1.9 times slower, so most of the Windows win is the platform reference rather than the managed stack.
 
 The platform resumed cell is not faster than its full handshake, so that row is a managed resume against a full platform handshake. The managed resume still offers `psk_dhe_ke`, so it still runs the key exchange. The second 16 KiB exchange allocates 0 bytes on the calling thread for both stacks. That probe is the synchronous API. A 256 MiB transfer still shows about 18 KB in the process-wide BenchmarkDotNet column. Loopback bulk sits on the socket; the in-memory rows are where the stacks separate. AES-256, an RSA leaf, and the hybrid group are not in this table: the managed client does not offer them.
 
-One X25519 scalar multiplication on the High performance plan, 200 calls after one warmup, was 767 µs. A managed-to-managed handshake calls the ladder for each side's public key and each side's agreement. Those calls were not timed inside the handshake, so the 0.75 ratio is not attributed to a ladder count. The portable ladder stays.
+One X25519 scalar multiplication on the High performance plan, 200 calls after one warmup, was 767 µs on the first run and 401 µs in the 2026-11-29 probe on the same plan. A managed-to-managed handshake calls the ladder for each side's public key and each side's agreement. Those calls were not timed inside the handshake, so the handshake ratios are not attributed to a ladder count. The portable ladder stays.
 
-Idle connections use the in-memory pair, whose two 32 KiB pipes are in both GC figures. At 8,000 connections the managed GC heap was 961 KB each and the platform heap was 84 KB each. Most of the managed heap is the engine's handshake buffers (three 128 KiB arrays per endpoint) plus the stream's record buffers. The working-set deltas were 165 KB and 116 KB; untouched large-object pages make the working set smaller than the committed heap. At 50,000 the platform run finished and the managed run ran out of memory. That is commit charge, about a gigabyte per thousand managed connections, on a 13.8 GiB machine.
+Idle connections use the in-memory pair, whose two 32 KiB pipes are in both GC figures. At 8,000 connections the managed GC heap was 961 KB each and the platform heap was 84 KB each. That was measured before D2. After D2 one handshake allocates 181400 bytes and does not reach the large object heap, and idle on this PC is 9834 managed bytes against about 20900 platform bytes. At 50,000 the earlier platform run finished and the earlier managed run ran out of memory; the 50,000 managed run was not repeated.
 
 A burst of 200 handshakes, not 10,000, ran 32 quiet exchanges. The slowest sample was 47 ms on the platform and 93 ms on the managed stack. That sample is the maximum of 32, not a p99, and the 10,000-client storm was not run.
+
+## Managed TLS on linuxmini
+
+The same cells on linuxmini. Both peers are in one process, and the CPU governor was pinned to `performance` for the timed job and restored to `powersave` afterwards.
+
+| | |
+| --- | --- |
+| OS | Ubuntu 26.04.1 LTS |
+| CPU | AMD Ryzen 5 7640HS, 6 cores / 12 threads |
+| RAM | 30.8 GB |
+| SDK / runtime | .NET SDK 10.0.404, runtime 10.0.15 |
+| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations. Three Release runs; the medians below are the median of the three run medians. |
+
+Per-run JSON exports are in `src/Titanium.Tls/design/perf-baselines/linuxmini/`.
+
+| Cell | Platform median | Managed median | Ratio | Gate |
+| --- | ---: | ---: | ---: | --- |
+| Full handshake, loopback | 1.042 ms | 1.405 ms | 0.74 | 0.90, missed |
+| Full handshake, in-memory | 0.875 ms | 1.276 ms | 0.69 | 0.90, missed |
+| Resumed handshake, loopback | 1.047 ms | 1.296 ms | 0.81 | platform did not resume |
+| Resumed handshake, in-memory | 0.877 ms | 1.409 ms | 0.62 | platform did not resume |
+| 256 MiB, loopback, 16 KiB writes | 166.1 ms | 156.2 ms | 1.06 | 0.95, met |
+| 256 MiB, loopback, 64 KiB writes | 105.6 ms | 155.2 ms | 0.68 | unstable platform cell, see below |
+| 256 MiB, in-memory, 16 KiB writes | 66.16 ms | 55.74 ms | 1.19 | 0.95, met |
+| 256 MiB, in-memory, 64 KiB writes | 120.2 ms | 55.40 ms | 2.17 | unstable platform cell, see below |
+| 100-byte exchange, loopback | 19.70 µs | 17.36 µs | 1.13 | within 3 percent, met |
+| 1 KiB exchange, loopback | 20.08 µs | 18.19 µs | 1.10 | within 3 percent, met |
+| 100-byte exchange, in-memory | 11.74 µs | 12.13 µs | 0.97 | missed |
+| 1 KiB exchange, in-memory | 12.61 µs | 12.69 µs | 0.99 | within 3 percent, met |
+
+The platform bulk cell on this machine moves between two modes and the managed cell does not, so the loopback 16 KiB row (1.06) and the loopback 64 KiB row (0.68) are one unstable platform reference rather than two facts. Across three main runs and three extra bulk-only runs the platform 16 KiB medians were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms while the managed medians stayed between 154.9 and 156.8 ms. In-memory 16 KiB is the one bulk size where the platform is consistently ahead.
+
+The platform resumed handshake is not faster than its own full handshake on this machine, so those two rows do not demonstrate a resumption win. The managed half does resume: the benchmark throws if `AcceptedResumption` is false.
+
+## Managed TLS on macmini
+
+The platform cells could not be measured on macmini. Every `SslStream` cell failed in setup with `PlatformNotSupportedException: The requested security protocol is not supported` from `System.Net.SslProtocolsValidation.ValidateContiguous`, because the harness asks for TLS 1.3 and the platform TLS provider on macOS 26.6.2 does not offer it. A standalone probe on that machine negotiated TLS 1.2 when neither side forced 1.3 and failed against an OpenSSL 3.5.9 `s_server -tls1_3`. The managed stack speaks only TLS 1.3, so a TLS 1.2 platform cell would not be a peer. Only managed medians are recorded here.
+
+| | |
+| --- | --- |
+| OS | macOS 26.6.2 (25G83), Darwin 25.6.0 |
+| CPU | Apple M1, 8 cores |
+| RAM | 16 GB |
+| SDK / runtime | .NET SDK 10.0.404, runtime 10.0.15, Arm64 |
+| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations. Three Release runs; the medians below are the median of the three run medians. |
+
+Per-run JSON exports are in `src/Titanium.Tls/design/perf-baselines/macmini/`.
+
+| Cell | Managed median | Platform |
+| --- | ---: | --- |
+| Full handshake, loopback | 8.00 ms | not measured |
+| Full handshake, in-memory | 7.70 ms | not measured |
+| Resumed handshake, loopback | 0.833 ms | not measured |
+| Resumed handshake, in-memory | 1.013 ms | not measured |
+| 256 MiB, loopback, 16 KiB writes | 179.0 ms | not measured |
+| 256 MiB, loopback, 64 KiB writes | 180.4 ms | not measured |
+| 256 MiB, in-memory, 16 KiB writes | 150.8 ms | not measured |
+| 256 MiB, in-memory, 64 KiB writes | 151.0 ms | not measured |
+| 100-byte exchange, loopback | 88.46 µs | not measured |
+| 1 KiB exchange, loopback | 89.21 µs | not measured |
+| 100-byte exchange, in-memory | 23.09 µs | not measured |
+| 1 KiB exchange, in-memory | 24.68 µs | not measured |
+
 
 ## Managed QUIC on linuxmini
 
@@ -295,22 +367,43 @@ These rows are the managed QUIC stack against System.Net.Quic on linuxmini. Both
 
 | | |
 | --- | --- |
-| OS | Ubuntu 26.04.1 |
+| OS | Ubuntu 26.04.1 LTS |
 | CPU | AMD Ryzen 5 7640HS, 6 cores / 12 threads |
-| RAM | 12.9 GiB |
+| RAM | 30.8 GB |
 | SDK / runtime | .NET SDK 10.0.404, runtime 10.0.15 |
-| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations, one invocation, one launch. The runner switched the CPU governor to performance for the timed job and restored powersave afterwards. |
+| Harness | BenchmarkDotNet 0.14.0, one warmup, 10 iterations, one invocation, one launch. Three Release runs; the medians below are the median of the three run medians. The runner switched the CPU governor to performance for the timed job and restored powersave afterwards. |
 | Handshake | ECDSA P-256, X25519, AES-128-GCM, ALPN `test`. The certificate callback accepts the self-signed leaf. One bidirectional stream. A second stream is rejected. |
 
-A ratio is managed throughput divided by platform throughput, from medians. Above 1.00 the managed stack is faster. BenchmarkDotNet's Error column is half the width of the 99.9% confidence interval of the mean. JSON exports are in `src/Titanium.Quic/design/perf-baselines/`.
+A ratio is managed throughput divided by platform throughput, from medians. Above 1.00 the managed stack is faster. BenchmarkDotNet's Error column is half the width of the 99.9% confidence interval of the mean. Per-run JSON exports are in `src/Titanium.Quic/design/perf-baselines/linuxmini/`.
+
+The platform half is a `libmsquic` 2.6.4 build extracted under `~/opt/msquic/extract`, reached with `LD_LIBRARY_PATH` and `TITANIUM_QUIC_PLATFORM_LISTENER=1`. It is not a system package, and `QuicConnection.IsSupported` is false without it.
 
 | Cell | Platform median | Managed median | Ratio | Gate |
 | --- | ---: | ---: | ---: | --- |
-| Handshake, loopback | 1.558 ms | 4.384 ms | 0.355 | 0.90, missed |
-| 100-byte exchange, 50 on one stream | 34.94 µs | 114.1 µs | 0.306 | 0.90, missed |
-| 64 KiB, loopback, 8 KiB writes | 155.2 µs | 13.11 ms | 0.012 | recorded; no portable numeric gate |
-| 64 KiB, loopback, 8 KiB writes, batch send | 124.8 µs | 12.613 ms | 0.010 | 0.80, missed |
+| Handshake, loopback | 1.536 ms | 2.262 ms | 0.68 | 0.90, missed |
+| 100-byte exchange, 50 on one stream | 38.15 µs | 108.1 µs | 0.35 | 0.90, missed |
+| 64 KiB, loopback, 8 KiB writes | 129.6 µs | 1.820 ms | 0.07 | recorded; no portable numeric gate |
 
-The handshake cell is connect, accept, and close, five times per invoke, and the median is one handshake. It does not open a stream. The small cell is fifty 100-byte echoes on the one bidirectional stream, and the median is one echo. The bulk cell is one 64 KiB transfer on a connection opened before the timed loop. The managed stream window is 1 MiB and is not raised, so the repeated cell stays at 64 KiB: one jitting call, one warmup, and ten iterations fit in that window. The first bulk row was measured before `Titanium.Quic.UdpOffload` existed. The batch-send row is the same cell after a loopback probe accepted `sendmmsg`. Its ratio uses that run's platform median, not the earlier one.
+The 2026-11-29 re-measurement is after D3 and D4. The first run of these cells recorded handshake 0.355, small 0.306, and bulk 0.012; D3 then re-measured handshake 0.661, small 0.434, and bulk 0.068. The handshake and bulk rows have moved by roughly the same amount twice, and the small row moved from 0.434 to 0.35 between the D3 run and this one, so the small cell is the one whose direction is not settled.
 
-The handshake Error is 0.074 ms on the platform and 0.125 ms on the managed stack. The small-cell Error is 1.59 µs and 30.1 µs. The first bulk Error is 28.2 µs and 4.60 ms. The batch-send Error is 22.79 µs and 5.563 ms. The small-cell iterations are shorter than BenchmarkDotNet's 100 ms guidance, and the managed bulk interval is wide. The gates stay where they are. The first managed bulk row allocates about 136 MiB to move 64 KiB. The batch-send row allocates about 139 MiB.
+The platform bulk cell moved between 112.2, 201.1, and 129.6 µs across the three runs, so its median carries little weight against a managed cell that held 1.717 to 2.016 ms. Allocation per operation is 66 to 68 KB platform and 354 to 357 KB managed for bulk, 110 to 111 KB against 166 to 169 KB for the handshake, and 66 KB against 71 KB for the small exchange.
+
+## Managed QUIC on this PC and on macmini
+
+Neither of these machines ran a platform QUIC listener, so these are managed-only cells with no ratio. They are here so a reader can see the managed stack's own numbers on three machines.
+
+| | This PC | macmini |
+| --- | --- | --- |
+| OS | Windows 11 (10.0.26300) | macOS 26.6.2 (25G83) |
+| CPU | AMD Ryzen 5 7640HS | Apple M1, 8 cores |
+| Handshake, loopback | 3.878 ms | 12.53 ms |
+| 100-byte exchange, 50 on one stream | 160.8 µs | 184.9 µs |
+| 64 KiB, loopback, 8 KiB writes | 2.692 ms | 2.815 ms |
+
+Managed-only exports are in `src/Titanium.Quic/design/perf-baselines/local-windows/` and `src/Titanium.Quic/design/perf-baselines/macmini/`. The macmini handshake cell is wide (10.03 to 13.58 ms across runs) and the machine carries background window-server work, so treat that row as coarse.
+
+The handshake cell is connect, accept, and close, five times per invoke, and the median is one handshake. It does not open a stream. The small cell is fifty 100-byte echoes on the one bidirectional stream, and the median is one echo. The bulk cell is one 64 KiB transfer on a connection opened before the timed loop. The managed stream window is 1 MiB and is not raised, so the repeated cell stays at 64 KiB: one jitting call, one warmup, and ten iterations fit in that window.
+
+The older rows that this section used to carry — handshake 0.355, small 0.306, bulk 0.012, and a batch-send row at 0.010 measured after the loopback probe accepted `sendmmsg` — were 2026-11-27 numbers on a tree before D3 and D4, and the earlier exports are still in the parent folder for that record. They are not the current state and the gates they missed were not lowered. The managed bulk row that used to allocate about 136 MiB to move 64 KiB now allocates about 355 KB, and the batch-send row's 139 MiB is gone with it: the send path batches and frames in place rather than building an array per datagram.
+
+The managed Error columns are 15 to 23 µs for the handshake, 2.9 to 4.8 µs for the small cell, and 89 to 168 µs for the bulk cell, against 22 to 38 µs, 0.4 to 2.3 µs, and 7 to 18 µs on the platform side. The small-cell iterations are still shorter than BenchmarkDotNet's 100 ms guidance and the gates stay where they are.
