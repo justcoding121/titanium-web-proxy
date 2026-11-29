@@ -78,7 +78,9 @@ public sealed class FingerprintProfileTests
         secondContext.HelloRetryState = firstContext.HelloRetryState;
         byte[] second = Build(profile, secondContext);
         CollectionAssert.AreEqual(ExtensionTypes(first), ExtensionTypes(second));
-        Assert.IsFalse(first.AsSpan(11, 32).SequenceEqual(second.AsSpan(11, 32)));
+        // RFC 8446 section 4.1.2: the retry keeps the random and the legacy session id.
+        CollectionAssert.AreEqual(first.AsSpan(11, 32).ToArray(), second.AsSpan(11, 32).ToArray());
+        CollectionAssert.AreEqual(first.AsSpan(43, 33).ToArray(), second.AsSpan(43, 33).ToArray());
     }
 
     [TestMethod]

@@ -184,6 +184,42 @@ public sealed class ServerHandshakeTests
         Assert.AreEqual(TlsEngineState.Connected, server.State);
     }
 
+    [DataTestMethod]
+    [DataRow((ushort)0x001D)]
+    [DataRow((ushort)0x0017)]
+    [DataRow((ushort)0x0018)]
+    [DataRow((ushort)0x11EC)]
+    public void ChromeProfileFinishesWithTheGroupTheServerNames(ushort groupId)
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new TlsEngine(TlsRole.Client, serverName: "localhost");
+        client.FingerprintProfile = new ChromeFingerprintProfile(new SystemEntropy(), TlsFingerprintFidelity.Full);
+        using var server = new TlsEngine(TlsRole.Server);
+        var output = new TlsOutput();
+        client.Advance([], out _, output);
+        server.Advance(output.Bytes.ToArray(), out _, output);
+        server.Resume(_ => new TlsServerSelection { Certificate = certificate, Groups = [(NamedGroup)groupId] }, output);
+        for (int i = 0; i < 4 && client.State != TlsEngineState.Connected; i++)
+        {
+            byte[] toClient = output.Bytes.ToArray();
+            client.Advance(toClient, out _, output);
+            Assert.AreNotEqual(TlsEngineState.Closed, client.State, groupId + " closed the client: " + Convert.ToHexString(output.Bytes.ToArray()));
+            if (client.State == TlsEngineState.WaitCertificateDecision)
+            {
+                client.Resume(true, output);
+            }
+
+            byte[] toServer = output.Bytes.ToArray();
+            if (toServer.Length > 0)
+            {
+                server.Advance(toServer, out _, output);
+                Assert.AreNotEqual(TlsEngineState.Closed, server.State, groupId + " closed the server: " + Convert.ToHexString(output.Bytes.ToArray()));
+            }
+        }
+
+        Assert.AreEqual(TlsEngineState.Connected, client.State, groupId.ToString());
+    }
+
     [TestMethod]
     public void NoCommonCipherOrGroupFails()
     {

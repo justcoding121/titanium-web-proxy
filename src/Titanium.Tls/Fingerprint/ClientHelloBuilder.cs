@@ -13,8 +13,10 @@ internal static class ClientHelloBuilder
         ArgumentNullException.ThrowIfNull(entropy);
         ArgumentNullException.ThrowIfNull(destination);
         TemplateGuard.Check(template);
+        bool retry = context.HelloRetryState is not null;
+        RetryPins pins = retry ? ReadPins(context.HelloRetryState!) : new RetryPins();
         PlannedExtension[] plan = Plan(template, context, entropy, out GreaseDraw grease);
-        List<RenderedExtension> rendered = Render(template, context, entropy, grease, plan, out int paddingAt);
+        List<RenderedExtension> rendered = Render(template, context, entropy, grease, plan, pins, out int paddingAt);
         int padding = PaddingLength(template, context, rendered);
         if (padding >= 0)
         {
@@ -26,7 +28,12 @@ internal static class ClientHelloBuilder
             rendered.Add(new RenderedExtension(ExtensionType.PreSharedKey, PskBody(context)));
         }
 
-        byte[] handshake = WriteHandshake(template, entropy, grease, rendered);
+        byte[] handshake = WriteHandshake(template, entropy, grease, rendered, pins);
+        if (!retry)
+        {
+            context.HelloRetryState = WithPins(context.HelloRetryState!, pins);
+        }
+
         if (template.SplitAcrossRecords && handshake.Length >= 2)
         {
             int mid = handshake.Length / 2;
@@ -181,6 +188,7 @@ internal static class ClientHelloBuilder
         IEntropySource entropy,
         GreaseDraw grease,
         PlannedExtension[] plan,
+        RetryPins pins,
         out int paddingAt)
     {
         var rendered = new List<RenderedExtension>(plan.Length);
@@ -193,7 +201,7 @@ internal static class ClientHelloBuilder
                 continue;
             }
 
-            byte[]? body = Body(template, context, entropy, grease, planned);
+            byte[]? body = Body(template, context, entropy, grease, planned, pins);
             if (body is null)
             {
                 continue;
@@ -205,12 +213,12 @@ internal static class ClientHelloBuilder
         return rendered;
     }
 
-    private static byte[]? Body(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, GreaseDraw grease, PlannedExtension planned)
+    private static byte[]? Body(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, GreaseDraw grease, PlannedExtension planned, RetryPins pins)
     {
         return planned.Spec.Kind switch
         {
             ExtensionKind.Empty or ExtensionKind.GreaseEmpty => [],
-            ExtensionKind.GreaseOneByte => EntropyDraw.Bytes(entropy, 1),
+            ExtensionKind.GreaseOneByte => pins.GreaseOneByte ??= EntropyDraw.Bytes(entropy, 1),
             ExtensionKind.Constant => planned.Spec.ConstantBody ?? [],
             ExtensionKind.ServerName => ServerName(context.ServerName),
             ExtensionKind.Alpn => Alpn(context.ApplicationProtocols ?? template.ApplicationProtocols),
@@ -218,7 +226,7 @@ internal static class ClientHelloBuilder
             ExtensionKind.Versions => VersionList(template.Versions, grease.Version),
             ExtensionKind.SignatureAlgorithms => Codes(template.SignatureAlgorithms, grease.Signature, template.Fidelity),
             ExtensionKind.KeyShare => KeyShares(template, context, entropy, grease),
-            ExtensionKind.EncryptedClientHelloGrease => Ech(template, entropy),
+            ExtensionKind.EncryptedClientHelloGrease => pins.Ech ??= Ech(template, entropy),
             ExtensionKind.Padding => [],
             _ => throw new TlsProtocolViolation("The template has an unknown extension generator."),
         };
@@ -314,6 +322,23 @@ internal static class ClientHelloBuilder
     {
         var entries = new List<byte[]>();
         int payload = 0;
+        if (context.AnswersHelloRetry && context.KeyShares is not null)
+        {
+            foreach (KeyValuePair<ushort, byte[]> share in context.KeyShares)
+            {
+                var retryEntry = new byte[4 + share.Value.Length];
+                retryEntry[0] = (byte)(share.Key >> 8);
+                retryEntry[1] = (byte)share.Key;
+                retryEntry[2] = (byte)(share.Value.Length >> 8);
+                retryEntry[3] = (byte)share.Value.Length;
+                share.Value.CopyTo(retryEntry.AsSpan(4));
+                entries.Add(retryEntry);
+                payload += retryEntry.Length;
+            }
+
+            return JoinKeyShares(entries, payload);
+        }
+
         foreach (KeyShareSlot slot in template.KeyShares)
         {
             if (slot.OmitWhenReduced && template.Fidelity == TlsFingerprintFidelity.ReducedNoPostQuantum)
@@ -349,6 +374,11 @@ internal static class ClientHelloBuilder
             payload += entry.Length;
         }
 
+        return JoinKeyShares(entries, payload);
+    }
+
+    private static byte[] JoinKeyShares(List<byte[]> entries, int payload)
+    {
         var buffer = new byte[2 + payload];
         buffer[0] = (byte)(payload >> 8);
         buffer[1] = (byte)payload;
@@ -442,7 +472,7 @@ internal static class ClientHelloBuilder
         return deficit > 4 ? deficit - 4 : 0;
     }
 
-    private static byte[] WriteHandshake(ClientHelloTemplate template, IEntropySource entropy, GreaseDraw grease, List<RenderedExtension> rendered)
+    private static byte[] WriteHandshake(ClientHelloTemplate template, IEntropySource entropy, GreaseDraw grease, List<RenderedExtension> rendered, RetryPins pins)
     {
         var buffer = new byte[HandshakeLength(template, rendered)];
         TlsWriter writer = TlsWriter.Over(buffer);
@@ -451,12 +481,12 @@ internal static class ClientHelloBuilder
             throw new TlsProtocolViolation("The ClientHello buffer is short.");
         }
 
-        if (!writer.TryWriteUInt16(template.LegacyVersion) || !writer.TryWrite(EntropyDraw.Bytes(entropy, 32)))
+        if (!writer.TryWriteUInt16(template.LegacyVersion) || !writer.TryWrite(pins.Random ??= EntropyDraw.Bytes(entropy, 32)))
         {
             throw new TlsProtocolViolation("The ClientHello buffer is short.");
         }
 
-        if (!writer.TryWriteVector8(EntropyDraw.Bytes(entropy, template.SessionIdLength)))
+        if (!writer.TryWriteVector8(pins.SessionId ??= EntropyDraw.Bytes(entropy, template.SessionIdLength)))
         {
             throw new TlsProtocolViolation("The ClientHello buffer is short.");
         }
@@ -576,7 +606,7 @@ internal static class ClientHelloBuilder
             Signature = ReadU16(state, 11),
         };
         int count = ReadU16(state, 13);
-        if (state.Length != 15 + (count * 2))
+        if (state.Length < 15 + (count * 2))
         {
             throw new ArgumentException("The HelloRetryRequest state is truncated.", nameof(state));
         }
@@ -657,6 +687,105 @@ internal static class ClientHelloBuilder
         }
 
         return false;
+    }
+
+    // RFC 8446 section 4.1.2: the ClientHello that answers a HelloRetryRequest keeps the random,
+    // the legacy session id, and every extension it does not have to change. The values that the
+    // profile draws from entropy are pinned in the state tail so the second hello repeats them.
+    private sealed class RetryPins
+    {
+        internal byte[]? Random { get; set; }
+
+        internal byte[]? SessionId { get; set; }
+
+        internal byte[]? GreaseOneByte { get; set; }
+
+        internal byte[]? Ech { get; set; }
+    }
+
+    private static int PlanLength(byte[] state)
+    {
+        return 15 + (ReadU16(state, 13) * 2);
+    }
+
+    private static byte[] WithPins(byte[] plan, RetryPins pins)
+    {
+        byte[]?[] values = [pins.Random, pins.SessionId, pins.GreaseOneByte, pins.Ech];
+        int length = PlanLength(plan);
+        int total = length + 1;
+        byte flags = 0;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] is not null)
+            {
+                flags |= (byte)(1 << i);
+                total += 2 + values[i]!.Length;
+            }
+        }
+
+        var state = new byte[total];
+        plan.AsSpan(0, length).CopyTo(state);
+        state[length] = flags;
+        int at = length + 1;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] is null)
+            {
+                continue;
+            }
+
+            at = WriteU16(state, at, values[i]!.Length);
+            values[i]!.CopyTo(state, at);
+            at += values[i]!.Length;
+        }
+
+        return state;
+    }
+
+    private static RetryPins ReadPins(byte[] state)
+    {
+        var pins = new RetryPins();
+        if (state.Length < 15)
+        {
+            return pins;
+        }
+
+        int at = PlanLength(state);
+        if (at >= state.Length)
+        {
+            return pins;
+        }
+
+        byte flags = state[at++];
+        byte[]?[] values = new byte[]?[4];
+        for (int i = 0; i < values.Length; i++)
+        {
+            if ((flags & (1 << i)) == 0)
+            {
+                continue;
+            }
+
+            if (at + 2 > state.Length)
+            {
+                throw new ArgumentException("The HelloRetryRequest state is truncated.", nameof(state));
+            }
+
+            int length = ReadU16(state, at);
+            at += 2;
+            if (at + length > state.Length)
+            {
+                throw new ArgumentException("The HelloRetryRequest state is truncated.", nameof(state));
+            }
+
+            values[i] = state.AsSpan(at, length).ToArray();
+            at += length;
+        }
+
+        pins.Random = values[0];
+        pins.SessionId = values[1];
+        pins.GreaseOneByte = values[2];
+        pins.Ech = values[3];
+        return pins;
     }
 
     private static int WriteU16(byte[] buffer, int offset, int value)

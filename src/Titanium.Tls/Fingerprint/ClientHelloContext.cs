@@ -29,4 +29,10 @@ public sealed class ClientHelloContext
 
     /// <summary>Opaque state written by the profile on the first ClientHello and read back after a HelloRetryRequest.</summary>
     public byte[]? HelloRetryState { get; set; }
+
+    /// <summary>
+    /// True for the ClientHello that answers a HelloRetryRequest. The key_share extension then carries
+    /// exactly the entries in <see cref="KeyShares"/>, because the server named the one group it wants.
+    /// </summary>
+    internal bool AnswersHelloRetry { get; set; }
 }

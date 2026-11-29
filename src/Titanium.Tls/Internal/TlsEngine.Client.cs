@@ -697,6 +697,7 @@ internal sealed partial class TlsEngine
             ApplicationProtocols = ApplicationProtocols,
             KeyShares = shares,
             HelloRetryState = _profileRetry,
+            AnswersHelloRetry = _hrrSeen,
         };
         var flight = new ArrayBufferWriter<byte>();
         try
@@ -730,6 +731,16 @@ internal sealed partial class TlsEngine
         if (fidelity == TlsFingerprintFidelity.ReducedFipsPolicy)
         {
             EnsureShare();
+            return;
+        }
+
+        if (_hrrSeen)
+        {
+            // The server named the group it wants. The retry carries that one share and nothing else.
+            EnsureShare();
+            byte[] requested = new byte[_publicLength];
+            _share!.WritePublicKey(requested);
+            shares[_shareGroup] = requested;
             return;
         }
 
@@ -1154,6 +1165,12 @@ internal sealed partial class TlsEngine
         if (_algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly)
         {
             return group is (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.Secp384r1;
+        }
+
+        if (FingerprintProfile is not null && !DatagramTransport)
+        {
+            // A profile advertises P-384 as well, so a server may name it in a HelloRetryRequest.
+            return group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.Secp384r1;
         }
 
         return group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1;
