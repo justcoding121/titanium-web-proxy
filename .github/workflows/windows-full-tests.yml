@@ -121,9 +121,9 @@ jobs:
         dotnet test tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-        dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo
+        dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo --filter "TestCategory!=Slow"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo
+        dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo --filter "TestCategory!=Slow"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         dotnet test tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

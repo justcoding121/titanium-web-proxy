@@ -13,6 +13,7 @@ jobs:
   build: ".NET build job (Windows)"
   release-smoke: ".github/workflows/release.yml smoke-http3 and smoke-scripting"
   install-smoke: ".github/workflows/inspector-install-smoke.yml (packaged Inspector and CLI on Windows, Linux, and macOS)"
+  product-smoke: ".github/workflows/product-smoke.yml managed-stack job (advisory while the leg is new)"
 
 entries:
   - id: cli-help-matrix
@@ -230,6 +231,12 @@ entries:
     status: covered
     test: tools/packaging/smoke/kind-chart-lifecycle.sh
     job: release-smoke
+
+  - id: cli-managed-stack
+    capability: titanium run --managed-stack on a loopback reverse proxy
+    status: covered
+    test: tools/packaging/smoke/cli-managed-stack.ps1
+    job: product-smoke
 
   - id: release-asset-gate
     capability: Expected release assets and release-manifest verification

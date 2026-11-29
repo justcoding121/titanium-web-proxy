@@ -162,3 +162,20 @@ jobs:
           name: soak
           path: artifacts/soak
           if-no-files-found: ignore
+
+  # Handshake and connection soaks. This job does not set TITANIUM_SOAK_SECONDS, so each
+  # test keeps its 30 minute default. The unit jobs exclude TestCategory=Slow, so these
+  # tests run here and not on a pull request. This job does not change the reverse-proxy soak above.
+  managed-handshake-soak:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'justcoding121/titanium-web-proxy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: TLS handshakes stay bounded
+        run: dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj -c Release --filter "FullyQualifiedName~ThirtyMinutesOfHandshakesStayBounded" --nologo
+      - name: QUIC connections stay bounded
+        run: dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj -c Release --filter "FullyQualifiedName~ThirtyMinutesOfConnectionsStayBounded" --nologo
