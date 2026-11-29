@@ -147,7 +147,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// <summary>Sets an outgoing ECN codepoint when the socket accepts it. Received ECN is not visible through this receive API.</summary>
     internal bool TrySetEcn(byte codepoint)
     {
-        if (codepoint > 3)
+        // RFC 3168 section 5 and RFC 9000 section 13.4.1: a sender marks Not-ECT, ECT(1), or
+        // ECT(0). CE is a codepoint the network sets, so a sender that marks it lies about
+        // congestion to the peer, and the kernel accepts it on a privileged handle.
+        if (codepoint > 2)
         {
             return false;
         }

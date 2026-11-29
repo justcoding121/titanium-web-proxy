@@ -38,9 +38,13 @@ public sealed class QuicUdpTransportTests
         Assert.AreEqual(4, buffer[3]);
         Assert.AreEqual(left.LocalEndpoint.Port, received.Remote.Port);
         Assert.AreEqual(IPAddress.Loopback, received.Remote.Address);
+
+        // Not-ECT always works. A sender must never mark CE, so the guard rejects it rather
+        // than depending on whether the handle happens to be privileged.
         Assert.IsTrue(left.TrySetEcn(0));
         Assert.IsFalse(left.TrySetEcn(3));
         Assert.IsFalse(left.TrySetEcn(4));
+        Assert.IsTrue(left.TrySetEcn(0));
     }
 
     [TestMethod]
