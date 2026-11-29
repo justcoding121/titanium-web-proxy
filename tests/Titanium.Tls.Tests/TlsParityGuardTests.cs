@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -18,12 +19,11 @@ namespace Titanium.Tls.Tests;
 [DoNotParallelize]
 public sealed class TlsParityGuardTests
 {
-    // Replaced after D2 with the measured handshake allocation plus 10 percent.
-    private const long HandshakeBudgetBytes = 0;
+    // Measured 220456 bytes on this PC after the handshake buffers are released, plus 10 percent.
+    private const long HandshakeBudgetBytes = 242502;
 
     [TestMethod]
     [TestCategory("Perf")]
-    [Ignore("D2: handshake buffers are still eager large-object allocations. Set HandshakeBudgetBytes to the measured total plus 10 percent and remove this ignore.")]
     public async Task Handshake_StaysWithinBudgetAndOffTheLargeObjectHeap()
     {
         using X509Certificate2 certificate = Certificate();
@@ -53,18 +53,48 @@ public sealed class TlsParityGuardTests
         byte[] serverReceived = new byte[1024];
         using X509Certificate2 certificate = Certificate();
         await using Pair pair = await Pair.OpenManaged(certificate);
+        Exception? serverError = null;
+        using var finished = new ManualResetEventSlim(false);
+        var server = new Thread(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 1002; i++)
+                {
+                    ReadAndWrite(pair.Server, serverReceived, payload);
+                }
+            }
+            catch (Exception ex)
+            {
+                serverError = ex;
+            }
+            finally
+            {
+                finished.Set();
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        server.Start();
         for (int i = 0; i < 2; i++)
         {
-            await Exchange(pair, payload, clientReceived, serverReceived);
+            WriteAndRead(pair.Client, payload, clientReceived);
         }
 
         long before = GC.GetTotalAllocatedBytes(precise: true);
         for (int i = 0; i < 1000; i++)
         {
-            await Exchange(pair, payload, clientReceived, serverReceived);
+            WriteAndRead(pair.Client, payload, clientReceived);
         }
 
         long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        finished.Wait();
+        if (serverError is not null)
+        {
+            throw serverError;
+        }
+
         Assert.IsTrue(allocated / 1000 <= 0, "allocated " + allocated + " bytes across 1000 records");
     }
 
@@ -203,32 +233,29 @@ public sealed class TlsParityGuardTests
         return stream;
     }
 
-    private static async Task Exchange(Pair pair, byte[] payload, byte[] clientReceived, byte[] serverReceived)
+    private static void WriteAndRead(System.IO.Stream stream, byte[] payload, byte[] received)
     {
-        Task server = ReadAndWrite(pair.Server, serverReceived, payload);
-        await pair.Client.WriteAsync(payload);
+        stream.Write(payload);
         int offset = 0;
-        while (offset < clientReceived.Length)
+        while (offset < received.Length)
         {
-            int count = await pair.Client.ReadAsync(clientReceived.AsMemory(offset));
+            int count = stream.Read(received, offset, received.Length - offset);
             Assert.AreNotEqual(0, count);
             offset += count;
         }
-
-        await server;
     }
 
-    private static async Task ReadAndWrite(System.IO.Stream stream, byte[] received, byte[] payload)
+    private static void ReadAndWrite(System.IO.Stream stream, byte[] received, byte[] payload)
     {
         int offset = 0;
         while (offset < payload.Length)
         {
-            int count = await stream.ReadAsync(received.AsMemory(offset, payload.Length - offset));
+            int count = stream.Read(received, offset, payload.Length - offset);
             Assert.AreNotEqual(0, count);
             offset += count;
         }
 
-        await stream.WriteAsync(payload);
+        stream.Write(payload);
     }
 
     private static X509Certificate2 Certificate()

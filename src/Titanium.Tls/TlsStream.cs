@@ -768,6 +768,8 @@ public sealed class TlsStream : Stream
         return consumed;
     }
 
+    private bool _releasedAfterHandshake;
+
     private void FinishDrive()
     {
         if (_engine!.State == TlsEngineState.Connected)
@@ -779,6 +781,21 @@ public sealed class TlsStream : Stream
                 {
                     _engine.WriteKeyLog(_options.KeyLog);
                 }
+            }
+
+            // Once, after the handshake record has been consumed. Later records keep
+            // the receive and encrypt buffers they rent on first use.
+            if (!_releasedAfterHandshake)
+            {
+                _releasedAfterHandshake = true;
+                _pull.Release();
+                _engine.ReleaseIdleBuffers();
+                if (_inboundUsed >= _inboundCount)
+                {
+                    ReleaseInbound();
+                }
+
+                _encryptStorage = null;
             }
 
             return;
@@ -843,8 +860,22 @@ public sealed class TlsStream : Stream
         _inboundCount += read;
     }
 
+    private void ReleaseInbound()
+    {
+        _inboundStorage = null;
+        _inboundCount = 0;
+        _inboundUsed = 0;
+    }
+
     private void CompactInbound()
     {
+        if (_inboundUsed >= _inboundCount)
+        {
+            _inboundCount = 0;
+            _inboundUsed = 0;
+            return;
+        }
+
         if (_inboundUsed == 0)
         {
             return;
@@ -1121,6 +1152,8 @@ public sealed class TlsStream : Stream
                 {
                     _engine!.WriteKeyLog(_options.KeyLog);
                 }
+
+                _engine!.ReleaseIdleBuffers();
             }
         }
     }

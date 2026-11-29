@@ -157,6 +157,23 @@ public sealed class HkdfTests
         return info;
     }
 
+    [TestMethod]
+    public void DropRawBytesKeepsTheRunningHashAndGrowsAgain()
+    {
+        using var transcript = new TranscriptStore(HashAlgorithmName.SHA256);
+        transcript.Append("hello"u8);
+        Span<byte> before = stackalloc byte[32];
+        transcript.CurrentHash(before);
+        transcript.DropRawBytes();
+        Assert.AreEqual(0, transcript.Length);
+        Assert.AreEqual(0, transcript.Bytes.Length);
+        Span<byte> after = stackalloc byte[32];
+        transcript.CurrentHash(after);
+        Assert.IsTrue(before.SequenceEqual(after));
+        transcript.Append("more"u8);
+        Assert.AreEqual(4, transcript.Length);
+    }
+
     private static void AssertRfc5869(string ikmHex, string saltHex, string infoHex, string prkHex, string okmHex)
     {
         byte[] ikm = Hex(ikmHex);

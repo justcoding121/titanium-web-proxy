@@ -1,4 +1,5 @@
 using System;
+using System.Security.Cryptography;
 
 namespace Titanium.Tls;
 
@@ -85,7 +86,7 @@ internal static class HandshakeFraming
 
 internal sealed class HandshakeReassembler
 {
-    private readonly byte[] _buffer;
+    private byte[] _buffer;
     private readonly int _maxMessage;
     private int _length;
 
@@ -94,10 +95,33 @@ internal sealed class HandshakeReassembler
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxMessageBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxMessageBytes, HandshakeFraming.HardMaxMessageBytes);
         _maxMessage = maxMessageBytes;
-        _buffer = new byte[maxMessageBytes + HandshakeFraming.HeaderLength];
+        int initial = Math.Min(4096, maxMessageBytes + HandshakeFraming.HeaderLength);
+        _buffer = new byte[initial];
     }
 
     internal int Pending => _length;
+
+    internal int DeclaredBodyLength()
+    {
+        if (_length < HandshakeFraming.HeaderLength)
+        {
+            return -1;
+        }
+
+        return (_buffer[1] << 16) | (_buffer[2] << 8) | _buffer[3];
+    }
+
+    internal void Return()
+    {
+        if (_buffer.Length == 0)
+        {
+            return;
+        }
+
+        CryptographicOperations.ZeroMemory(_buffer);
+        _buffer = [];
+        _length = 0;
+    }
 
     internal bool TryAppend(ReadOnlySpan<byte> fragment, out HandshakeAlert alert)
     {
@@ -107,10 +131,17 @@ internal sealed class HandshakeReassembler
             return true;
         }
 
-        if ((long)_length + fragment.Length > _buffer.Length)
+        int need = _length + fragment.Length;
+        int cap = _maxMessage + HandshakeFraming.HeaderLength;
+        if (need > cap)
         {
             alert = HandshakeAlert.DecodeError;
             return false;
+        }
+
+        if (need > _buffer.Length)
+        {
+            Grow(need);
         }
 
         fragment.CopyTo(_buffer.AsSpan(_length));
@@ -170,5 +201,33 @@ internal sealed class HandshakeReassembler
         _length = tail;
         bodyLength = declared;
         return true;
+    }
+
+    private void Grow(int need)
+    {
+        int size = _buffer.Length == 0 ? 4096 : _buffer.Length;
+        while (size < need)
+        {
+            size *= 2;
+        }
+
+        int cap = _maxMessage + HandshakeFraming.HeaderLength;
+        if (size > cap)
+        {
+            size = cap;
+        }
+
+        byte[] next = new byte[size];
+        if (_length > 0)
+        {
+            _buffer.AsSpan(0, _length).CopyTo(next);
+        }
+
+        if (_buffer.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_buffer);
+        }
+
+        _buffer = next;
     }
 }

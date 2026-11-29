@@ -104,6 +104,7 @@ internal sealed partial class TlsEngine
             _plaintext = null;
         }
 
+        ReturnHandshakeBuffers();
         _resumptionMaster?.Dispose();
         _transcript?.Dispose();
         _schedule?.Dispose();

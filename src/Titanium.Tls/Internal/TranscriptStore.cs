@@ -119,6 +119,18 @@ internal sealed class TranscriptStore : IDisposable
 
     internal ReadOnlySpan<byte> Bytes => _buffer.AsSpan(0, _length);
 
+    internal void DropRawBytes()
+    {
+        if (_buffer.Length == 0)
+        {
+            return;
+        }
+
+        CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
+        _buffer = [];
+        _length = 0;
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -127,8 +139,12 @@ internal sealed class TranscriptStore : IDisposable
         }
 
         _disposed = true;
-        CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
-        ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+        if (_buffer.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
+            ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+        }
+
         _running.Dispose();
         _buffer = [];
         _length = 0;
@@ -141,16 +157,24 @@ internal sealed class TranscriptStore : IDisposable
             return;
         }
 
-        int next = _buffer.Length;
+        int next = _buffer.Length == 0 ? 256 : _buffer.Length;
         while (next < size)
         {
             next = Math.Min(next * 2, MaxTranscriptBytes);
         }
 
         byte[] grown = ArrayPool<byte>.Shared.Rent(next);
-        _buffer.AsSpan(0, _length).CopyTo(grown);
-        CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
-        ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+        if (_length > 0)
+        {
+            _buffer.AsSpan(0, _length).CopyTo(grown);
+        }
+
+        if (_buffer.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
+            ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+        }
+
         _buffer = grown;
     }
 

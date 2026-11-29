@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Titanium.Tls;
@@ -50,7 +52,8 @@ internal readonly struct TlsEvent
 /// <summary>Bytes to write and events from one <see cref="TlsEngine.Advance"/> or Resume call.</summary>
 internal sealed class TlsOutput
 {
-    private readonly byte[] _bytes = new byte[16384];
+    private const int MaxBytes = 16384;
+    private byte[] _bytes = [];
     private readonly TlsEvent[] _events = new TlsEvent[8];
     private readonly TlsSegment[] _segments = new TlsSegment[8];
     private int _length;
@@ -79,6 +82,17 @@ internal sealed class TlsOutput
         _length = 0;
         _eventCount = 0;
         _segmentCount = 0;
+    }
+
+    internal void Release()
+    {
+        if (_bytes.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _length));
+            _bytes = [];
+        }
+
+        Clear();
     }
 
     internal int SegmentCount => _segmentCount;
@@ -114,13 +128,41 @@ internal sealed class TlsOutput
 
     internal void AddBytes(ReadOnlySpan<byte> bytes)
     {
-        if (_length + bytes.Length > _bytes.Length)
+        Ensure(_length + bytes.Length);
+        bytes.CopyTo(_bytes.AsSpan(_length));
+        _length += bytes.Length;
+    }
+
+    private void Ensure(int length)
+    {
+        if (length > MaxBytes)
         {
             throw new TlsProtocolViolation("The engine produced more output than the stub buffer holds.");
         }
 
-        bytes.CopyTo(_bytes.AsSpan(_length));
-        _length += bytes.Length;
+        if (_bytes.Length >= length)
+        {
+            return;
+        }
+
+        int size = _bytes.Length == 0 ? 256 : _bytes.Length;
+        while (size < length)
+        {
+            size *= 2;
+        }
+
+        byte[] next = new byte[size];
+        if (_length > 0)
+        {
+            _bytes.AsSpan(0, _length).CopyTo(next);
+        }
+
+        if (_bytes.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _length));
+        }
+
+        _bytes = next;
     }
 
     internal void AddEvent(TlsEventKind kind, byte alert = 0)
@@ -152,6 +194,7 @@ internal sealed partial class TlsEngine : IDisposable
     private byte[] _body = [];
     private HandshakeReassembler _handshake = null!;
     private bool _buffersReady;
+    private bool _keepRecordBuffer;
     private int _stashLength;
     private int _pendingHandshake;
     private int _emptyRecords;
@@ -452,6 +495,7 @@ internal sealed partial class TlsEngine : IDisposable
                 }
 
                 AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                _keepRecordBuffer = true;
                 Consume(recordLength);
                 if (result.ContentLength > 0)
                 {
@@ -468,6 +512,13 @@ internal sealed partial class TlsEngine : IDisposable
         if (needMore && State != TlsEngineState.Closed && !_paused)
         {
             output.AddEvent(TlsEventKind.NeedMoreData);
+        }
+
+        // Handshake scratch goes away once the handshake is idle. The record buffer stays
+        // after the first application record so the next record does not allocate it again.
+        if (!_keepRecordBuffer)
+        {
+            ReleaseHandshakeBuffers();
         }
 
         consumed = offset;
@@ -520,10 +571,73 @@ internal sealed partial class TlsEngine : IDisposable
             return;
         }
 
-        _stash = new byte[Math.Max(_maxBufferedBytes, TlsRecordProtector.HeaderLength + 1)];
-        _body = new byte[_maxHandshakeMessage];
+        // One record fits in the stash. The body and the reassembler start small and double
+        // up to the existing caps. Idle connections return all three.
+        _stash = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        _body = new byte[4096];
         _handshake = new HandshakeReassembler(_maxHandshakeMessage);
         _buffersReady = true;
+    }
+
+    private void EnsureBody(int length)
+    {
+        if (length <= _body.Length)
+        {
+            return;
+        }
+
+        int size = _body.Length == 0 ? 4096 : _body.Length;
+        while (size < length)
+        {
+            size *= 2;
+        }
+
+        if (size > _maxHandshakeMessage)
+        {
+            size = _maxHandshakeMessage;
+        }
+
+        byte[] next = new byte[size];
+        CryptographicOperations.ZeroMemory(_body);
+        _body = next;
+    }
+
+    internal void ReleaseIdleBuffers() => ReleaseHandshakeBuffers();
+
+    private void ReleaseHandshakeBuffers()
+    {
+        // The record buffer is the receive path for every application record. Dropping it
+        // here allocated a fresh 16 KiB stash on the next record.
+        if (_keepRecordBuffer || !_buffersReady || _pendingHandshake != 0 || _stashLength != 0 || _handshake.Pending != 0)
+        {
+            return;
+        }
+
+        ReturnHandshakeBuffers();
+        if (State == TlsEngineState.Connected)
+        {
+            _transcript?.DropRawBytes();
+        }
+    }
+
+    private void ReturnHandshakeBuffers()
+    {
+        if (_stash.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_stash);
+            _stash = [];
+        }
+
+        if (_body.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_body);
+            _body = [];
+        }
+
+        _handshake?.Return();
+        _handshake = null!;
+        _buffersReady = false;
+        _stashLength = 0;
     }
 
     private bool TryFillRecord(ReadOnlySpan<byte> input, ref int offset, out int recordLength, out bool incomplete, out byte alert)
@@ -620,6 +734,12 @@ internal sealed partial class TlsEngine : IDisposable
         EnsureBuffers();
         while (State != TlsEngineState.Closed && !_paused)
         {
+            int declared = _handshake.DeclaredBodyLength();
+            if (declared > _body.Length && declared <= _maxHandshakeMessage)
+            {
+                EnsureBody(declared);
+            }
+
             if (!_handshake.TryTake(_body, out HandshakeType type, out int bodyLength, out bool needMore, out HandshakeAlert alert))
             {
                 Fail(output, (byte)alert);
@@ -780,5 +900,6 @@ internal sealed partial class TlsEngine : IDisposable
         }
 
         _stashLength = 0;
+        ReleaseHandshakeBuffers();
     }
 }
