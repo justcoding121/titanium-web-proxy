@@ -72,6 +72,11 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     /// <summary>Marks an inner request whose connect callback must authenticate a managed TLS stream.</summary>
     internal static readonly HttpRequestOptionsKey<bool> ManagedTlsOption = new("Titanium.Net.Http.ManagedTls");
 
+    /// <summary>The caller URI a pooled inner request was last prepared for. A mismatch fills the message again.</summary>
+    private static readonly HttpRequestOptionsKey<Uri> PreparedOriginOption = new("Titanium.Net.Http.PreparedOrigin");
+
+    private static readonly Uri UnpreparedOrigin = new("http://127.0.0.1/");
+
     private readonly SocketsHttpHandler _sockets = new();
     private readonly HttpMessageInvoker _inner;
     private readonly Http3Pool _pool = new();
@@ -213,83 +218,211 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     internal static HttpRequestMessage CreateInnerRequest(HttpRequestMessage request, Version version, HttpVersionPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(request);
+        return FillInner(new HttpRequestMessage(), request, version, policy);
+    }
+
+    private static readonly ConcurrentBag<HttpRequestMessage> InnerPool = new();
+    private static int _innerPoolCount;
+
+    private static HttpRequestMessage RentInner(HttpRequestMessage request, Version version, HttpVersionPolicy policy)
+    {
+        if (!IsHttps(request) || !InnerPool.TryTake(out HttpRequestMessage? inner) || inner is null)
+        {
+            return CreateInnerRequest(request, version, policy);
+        }
+
+        Interlocked.Decrement(ref _innerPoolCount);
+        if (request.Content is null
+            && request.Headers.NonValidated.Count == 0
+            && inner.Content is null
+            && inner.Headers.NonValidated.Count == 1
+            && inner.Method == request.Method
+            && ReferenceEquals(inner.Version, version)
+            && inner.VersionPolicy == policy
+            && inner.Options.TryGetValue(PreparedOriginOption, out Uri? origin)
+            && origin is not null
+            && origin.Equals(request.RequestUri))
+        {
+            return inner;
+        }
+
+        inner.Headers.Clear();
+        inner.Content = null;
+        return FillInner(inner, request, version, policy);
+    }
+
+    private static void ReleaseInner(HttpRequestMessage inner, bool https)
+    {
+        inner.Content = null;
+        if (!https)
+        {
+            inner.Dispose();
+            return;
+        }
+
+        // A headerless HTTPS send leaves only Host. The next matching request reuses that message.
+        if (inner.Headers.NonValidated.Count != 1)
+        {
+            inner.Headers.Clear();
+        }
+        if (Interlocked.Increment(ref _innerPoolCount) > 32)
+        {
+            Interlocked.Decrement(ref _innerPoolCount);
+            inner.Dispose();
+            return;
+        }
+
+        InnerPool.Add(inner);
+    }
+
+    private static HttpRequestMessage FillInner(HttpRequestMessage inner, HttpRequestMessage request, Version version, HttpVersionPolicy policy)
+    {
         Uri original = request.RequestUri ?? throw new InvalidOperationException("The request URI is required.");
         bool rewritten = string.Equals(original.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal);
+        HttpRewrite rewrite = default;
         Uri uri = original;
         if (rewritten)
         {
-            UriBuilder builder = new(original)
-            {
-                Scheme = Uri.UriSchemeHttp,
-                Port = original.IsDefaultPort ? 443 : original.Port,
-            };
-            uri = builder.Uri;
+            rewrite = CachedHttpUri(original);
+            uri = rewrite.Uri;
         }
 
-        HttpRequestMessage inner = new(request.Method, uri)
+        inner.Method = request.Method;
+        inner.RequestUri = uri;
+        inner.Version = version;
+        inner.VersionPolicy = policy;
+        inner.Content = request.Content;
+        if (request.Headers.NonValidated.Count > 0)
         {
-            Version = version,
-            VersionPolicy = policy,
-            Content = request.Content,
-        };
-        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
-        {
-            inner.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+            {
+                inner.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
         }
 
         if (rewritten)
         {
-            inner.Headers.Host = string.IsNullOrEmpty(request.Headers.Host)
-                ? (original.IsDefaultPort ? HostForDefaultPort(original) : original.Authority)
-                : request.Headers.Host;
-            inner.Options.Set(ManagedTlsOption, true);
+            string host = string.IsNullOrEmpty(request.Headers.Host) ? rewrite.Host : request.Headers.Host;
+            if (!string.Equals(inner.Headers.Host, host, StringComparison.Ordinal))
+            {
+                inner.Headers.Host = host;
+            }
+
+            if (!inner.Options.TryGetValue(ManagedTlsOption, out bool managed) || !managed)
+            {
+                inner.Options.Set(ManagedTlsOption, true);
+            }
+
+            inner.Options.Set(
+                PreparedOriginOption,
+                request.Content is null && request.Headers.NonValidated.Count == 0 ? original : UnpreparedOrigin);
         }
 
         return inner;
     }
 
+    private readonly struct HttpRewrite
+    {
+        internal HttpRewrite(Uri uri, string host)
+        {
+            Uri = uri;
+            Host = host;
+        }
+
+        internal Uri Uri { get; }
+
+        internal string Host { get; }
+    }
+
+    private static readonly ConcurrentDictionary<Uri, HttpRewrite> HttpUris = new();
+
+    private static HttpRewrite CachedHttpUri(Uri original)
+    {
+        if (HttpUris.TryGetValue(original, out HttpRewrite found))
+        {
+            return found;
+        }
+
+        UriBuilder builder = new(original)
+        {
+            Scheme = Uri.UriSchemeHttp,
+            Port = original.IsDefaultPort ? 443 : original.Port,
+        };
+        string host = original.IsDefaultPort ? HostForDefaultPort(original) : original.Authority;
+        var created = new HttpRewrite(builder.Uri, host);
+        if (HttpUris.Count < 256)
+        {
+            HttpUris.TryAdd(original, created);
+        }
+
+        return created;
+    }
+
     /// <inheritdoc />
-    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         RequireFips();
         if (_followRedirects && request.Content is not null)
         {
-            await request.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
+            return SendAfterBufferAsync(request, cancellationToken);
         }
 
-        // A plain HTTP/1.1 request has no version fallback. Send it here so the call does not pass through another async method.
+        return SendPrepared(request, cancellationToken);
+    }
+
+    private async Task<HttpResponseMessage> SendAfterBufferAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        await request.Content!.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
+        return await SendPrepared(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task<HttpResponseMessage> SendPrepared(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        // A plain HTTP/1.1 request has no version fallback. Its state machine stays the small send below.
         if (!WantsHttp3(request)
             && !(EnableAltSvc && IsHttps(request) && request.VersionPolicy == HttpVersionPolicy.RequestVersionOrHigher))
         {
             VersionChoice choice = Choose(request);
             if (!choice.UsedH2 && !choice.CanFallBack)
             {
-                HttpRequestMessage innerRequest = CreateInnerRequest(request, choice.Version, choice.Policy);
-                HttpResponseMessage direct;
-                try
-                {
-                    direct = await _inner.SendAsync(innerRequest, cancellationToken).ConfigureAwait(false);
-                }
-                finally
-                {
-                    innerRequest.Content = null;
-                    innerRequest.Dispose();
-                }
-
-                direct.RequestMessage = request;
-                if (!_followRedirects || request.RequestUri is null || !IsRedirect(direct.StatusCode))
-                {
-                    NoteAltSvc(request, direct);
-                    return direct;
-                }
-
-                direct = await FollowRedirectsAsync(request, direct, cancellationToken).ConfigureAwait(false);
-                NoteAltSvc(request, direct);
-                return direct;
+                return SendPlainAsync(request, choice, cancellationToken);
             }
         }
 
+        return SendAsyncSlow(request, cancellationToken);
+    }
+
+    private async Task<HttpResponseMessage> SendPlainAsync(
+        HttpRequestMessage request,
+        VersionChoice choice,
+        CancellationToken cancellationToken)
+    {
+        HttpRequestMessage innerRequest = RentInner(request, choice.Version, choice.Policy);
+        HttpResponseMessage direct;
+        try
+        {
+            direct = await _inner.SendAsync(innerRequest, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseInner(innerRequest, IsHttps(request));
+        }
+
+        direct.RequestMessage = request;
+        if (!_followRedirects || request.RequestUri is null || !IsRedirect(direct.StatusCode))
+        {
+            NoteAltSvc(request, direct);
+            return direct;
+        }
+
+        direct = await FollowRedirectsAsync(request, direct, cancellationToken).ConfigureAwait(false);
+        NoteAltSvc(request, direct);
+        return direct;
+    }
+
+    private async Task<HttpResponseMessage> SendAsyncSlow(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
         HttpResponseMessage response = await SendOnceAsync(request, cancellationToken).ConfigureAwait(false);
         response = await FollowRedirectsAsync(request, response, cancellationToken).ConfigureAwait(false);
         NoteAltSvc(request, response);
@@ -533,11 +666,16 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
             return new VersionChoice(HttpVersion.Version11, HttpVersionPolicy.RequestVersionExact, false, false);
         }
 
-        bool knownHttp11 = TryKnownHttp11(request.RequestUri);
         bool allowHigher = request.VersionPolicy == HttpVersionPolicy.RequestVersionOrHigher;
         bool asksForHttp2 = request.Version.Major >= 2;
+        if (!asksForHttp2 && !allowHigher)
+        {
+            return new VersionChoice(HttpVersion.Version11, HttpVersionPolicy.RequestVersionExact, false, false);
+        }
+
+        bool knownHttp11 = TryKnownHttp11(request.RequestUri);
         bool exact = request.VersionPolicy == HttpVersionPolicy.RequestVersionExact;
-        bool tryHttp2 = asksForHttp2 || allowHigher;
+        bool tryHttp2 = true;
         if (knownHttp11 && !(exact && asksForHttp2))
         {
             tryHttp2 = false;
@@ -697,7 +835,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     private static string HostForDefaultPort(Uri origin)
     {
         string host = origin.IdnHost;
-        if (IPAddress.TryParse(host, out IPAddress? address) && address.AddressFamily == AddressFamily.InterNetworkV6)
+        if (host.Contains(':'))
         {
             return "[" + host + "]";
         }
