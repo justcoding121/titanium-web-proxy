@@ -12,6 +12,7 @@ These follow Part B and Part O. They are not new product choices.
 - One shared timer in the driver. The core only reports `NextTimeout`. There is no `Timer` per connection.
 - Receive processing and application writes run the core inline under a short per-connection lock. There is no per-connection thread and no queue between the socket and the core.
 - Buffers are rented when a datagram arrives and returned when the connection is idle. The 4 KiB idle target is a gate to measure, not a claim.
+- Zeroing policy. Pooled buffers that only ever hold ciphertext (drained datagrams, the session and listener receive buffers, staged sealed packets, the sealed packet buffer) are returned without clearing, the same as the platform stack. Pooled buffers that hold plaintext (the decrypted packet, the frame being sealed, the padded plaintext inside `SealLong`) zero only the prefix that was used, then return. `SealLong` clears the padding tail explicitly because a rented array is dirty and QUIC PADDING frames must be `0x00`.
 - 0-RTT packets are parsed. This phase does not send or accept early application data. That is Phase 3.
 - A Chrome transport-parameter profile is data from a capture. No capture is in the tree yet, so the engine sends a documented layout and the profile task waits. Bytes are not invented.
 - `System.Net.Quic` is not used as a listener on this PC. Interop where we are the client of a platform listener runs on `macmini` and `linuxmini`.

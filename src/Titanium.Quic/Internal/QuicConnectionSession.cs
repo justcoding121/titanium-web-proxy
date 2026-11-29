@@ -406,7 +406,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                ArrayPool<byte>.Shared.Return(buffer);
             }
 
             return packets.ToArray();
@@ -485,7 +485,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(buffer);
             SignalClosedHandshake();
         }
     }

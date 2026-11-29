@@ -302,7 +302,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _flow.Discard();
         for (int i = 0; i < _staged.Count; i++)
         {
-            ArrayPool<byte>.Shared.Return(_staged[i].Buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_staged[i].Buffer);
         }
 
         _staged.Clear();
@@ -341,10 +341,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
             byte[] rented = ArrayPool<byte>.Shared.Rent(packetLength);
             byte[] plain = ArrayPool<byte>.Shared.Rent(packetLength);
             bool opened = false;
+            int plainLength = 0;
             try
             {
                 datagram[..packetLength].CopyTo(rented);
-                if (!TryOpen(kind, rented.AsSpan(0, packetLength), packetNumberOffset, plain, out ulong packetNumber, out int plainLength))
+                if (!TryOpen(kind, rented.AsSpan(0, packetLength), packetNumberOffset, plain, out ulong packetNumber, out plainLength))
                 {
                     if (_openError != 0)
                     {
@@ -438,8 +439,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
-                ArrayPool<byte>.Shared.Return(plain, clearArray: true);
+                // The received packet is ciphertext. Only the decrypted prefix of the plaintext buffer needs zeroing.
+                ArrayPool<byte>.Shared.Return(rented);
+                CryptographicOperations.ZeroMemory(plain.AsSpan(0, plainLength));
+                ArrayPool<byte>.Shared.Return(plain);
             }
 
             if (!opened || packetLength >= datagram.Length)
@@ -954,6 +957,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         byte[] frame = ArrayPool<byte>.Shared.Rent(handshake.Length + 32);
+        int used = 0;
         try
         {
             var crypto = new QuicFrame
@@ -968,6 +972,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return;
             }
 
+            used = written;
             Span<byte> payload = frame.AsSpan(0, written);
             if (corrupt)
             {
@@ -982,7 +987,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(frame, clearArray: true);
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, used));
+            ArrayPool<byte>.Shared.Return(frame);
         }
     }
 
@@ -1044,7 +1050,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(packet, clearArray: true);
+            // The sealed packet is ciphertext. The plaintext stays with the caller.
+            ArrayPool<byte>.Shared.Return(packet);
         }
     }
 
@@ -1871,7 +1878,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ClosedByStatelessReset = true;
         for (int i = 0; i < _staged.Count; i++)
         {
-            ArrayPool<byte>.Shared.Return(_staged[i].Buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_staged[i].Buffer);
         }
 
         _staged.Clear();

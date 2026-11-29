@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 
@@ -224,10 +225,19 @@ internal static class QuicPackets
         }
 
         at += packetNumberLength;
-        byte[] padded = new byte[plainLength];
+        // A rented array is dirty. The PADDING frames that fill the tail must be 0x00.
+        byte[]? rented = plainLength <= 1500 ? null : ArrayPool<byte>.Shared.Rent(plainLength);
+        Span<byte> padded = rented is null ? stackalloc byte[1500] : rented;
+        padded = padded[..plainLength];
         payload.CopyTo(padded);
+        padded[payload.Length..].Clear();
         int written = protector.Seal(destination, at, packetNumber, padded);
         CryptographicOperations.ZeroMemory(padded);
+        if (rented is not null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
         return written;
     }
 

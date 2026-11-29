@@ -267,7 +267,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

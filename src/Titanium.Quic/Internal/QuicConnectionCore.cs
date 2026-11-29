@@ -400,7 +400,7 @@ internal sealed partial class QuicConnectionCore
         }
 
         staged.Buffer.AsSpan(0, staged.Length).CopyTo(destination);
-        ArrayPool<byte>.Shared.Return(staged.Buffer, clearArray: true);
+        ArrayPool<byte>.Shared.Return(staged.Buffer);
         _staged.RemoveAt(chosen);
         PathState state = _paths[pathIndex];
         state.Sent += staged.Length;
