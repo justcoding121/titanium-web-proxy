@@ -449,6 +449,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private async Task RunClientAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        using var wait = new QuicReceiveWait(cancellationToken);
         try
         {
             await FlushAsync().ConfigureAwait(false);
@@ -457,7 +458,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 NotifyStreams();
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 DateTimeOffset? due = NextTimeout();
-                using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                TimeSpan? armed = null;
                 if (due is DateTimeOffset deadline)
                 {
                     TimeSpan delay = deadline - now;
@@ -473,10 +474,11 @@ internal sealed class QuicConnectionSession : IDisposable
                     }
                     else
                     {
-                        wait.CancelAfter(delay);
+                        armed = delay;
                     }
                 }
 
+                wait.Arm(armed);
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);

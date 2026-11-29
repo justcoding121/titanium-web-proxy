@@ -218,13 +218,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        using var wait = new QuicReceiveWait(cancellationToken);
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 TimeSpan waitFor = NextDelay(now);
-                using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                TimeSpan? armed = null;
                 if (waitFor <= TimeSpan.Zero)
                 {
                     await OnTimeoutAsync(now).ConfigureAwait(false);
@@ -236,9 +237,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
                 else if (waitFor < TimeSpan.MaxValue)
                 {
-                    wait.CancelAfter(waitFor);
+                    armed = waitFor;
                 }
 
+                wait.Arm(armed);
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
