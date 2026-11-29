@@ -70,6 +70,7 @@ internal sealed partial class TlsEngine
     private ushort _generatedGroup;
     private int _publicLength = 32;
     private ushort _selectedCipher;
+    private ushort[] _offeredCiphers = [0x1301];
     private HashAlgorithmName _hash = HashAlgorithmName.SHA256;
     private TlsAeadSuite _aead = TlsAeadSuite.Aes128Gcm;
     private int _keyLength = 16;
@@ -159,6 +160,7 @@ internal sealed partial class TlsEngine
             PatchBinder(hello);
         }
 
+        _offeredCiphers = [CipherAes128GcmSha256];
         _transcript!.Append(hello);
         if (DatagramTransport)
         {
@@ -273,7 +275,8 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!Suite(hello.CipherSuite, out HashAlgorithmName negotiatedHash, out TlsAeadSuite negotiatedAead, out int negotiatedKey)
+        if (!OfferedCipher(hello.CipherSuite)
+            || !Suite(hello.CipherSuite, out HashAlgorithmName negotiatedHash, out TlsAeadSuite negotiatedAead, out int negotiatedKey)
             || (_hrrSeen && hello.CipherSuite != _selectedCipher))
         {
             Fail(output, AlertIllegalParameter);
@@ -803,11 +806,23 @@ internal sealed partial class TlsEngine
 
         handshake.Slice(39, sessionLength).CopyTo(_legacySessionId);
         int pos = 39 + sessionLength;
-        if (!TryReadU16(handshake, pos, out int cipherBytes))
+        if (!TryReadU16(handshake, pos, out int cipherBytes)
+            || cipherBytes < 2
+            || (cipherBytes & 1) != 0
+            || handshake.Length < pos + 2 + cipherBytes)
         {
             return false;
         }
 
+        var ciphers = new ushort[cipherBytes / 2];
+        int cipherAt = pos + 2;
+        for (int i = 0; i < ciphers.Length; i++)
+        {
+            ciphers[i] = (ushort)((handshake[cipherAt] << 8) | handshake[cipherAt + 1]);
+            cipherAt += 2;
+        }
+
+        _offeredCiphers = ciphers;
         pos += 2 + cipherBytes;
         if ((uint)pos >= (uint)handshake.Length)
         {
@@ -909,7 +924,7 @@ internal sealed partial class TlsEngine
             : [0x00, 0x04, 0x00, 0x1D, 0x00, 0x17];
         ReadOnlySpan<byte> signatures = _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly
             ? [0x00, 0x0A, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06]
-            : [0x00, 0x02, 0x04, 0x03];
+            : [0x00, 0x08, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05];
         if (!WriteOffered(ref writer, ExtensionType.SupportedGroups, groups)
             || !WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures)
             || !WriteOffered(ref writer, ExtensionType.SupportedVersions, [0x02, 0x03, 0x04]))
@@ -1143,6 +1158,20 @@ internal sealed partial class TlsEngine
         return group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1;
     }
 
+    private bool OfferedCipher(ushort suite)
+    {
+        ushort[] offered = _offeredCiphers;
+        for (int i = 0; i < offered.Length; i++)
+        {
+            if (offered[i] == suite)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private bool ClientAcceptsScheme(ushort scheme)
     {
         if (_algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly)
@@ -1150,7 +1179,7 @@ internal sealed partial class TlsEngine
             return TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme);
         }
 
-        return scheme == 0x0403;
+        return scheme is 0x0403 or 0x0503 or 0x0804 or 0x0805;
     }
 
     private bool TryCopyLeaf(ReadOnlySpan<byte> list)

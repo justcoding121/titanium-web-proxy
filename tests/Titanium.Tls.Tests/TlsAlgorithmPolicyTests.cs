@@ -120,6 +120,22 @@ public sealed class TlsAlgorithmPolicyTests
     }
 
     [TestMethod]
+    public void DefaultClientHelloOffersEcdsaAndRsaPss()
+    {
+        using var engine = new TlsEngine(TlsRole.Client);
+        var output = new TlsOutput();
+        engine.Advance([], out _, output);
+        Assert.IsTrue(HandshakeFraming.TryUnwrapHandshakeRecord(output.Bytes, out ReadOnlySpan<byte> payload, out _, out _));
+        Assert.IsTrue(HandshakeMessages.TryReadClientHello(payload, out ClientHelloView hello, out _));
+        ReadOnlySpan<byte> signatures = Extension(hello.Extensions, ExtensionType.SignatureAlgorithms);
+        Assert.IsTrue(ContainsPair(signatures, 0x0403));
+        Assert.IsTrue(ContainsPair(signatures, 0x0503));
+        Assert.IsTrue(ContainsPair(signatures, 0x0804));
+        Assert.IsTrue(ContainsPair(signatures, 0x0805));
+        Assert.IsFalse(ContainsPair(signatures, 0x0401));
+    }
+
+    [TestMethod]
     public void FipsProfileDropsTheHybridShare()
     {
         var profile = new ChromeFingerprintProfile(new SystemEntropy(), TlsFingerprintFidelity.ReducedFipsPolicy);

@@ -22,3 +22,5 @@ Rows are `RFC | section | requirement | test id | status`. A test id is `Class.M
 | RFC 8446 | 6.1 | Handshake bytes after close_notify are not processed | ClientHandshakeTests.HandshakeAfterCloseNotifyIsIgnored | negative |
 | RFC 8446 | 7 | A stage secret is wiped on the transition and on dispose | KeyScheduleTests.DisposeZeroesEveryStageSecret | negative |
 | RFC 8446 | 5 | The record IV is wiped on dispose | RecordProtectorTests.DisposeZeroesTheIv | negative |
+| RFC 8446 | 4.2.3 | The default client hello offers ECDSA and RSA-PSS signature schemes | TlsAlgorithmPolicyTests.DefaultClientHelloOffersEcdsaAndRsaPss | pass |
+| RFC 8446 | 4.1.2 | A ServerHello cipher the client did not offer is illegal_parameter | ClientHandshakeTests.ServerHelloNegativesFailClosed | negative |
