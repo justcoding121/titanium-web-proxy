@@ -817,13 +817,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             InspectorUxTrace.Event("Proxy.OrphanClearFailed", Truncate(ex.Message, 120));
         }
 
-        if (_settings.Current.PendingPostUpdateTrustCheck)
-        {
-            _settings.Current.PendingPostUpdateTrustCheck = false;
-            _settings.Save();
-            _ = ReverifyDecryptTrustInBackgroundAsync();
-        }
-
         if (!_launchAutoStartCapture)
         {
             return;
@@ -3351,8 +3344,19 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         }
     }
 
-    /// <summary>Applies the saved flag to <paramref name="window"/>. Call this from the main window only.</summary>
-    public void ApplyAlwaysOnTop(Window window) => window.Topmost = _alwaysOnTop;
+    /// <summary>
+    /// Applies the saved flag to <paramref name="window"/>. Call this from the main window only.
+    /// Open dialogs follow the owner: macOS keeps a child at its own NSWindow level, so a topmost
+    /// main window would otherwise cover every modal.
+    /// </summary>
+    public void ApplyAlwaysOnTop(Window window)
+    {
+        // SetRequested, not a bare assignment: while the window has yielded for an opened folder it is
+        // already not topmost, so a bare false would raise no change and the guard would keep the old
+        // intent and re-float on the next activation.
+        TopmostActivationGuard.SetRequested(window, _alwaysOnTop);
+        DialogTopmostSync.SyncOwnedWindows(window);
+    }
 
     /// <summary>Keep the main window above other windows. Saved immediately.</summary>
     public bool AlwaysOnTop
@@ -3983,6 +3987,17 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         Capturing = true;
         RefreshEndpointAndBindUi();
+
+        // A completed in-app update asks for one Root-store reverify. StartAsync has now loaded the
+        // root PFX, so trust is measurable. Running this before the proxy existed compared no
+        // thumbprint at all, reported "not trusted", and switched Decrypt off with an error toast
+        // on the first launch (and first Decrypt click) after an update.
+        if (_settings.Current.PendingPostUpdateTrustCheck)
+        {
+            _settings.Current.PendingPostUpdateTrustCheck = false;
+            _settings.Save();
+            _ = ReverifyDecryptTrustInBackgroundAsync();
+        }
 
         var wantSystemProxy = _reenableSystemProxyOnStart || AutoSystemProxyOnStart;
         _reenableSystemProxyOnStart = false;

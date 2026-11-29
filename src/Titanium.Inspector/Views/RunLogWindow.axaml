@@ -29,6 +29,9 @@
       </StackPanel>
       <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc runLog.help}"
                  AutomationProperties.AutomationId="RunLogHelp" />
+      <TextBlock x:Name="FolderErrorText" Margin="0,2,0,0" TextWrapping="Wrap"
+                 Foreground="{DynamicResource InspectorErrorTextBrush}"
+                 AutomationProperties.AutomationId="RunLogFolderError" />
     </StackPanel>
     <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
       <Button DockPanel.Dock="Right" HorizontalAlignment="Right"

@@ -87,33 +87,72 @@ function Invoke-Enforce {
     return 0
 }
 
-function Invoke-EnforceSelfTest {
-    Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
-    $soft = Invoke-Enforce -StepName 'self-test-soft' -Command @('cmd.exe', '/c', 'exit 1')
-    if ($soft -ne 0) { throw 'self-test: soft mode should swallow false exit' }
-
-    $env:LIFECYCLE_ENFORCE = 'true'
-    $hard = Invoke-Enforce -StepName 'self-test-hard' -Command @('cmd.exe', '/c', 'exit 1')
-    if ($hard -eq 0) { throw 'self-test: hard mode should fail on false exit' }
-
-    $ok = Invoke-Enforce -StepName 'self-test-hard-ok' -Command @('cmd.exe', '/c', 'exit 0')
-    if ($ok -ne 0) { throw 'self-test: hard mode should pass a zero exit' }
-
-    . (Join-Path $PSScriptRoot 'invoke-leg.ps1')
-    $threw = $false
-    try {
-        Invoke-SmokeLeg { & $PSCommandPath 'caller-guard' -- cmd.exe /c exit 1 }
-    } catch {
-        $threw = $true
+function Restore-CallerLifecycleEnforce {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    if ([string]::IsNullOrEmpty($CallerEnforce)) {
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+    } else {
+        $env:LIFECYCLE_ENFORCE = $CallerEnforce
     }
-    if (-not $threw) { throw 'self-test: failing enforce leg left the step green' }
+}
 
-    $root = Get-SmokeLogRoot
-    $hardLog = Join-Path $root 'logs\self-test-hard.log'
-    if (-not (Test-Path $hardLog)) { throw 'self-test: expected persisted hard-fail log' }
+function Assert-LifecycleEnforceMatchesCaller {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    $now = $env:LIFECYCLE_ENFORCE
+    $nowEmpty = [string]::IsNullOrEmpty($now)
+    $wantEmpty = [string]::IsNullOrEmpty($CallerEnforce)
+    if ($nowEmpty -ne $wantEmpty -or (-not $nowEmpty -and $now -ne $CallerEnforce)) {
+        throw "self-test: LIFECYCLE_ENFORCE is '$now' after restore; caller had '$CallerEnforce'"
+    }
+}
 
-    Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
-    Write-Host 'enforce self-test ok'
+function Invoke-EnforceSelfTest {
+    # Same in-process hazard as invoke-leg.ps1: this file is sometimes called
+    # from a step that still needs LIFECYCLE_ENFORCE after the self-test.
+    $callerEnforce = $env:LIFECYCLE_ENFORCE
+    $env:LIFECYCLE_ENFORCE = 'true'
+    try {
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+        $soft = Invoke-Enforce -StepName 'self-test-soft' -Command @('cmd.exe', '/c', 'exit 1')
+        if ($soft -ne 0) { throw 'self-test: soft mode should swallow false exit' }
+
+        $env:LIFECYCLE_ENFORCE = 'true'
+        $hard = Invoke-Enforce -StepName 'self-test-hard' -Command @('cmd.exe', '/c', 'exit 1')
+        if ($hard -eq 0) { throw 'self-test: hard mode should fail on false exit' }
+
+        $ok = Invoke-Enforce -StepName 'self-test-hard-ok' -Command @('cmd.exe', '/c', 'exit 0')
+        if ($ok -ne 0) { throw 'self-test: hard mode should pass a zero exit' }
+
+        . (Join-Path $PSScriptRoot 'invoke-leg.ps1')
+        $threw = $false
+        try {
+            Invoke-SmokeLeg { & $PSCommandPath 'caller-guard' -- cmd.exe /c exit 1 }
+        } catch {
+            $threw = $true
+        }
+        if (-not $threw) { throw 'self-test: failing enforce leg left the step green' }
+
+        $root = Get-SmokeLogRoot
+        $hardLog = Join-Path $root 'logs\self-test-hard.log'
+        if (-not (Test-Path $hardLog)) { throw 'self-test: expected persisted hard-fail log' }
+
+        # A forgotten clear must fail the restore check. The old guard set the
+        # variable to true and then asserted it was true, so this stayed green.
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+        $mutationFailed = $false
+        try {
+            Assert-LifecycleEnforceMatchesCaller -CallerEnforce 'true'
+        } catch {
+            if ($_.Exception.Message -notmatch 'after restore') { throw }
+            $mutationFailed = $true
+        }
+        if (-not $mutationFailed) { throw 'self-test: clearing LIFECYCLE_ENFORCE stayed green' }
+
+        Write-Host 'enforce self-test ok'
+    } finally {
+        Restore-CallerLifecycleEnforce -CallerEnforce $callerEnforce
+    }
+    Assert-LifecycleEnforceMatchesCaller -CallerEnforce $callerEnforce
 }
 
 $argv = @($args)

@@ -17,15 +17,15 @@ public sealed class WafRuleException : InvalidOperationException
 /// </summary>
 public sealed class WafRule
 {
-    /// <summary>
-    /// Longest a backtracking-engine match may run. Non-backtracking rules use
-    /// <see cref="NonBacktrackingMatchTimeout"/> instead (they cannot explode, but first-hit latency under load can
-    /// exceed a few milliseconds).
-    /// </summary>
+    /// <summary>Longest a backtracking-engine match may run. A nested unbounded repeat cannot run past this.</summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(5);
 
-    /// <summary>Match budget for <see cref="RegexOptions.NonBacktracking"/> rules.</summary>
-    public static readonly TimeSpan NonBacktrackingMatchTimeout = TimeSpan.FromMilliseconds(50);
+    /// <summary>
+    /// Match budget for <see cref="RegexOptions.NonBacktracking"/> rules. Those rules are linear and each value is
+    /// capped before it is scanned, so the budget is <see cref="Regex.InfiniteMatchTimeout"/>. A short wall-clock
+    /// budget aborted lazy automaton construction and reported a miss for a pattern that would have matched.
+    /// </summary>
+    public static readonly TimeSpan NonBacktrackingMatchTimeout = Regex.InfiniteMatchTimeout;
 
     private readonly Regex? _regex;
     private readonly SearchValues<string>? _needles;
@@ -121,8 +121,9 @@ public sealed class WafRule
     }
 
     /// <summary>
-    /// Matches a normalised value. A regular expression that runs past <see cref="MatchTimeout"/> counts one timeout
-    /// and reports no match, so a hostile value costs at most the timeout per rule.
+    /// Matches a normalised value. A backtracking expression that runs past <see cref="MatchTimeout"/> counts one
+    /// timeout and reports no match, so a hostile value costs at most that budget per rule. Non-backtracking
+    /// expressions do not time out; their engine is linear.
     /// </summary>
     internal bool Matches(ReadOnlySpan<char> value, ref int timeouts)
     {
@@ -283,7 +284,8 @@ public sealed class WafRule
 /// <summary>
 /// Load-time checks for rule patterns. A pattern runs on attacker-chosen input, so it must compile, must not match
 /// the empty string, and must not nest an unbounded repeat inside an unbounded repeat (the shape behind catastrophic
-/// backtracking). Compilation prefers the non-backtracking engine and always sets <see cref="WafRule.MatchTimeout"/>.
+/// backtracking). Non-backtracking patterns are linear, so they are not given a wall-clock budget. Backtracking
+/// patterns always set <see cref="WafRule.MatchTimeout"/>.
 /// </summary>
 public static class WafPatternLinter
 {
@@ -335,7 +337,11 @@ public static class WafPatternLinter
         return problems;
     }
 
-    /// <summary>Non-backtracking when the pattern allows it (no look-around or back-references), always with a timeout.</summary>
+    /// <summary>
+    /// Non-backtracking when the pattern allows it (no look-around or back-references). That engine gets no match
+    /// timeout: the clock would include lazy automaton construction, and a busy runner then reports a miss.
+    /// Backtracking patterns keep <see cref="WafRule.MatchTimeout"/>.
+    /// </summary>
     internal static Regex Compile(string pattern, bool ignoreCase)
     {
         var options = RegexOptions.CultureInvariant | (ignoreCase ? RegexOptions.IgnoreCase : RegexOptions.None);
@@ -353,8 +359,8 @@ public static class WafPatternLinter
     internal static bool IsNonBacktracking(Regex regex) => (regex.Options & RegexOptions.NonBacktracking) != 0;
 
     /// <summary>
-    /// Builds the lazy automaton states for ordinary input at load, so the first request does not pay for them
-    /// inside the match timeout.
+    /// Builds the lazy automaton states for ordinary input at load, so the first request does not pay for them.
+    /// A backtracking pattern may still time out while those states are built; retrying continues the build.
     /// </summary>
     internal static void WarmUp(Regex regex)
     {

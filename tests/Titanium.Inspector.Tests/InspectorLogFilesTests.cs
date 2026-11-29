@@ -75,6 +75,35 @@ public class InspectorLogFilesTests
     }
 
     [TestMethod]
+    public async Task TryOpenLogsFolder_FailsClosed_WhenTheFolderCannotBeCreatedOrTheOpenerIsMissing()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "twp-logopen-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var blocker = Path.Combine(root, "not-a-directory");
+        File.WriteAllText(blocker, "file");
+        DesktopShell.ResolveExecutableOverrideForTests = static _ => Path.Combine(Path.GetTempPath(), "twp-missing-opener");
+        try
+        {
+            Assert.IsFalse(InspectorLogFiles.TryOpenLogsFolder(Path.Combine(blocker, "logs"), out var createError));
+            Assert.IsFalse(string.IsNullOrEmpty(createError));
+
+            var opened = false;
+            Assert.IsFalse(InspectorLogFiles.TryOpenLogsFolder(root, () => opened = true, out var launchError));
+            Assert.IsFalse(opened, "A missing launcher must not be reported as an opened folder.");
+            Assert.IsFalse(string.IsNullOrEmpty(launchError));
+
+            var asyncResult = await InspectorLogFiles.TryOpenLogsFolderAsync(root);
+            Assert.IsFalse(asyncResult.Ok);
+            Assert.IsFalse(string.IsNullOrEmpty(asyncResult.Error));
+        }
+        finally
+        {
+            DesktopShell.ResolveExecutableOverrideForTests = null;
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void IsInspectorLogFileName_MatchesDatedAndLegacy()
     {
         Assert.IsTrue(InspectorLogFiles.IsInspectorLogFileName("titanium-inspector-2026-10-12_14-30-05.log"));
