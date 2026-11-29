@@ -114,19 +114,24 @@ public sealed class QuicConnectionCoreEdgeTests
         }
 
         Assert.AreEqual(11000L, core.BytesInFlight);
+
+        // An exempt packet does not touch the window. It goes out before data that the window
+        // holds, because a packet number is assigned when a packet is staged: sending it after
+        // would put a higher number on the wire first and the peer would reject the older ones.
+        Assert.IsTrue(core.TryStageTransmit(Path, new byte[50], track: true, exempt: true, number: 12, payload: [1]));
+        long flight = core.BytesInFlight;
+        Assert.AreEqual(50, core.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(flight, core.BytesInFlight);
+
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
         Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, number: 11, payload: [1]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
-        Assert.AreEqual(Now + TimeSpan.FromMilliseconds(333), core.NextTimeout());
-        Assert.IsFalse(core.HandleTimeout(Now + TimeSpan.FromMilliseconds(333)));
+        Assert.AreEqual(Now + TimeSpan.FromMilliseconds(333), core.NextTimeout());        Assert.IsFalse(core.HandleTimeout(Now + TimeSpan.FromMilliseconds(333)));
         Assert.AreEqual(Now + TimeSpan.FromMilliseconds(666), core.NextTimeout());
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, probe: true, number: 12, payload: [1]));
+        // A probe exists to get out while the window is closed.
+        Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, probe: true, number: 13, payload: [1]));
         Assert.AreEqual(100, core.PollTransmit(Now, buffer, out _));
-        long flight = core.BytesInFlight;
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[50], track: true, exempt: true, number: 13, payload: [1]));
-        Assert.AreEqual(50, core.PollTransmit(Now, buffer, out _));
-        Assert.AreEqual(flight, core.BytesInFlight);
 
         var migrated = new PathInfo([10, 0, 0, 4], 9, [10, 0, 0, 5], 10);
         core.Migrate(migrated);
@@ -140,6 +145,34 @@ public sealed class QuicConnectionCoreEdgeTests
         var missing = new PathInfo([9], 1, [8], 2);
         Assert.IsTrue(core.TryStageTransmit(missing, new byte[20]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
+    }
+
+    [TestMethod]
+    public void AnExemptPacketWaitsBehindDataTheWindowHolds()
+    {
+        var core = new QuicConnectionCore();
+        var buffer = new byte[65535];
+        core.MarkAddressValidated(Path);
+
+        // Fill the initial window, then queue data that cannot go out yet.
+        for (int i = 0; i < 9; i++)
+        {
+            Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+        }
+
+        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 9, payload: [1]));
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
+        }
+
+        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
+        long flight = core.BytesInFlight;
+
+        // The ACK-only packet has the higher number, so it must not overtake the blocked data.
+        Assert.IsTrue(core.TryStageTransmit(Path, new byte[40], track: true, exempt: true, number: 11, payload: [1]));
+        Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(flight, core.BytesInFlight);
     }
 
     [TestMethod]

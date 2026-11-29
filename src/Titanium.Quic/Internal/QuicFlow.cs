@@ -237,10 +237,7 @@ internal sealed class QuicFlow
         }
 
         StreamFlow stream = Open(streamId);
-        if (streamLimit > stream.ReceiveLimit)
-        {
-            stream.ReceiveLimit = streamLimit;
-        }
+        stream.RaiseReceiveLimit(streamLimit);
 
         return true;
     }
@@ -593,7 +590,7 @@ internal sealed class QuicFlow
             return stream;
         }
 
-        stream = new StreamFlow { ReceiveLimit = LocalStreamLimit(streamId), SendLimit = PeerStreamLimit(streamId) };
+        stream = new StreamFlow(LocalStreamLimit(streamId)) { SendLimit = PeerStreamLimit(streamId) };
         _streams.Add(streamId, stream);
         return stream;
     }
@@ -618,9 +615,26 @@ internal sealed class QuicFlow
 
     private sealed class StreamFlow
     {
+        internal StreamFlow(ulong receiveLimit)
+        {
+            ReceiveLimit = receiveLimit;
+            Incoming = new QuicReassembly(CapFor(receiveLimit));
+        }
+
         internal ulong SendLimit;
 
         internal ulong ReceiveLimit;
+
+        internal void RaiseReceiveLimit(ulong limit)
+        {
+            if (limit <= ReceiveLimit)
+            {
+                return;
+            }
+
+            ReceiveLimit = limit;
+            Incoming.RaiseCap(CapFor(limit));
+        }
 
         internal ulong Sent;
 
@@ -646,7 +660,20 @@ internal sealed class QuicFlow
 
         internal ulong ReadyOffset;
 
-        internal QuicReassembly Incoming { get; } = new(ReassemblyCap);
+        internal QuicReassembly Incoming { get; }
+
+        // A sender that fills the window we advertised can leave every byte of it out of
+        // order, so holding that much is normal rather than an attack. A smaller window
+        // keeps the older, tighter bound.
+        private static int CapFor(ulong receiveLimit)
+        {
+            if (receiveLimit <= (ulong)ReassemblyCap)
+            {
+                return ReassemblyCap;
+            }
+
+            return receiveLimit > int.MaxValue ? int.MaxValue : (int)receiveLimit;
+        }
     }
 }
 
@@ -670,13 +697,22 @@ internal sealed class QuicReassembly
 {
     private readonly List<Piece> _pieces = [];
 
-    private readonly int _cap;
+    private int _cap;
 
     private ulong _cursor;
 
     private int _held;
 
     internal QuicReassembly(int cap) => _cap = cap;
+
+    /// <summary>Grows the cap after the receive window grew, so held bytes stay bounded by what was advertised.</summary>
+    internal void RaiseCap(int cap)
+    {
+        if (cap > _cap)
+        {
+            _cap = cap;
+        }
+    }
 
     internal bool Push(ulong offset, ReadOnlySpan<byte> data, ulong overflowError, out byte[] ready, out ulong error)
     {

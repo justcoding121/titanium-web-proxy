@@ -116,7 +116,12 @@ public sealed class QuicFlowEdgeTests
         wide.SetPeer(Parameters(100000, 100000, 100000, 100000, 4, 4));
         Assert.IsTrue(wide.Queue(0, [9], out _) > 0);
         Assert.AreEqual(1, wide.TakeReady().Count);
-        Assert.IsFalse(wide.AcceptStream(0, 16385, [1], out error));
+
+        // A sender may fill the window we advertised, so every byte of it can be out of order.
+        Assert.IsTrue(wide.AcceptStream(0, 16385, [1], out _));
+
+        // Past the advertised limit stays an error, and a gap beyond the window is a protocol fault.
+        Assert.IsFalse(wide.AcceptStream(0, 100001, [1], out error));
         Assert.AreEqual(QuicFlow.FlowControlError, error);
 
         Assert.IsFalse(flow.NoteReset(0, 1, out error));

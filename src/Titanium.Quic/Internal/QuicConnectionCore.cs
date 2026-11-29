@@ -399,6 +399,7 @@ internal sealed partial class QuicConnectionCore
             return 0;
         }
 
+
         staged.Buffer.AsSpan(0, staged.Length).CopyTo(destination);
         ArrayPool<byte>.Shared.Return(staged.Buffer, clearArray: true);
         _staged.RemoveAt(chosen);
@@ -426,8 +427,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     private int SelectStaged(int destinationLength, bool data)
-    {
-        bool deferData = false;
+    {        bool deferData = false;
         for (int i = 0; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
@@ -459,11 +459,44 @@ internal sealed partial class QuicConnectionCore
 
             if (!counts)
             {
+                // A number is assigned when the packet is staged. Sending this one ahead of a
+                // packet the congestion window still holds would put a higher number on the
+                // wire first, and the peer rejects the older numbers that follow. A probe is
+                // exempt because it exists precisely to get out while the window is closed.
+                if (!staged.Probe && BlockedAhead(i))
+                {
+                    return -1;
+                }
+
                 return i;
             }
         }
 
         return -1;
+    }
+
+    /// <summary>True when a counted data packet ahead of <paramref name="index"/> waits on the window.</summary>
+    private bool BlockedAhead(int index)
+    {
+        for (int i = 0; i < index; i++)
+        {
+            Staged staged = _staged[i];
+
+            // Probes are exempt from the window by design, so they never hold the queue back.
+            if (!staged.Track || staged.Probe || staged.Exempt || staged.Pmtu)
+            {
+                continue;
+            }
+
+            if (_loss.Allows(staged.Length))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private DateTimeOffset? PaceDeadline()

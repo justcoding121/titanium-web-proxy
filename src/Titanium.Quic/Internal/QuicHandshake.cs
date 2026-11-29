@@ -100,11 +100,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong _pnApplication;
 
-    private ulong? _largestInitial;
+    private QuicPacketReplayWindow _replayInitial;
 
-    private ulong? _largestHandshake;
+    private QuicPacketReplayWindow _replayHandshake;
 
-    private ulong? _largestApplication;
+    private QuicPacketReplayWindow _replayApplication;
+
+    private QuicAckTracker _acksInitial = new();
+
+    private QuicAckTracker _acksHandshake = new();
+
+    private QuicAckTracker _acksApplication = new();
 
     internal bool IsClosed { get; private set; }
 
@@ -401,7 +407,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 }
                 else
                 {
-                    Remember(kind, packetNumber);
+                    Acks(kind).Accept(packetNumber);
                     if (hold)
                     {
                         var saved = new byte[plainLength];
@@ -413,7 +419,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         bool eliciting = TakePayload(kind, plain.AsSpan(0, plainLength));
                         if (eliciting && !IsClosed)
                         {
-                            StageAck(kind, packetNumber);
+                            StageAck(kind);
                         }
                     }
 
@@ -561,8 +567,39 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        ulong? seen = Largest(kind);
-        return seen is null || packetNumber > seen.Value;
+        // The network may reorder packets, so a number below the largest is only a problem
+        // when it has already arrived. A number the window no longer holds is too old to judge.
+        return Window(kind).TryAccept(packetNumber);
+    }
+
+    private ref QuicAckTracker Acks(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.Handshake)
+        {
+            return ref _acksHandshake;
+        }
+
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return ref _acksApplication;
+        }
+
+        return ref _acksInitial;
+    }
+
+    private ref QuicPacketReplayWindow Window(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.Handshake)
+        {
+            return ref _replayHandshake;
+        }
+
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return ref _replayApplication;
+        }
+
+        return ref _replayInitial;
     }
 
     private bool TakePayload(QuicPacketKind kind, ReadOnlySpan<byte> plaintext)
@@ -1163,36 +1200,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    private void Remember(QuicPacketKind kind, ulong packetNumber)
-    {
-        if (kind == QuicPacketKind.Handshake)
-        {
-            _largestHandshake = Max(_largestHandshake, packetNumber);
-        }
-        else if (kind == QuicPacketKind.OneRtt)
-        {
-            _largestApplication = Max(_largestApplication, packetNumber);
-        }
-        else
-        {
-            _largestInitial = Max(_largestInitial, packetNumber);
-        }
-    }
-
-    private ulong? Largest(QuicPacketKind kind)
-    {
-        if (kind == QuicPacketKind.Handshake)
-        {
-            return _largestHandshake;
-        }
-
-        if (kind == QuicPacketKind.OneRtt)
-        {
-            return _largestApplication;
-        }
-
-        return _largestInitial;
-    }
+    private ulong? Largest(QuicPacketKind kind) => Window(kind).Largest;
 
     private QuicPacketProtector? Protector(QuicPacketKind kind, bool send)
     {
@@ -1285,10 +1293,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return;
             }
 
+            Acks(QuicPacketKind.OneRtt).Accept(held[i].Number);
             bool eliciting = TakePayload(QuicPacketKind.OneRtt, held[i].Payload);
             if (eliciting && !IsClosed)
             {
-                StageAck(QuicPacketKind.OneRtt, held[i].Number);
+                StageAck(QuicPacketKind.OneRtt);
             }
         }
     }
@@ -1702,7 +1711,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    private void StageAck(QuicPacketKind kind, ulong number)
+    private void StageAck(QuicPacketKind kind)
     {
         QuicPacketProtector? protector = Protector(kind, send: true);
         if (protector is null)
@@ -1710,13 +1719,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        Span<byte> frame = stackalloc byte[16];
-        var ranges = new QuicAckRange[1];
+        Span<QuicAckRange> ranges = new QuicAckRange[QuicFrameReader.MaxAckRanges];
+        int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
+        if (rangeCount == 0)
+        {
+            return;
+        }
+
+        Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
         var ack = new QuicFrame
         {
             Kind = QuicFrameKind.Ack,
-            LargestAcknowledged = number,
-            AckRangeCount = 1,
+            LargestAcknowledged = largest,
+            AckRangeCount = rangeCount,
         };
         int written = QuicFrameWriter.Write(in ack, ranges, frame);
         if (written > 0)
@@ -1779,7 +1794,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _remoteId = datagram.Slice(sourceOffset, sourceLength).ToArray();
         _ids.AddPeer(_remoteId);
         InstallInitial(_remoteId, clientSend: true);
-        _largestInitial = null;
+        _replayInitial.Reset();
         _pnInitial = 0;
         _loss.DiscardInitial();
         if (_initialFlight is not null && _initialSend is not null)
@@ -1819,7 +1834,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _retryArmed = false;
         _ids.AddIssued(source);
         InstallInitial(source, clientSend: false);
-        _largestInitial = null;
+        _replayInitial.Reset();
         _pnInitial = 0;
         _loss.DiscardInitial();
     }
@@ -1919,6 +1934,4 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     private static ulong CryptoError(byte alert) => 0x0100UL + alert;
-
-    private static ulong Max(ulong? seen, ulong packetNumber) => seen is ulong value && value > packetNumber ? value : packetNumber;
 }
