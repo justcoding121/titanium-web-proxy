@@ -48,6 +48,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private readonly QuicFlow _flow = new();
 
+    // One scratch for the ACK ranges of every frame in a payload. A fresh array per datagram put
+    // 1 KiB on the heap for each packet a bulk transfer received.
+    private readonly QuicAckRange[] _frameRanges = new QuicAckRange[QuicFrameReader.MaxAckRanges];
+
+    private readonly QuicAckRange[] _ackRanges = new QuicAckRange[QuicFrameReader.MaxAckRanges];
+
     private readonly QuicPathMtu _mtu = new();
 
     private ulong? _probeNumber;
@@ -293,6 +299,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _applicationSend?.Dispose();
         _applicationRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
+        _flow.Discard();
         for (int i = 0; i < _staged.Count; i++)
         {
             ArrayPool<byte>.Shared.Return(_staged[i].Buffer, clearArray: true);
@@ -606,7 +613,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         bool eliciting = false;
         var reader = new QuicFrameReader(plaintext, kind);
-        Span<QuicAckRange> ranges = new QuicAckRange[QuicFrameReader.MaxAckRanges];
+        Span<QuicAckRange> ranges = _frameRanges;
         while (reader.TryNext(ranges, out QuicFrame frame))
         {
             if (IsClosed)
@@ -808,7 +815,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        if (!_flow.PushCrypto(kind, offset, data, out byte[] ready, out ulong flowError))
+        if (!_flow.PushCrypto(kind, offset, data, out ReadOnlySpan<byte> ready, out ulong flowError))
         {
             MarkClosed(flowError, send: true);
             return false;
@@ -1657,31 +1664,34 @@ internal sealed partial class QuicConnectionCore : IDisposable
         for (int i = 0; i < ready.Count; i++)
         {
             Outgoing outgoing = ready[i];
-            int sent = 0;
-            while (sent < outgoing.Data.Length)
+            long at = outgoing.Offset;
+            long end = outgoing.Offset + outgoing.Length;
+            while (at < end)
             {
-                int chunk = Math.Min(1000, outgoing.Data.Length - sent);
-                bool lastByte = sent + chunk == outgoing.Data.Length && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
+                // Frame straight out of the stream's pooled block, so no intermediate array holds
+                // the payload. A frame never spans two blocks because the writer needs one span.
+                int chunk = (int)Math.Min(Math.Min(1000L, end - at), outgoing.UntilBlockEnd(at));
+                bool lastByte = at + chunk == end && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
                 var stream = new QuicFrame
                 {
                     Kind = QuicFrameKind.Stream,
                     StreamId = outgoing.StreamId,
-                    Offset = outgoing.Offset + (ulong)sent,
+                    Offset = (ulong)at,
                     HasLength = true,
                     Fin = lastByte,
-                    Data = outgoing.Data.AsSpan(sent, chunk),
+                    Data = outgoing.Slice(at, chunk),
                 };
                 int count = QuicFrameWriter.Write(in stream, default, frame);
                 if (count == 0 || !_loss.Allows(held + count + 64))
                 {
-                    ReturnUnsent(ready, i, sent);
+                    ReturnUnsent(ready, i, at);
                     return;
                 }
 
                 int stagedBytes = SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
                 if (stagedBytes == 0)
                 {
-                    ReturnUnsent(ready, i, sent);
+                    ReturnUnsent(ready, i, at);
                     return;
                 }
 
@@ -1692,7 +1702,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     _flow.ClearFinish(outgoing.StreamId);
                 }
 
-                sent += chunk;
+                at += chunk;
             }
         }
     }
@@ -1711,17 +1721,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
-    private void ReturnUnsent(IReadOnlyList<Outgoing> ready, int index, int sent)
+    private void ReturnUnsent(IReadOnlyList<Outgoing> ready, int index, long at)
     {
-        Outgoing current = ready[index];
-        if (sent < current.Data.Length)
-        {
-            _flow.ReturnReady(current.StreamId, current.Offset + (ulong)sent, current.Data.AsSpan(sent));
-        }
-
+        // A refused packet only moves the stream's hand-out cursor back, so the bytes it would
+        // have carried are still in the pooled blocks and are framed by the next attempt.
+        _flow.ReturnReady(ready[index].StreamId, (ulong)at);
         for (int i = index + 1; i < ready.Count; i++)
         {
-            _flow.ReturnReady(ready[i].StreamId, ready[i].Offset, ready[i].Data);
+            _flow.ReturnReady(ready[i].StreamId, (ulong)ready[i].Offset);
         }
     }
 
@@ -1733,7 +1740,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        Span<QuicAckRange> ranges = new QuicAckRange[QuicFrameReader.MaxAckRanges];
+        Span<QuicAckRange> ranges = _ackRanges;
         int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
         if (rangeCount == 0)
         {

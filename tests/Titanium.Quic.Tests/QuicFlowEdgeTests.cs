@@ -25,8 +25,8 @@ public sealed class QuicFlowEdgeTests
         Assert.IsTrue(blocked);
         IReadOnlyList<Outgoing> ready = flow.TakeReady();
         Assert.AreEqual(1, ready.Count);
-        Assert.AreEqual(0UL, ready[0].Offset);
-        CollectionAssert.AreEqual(new byte[] { 1, 2 }, ready[0].Data);
+        Assert.AreEqual(0L, ready[0].Offset);
+        CollectionAssert.AreEqual(new byte[] { 1, 2 }, ready[0].ToArray());
         Assert.AreEqual(0, flow.TakeReady().Count);
 
         flow.RaiseSend(2, 0, 5);
@@ -34,15 +34,15 @@ public sealed class QuicFlowEdgeTests
         flow.RaiseSend(20, 0, 5);
         Assert.IsFalse(flow.SendBlocked);
         ready = flow.TakeReady();
-        Assert.AreEqual(2UL, ready[0].Offset);
-        CollectionAssert.AreEqual(new byte[] { 3, 4, 5 }, ready[0].Data);
+        Assert.AreEqual(2L, ready[0].Offset);
+        CollectionAssert.AreEqual(new byte[] { 3, 4, 5 }, ready[0].ToArray());
 
         Assert.AreEqual(3, flow.Queue(1, [6, 7, 8], out _));
         Assert.AreEqual(3, flow.Queue(2, [9, 10, 11, 12], out blocked));
         Assert.IsTrue(blocked);
         ready = flow.TakeReady();
-        CollectionAssert.AreEqual(new byte[] { 6, 7, 8 }, ready[0].Data);
-        CollectionAssert.AreEqual(new byte[] { 9, 10, 11 }, ready[1].Data);
+        CollectionAssert.AreEqual(new byte[] { 6, 7, 8 }, ready[0].ToArray());
+        CollectionAssert.AreEqual(new byte[] { 9, 10, 11 }, ready[1].ToArray());
 
         var raised = new QuicFlow();
         raised.SetLocal(Parameters(100, 100, 100, 100, 4, 4), client: true);
@@ -53,7 +53,7 @@ public sealed class QuicFlowEdgeTests
         Assert.IsTrue(raised.SendBlocked);
         raised.RaiseSend(100, 0, 4);
         Assert.IsFalse(raised.SendBlocked);
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, raised.TakeReady()[0].Data);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, raised.TakeReady()[0].ToArray());
         Assert.AreEqual(0, raised.Queue(2, [9], out still));
         Assert.IsTrue(still);
     }
@@ -145,55 +145,67 @@ public sealed class QuicFlowEdgeTests
         Assert.AreEqual(QuicFlow.StreamStateError, error);
         Assert.IsFalse(flow.RaiseSend(null, 3, 10));
 
-        flow.ReturnReady(0, 9, []);
-        flow.ReturnReady(0, 9, [8]);
-        IReadOnlyList<Outgoing> returned = flow.TakeReady();
-        Assert.AreEqual(9UL, returned[0].Offset);
-        CollectionAssert.AreEqual(new byte[] { 8 }, returned[0].Data);
+        var rewindable = new QuicFlow();
+        rewindable.SetLocal(Parameters(100, 100, 100, 100, 4, 4), client: true);
+        rewindable.SetPeer(Parameters(100, 100, 100, 100, 4, 4));
+        Assert.AreEqual(3, rewindable.Queue(0, [6, 7, 8], out _));
+        IReadOnlyList<Outgoing> taken = rewindable.TakeReady();
+        Assert.AreEqual(0L, taken[0].Offset);
+        Assert.AreEqual(3, taken[0].Length);
+        rewindable.ReturnReady(0, 2);
+        IReadOnlyList<Outgoing> returned = rewindable.TakeReady();
+        Assert.AreEqual(2L, returned[0].Offset);
+        CollectionAssert.AreEqual(new byte[] { 8 }, returned[0].ToArray());
     }
 
     [TestMethod]
     public void CryptoAndAGapReassembleInOrder()
     {
         var flow = new QuicFlow();
-        Assert.IsTrue(flow.PushCrypto(QuicPacketKind.Initial, 0, [1], out byte[] ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 1 }, ready);
+        Assert.IsTrue(flow.PushCrypto(QuicPacketKind.Initial, 0, [1], out ReadOnlySpan<byte> ready, out _));
+        CollectionAssert.AreEqual(new byte[] { 1 }, ready.ToArray());
         Assert.IsTrue(flow.PushCrypto(QuicPacketKind.Handshake, 1, [3], out ready, out _));
         Assert.AreEqual(0, ready.Length);
         Assert.IsTrue(flow.PushCrypto(QuicPacketKind.Handshake, 0, [2], out ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 2, 3 }, ready);
+        CollectionAssert.AreEqual(new byte[] { 2, 3 }, ready.ToArray());
         var bounded = new QuicFlow();
         Assert.IsTrue(bounded.PushCrypto(QuicPacketKind.Initial, 16384, [1], out _, out _));
         Assert.IsFalse(bounded.PushCrypto(QuicPacketKind.Initial, 16385, [1], out _, out ulong cryptoError));
         Assert.AreEqual(QuicFlow.CryptoBufferExceeded, cryptoError);
 
+        var sink = new CaptureSink();
         var buffer = new QuicReassembly(8);
-        Assert.IsTrue(buffer.Push(0, [], 99, out _, out _));
-        Assert.IsFalse(buffer.Push(ulong.MaxValue, [1], 99, out _, out ulong error));
+        Assert.IsTrue(buffer.Push(0, [], 99, sink, out _));
+        Assert.IsFalse(buffer.Push(ulong.MaxValue, [1], 99, sink, out ulong error));
         Assert.AreEqual(QuicFrameReader.ProtocolViolation, error);
-        Assert.IsFalse(buffer.Push(9, [1], 99, out _, out error));
+        Assert.IsFalse(buffer.Push(9, [1], 99, sink, out error));
         Assert.AreEqual(99UL, error);
-        Assert.IsTrue(buffer.Push(2, [3, 4], 99, out ready, out _));
-        Assert.AreEqual(0, ready.Length);
-        Assert.IsTrue(buffer.Push(2, [3, 4], 99, out _, out _));
-        Assert.IsTrue(buffer.Push(0, [1, 2], 99, out ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, ready);
-        Assert.IsTrue(buffer.Push(3, [4, 5, 6], 99, out ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 5, 6 }, ready);
+        long at = sink.End;
+        Assert.IsTrue(buffer.Push(2, [3, 4], 99, sink, out _));
+        Assert.AreEqual(0, sink.End - at);
+        Assert.IsTrue(buffer.Push(2, [3, 4], 99, sink, out _));
+        Assert.IsTrue(buffer.Push(0, [1, 2], 99, sink, out _));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, sink.Written);
+        at = sink.End;
+        Assert.IsTrue(buffer.Push(3, [4, 5, 6], 99, sink, out _));
+        CollectionAssert.AreEqual(new byte[] { 5, 6 }, sink.Written[(int)at..]);
 
         var held = new QuicReassembly(8);
-        Assert.IsTrue(held.Push(1, new byte[4], 99, out _, out _));
-        Assert.IsTrue(held.Push(5, new byte[4], 99, out _, out _));
-        Assert.IsFalse(held.Push(6, [1], 99, out _, out error));
+        Assert.IsTrue(held.Push(1, new byte[4], 99, sink, out _));
+        Assert.IsTrue(held.Push(5, new byte[4], 99, sink, out _));
+        Assert.IsFalse(held.Push(6, [1], 99, sink, out error));
         Assert.AreEqual(99UL, error);
 
-        var ahead = new QuicReassembly(32);
-        Assert.IsTrue(ahead.Push(6, [7], 99, out _, out _));
-        Assert.IsTrue(ahead.Push(2, [3, 4], 99, out _, out _));
-        Assert.IsTrue(ahead.Push(0, [1, 2], 99, out ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, ready);
-        Assert.IsTrue(ahead.Push(4, [5, 6], 99, out ready, out _));
-        CollectionAssert.AreEqual(new byte[] { 5, 6, 7 }, ready);
+        var ordered = new QuicReassembly(32);
+        var ahead = new CaptureSink();
+        Assert.IsTrue(ordered.Push(6, [7], 99, ahead, out _));
+        Assert.IsTrue(ordered.Push(2, [3, 4], 99, ahead, out _));
+        at = ahead.End;
+        Assert.IsTrue(ordered.Push(0, [1, 2], 99, ahead, out _));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, ahead.Written[(int)at..]);
+        at = ahead.End;
+        Assert.IsTrue(ordered.Push(4, [5, 6], 99, ahead, out _));
+        CollectionAssert.AreEqual(new byte[] { 5, 6, 7 }, ahead.Written[(int)at..]);
     }
 
     [TestMethod]
@@ -255,5 +267,26 @@ public sealed class QuicFlowEdgeTests
             InitialMaxStreamsBidi = maxBidi,
             InitialMaxStreamsUni = maxUni,
         };
+    }
+
+    private sealed class CaptureSink : IReceiveSink
+    {
+        private byte[] _written = new byte[256];
+
+        public long End { get; private set; }
+
+        internal byte[] Written => _written.AsSpan(0, (int)End).ToArray();
+
+        public void Write(long offset, ReadOnlySpan<byte> data)
+        {
+            int need = (int)offset + data.Length;
+            if (need > _written.Length)
+            {
+                Array.Resize(ref _written, Math.Max(need, _written.Length * 2));
+            }
+
+            data.CopyTo(_written.AsSpan((int)offset));
+            End = need;
+        }
     }
 }
