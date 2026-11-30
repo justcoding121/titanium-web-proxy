@@ -502,14 +502,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return tracked;
     }
 
-    // The part of a datagram's work that waits for the end of a batch: wake the readers once, send what the core staged, and check the
-    // handshake deadline. The readers are woken first, because the bytes they wait for are already delivered and the flush is a send
-    // syscall (5 to 13 us for an acknowledgement) that they do not depend on. What is sent, and when it is staged, does not change.
+    // The part of a datagram's work that waits for the end of a batch: send what the core staged, wake the readers once, and check the
+    // handshake deadline.
     private async Task CompleteAsync(Tracked tracked)
     {
         tracked.Session.ReleaseAcknowledgement();
-        tracked.Session.NotifyStreams();
         await tracked.Session.FlushAsync().ConfigureAwait(false);
+        tracked.Session.NotifyStreams();
         if (Expire(tracked))
         {
             await tracked.Session.FlushAsync().ConfigureAwait(false);
