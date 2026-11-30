@@ -1,4 +1,5 @@
 #if QUIC_TRACE
+using System;
 using System.Diagnostics;
 using System.Threading;
 
@@ -7,18 +8,25 @@ namespace Titanium.Quic;
 /// <summary>
 ///     A preallocated ring of timestamped events for the <c>quic-trace</c> benchmark probe. This file compiles only when the
 ///     <c>QuicTrace</c> build property is <c>true</c> (the <c>QUIC_TRACE</c> symbol), so a normal build has no ring, no call
-///     site, and no branch. A record is one atomic increment and one struct store: nothing allocates and nothing waits.
+///     site, and no branch. A record is one increment of a counter that belongs to the calling thread's stripe and one struct
+///     store: nothing allocates and nothing waits. The ring is striped by thread so that the recording does not make the
+///     threads it times share a cache line.
 /// </summary>
 internal static class QuicTrace
 {
-    /// <summary>Slots in the ring. A transfer records about 150 events, so the ring holds several thousand transfers.</summary>
-    internal const int Capacity = 1 << 20;
+    private const int Stripes = 16;
 
-    private const int Mask = Capacity - 1;
+    private const int StripeCapacity = 1 << 17;
 
-    private static readonly Event[] Ring = new Event[Capacity];
+    // One counter per cache line (16 ints is 64 bytes) so two stripes never share a line.
+    private const int CounterStride = 16;
 
-    private static int _next;
+    private static readonly Event[][] Rings = CreateRings();
+
+    private static readonly int[] Next = new int[Stripes * CounterStride];
+
+    /// <summary>Slots in all the stripes together. A transfer records about 110 events.</summary>
+    internal const int Capacity = Stripes * StripeCapacity;
 
     /// <summary>Gets or sets whether events are recorded. A probe turns this on after its warm-up.</summary>
     internal static volatile bool Enabled;
@@ -31,8 +39,9 @@ internal static class QuicTrace
             return;
         }
 
-        int slot = (Interlocked.Increment(ref _next) - 1) & Mask;
-        ref Event entry = ref Ring[slot];
+        int stripe = Environment.CurrentManagedThreadId & (Stripes - 1);
+        int slot = (Interlocked.Increment(ref Next[stripe * CounterStride]) - 1) & (StripeCapacity - 1);
+        ref Event entry = ref Rings[stripe][slot];
         entry.Timestamp = Stopwatch.GetTimestamp();
         entry.Kind = kind;
         entry.Tag = tag;
@@ -42,21 +51,52 @@ internal static class QuicTrace
     /// <summary>Forgets every recorded event.</summary>
     internal static void Reset()
     {
-        Volatile.Write(ref _next, 0);
+        for (int i = 0; i < Stripes; i++)
+        {
+            Volatile.Write(ref Next[i * CounterStride], 0);
+        }
     }
 
-    /// <summary>Gets how many events were recorded since <see cref="Reset"/>, capped at the ring size.</summary>
-    internal static int Count => System.Math.Min(Volatile.Read(ref _next), Capacity);
+    /// <summary>Gets true when a stripe recorded more events than it holds, so its oldest were overwritten.</summary>
+    internal static bool Overflowed
+    {
+        get
+        {
+            for (int i = 0; i < Stripes; i++)
+            {
+                if (Volatile.Read(ref Next[i * CounterStride]) > StripeCapacity)
+                {
+                    return true;
+                }
+            }
 
-    /// <summary>Gets true when more events were recorded than the ring holds, so the oldest were overwritten.</summary>
-    internal static bool Overflowed => Volatile.Read(ref _next) > Capacity;
+            return false;
+        }
+    }
 
-    /// <summary>Copies the recorded events into <paramref name="destination"/> and returns how many. Call it with the data path idle.</summary>
+    /// <summary>Copies the recorded events into <paramref name="destination"/>, which holds <see cref="Capacity"/> events, and returns how many. Call it with the data path idle.</summary>
     internal static int CopyTo(Event[] destination)
     {
-        int count = Count;
-        System.Array.Copy(Ring, destination, count);
-        return count;
+        int total = 0;
+        for (int i = 0; i < Stripes; i++)
+        {
+            int count = Math.Min(Volatile.Read(ref Next[i * CounterStride]), StripeCapacity);
+            Array.Copy(Rings[i], 0, destination, total, count);
+            total += count;
+        }
+
+        return total;
+    }
+
+    private static Event[][] CreateRings()
+    {
+        var rings = new Event[Stripes][];
+        for (int i = 0; i < Stripes; i++)
+        {
+            rings[i] = new Event[StripeCapacity];
+        }
+
+        return rings;
     }
 
     internal enum TraceKind
