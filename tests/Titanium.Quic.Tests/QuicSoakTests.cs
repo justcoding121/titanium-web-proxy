@@ -24,11 +24,10 @@ public sealed class QuicSoakTests
     [Timeout(2700000)]
     public async Task ThirtyMinutesOfConnectionsStayBounded()
     {
-        int seconds = 1800;
         string? configured = Environment.GetEnvironmentVariable("TITANIUM_SOAK_SECONDS");
-        if (int.TryParse(configured, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed) && parsed > 0)
+        if (!int.TryParse(configured, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int seconds) || seconds <= 0)
         {
-            seconds = parsed;
+            Assert.Inconclusive("The connection soak runs only when TITANIUM_SOAK_SECONDS is a positive number of seconds; the soak job sets it.");
         }
 
         using X509Certificate2 certificate = Certificate();

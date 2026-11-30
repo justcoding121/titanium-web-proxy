@@ -17,11 +17,10 @@ public sealed class SoakTests
     [Timeout(2700000)]
     public async Task ThirtyMinutesOfHandshakesStayBounded()
     {
-        int seconds = 1800;
         string? configured = Environment.GetEnvironmentVariable("TITANIUM_SOAK_SECONDS");
-        if (int.TryParse(configured, out int parsed) && parsed > 0)
+        if (!int.TryParse(configured, out int seconds) || seconds <= 0)
         {
-            seconds = parsed;
+            Assert.Inconclusive("The handshake soak runs only when TITANIUM_SOAK_SECONDS is a positive number of seconds; the soak job sets it.");
         }
 
         for (int i = 0; i < 4; i++)

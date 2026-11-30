@@ -163,13 +163,16 @@ jobs:
           path: artifacts/soak
           if-no-files-found: ignore
 
-  # Handshake and connection soaks. This job does not set TITANIUM_SOAK_SECONDS, so each
-  # test keeps its 30 minute default. The unit jobs exclude TestCategory=Slow, so these
-  # tests run here and not on a pull request. This job does not change the reverse-proxy soak above.
+  # Handshake and connection soaks. TITANIUM_SOAK_SECONDS is set explicitly here to 1800, the
+  # 30 minute duration these tests used by default, because the tests return Inconclusive unless
+  # it is a positive number. The unit jobs exclude TestCategory=Slow and do not set the variable,
+  # so a plain `dotnet test` never runs these. This job does not change the reverse-proxy soak above.
   managed-handshake-soak:
     if: github.event_name == 'workflow_dispatch' || github.repository == 'justcoding121/titanium-web-proxy'
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    env:
+      TITANIUM_SOAK_SECONDS: '1800'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6

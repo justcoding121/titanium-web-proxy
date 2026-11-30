@@ -393,6 +393,21 @@ Remaining cost, for an accepted-shortfall decision: the managed bulk cell is 316
 
 Not a playbook entry and not a PQ id. This is sub-plan 06c: the per-packet cost that is left after the datagram path redesign (the bulk cell was 0.45 at `92611a08d`). One stage per commit, each re-measured on linuxmini (governor `powersave`) and kept only if bulk improves by at least 3% and the handshake and 100-byte cells do not regress by more than 1%; otherwise the commit is reverted with its own revert commit and the numbers stay here.
 
+#### Two-tier keep rule
+
+The single-stage rule above is superseded by this two-tier rule. Tier 1 screens every commit; Tier 2 is the official verdict.
+
+- **Tier 1, per commit, linuxmini, governor `powersave`.** `probe quic-loop` on linuxmini, arms alternated, 5 runs of 5 seconds each. Keep a time change when the median bulk time drops by at least 3% and the small (100-byte) and handshake probes do not regress by more than 1%. Keep an allocation change when all-thread bytes per transfer fall and bulk time does not regress by more than 1%. A candidate the Tier 1 rule cannot see is not kept.
+- **Tier 2, official verdict.** Unchanged 3-run Release BenchmarkDotNet, median of the run medians. `TlsBenchmarkConfig` is not changed for this: no new benchmark config, no `OperationsPerInvoke` on `Bulk64KiB`, no change to the official warm-up or the official cells. Tier 2 runs at the Phase B baseline if the tree moved past `92611a08d`, after the Linux wire-level milestone, after the Windows wire-level milestone, and at the finish. Pass is the parity definition in the README: bulk ratio (managed over platform) at least 1.00, or 0.98 to below 1.00 with overlapping 99.9% confidence intervals; below 0.98 fails. Allocation parity is managed bytes per 64 KiB transfer at or below the platform arm measured on the same machine.
+
+Profiling commands for these runs (already installed on this PC, linuxmini, and macmini; do not reinstall):
+
+    sudo -n env DOTNET_ROOT=$HOME/.dotnet $HOME/.dotnet/tools/dotnet-trace collect-linux --profile cpu-sampling -p <pid> --duration 00:00:05
+    sudo -n perf record -F 5000 -g -p <pid>
+    sudo -n perf report --no-children
+
+`dotnet-trace` on linuxmini needs `collect-linux`; plain `dotnet-trace collect --profile cpu-sampling` is rejected by this tool version. Run `sudo -n perf` with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0` set in the profiled process, or the JIT frames land in an unnamed memfd mapping. Report active-CPU shares with `sched_yield` and `LowLevelLifoSemaphore.Wait` excluded; those two are idle-pool sampling, not work. `perf_event_paranoid` is 4 on linuxmini; do not change that sysctl.
+
 #### Stage 1: decrypt a received datagram in the pooled receive buffer (reverted)
 
 Profile before the edit, linuxmini, tree `5577d4a1a`:

@@ -13,7 +13,7 @@ What is checked, where it runs, and where the known gaps are written down. The w
 | WebSocket conformance | Autobahn|Testsuite client cases through a reverse listener | `conformance.yml` job `autobahn`, allow-list `autobahn-known.txt` | nightly + dispatch |
 | Real peer | reverse listener in front of a stock nginx container; compares the proxy with the peer | `conformance.yml` job `real-peer` | nightly + dispatch |
 | Soak | 60 minutes of constant reverse-proxy load with error, memory and fd gates | `soak.yml` (RpsLoadProbe) | nightly + dispatch |
-| Managed handshake soak | 30 minutes of TLS handshakes and 30 minutes of QUIC connections. The job does not set `TITANIUM_SOAK_SECONDS`. | `soak.yml` job `managed-handshake-soak` | nightly + dispatch; not started |
+| Managed handshake soak | 30 minutes of TLS handshakes and 30 minutes of QUIC connections. The job sets `TITANIUM_SOAK_SECONDS=1800`; both tests return Inconclusive when it is unset. | `soak.yml` job `managed-handshake-soak` | nightly + dispatch; not started |
 | tlsfuzzer | `test-tls13-conversation.py` against the loopback TLS probe | `conformance.yml` job `tlsfuzzer`; known failure in `src/Titanium.Tls/design/CONFORMANCE-EXPECTED-FAILURES.md` | nightly + dispatch |
 | TLS-Anvil | Feature scan, then `sendEmptyRecordFinished` (scored succeeded; the tool still does not parse a fatal alert). The 27-template run is not this job. | `conformance.yml` job `tls-anvil`; result in `src/Titanium.Tls/design/CONFORMANCE-EXPECTED-FAILURES.md` | nightly + dispatch |
 | h3spec | v0.1.15 against the loopback HTTP/3 probe (86 examples, 77 failures, 5 pending) | `conformance.yml` job `h3spec`; result in `src/Titanium.Tls/design/CONFORMANCE-EXPECTED-FAILURES.md` | nightly + dispatch |
