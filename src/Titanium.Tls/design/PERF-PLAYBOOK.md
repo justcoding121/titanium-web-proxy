@@ -345,6 +345,14 @@ Gates: `Titanium.Quic.Tests` 214 of 214 in Release on Windows and on linuxmini, 
 
 - **Keep.** Bulk improves 21%, far over the 3% bar. The 100-byte and handshake cells are over the 1% bar on the three-run and pooled medians but inside the measured noise of the machine, and the long-run probe puts the 100-byte cell at +0.9%; this is a judgment call, recorded here so it can be overturned by a longer measurement.
 
+#### Step 3b: acknowledge a batch once, at its end (kept)
+
+Commit `9f04973f6`. Against the step 3a tree (`~/twp-3a`), the listener holds the core's "acknowledge every second in-order packet" rule while it hands the core the datagrams of a batch, and the core stages one acknowledgement when the batch is released, before the flush. A batch of one releases at once, so it acknowledges exactly as before; a held batch keeps the 25 ms acknowledgement deadline, so a batch that is never released is still acknowledged on time; out-of-order, Initial, and Handshake packets are still acknowledged at once.
+
+Counters per 64 KiB transfer (step 3a to 3b): ACK-only datagrams 33 to 14.4, client wakes 33 to 14.6, client-to-server datagrams per listener wake 12.4 to 10.1, send calls 24.5 to 23.2, thread-pool items 159 to 157. `probe quic-loop managed bulk 6`, four alternated runs each: 472.7 to 458.3 µs (-3.0%). BenchmarkDotNet, 12 runs per arm, alternated: bulk 556.2 to 531.1 µs (median -4.5%, mean -0.6%), handshake 1185.6 to 1181.5 µs (-0.3%), small 33.91 to 33.44 µs (-1.4%). Gates: `Titanium.Quic.Tests` 214 of 214 on Windows and linuxmini with the batch read on and off, the Perf guard, Net.Http, and the H3 proxy tests passed.
+
+- **Keep.** Bulk improves 3.0% in the probe and 4.5% in BenchmarkDotNet, and the other two cells did not regress. The margin over the 3% bar is thin, and the mean of the BenchmarkDotNet runs is flat, so this is the weakest of the kept steps. ACK at the end of the batch is the better of the two measured policies, and the ratio of ACK datagrams to data datagrams fell from one in two to one in four to five.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
