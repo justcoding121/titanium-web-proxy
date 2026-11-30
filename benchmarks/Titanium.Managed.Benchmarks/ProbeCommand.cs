@@ -32,7 +32,9 @@ internal static class ProbeCommand
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
             bool bulk = args.Length > 2 && string.Equals(args[2], "bulk", StringComparison.OrdinalIgnoreCase);
             int seconds = args.Length > 3 && int.TryParse(args[3], out int parsedSeconds) ? parsedSeconds : 10;
-            PrintQuicLoop(stack, bulk, seconds);
+            int warmup = args.Length > 4 && int.TryParse(args[4], out int parsedWarmup) ? parsedWarmup : 200;
+            int maxOperations = args.Length > 5 && int.TryParse(args[5], out int parsedMax) ? parsedMax : int.MaxValue;
+            PrintQuicLoop(stack, bulk, seconds, warmup, maxOperations);
             return;
         }
 
@@ -97,7 +99,7 @@ internal static class ProbeCommand
         }
     }
 
-    private static void PrintQuicLoop(StackKind stack, bool bulk, int seconds)
+    private static void PrintQuicLoop(StackKind stack, bool bulk, int seconds, int warmup, int maxOperations)
     {
         using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
         using var stop = new CancellationTokenSource();
@@ -117,7 +119,7 @@ internal static class ProbeCommand
             }
         }
 
-        for (int i = 0; i < 200; i++)
+        for (int i = 0; i < warmup; i++)
         {
             One();
         }
@@ -127,7 +129,7 @@ internal static class ProbeCommand
         int count = 0;
         var blocks = new System.Text.StringBuilder();
         double blockStart = 0;
-        while (watch.Elapsed.TotalSeconds < seconds)
+        while (watch.Elapsed.TotalSeconds < seconds && count < maxOperations)
         {
             One();
             count++;
