@@ -42,8 +42,7 @@ internal static class ProbeCommand
         {
             int seconds = args.Length > 1 && int.TryParse(args[1], out int parsedFloorSeconds) ? parsedFloorSeconds : 5;
             int warmup = args.Length > 2 && int.TryParse(args[2], out int parsedFloorWarmup) ? parsedFloorWarmup : 500;
-            int flight = args.Length > 3 && int.TryParse(args[3], out int parsedFlight) ? parsedFlight : 8;
-            QuicFloorProbe.Run(seconds, warmup, flight);
+            QuicFloorProbe.Run(seconds, warmup);
             return;
         }
 
