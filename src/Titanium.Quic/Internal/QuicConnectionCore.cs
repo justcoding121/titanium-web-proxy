@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Titanium.Quic;
 
@@ -326,9 +327,7 @@ internal sealed partial class QuicConnectionCore
             return;
         }
 
-        PathState state = _paths[index];
-        state.Validated = true;
-        _paths[index] = state;
+        CollectionsMarshal.AsSpan(_paths)[index].Validated = true;
     }
 
     internal bool TryStageTransmit(
@@ -614,9 +613,7 @@ internal sealed partial class QuicConnectionCore
             return;
         }
 
-        PathState state = _paths[index];
-        state.Received += length;
-        _paths[index] = state;
+        CollectionsMarshal.AsSpan(_paths)[index].Received += length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -641,9 +638,10 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int IndexOf(in PathInfo path)
     {
-        for (int i = 0; i < _paths.Count; i++)
+        Span<PathState> paths = CollectionsMarshal.AsSpan(_paths);
+        for (int i = 0; i < paths.Length; i++)
         {
-            if (_paths[i].Path.Equals(path))
+            if (paths[i].Path.Equals(path))
             {
                 return i;
             }
