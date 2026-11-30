@@ -73,6 +73,7 @@
   "menu.channelBeta": "Uji coba",
   "menu.about": "Tentang Titanium Inspector…",
   "menu.uninstall": "Copot pemasangan Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "Cari URL, host, proses… (atau method:GET status:4xx)",
   "toolbar.searchTip": "Teks biasa mencari URL, host, nama proses, ID proses yang tepat, metode, dan status. Awalan membatasi ke satu bidang: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: juga mencari isi yang tertumpah ke disk. Awali bidang atau kata dengan - untuk mengecualikannya (mis. -host:cursor.sh atau -cursor). Filter mengubah host dan proses yang disembunyikan dengan ruang lebih luas.",
   "toolbar.filters": "Advanced…",

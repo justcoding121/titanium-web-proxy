@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.Inspector.ViewModels;
 
 namespace Titanium.Inspector.Tests;
 
@@ -169,5 +170,25 @@ public class LinuxLauncherTests
         Assert.AreEqual(
             "\"/home/u/a\\\\b/\\$x/\\`y/%%z/\\\"q\\\"\"",
             LinuxAppRelocation.EscapeDesktopExec("/home/u/a\\b/$x/`y/%z/\"q\""));
+    }
+
+    [TestMethod]
+    public void IsPackageInstallPath_TrueOnlyUnderThePackageRoot()
+    {
+        // Help -> Uninstall must route a deb/rpm install to the package manager. Deleting files
+        // under /opt desyncs the package and the next upgrade restores them.
+        Assert.IsTrue(MainWindowViewModel.IsPackageInstallPath("/opt/titanium-inspector/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath(
+            "/home/u/.local/share/TitaniumInspector/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath("/tmp/appimage/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath(null));
+    }
+
+    [TestMethod]
+    public void UninstallMessage_TellsTheUserWhichPackageCommandRemovesIt()
+    {
+        var text = Titanium.Inspector.Localization.LanguageService.Get("uninstall.usePackageManager");
+        StringAssert.Contains(text, "apt remove titanium-inspector");
+        StringAssert.Contains(text, "dnf remove titanium-inspector");
     }
 }

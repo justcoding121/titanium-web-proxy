@@ -73,6 +73,7 @@
   "menu.channelBeta": "เบตา",
   "menu.about": "เกี่ยวกับ Titanium Inspector…",
   "menu.uninstall": "ถอนการติดตั้ง Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "ค้นหา URL, โฮสต์, กระบวนการ… (หรือ method:GET status:4xx)",
   "toolbar.searchTip": "ข้อความธรรมดาค้นหา URL, โฮสต์, ชื่อกระบวนการ, รหัสกระบวนการที่ตรงกัน, เมธอด และสถานะ คำนำหน้าจำกัดการค้นหาไว้ที่ฟิลด์เดียว: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image body: ค้นหาเนื้อหาที่เขียนลงดิสก์ด้วย ใส่ - หน้าฟิลด์หรือคำเพื่อยกเว้น (เช่น -host:cursor.sh หรือ -cursor) ตัวกรองใช้แก้ไขโฮสต์และกระบวนการที่ซ่อนในหน้าต่างที่กว้างกว่า",
   "toolbar.filters": "Advanced…",

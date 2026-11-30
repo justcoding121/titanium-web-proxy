@@ -27,6 +27,7 @@ public class LinuxUninstallTests
         LinuxUninstall.SystemCaDirectory = "/usr/local/share/ca-certificates";
         LinuxUninstall.RefreshSystemCaStore = RefreshCa;
         LinuxUninstall.IsRootForTests = null;
+        LinuxUninstall.UntrustRootCertificatePem = null;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -252,5 +253,34 @@ public class LinuxUninstallTests
         Assert.AreEqual(
             "Titanium-Root-Certificate-Authority.crt",
             LinuxUninstall.SystemCaFileName("Titanium Root Certificate Authority"));
+    }
+
+    [TestMethod]
+    public void NormalizePem_IgnoresLineEndings()
+    {
+        const string lf = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
+        const string crlf = "-----BEGIN CERTIFICATE-----\r\nAAAA\r\nBBBB\r\n-----END CERTIFICATE-----\r\n";
+
+        Assert.AreEqual(LinuxUninstall.NormalizePem(lf), LinuxUninstall.NormalizePem(crlf));
+    }
+
+    [TestMethod]
+    public void NormalizePem_DistinguishesDifferentCertificates()
+    {
+        const string one = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        const string two = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+
+        // Untrusting by nickname alone would delete an unrelated certificate that shares the name;
+        // the byte comparison is what keeps it.
+        Assert.AreNotEqual(LinuxUninstall.NormalizePem(one), LinuxUninstall.NormalizePem(two));
+    }
+
+    [TestMethod]
+    public void LegacyNicknames_IncludeTheOldInspectorName()
+    {
+        // Older builds wrote this nickname; leaving it trusted keeps the CA usable after uninstall.
+        CollectionAssert.Contains(
+            LinuxUninstall.LegacyNicknames.ToList(),
+            "Titanium Inspector Root Certificate");
     }
 }

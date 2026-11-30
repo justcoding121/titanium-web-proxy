@@ -73,6 +73,7 @@
   "menu.channelBeta": "Beta",
   "menu.about": "Acerca de Titanium Inspector…",
   "menu.uninstall": "Desinstalar Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "Buscar URL, host, proceso… (o method:GET status:4xx)",
   "toolbar.searchTip": "El texto libre busca en la URL, el host, el nombre del proceso, el ID exacto del proceso, el método y el estado. Los prefijos limitan a un campo: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: también busca cuerpos volcados al disco. Anteponer - a un campo o una palabra lo excluye (p. ej. -host:cursor.sh o -cursor). Filtros edita los hosts y procesos ocultos con más espacio.",
   "toolbar.filters": "Advanced…",

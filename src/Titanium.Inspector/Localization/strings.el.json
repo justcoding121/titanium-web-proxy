@@ -73,6 +73,7 @@
   "menu.channelBeta": "Βήτα",
   "menu.about": "Πληροφορίες για το Titanium Inspector…",
   "menu.uninstall": "Απεγκατάσταση του Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "Αναζήτηση URL, κόμβου, διεργασίας… (ή method:GET status:4xx)",
   "toolbar.searchTip": "Το απλό κείμενο αναζητά URL, κόμβο, όνομα διεργασίας, ακριβές αναγνωριστικό διεργασίας, μέθοδο και κατάσταση. Τα προθέματα περιορίζουν την αναζήτηση σε ένα πεδίο: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. Το body: αναζητά και σώματα που γράφτηκαν στον δίσκο. Βάλτε - πριν από ένα πεδίο ή μια λέξη για να το εξαιρέσετε (π.χ. -host:cursor.sh ή -cursor). Τα Φίλτρα επεξεργάζονται κρυφούς κόμβους και διεργασίες με περισσότερο χώρο.",
   "toolbar.filters": "Advanced…",

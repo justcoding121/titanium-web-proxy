@@ -9,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using Titanium.Inspector.Localization;
 using Titanium.Inspector.Services;
 using Titanium.Inspector.Views;
 using Titanium.Web.Proxy;
@@ -39,6 +40,18 @@ public sealed partial class MainWindowViewModel
             return;
 
         var owner = TryGetMainWindow();
+
+        // A deb/rpm install owns /opt/titanium-inspector. Deleting files there would desync the
+        // package, and the next upgrade would put them back, so point at the package manager.
+        if (IsPackageInstallPath(Environment.ProcessPath))
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Warning,
+                toastImportant: true);
+            return;
+        }
+
         var confirmed = await SimpleConfirmDialog.ShowAsync(
             owner,
             "Uninstall Titanium Inspector",
@@ -58,22 +71,56 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            // Stop capture first: the uninstaller deletes the payload, and a running proxy would
+            // leave the system proxy pointed at a port nothing is listening on.
+            if (_interception.IsRunning)
+            {
+                await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
+            }
+
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exe,
                 ArgumentList = { "--uninstall" },
                 UseShellExecute = false,
             });
+            if (process is null)
+            {
+                SetOutcomeStatus("Could not start the uninstaller.", StatusSeverity.Error, toastImportant: true);
+                return;
+            }
+
+            // Wait for it, or the app reports success while the uninstall may still have failed.
+            await process.WaitForExitAsync().ConfigureAwait(true);
+            if (process.ExitCode != 0)
+            {
+                SetOutcomeStatus(
+                    $"Uninstall failed (exit code {process.ExitCode}). Settings and captured sessions were kept.",
+                    StatusSeverity.Error,
+                    toastImportant: true);
+                return;
+            }
+
             SetOutcomeStatus(
                 "Uninstalled. Settings and captured sessions were kept.",
                 StatusSeverity.Success,
                 toastImportant: true);
+            await ExitAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {
             SetOutcomeStatus("Could not uninstall: " + ex.Message, StatusSeverity.Error, toastImportant: true);
         }
     }
+
+    /// <summary>Test hook: overrides the package-install decision.</summary>
+    internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
+
+    /// <summary>True when this process runs from the deb/rpm install root.</summary>
+    internal static bool IsPackageInstallPath(string? processPath) =>
+        IsPackageInstallPathForTests?.Invoke(processPath)
+        ?? (!string.IsNullOrEmpty(processPath)
+            && processPath.StartsWith("/opt/titanium-inspector/", StringComparison.Ordinal));
     private void ReportUpToDateOrWarning(string message)
     {
         var upToDate = message.Contains("up to date", StringComparison.OrdinalIgnoreCase)

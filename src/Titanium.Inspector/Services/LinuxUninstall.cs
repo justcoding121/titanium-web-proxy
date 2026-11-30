@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Network;
@@ -146,6 +147,12 @@ internal static class LinuxUninstall
         return new string(chars) + ".crt";
     }
 
+    /// <summary>
+    ///     Nicknames older builds wrote for the same certificate. Kept as a field so the removal
+    ///     path can try both without duplicating the list.
+    /// </summary>
+    internal static IReadOnlyList<string> LegacyNicknames => LegacyFriendlyNames;
+
     private static bool RemoveSystemTrust(string friendlyName, Action<string> log)
     {
         if (!IsRoot)
@@ -174,15 +181,29 @@ internal static class LinuxUninstall
         return true;
     }
 
+    /// <summary>Nicknames older builds wrote for the same certificate.</summary>
+    private static readonly string[] LegacyFriendlyNames = ["Titanium Inspector Root Certificate"];
+
     /// <summary>
     ///     Deletes the CA nickname from every NSS database, repeating because a database can
     ///     hold the same certificate under several nicknames left by older builds.
     /// </summary>
+    /// <remarks>
+    ///     When the root key file is still on disk, a nickname is only deleted when the
+    ///     certificate under it is the Titanium root CA. Matching the nickname alone would delete
+    ///     an unrelated certificate that happens to carry the same name.
+    /// </remarks>
     private static bool UntrustByNickname(string friendlyName, string home, Action<string> log)
     {
         var certutil = FindOnPath("certutil");
         if (certutil is null)
             return false;
+
+        var expectedPem = TryReadRootCertificatePem(home);
+        var nicknames = new List<string> { friendlyName };
+        nicknames.AddRange(LegacyFriendlyNames);
+        if (UntrustRootCertificatePem is not null)
+            expectedPem = UntrustRootCertificatePem;
 
         var removed = false;
         foreach (var db in NssDatabaseDirectories(home))
@@ -190,18 +211,73 @@ internal static class LinuxUninstall
             if (!Directory.Exists(db))
                 continue;
 
-            for (var attempt = 0; attempt < 4; attempt++)
+            foreach (var nickname in nicknames.Distinct(StringComparer.Ordinal))
             {
-                var result = TryRun(certutil, "-D", "-d", "sql:" + db, "-n", friendlyName);
-                if (!result)
-                    break;
-                removed = true;
+                if (expectedPem is not null && !NicknameHoldsOurCertificate(certutil, db, nickname, expectedPem))
+                    continue;
+
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    var result = TryRun(certutil, "-D", "-d", "sql:" + db, "-n", nickname);
+                    if (!result)
+                        break;
+                    removed = true;
+                }
             }
         }
 
         if (removed)
             log("Removed the root CA from the browser certificate store.");
         return removed;
+    }
+
+    /// <summary>Unit tests inject the certificate bytes instead of writing a pfx.</summary>
+    internal static string? UntrustRootCertificatePem { get; set; }
+
+    /// <summary>The PEM of the root CA in the config directory, or null when it is not there.</summary>
+    private static string? TryReadRootCertificatePem(string home)
+    {
+        try
+        {
+            var pfx = Path.Combine(home, ".config", "TitaniumInspector", "rootCert.pfx");
+            if (!File.Exists(pfx))
+                return null;
+
+            using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                pfx, password: null, X509KeyStorageFlags.EphemeralKeySet);
+            return certificate.ExportCertificatePem();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     True when the certificate stored under <paramref name="nickname"/> is the one we are
+    ///     removing, compared as normalized PEM text so line-ending differences do not matter.
+    /// </summary>
+    internal static bool NicknameHoldsOurCertificate(
+        string certutil, string db, string nickname, string expectedPem)
+    {
+        var (ok, stdout) = TryRunCapture(certutil, "-L", "-d", "sql:" + db, "-n", nickname, "-a");
+        if (!ok)
+            return false;
+
+        return NormalizePem(stdout) == NormalizePem(expectedPem);
+    }
+
+    /// <summary>Strips whitespace so the same certificate compares equal across line endings.</summary>
+    internal static string NormalizePem(string pem)
+    {
+        var builder = new System.Text.StringBuilder(pem.Length);
+        foreach (var c in pem)
+        {
+            if (!char.IsWhiteSpace(c))
+                builder.Append(c);
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>
@@ -347,7 +423,9 @@ internal static class LinuxUninstall
         return null;
     }
 
-    private static bool TryRun(string fileName, params string[] args)
+    private static bool TryRun(string fileName, params string[] args) => TryRunCapture(fileName, args).Ok;
+
+    private static (bool Ok, string StdOut) TryRunCapture(string fileName, params string[] args)
     {
         try
         {
@@ -364,13 +442,14 @@ internal static class LinuxUninstall
                 info.ArgumentList.Add(arg);
             using var process = System.Diagnostics.Process.Start(info);
             if (process is null)
-                return false;
+                return (false, "");
+            var stdout = process.StandardOutput.ReadToEnd();
             process.WaitForExit(15_000);
-            return process.ExitCode == 0;
+            return (process.ExitCode == 0, stdout);
         }
         catch
         {
-            return false;
+            return (false, "");
         }
     }
 

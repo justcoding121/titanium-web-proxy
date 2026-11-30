@@ -73,6 +73,7 @@
   "menu.channelBeta": "測試版",
   "menu.about": "關於 Titanium Inspector…",
   "menu.uninstall": "解除安裝 Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "搜尋 URL、主機、處理程序…（或 method:GET status:4xx）",
   "toolbar.searchTip": "純文字會搜尋 URL、主機、處理程序名稱、精確的處理程序 ID、方法和狀態。前綴會將範圍限制為一個欄位：method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image。body: 也會搜尋已寫到磁碟的本文。在欄位或詞語前加上 - 即可排除（例如 -host:cursor.sh 或 -cursor）。篩選可在更大的空間裡編輯隱藏的主機和處理程序。",
   "toolbar.filters": "Advanced…",

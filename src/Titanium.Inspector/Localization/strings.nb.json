@@ -73,6 +73,7 @@
   "menu.channelBeta": "Beta",
   "menu.about": "Om Titanium Inspector…",
   "menu.uninstall": "Avinstaller Titanium Inspector…",
+  "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
   "toolbar.searchWatermark": "Søk i URL, vert, prosess… (eller method:GET status:4xx)",
   "toolbar.searchTip": "Ren tekst søker i URL, vert, prosessnavn, nøyaktig prosess-ID, metode og status. Prefikser begrenser til ett felt: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: søker også i innhold som er skrevet til disk. Sett - foran et felt eller et ord for å utelate det (f.eks. -host:cursor.sh eller -cursor). Filtre redigerer skjulte verter og prosesser med mer plass.",
   "toolbar.filters": "Advanced…",
