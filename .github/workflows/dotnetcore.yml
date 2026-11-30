@@ -1001,6 +1001,12 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI-Linux"
+    - name: Inspector Linux path and uninstall tests
+      if: runner.os == 'Linux'
+      run: |
+        # These assert Linux-only paths and report Inconclusive anywhere else, so they only
+        # prove anything on this leg.
+        dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher"
     - name: Inspector E2E-UI macOS platform + publish smoke
       if: runner.os == 'macOS'
       run: |
@@ -1180,6 +1186,12 @@ jobs:
           --filter "TestCategory=E2E" `
           --logger "trx;LogFileName=cli-e2e.trx" `
           --results-directory "artifacts/cli-e2e-${{ matrix.os }}"
+    - name: CLS compliance and CLI Linux install-kind tests
+      if: runner.os == 'Linux'
+      run: |
+        # The install-kind and Plus-path decisions are Linux only and report Inconclusive
+        # elsewhere, so this leg is the only place they actually run.
+        dotnet test tests/Titanium.Cli.Tests/Titanium.Cli.Tests.csproj --configuration Release --no-restore --filter "FullyQualifiedName~CliInstallKind|FullyQualifiedName~PlusPaths"
     - name: Upload CLI E2E artifacts
       if: failure()
       uses: actions/upload-artifact@v7
