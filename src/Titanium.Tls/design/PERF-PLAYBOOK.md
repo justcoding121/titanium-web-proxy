@@ -462,6 +462,78 @@ The conclusion for the Phase B gate is therefore stated in terms of the shape an
 
 Nothing in this section is a keep or a revert: `probe quic-floor` is a benchmark-project probe and `PERF-PLAYBOOK.md` records numbers. No `TlsBenchmarkConfig` or `QuicBenchmarks.cs` change is in this section, no official benchmark warm-up changed, and no Tier 2 baseline was run. Tier 2 was skipped because the only product-side change since `92611a08d` is the overflow fix (`f87fe606b`) and the soak gate (`fab05711c`), neither of which is on the bulk path.
 
+#### Phase B2: timeline of one managed 64 KiB transfer, the tiering share, and the ranked candidates (measurement, not a candidate)
+
+Tree `96d6b417a`, linuxmini, governor `powersave`, no pull request open. Nothing here is a keep or a revert. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, or `WarmupCount` change.
+
+**The instrument.** `probe quic-trace [transfers] [warmup] [timeline|-] [idle-ms] [gc]`, build with `-p:QuicTrace=true` (`dotnet build benchmarks/Titanium.Managed.Benchmarks -c Release -p:QuicTrace=true`). The switch defines `QUIC_TRACE` in `Titanium.Quic` and in the benchmark project. With it off, `QuicTrace.cs` and every call site are excluded by `#if`, so the normal `Titanium.Quic.dll` has no trace type (checked: the strings `QuicTrace` and `TraceKind` are absent from the Release build) and the normal path has no branch, no ring, and no call. With it on, a record is one increment of the calling thread's stripe counter, one `Stopwatch.GetTimestamp`, and one struct store into a preallocated ring (16 stripes of 131,072 events); nothing allocates and nothing waits. The probe prints, per 64 KiB transfer (8 `WriteAsync` calls of 8 KiB), over 2,000 back-to-back transfers after 3,000 warm-up transfers: sender busy, receiver busy, the stage and flush time of each of the eight writes with the gap between writes, the send-to-receive gap, the signal-to-read gap, and the ACK round trips, then the event-by-event timeline of the median transfer. Sites: `ManagedQuicStream` (`WriteAsync`, `ReadAsync`, `Notify`), `QuicConnectionSession` (the send in `FlushQueuedAsync`, the client receive loop), and `ManagedQuicListener` (the listener receive loop and its batch read).
+
+Two checks that the trace changes nothing it measures: all-thread bytes per transfer are 230,567 to 232,511 with the trace and 230,780 to 231,162 in the untraced `probe quic-loop` on the normal build (no added allocation); and the time per transfer is 257 to 276 µs traced against 238.8 to 247.2 µs untraced, so the trace costs about 15 to 25 µs (6 to 10%) and every absolute figure below is that much high. A first version with one shared counter cost about 55 to 65 µs (297 to 305 µs traced) and was replaced by the striped ring.
+
+**Per 64 KiB transfer, three runs of 2,000 transfers (mean of the transfers, µs unless a count; the run-to-run spread is shown as a range).**
+
+| Item | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| transfer wall (median transfer 261.7, 241.3, 246.7) | 275.5 | 260.8 | 257.0 |
+| start to the first `WriteAsync` | 5.4 | 5.1 | 5.3 |
+| first write begin to last write end | 203.5 | 194.9 | 189.5 |
+| last write end to the reader having all the bytes | 66.6 | 60.9 | 62.2 |
+| **sender busy** (writes plus the client ack loop) | 266.8 | 262.3 | 256.9 |
+| sender, the eight `WriteAsync` calls | 202.4 | 193.5 | 188.2 |
+| sender, client ack-loop passes (another thread) | 64.4 | 68.8 | 68.7 |
+| sender, send syscall time (8.2 calls, 64.2 datagrams) | 95.1 | 96.6 | 96.0 |
+| **receiver busy** (listener passes plus reads) | 232.8 | 217.5 | 213.5 |
+| receiver, listener passes (2.4 to 2.6 wakes, 27 to 28 datagrams per wake) | 222.7 | 207.4 | 204.2 |
+| receiver, `ReadAsync` active time | 10.1 | 10.1 | 9.4 |
+| receiver, batch read (`recvmmsg`, 7.2 calls with data) inside the passes | 37.9 | 38.9 | 38.3 |
+| receiver, ACK send syscalls inside the passes (4.1 to 4.6 ACK datagrams) | 26.1 | 27.3 | 27.5 |
+| send-to-receive gap, first listener wake minus first send start | 14.7 | 14.8 | 14.3 |
+| send-to-receive gap, wake minus the send call's return (mean) | 3.4 | 2.0 | 1.8 |
+| signal-to-read gap, `Notify` to the `ReadAsync` resuming (mean; 5.2 to 6.0 wake-ups) | 2.3 | 1.4 | 1.5 |
+| ACK one way, receiver send start to client wake | 12.1 | 11.8 | 12.0 |
+| ACK round trip, latest client send start to client wake (4.1 to 4.6 per transfer) | 32.1 | 27.7 | 27.6 |
+
+The eight write flushes, run 2 (runs 1 and 3 read the same within 1 µs): each `WriteAsync` is a stage step of 10.1 to 11.5 µs (`_session.Send`: the copy of 8 KiB and the seal of about 7 datagrams, about 1.5 µs a datagram) and then `FlushAsync` of 12.9 to 14.1 µs, of which 11.7 µs is the `sendmmsg` (about 8 datagrams, delivered to the receiver socket inside the call) and 2.1 to 3.1 µs is the drain; the gap between one write's end and the next write's start is 0.2 µs in every run. Nothing between the flushes waits: there is no flow-control, congestion-window, or lock stall, and the sender does not wait for an ACK (the 4 to 5 ACKs and the 28 to 32 µs round trip are all off the sender's path). The eight writes take 24.4 µs each, 195 µs together.
+
+**Where the median transfer (261.7 µs) goes, from its event timeline.** The first datagrams arrive at the receiver 27.8 µs in: 3.1 µs to the first write, 8.6 µs to stage and seal the first 8 KiB, 1.5 µs to the send call, the `sendmmsg` itself (the kernel hands the datagrams to the receiver socket inside the call, and the listener wakes about 3 µs after the call returns). From then the receiver is the long pole: it handles the transfer in three passes of 24, 24, and 16 datagrams that run 67, 73, and 77 µs, with 6 to 8 µs between them, and the last pass ends 4 µs before the transfer does. The sender finishes its eighth write at 205 µs, 52 µs before the receiver is done. Across a transfer the receiver's passes add up to about 207 µs: the batch reads are 38 µs (18%), the ACK sends are 26 µs (13%), and the rest is the managed core, about 145 µs, which is 2.2 µs a datagram for opening the datagram, parsing frames, filling the receive ring, and the ACK bookkeeping (the sender's matching figures are 1.5 µs a datagram to seal and 1.5 µs a datagram of `sendmmsg`). So the sender's copy and flush time is not on the critical path except for the first flush.
+
+Two more timeline details. `CompleteBatchAsync` sends the pass's ACK (`FlushAsync`) before it wakes the readers (`NotifyStreams`), so the reader of the last 8 KiB waits for one ACK send of 5 to 13 µs before it is woken (in the median transfer the last ACK send runs 240.5 to 253.6 µs and the reader resumes at 255.4 µs). And the sender's ack loop (64 to 69 µs a transfer, on its own thread) is not on the path at all.
+
+**The warm probe against the official cell: the tiering share.** The official cell is BenchmarkDotNet `Bulk64KiB`, one invocation per iteration, 1 warm-up, 10 iterations, `WarmupCount` unchanged. One run each on linuxmini (governor `powersave`, the platform listener on, tree `96d6b417a` built without `QuicTrace`), `--filter "*QuicBulkBenchmarks*"`; the environment variable is inherited by the benchmark process. The warm probe (`probe quic-loop managed bulk 5`, three alternated runs) read managed 247.2, 238.8, 240.2 µs and platform 116.6, 119.9, 139.0 µs in the same session.
+
+| Official `Bulk64KiB`, one run | Managed median (mean) | Platform median (mean) | Managed allocated | Managed iterations, in order (µs) |
+| --- | ---: | ---: | ---: | --- |
+| default | 341.2 (365.5) | 125.2 (128.0) | 221.5 KB | 794 512 346 388 325 334 1088 336 324 359 |
+| `DOTNET_TieredPGO=0` | 333.7 (409.3) | 152.3 (183.4) | 230.9 KB | 450 315 574 334 326 332 1111 312 485 557 |
+| `DOTNET_TieredCompilation=0` | 427.1 (392.0) | 173.0 (193.2) | 290.7 KB | 433 427 514 351 436 415 1136 230 496 225 |
+
+The gap to explain is 341 against 240 µs, about 101 µs. Tiering is not material to it:
+
+- Switching dynamic PGO off moves the managed median from 341.2 to 333.7 µs, 7.5 µs or 7% of the gap, inside the spread of a 10-iteration run (standard deviation 62 to 108 µs). Switching tiered compilation off makes the managed cell slower, 427.1 µs (86 µs worse, and 290.7 KB allocated against 221.5 KB), so removing tiering does not bring the cell toward the probe; it takes away the optimizing tier.
+- In the default run only the first two measured iterations (794 and 512 µs) look like warm-up. Iterations 3 to 10 have the same median, 341 µs, as the whole run, so the reported median is already a steady-state number and the warm-up share of it is about zero. The warm-up iterations raise the mean (365.5 µs), not the median the parity definition uses.
+- The platform cell has the same shape and moves with machine noise (125.2, 152.3, 173.0 µs medians for the same code), which is larger than any tiering effect.
+
+What does reproduce the gap is a cold start per invocation. `probe quic-trace 2000 3000 - 2` (a 2 ms sleep before each transfer; the sleep is outside the timed transfer) reads 439.6 µs a transfer against 257 to 276 µs back to back (+60 to +70%), and `... - 2 gc` (a full collection as well) reads 446.9 µs. The pieces that grow are the ones a woken-from-idle thread pays: the first listener wake after the first send is 45.4 µs against 14.7, the send syscall time is 159 µs against 96, the batch read is 56 µs against 38, the signal-to-read gap is 4.7 µs against 1.4 to 2.3, and the ACK round trip is 57 µs against 28. The official cell sits between the two (341 against 240 µs, +42%), which is what the idle gaps between BenchmarkDotNet's single invocations and the lower clock that `powersave` picks after them would give. So the official bulk cell measures a cold pass of a path with several cooperating threads and about 35 thread-pool items, and the platform stack pays much less for that (125 against 117 µs in the best case). **Tiering is not material, so there is nothing to stop on and no methodology change to propose from this; the cold-start cost is a property of the cell and is recorded here for the user to decide whether the cell should change.** It also means the wake-oriented candidates below are worth more in the official cell than in the warm probe.
+
+**Ranked candidate list for Phase C, with estimated µs on the managed warm-probe transfer (about 240 µs untraced, 117 µs platform).** The estimates come from the timeline above and from the earlier stages (the receive-copy and staged-copy removals moved the probe by 1.9 to 5%). They are estimates, not results; Tier 1 on each commit decides.
+
+| # | Candidate | Estimated saving | Basis |
+| ---: | --- | ---: | --- |
+| 1 | Allocation: receive copy, staged copy, `ToEndpoint`, `PathOf`, `Convert.ToHexString`, `_streams.ToArray`, `new SocketAddress` | 5 to 15 µs (about 10) | Stages 1 and 2 moved the probe by 1.9 to 5% for 30% fewer bytes; the managed arm allocates 231 KB per transfer against 67 KB for the platform arm, so this is also the allocation gate |
+| 2 | Linux `UDP_GRO` plus `UDP_SEGMENT` plus DPLPMTUD capped at 1476 | 35 to 60 µs (about 45) | 64.2 datagrams become about 46.4 (-28%); the receiver's managed core is 2.2 µs a datagram, so 17.8 fewer datagrams is about 39 µs on the critical path, plus about 10 µs of batch reads; the sender saves about 27 µs off the path |
+| 3 | Windows USO plus synchronous send | 300 to 450 µs on Windows, 0 on Linux | Not measured here. One 300-transfer sanity run of the same probe on the Windows PC read a 981 µs transfer with 624 µs of sender send time and 367 µs of receiver ACK send time; the official Windows cell is 863 against 349 µs. Treat as indicative |
+| 4 | Per-datagram core on the receive path (the receiver is the long pole) | 15 to 30 µs (about 20) | 145 µs of the receiver's 207 µs is the core, 2.2 µs a datagram; what is left after candidates 1 and 2 is about 100 µs |
+| 5 | Reusable waits, and waking the readers before the ACK flush in `CompleteBatchAsync` | 8 to 15 µs warm (about 3 to 8 for the waits, about 7 for the ordering), more in the cold cell | 5.2 to 6.0 reader wake-ups a transfer, 1.4 to 2.3 µs signal-to-read warm and 4.7 µs cold; the last ACK send of 5 to 13 µs sits before the last reader wake |
+| 6 | Send-copy removal and write-flush coalescing | -5 to +8 µs (small, can be negative) | The sender is 52 µs ahead of the receiver; the stage step is 10 to 11 µs a write but only the first one is on the path, and coalescing the eight flushes would delay the first datagram by the stage time of the extra bytes |
+| 7 | Dedicated listener thread | 2 to 5 µs warm, 10 to 25 µs cold | The listener wakes 1.8 to 3.4 µs after the send call returns, warm; the first wake is 45 µs cold against 15 µs warm |
+| 8 | Managed AES-GCM, only if OpenSSL entry stays at or above 8% of active CPU after the wire changes | at most about 10 µs, gated | `libcrypto` is 6.8% of active CPU before any wire change (below 8%); candidate 2 cuts the number of seals and opens by 28% along with the other per-datagram costs, so the share should stay near 6.8% and the gate should not open |
+
+The timeline disagrees with the default order in one place: the per-datagram core (candidate 4) moves ahead of the send-copy and write-flush coalescing (candidate 6) and ahead of the dedicated listener thread (candidate 7), because the receiver, not the sender, is the long pole and the sender's copy is not on the path; and the wake ordering in `CompleteBatchAsync` joins the reusable waits (candidate 5). The write-flush stall that the plan asked about does not exist: the gap between flushes is 0.2 µs and nothing in a flush waits on a lock or a window.
+
+What the list adds up to. The Linux estimates of candidates 1, 2, 4, 5, 6, and 7 sum to 92 µs at the centres (10 + 45 + 20 + 10 + 3 + 4) and 133 µs at the top of each range, which would take the warm probe from 240 to about 107 to 148 µs against the platform's 117 µs, a ratio of about 0.8 to 1.1 on the warm probe. That is not a floor and it does not decide the Phase B gate: the figures are projections from one timeline and the official cell is 42% above the warm probe because of its cold starts. The first real check is Tier 2 after candidate 2.
+
+Commits for this section: `5fe32e5ad` (the probe behind the build switch), `71a159a14` (the listener batch-read timing), `e67299ee0` (idle and collect between transfers), `96d6b417a` (the striped ring). Raw runs: 2,000 transfers each after 3,000 warm-up transfers, `probe quic-trace 2000 3000 timeline` and `probe quic-trace 2000 3000 -`.
+
 #### Stage 1: decrypt a received datagram in the pooled receive buffer (reverted)
 
 Profile before the edit, linuxmini, tree `5577d4a1a`:
