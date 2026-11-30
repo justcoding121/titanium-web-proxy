@@ -289,9 +289,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                                 QuicPathCounters.ListenerDrained(queued);
                             }
 
-                            for (int i = 0; i < queued; i++)
+                            try
                             {
-                                await OnDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false);
+                                for (int i = 0; i < queued; i++)
+                                {
+                                    await OnDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false);
+                                }
+                            }
+                            finally
+                            {
+                                _transport.ReleaseQueued();
                             }
 
                             taken += queued;

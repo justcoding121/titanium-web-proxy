@@ -40,7 +40,7 @@ public sealed class QuicUdpOffloadTests
     [TestMethod]
     public void LinuxEnablesTheBatchAfterTheProbe()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("TITANIUM_UDP_OFFLOAD") == "0")
         {
             Assert.IsFalse(UdpOffloadBatch.IsEnabled);
             return;

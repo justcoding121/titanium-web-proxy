@@ -66,16 +66,25 @@ internal static class UdpOffloadBatch
         return LinuxUdp.Receive(socket, buffer, counts);
     }
 
-    /// <summary>Makes the storage for <see cref="TryReceive(Socket, LinuxUdp.ReceiveBatch, int)"/>, or returns null when the batch calls are off or not Linux.</summary>
-    internal static LinuxUdp.ReceiveBatch? CreateReceiveBatch()
-    {
-        if (!IsEnabled || !_receive || !OperatingSystem.IsLinux())
-        {
-            return null;
-        }
+    /// <summary>True when the batch read is available: Linux, the offload is not switched off, and the probe accepted it.</summary>
+    internal static bool ReceiveEnabled => IsEnabled && _receive && OperatingSystem.IsLinux();
 
-        return new LinuxUdp.ReceiveBatch();
+    /// <summary>
+    /// Takes the storage for <see cref="TryReceive(Socket, LinuxUdp.ReceiveBatch, int)"/> from a process-wide pool. The caller owns it until
+    /// <see cref="ReturnReceiveBatch"/>. The storage is large (2 MiB, pinned), so it is built once and shared instead of once per socket.
+    /// </summary>
+    internal static LinuxUdp.ReceiveBatch RentReceiveBatch()
+    {
+        return Pool.TryPop(out LinuxUdp.ReceiveBatch? batch) ? batch : new LinuxUdp.ReceiveBatch();
     }
+
+    internal static void ReturnReceiveBatch(LinuxUdp.ReceiveBatch batch)
+    {
+        batch.Clear();
+        Pool.Push(batch);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentStack<LinuxUdp.ReceiveBatch> Pool = new();
 
     /// <summary>Stores the datagrams the socket already holds, up to <paramref name="limit"/>. Each keeps its own source address. Returns 0 when none are queued.</summary>
     internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)

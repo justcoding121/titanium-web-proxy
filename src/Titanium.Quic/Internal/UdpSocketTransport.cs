@@ -53,6 +53,11 @@ internal interface IUdpPacketTransport : IDisposable
     /// </summary>
     int ReceiveQueued(int limit) => 0;
 
+    /// <summary>Ends a read that <see cref="ReceiveQueued"/> started, after the caller is done with its datagrams.</summary>
+    void ReleaseQueued()
+    {
+    }
+
     /// <summary>The payload of datagram <paramref name="index"/> from the last <see cref="ReceiveQueued"/>.</summary>
     ReadOnlySpan<byte> QueuedDatagram(int index) => default;
 
@@ -82,7 +87,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // Storage for the batch read. Null when the offload is off or this is not Linux.
     private LinuxUdp.ReceiveBatch? _batch;
 
-    private bool _batchTried;
+    // 0 not decided, 1 the batch read is on, 2 it is off.
+    private int _batchMode;
 
     internal UdpSocketTransport(IPEndPoint? local = null)
     {
@@ -174,23 +180,38 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public int ReceiveQueued(int limit)
     {
-        if (!_batchTried)
+        if (_batchMode == 0)
         {
-            // Only a listener reads in batches, so a client connection never pays for the storage (2 MiB, pinned).
-            _batchTried = true;
-            if (_socket.AddressFamily == AddressFamily.InterNetwork)
-            {
-                _batch = UdpOffloadBatch.CreateReceiveBatch();
-            }
+            _batchMode = _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.ReceiveEnabled ? 1 : 2;
         }
 
-        if (_batch is null)
+        if (_batchMode != 1)
         {
             return 0;
         }
 
         // A slice holds 65536 bytes and the largest UDP payload is 65527, so no datagram is cut short.
-        return UdpOffloadBatch.TryReceive(_socket, _batch, limit);
+        LinuxUdp.ReceiveBatch batch = _batch ?? UdpOffloadBatch.RentReceiveBatch();
+        int count = UdpOffloadBatch.TryReceive(_socket, batch, limit);
+        if (count == 0)
+        {
+            UdpOffloadBatch.ReturnReceiveBatch(batch);
+            _batch = null;
+            return 0;
+        }
+
+        _batch = batch;
+        return count;
+    }
+
+    public void ReleaseQueued()
+    {
+        LinuxUdp.ReceiveBatch? batch = _batch;
+        if (batch is not null)
+        {
+            _batch = null;
+            UdpOffloadBatch.ReturnReceiveBatch(batch);
+        }
     }
 
     public ReadOnlySpan<byte> QueuedDatagram(int index) => _batch!.Datagram(index);
