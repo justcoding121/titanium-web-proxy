@@ -98,6 +98,8 @@ public sealed partial class MainWindowViewModel
         var refuse = UpdateService.RefuseApplyReason();
         if (refuse is not null && promptIfAvailable)
         {
+            // A refused apply is not the only outcome: an AppImage in a read-only folder can
+            // still be installed locally, so offer that rather than only reporting the block.
             SetOutcomeStatus(refuse, StatusSeverity.Warning, toastImportant: true);
             if (OperatingSystem.IsMacOS())
                 _ = await TryOfferMacDmgMoveAsync().ConfigureAwait(true);

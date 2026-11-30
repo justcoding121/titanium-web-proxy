@@ -489,6 +489,20 @@ public sealed class UpdateService
     }
 
     /// <summary>Download package, verify SHA256, spawn apply helper, return true if helper started.</summary>
+    /// <summary>Test hook: the AppImage path to treat as the running image.</summary>
+    internal static string? AppImagePathForTests { get; set; }
+
+    /// <summary>The AppImage currently running, or null when the app is not AppImage-hosted.</summary>
+    internal static string? RunningAppImagePath()
+    {
+        var injected = AppImagePathForTests;
+        if (!string.IsNullOrWhiteSpace(injected))
+            return injected;
+
+        var appImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        return string.IsNullOrWhiteSpace(appImage) ? null : appImage;
+    }
+
     /// <summary>
     ///     When non-null, in-app zip/MSI apply must not run from this location
     ///     (DMG volume or AppImage mount). Caller should offer relocate first.
@@ -501,13 +515,39 @@ public sealed class UpdateService
                    "Updates cannot be applied while running from a disk image.";
         }
 
-        if (OperatingSystem.IsLinux() && LinuxAppRelocation.IsRunningFromAppImage())
+        // An AppImage can replace itself in place when the folder is writable, which is the
+        // normal case for a file the user downloaded. Only a read-only folder blocks it.
+        var appImage = RunningAppImagePath();
+        if (OperatingSystem.IsLinux() && appImage is not null && !AppImageFolderIsWritable(appImage))
         {
-            return "Install Titanium Inspector locally (~/.local) before installing updates. " +
-                   "Updates cannot be applied while running from an AppImage.";
+            return $"Cannot replace {appImage}: its folder is not writable. " +
+                   "Move the AppImage to a folder you own, or choose Install to add it to your app menu.";
         }
 
         return null;
+    }
+
+    /// <summary>True when the new image could be written beside the running one.</summary>
+    internal static bool AppImageFolderIsWritable(string appImagePath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(appImagePath));
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return false;
+
+            var probe = Path.Combine(dir, ".ti-update-probe-" + Guid.NewGuid().ToString("N"));
+            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                _ = stream;
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     public async Task<(bool Ok, string Message)> DownloadAndStartApplyAsync(
@@ -1168,26 +1208,74 @@ public static class UpdateApplyHelper
         sb.AppendLine("sleep 1");
         if (kind == UpdateApplyKind.AppImage)
         {
-            sb.AppendLine("cp -f \"$package\" \"$relaunch\"");
-            sb.AppendLine("chmod +x \"$relaunch\"");
+            // Replace the image atomically: write a sibling temp file, rename over the target,
+            // and keep one backup until the new process is confirmed alive.
+            sb.AppendLine("if [[ ! -w \"$(dirname \"$relaunch\")\" ]]; then");
+            sb.AppendLine("  echo \"Cannot replace $relaunch: folder is not writable.\" >&2");
+            sb.AppendLine("  exit 1");
+            sb.AppendLine("fi");
+            sb.AppendLine("tmp=\"$relaunch.new.$$\"");
+            sb.AppendLine("cp -f \"$package\" \"$tmp\"");
+            sb.AppendLine("chmod +x \"$tmp\"");
+            sb.AppendLine("cp -f \"$relaunch\" \"$relaunch.bak\" || true");
+            sb.AppendLine("mv -f \"$tmp\" \"$relaunch\"");
             sb.AppendLine("nohup \"$relaunch\" >/dev/null 2>&1 &");
+            sb.AppendLine("new_pid=$!");
+            sb.AppendLine("alive=0");
+            sb.AppendLine("for _ in 1 2 3 4 5; do");
+            sb.AppendLine("  sleep 1");
+            sb.AppendLine("  if kill -0 \"$new_pid\" 2>/dev/null; then alive=1; break; fi");
+            sb.AppendLine("done");
+            sb.AppendLine("if [[ \"$alive\" == \"1\" ]]; then");
+            sb.AppendLine("  rm -f \"$relaunch.bak\"");
+            sb.AppendLine("else");
+            sb.AppendLine("  # New image did not start; put the previous one back.");
+            sb.AppendLine("  if [[ -f \"$relaunch.bak\" ]]; then");
+            sb.AppendLine("    mv -f \"$relaunch.bak\" \"$relaunch\"");
+            sb.AppendLine("    nohup \"$relaunch\" >/dev/null 2>&1 &");
+            sb.AppendLine("  fi");
+            sb.AppendLine("  echo 'The updated AppImage did not start; restored the previous version.' >&2");
+            sb.AppendLine("  exit 1");
+            sb.AppendLine("fi");
             sb.AppendLine($"echo 'Updated Inspector to {version} ({channel}).'");
             return sb.ToString();
         }
 
         if (kind is UpdateApplyKind.Deb or UpdateApplyKind.Rpm)
         {
-            var tool = kind == UpdateApplyKind.Deb ? "dpkg" : "rpm";
-            var toolArgs = kind == UpdateApplyKind.Deb ? "-i" : "-Uvh";
+            // Use the distribution tool so a release that adds a dependency still installs.
+            // apt-get needs a path (absolute or ./-prefixed); $package is absolute.
+            sb.AppendLine("if [[ \"$package\" != /* ]]; then package=\"./$package\"; fi");
+            if (kind == UpdateApplyKind.Deb)
+            {
+                sb.AppendLine("if [[ -x /usr/bin/apt-get ]]; then");
+                sb.AppendLine("  tool=/usr/bin/apt-get; tool_args=(install -y \"$package\")");
+                sb.AppendLine("else");
+                sb.AppendLine("  tool=/usr/bin/dpkg; tool_args=(-i \"$package\")");
+                sb.AppendLine("fi");
+            }
+            else
+            {
+                sb.AppendLine("if [[ -x /usr/bin/dnf ]]; then");
+                sb.AppendLine("  tool=/usr/bin/dnf; tool_args=(install -y \"$package\")");
+                sb.AppendLine("elif [[ -x /usr/bin/zypper ]]; then");
+                sb.AppendLine("  tool=/usr/bin/zypper; tool_args=(--non-interactive install --allow-unsigned-rpm \"$package\")");
+                sb.AppendLine("else");
+                sb.AppendLine("  tool=/usr/bin/rpm; tool_args=(-Uvh \"$package\")");
+                sb.AppendLine("fi");
+            }
+
+            // sudo -n only works when already authorized. A detached helper has no terminal,
+            // so an interactive sudo cannot prompt; pkexec supplies its own dialog.
             sb.AppendLine("if sudo -n true >/dev/null 2>&1; then");
-            sb.AppendLine($"  sudo -n {tool} {toolArgs} \"$package\"");
+            sb.AppendLine("  sudo -n \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("elif [[ -x /usr/bin/pkexec ]]; then");
-            sb.AppendLine($"  pkexec {tool} {toolArgs} \"$package\"");
-            sb.AppendLine("elif [[ -x /usr/bin/sudo ]]; then");
-            sb.AppendLine($"  sudo {tool} {toolArgs} \"$package\"");
+            sb.AppendLine("  pkexec \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("else");
-            sb.AppendLine("  echo 'Need pkexec or sudo to install the update.' >&2");
-            sb.AppendLine("  exit 1");
+            sb.AppendLine("  # No way to elevate from a detached helper: hand the file to the system installer.");
+            sb.AppendLine("  xdg-open \"$package\" >/dev/null 2>&1 || true");
+            sb.AppendLine("  echo 'Opened the package in your software installer.'");
+            sb.AppendLine("  exit 0");
             sb.AppendLine("fi");
             sb.AppendLine("if [[ \"$relaunch\" == *.app ]]; then");
             sb.AppendLine("  open \"$relaunch\" || true");
