@@ -652,6 +652,43 @@ Managed is still about 21,100 bytes per transfer (31%) above the platform, down 
 
 The bytes left are not attributed to a call site yet: the per-datagram objects named in the plan are gone or measured as free, so the next step is an allocation profile of the managed bulk loop rather than another guess. The reusable reader wait (candidate 5 in the plan, a new `TaskCompletionSource` per notify) is the named allocation that this candidate does not touch.
 
+#### Phase C candidate 2: Linux wire (UDP_GRO, a 1476-byte path, GSO in chunks) (kept)
+
+Commit `67b15aad9`, screened against its parent `027400730` by the Tier 1 rule on linuxmini (governor `powersave`, unchanged): `probe quic-loop managed bulk 5`, `probe quic-loop managed small 5`, and `probe quic-handshake managed 5`, the two arms alternated, 5 runs of 5 seconds, each arm built from a clean copy of its commit. No Tier 2 run: the orchestrator schedules it after this candidate.
+
+What changed, all off when `TITANIUM_UDP_OFFLOAD=0`, and none of it on Windows or macOS:
+
+- **GRO.** `UDP_GRO` is turned on with `Socket.SetRawSocketOption` (base library). The one native call is the `recvmmsg` that already lived in `Titanium.Quic.UdpOffload`, which now also gives each message a control-message area, reads the `UDP_GRO` segment size from it (the kernel writes it as 4 bytes, and 2 are accepted too), and cuts a coalesced message into its datagrams. A startup loopback probe checks that a read hands back exactly the datagrams that were sent, both plain and from a segmented send, before the option is ever set on a socket.
+- **When GRO starts.** A socket that has `UDP_GRO` on cannot be read with a plain receive, because the receive returns a whole run as one datagram without the size of its pieces. The coalescing read waits with a one-byte `MSG_PEEK` receive (the datagram stays queued) and takes its datagrams with `recvmmsg`, which is one more system call than a plain read. A first version turned it on for every connection and cost the short cells: the 100-byte probe read 27.1 to 30.3 µs (+12%) and the handshake 1065.0 to 1149.4 µs (+8%, and 120 KB to 730 KB per handshake because a read that was cut short kept its 2 MiB batch). It now starts only after 16 datagrams of 1000 bytes or more in a row, so a handshake (at most a few full-size datagrams) and a short exchange never start it; only the listener and the client connection enable it (their loops are the one reader of the socket), and a transport used by overlapping readers keeps the plain read. A batch that a closed transport still holds goes back to the pool.
+- **GSO kept, in chunks.** A segmented send is limited to 64 pieces and 65,507 bytes. At 1476 bytes a full flush of 64 datagrams is 94,464 bytes, which the kernel refuses, and the old code then fell back to `sendmmsg`. The flight now goes out as several segmented sends, and a refusal part way reports how many datagrams went so the caller sends the rest one at a time.
+- **Path MTU.** A live connection runs the existing search (`SendPathMtuProbe`) once its handshake is complete and it has moved 32 KiB, one probe at a time on the acknowledgements that come back, with the maximum set to 1476 (`ReportTunnelMaximum`). Both ends search, the listener's sessions through the listener's transport. The search never goes toward 65,527 or the loopback MTU. A transport names its own limit (`PathProbeLimit`), and only the Linux UDP transport with the offload on names one, so every other transport stays at 1200. The bisection now rounds up, because it stopped at 1475 and never tried the cap itself; the existing `QuicPathMtuTests` and simulator MTU tests pass unchanged. A lost probe above the ceiling lowers the limit and a lost confirmation probe returns the ceiling to 1200, as before.
+
+Tier 1, linuxmini, `probe quic-loop managed bulk 5`, µs per 64 KiB transfer, five alternated runs:
+
+| Arm | Runs | Median |
+| --- | --- | ---: |
+| Parent `027400730` | 234.3, 238.9, 240.3, 235.1, 235.9 | **235.9** |
+| `67b15aad9` | 181.1, 178.3, 175.4, 178.5, 188.7 | **178.5** |
+
+Bulk **-24.3%** (the first version, which also had GRO on from the first read, read 238.2 to 182.3, -23.5%). All-thread bytes per transfer fall too, 88,735 to 85,948 (mean). The 3% bar is cleared by a wide margin.
+
+The short cells, same method:
+
+| Cell | Parent median | `67b15aad9` median | Change |
+| --- | ---: | ---: | ---: |
+| 100-byte exchange, 5 runs | 27.4 µs | 27.5 µs | +0.4% |
+| Handshake, 5 runs, parent first | 1037.0 µs | 1065.4 µs | +2.7% |
+| Handshake, 5 runs, candidate first | 1062.8 µs | 1070.4 µs | +0.7% |
+| Handshake, the parent binary against itself (noise floor), second arm | 1063.9 µs | 1070.1 µs | +0.6% |
+| Handshake, 10 runs, order flipped each run | 1064.7 µs | 1065.3 µs | +0.1% |
+| Handshake, all 20 pairs pooled | 1059.0 µs | 1066.3 µs | +0.7% |
+
+The first handshake block alone is over the 1% line. The same binary run against itself read the second slot 0.6% slower, the flipped-order block read +0.7%, and ten runs with the order flipped each time read +0.1%, so the first block's +2.7% is run-to-run spread, the same spread the playbook records for identical code (1,040 to 1,090 µs), and the pooled difference is under the bar. Handshake bytes are 119,000 to 124,000 on both arms. The 100-byte cell is within 1%. The rule is met, and the commit is kept.
+
+**Datagrams per 64 KiB transfer** (`probe quic-loop managed bulk`, the path counters, parent to `67b15aad9`): client-to-server datagrams 64.2 to 48.1, all datagrams sent 69.1 to 52.9, listener wakes 2.7 to 2.2, send calls 12.9 to 12.8. The platform arm sends 47.98 data datagrams of 1472 bytes. **Ceiling reached: 1476 bytes** on both ends of the connection. `strace` of a 2 s bulk run shows `UDP_SEGMENT` set to 1476 on 27,978 of the 28,010 segmented sends, and the receiver's `recvmmsg` returns a `UDP_GRO` control message of 1476 on 27,977 messages (the rest are a handful of sends at the sizes the search passed through, 1475, 1459, and 1407). Segment size 1476 against the platform's 1472 is the only size difference left on the wire; the cap was set by the plan from the platform's largest datagram.
+
+Gates: `Titanium.Quic.Tests` in Release with `TestCategory!=Slow&TestCategory!=Perf`, 221 of 221 on Windows and on linuxmini, with the offload on and with `TITANIUM_UDP_OFFLOAD=0`. That includes `QuicPathMtuTests`, the black-hole tests, the simulator MTU tests, and the new `QuicLinuxWireTests` (a coalesced read hands back every datagram of three runs in order with the source address, a coalescing read waits and cancels, the coalescing read starts on bulk traffic and not on a short exchange, and a live connection reaches 1476 on both ends with the offload on and stays at 1200 with it off or off Linux). No soak, no 10k sample, no Tier 2.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
