@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Threading;
@@ -34,6 +35,41 @@ public sealed class QuicUdpOffloadTests
             UdpReceived received = await pending[i];
             Assert.AreEqual(payloads[i].Length, received.Count);
             CollectionAssert.AreEqual(payloads[i].ToArray(), buffers[i].AsSpan(0, received.Count).ToArray());
+        }
+    }
+
+    [TestMethod]
+    public async Task AFlightWhoseLastDatagramIsShorterArrivesIntact()
+    {
+        // Equal-sized datagrams and a shorter last one are what a flight of full packets looks like. Where the segmented send is
+        // used, the kernel must cut it into the same datagrams that were handed in.
+        using var left = new UdpSocketTransport();
+        using var right = new UdpSocketTransport();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        int[] sizes = [1200, 1200, 1200, 1200, 1200, 700];
+        var payloads = new ReadOnlyMemory<byte>[sizes.Length];
+        var buffers = new byte[sizes.Length][];
+        var pending = new ValueTask<UdpReceived>[sizes.Length];
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            var bytes = new byte[sizes[i]];
+            for (int j = 0; j < bytes.Length; j++)
+            {
+                bytes[j] = (byte)((i * 41) + j);
+            }
+
+            payloads[i] = bytes;
+            buffers[i] = new byte[2048];
+            pending[i] = right.ReceiveAsync(buffers[i], cancel.Token);
+        }
+
+        int sent = await left.SendBatchAsync(payloads, right.LocalEndpoint, cancel.Token);
+        Assert.AreEqual(sizes.Sum(), sent);
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            UdpReceived received = await pending[i];
+            Assert.AreEqual(sizes[i], received.Count, "datagram " + i);
+            CollectionAssert.AreEqual(payloads[i].ToArray(), buffers[i].AsSpan(0, received.Count).ToArray(), "datagram " + i);
         }
     }
 

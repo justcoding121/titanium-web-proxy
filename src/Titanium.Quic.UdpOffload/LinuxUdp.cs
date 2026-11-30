@@ -60,60 +60,68 @@ internal static unsafe partial class LinuxUdp
         datagramsSent = 0;
         bytes = 0;
         int count = datagrams.Length;
-        if (count == 0 || count > 16)
+        if (count == 0 || count > MaxSendBatch)
         {
             return false;
         }
 
+        ReadOnlySpan<ReadOnlyMemory<byte>> items = datagrams.Span;
         int total = 0;
-        int width = datagrams.Span[0].Length;
-        bool uniform = width > 0;
+        int width = items[0].Length;
+
+        // The kernel cuts one segmented send into pieces of the segment size and lets only the last piece be shorter.
+        bool segmentable = width > 0;
         for (int i = 0; i < count; i++)
         {
-            int length = datagrams.Span[i].Length;
+            int length = items[i].Length;
             if (length == 0)
             {
                 return false;
             }
 
-            if (length != width)
+            if (i < count - 1 ? length != width : length > width)
             {
-                uniform = false;
+                segmentable = false;
             }
 
             total += length;
         }
 
-        byte[] storage = new byte[total];
+        // One scratch buffer per thread holds the copy of the datagrams for the length of this call. The send does not wait, so
+        // nothing else uses it meanwhile, and a send allocates nothing after the buffer has grown to the size it needs.
+        byte[] storage = SendScratch;
+        if (storage.Length < total)
+        {
+            storage = GC.AllocateUninitializedArray<byte>(Math.Max(total, storage.Length * 2), pinned: true);
+            SendScratch = storage;
+        }
+
         int offset = 0;
         for (int i = 0; i < count; i++)
         {
-            datagrams.Span[i].Span.CopyTo(storage.AsSpan(offset));
-            offset += datagrams.Span[i].Length;
+            items[i].Span.CopyTo(storage.AsSpan(offset));
+            offset += items[i].Length;
         }
 
-        if (segment && uniform && count > 1 && SendSegment(descriptor, storage, width, address))
-        {
-            datagramsSent = count;
-            bytes = total;
-            return true;
-        }
-
-        var headers = new MMsgHdr[count];
-        var vectors = new IoVector[count];
-        var names = new SockAddrIn[1];
-        names[0] = address;
         fixed (byte* raw = storage)
-        fixed (MMsgHdr* header = headers)
-        fixed (IoVector* vector = vectors)
-        fixed (SockAddrIn* name = names)
         {
+            SockAddrIn name = address;
+            if (segment && segmentable && count > 1 && SendSegment(descriptor, raw, total, width, &name))
+            {
+                datagramsSent = count;
+                bytes = total;
+                return true;
+            }
+
+            MMsgHdr* header = stackalloc MMsgHdr[count];
+            IoVector* vector = stackalloc IoVector[count];
             int cursor = 0;
             for (int i = 0; i < count; i++)
             {
-                int length = datagrams.Span[i].Length;
+                int length = items[i].Length;
                 vector[i] = new IoVector { Base = (IntPtr)(raw + cursor), Length = (nuint)length };
-                header[i].Header.Name = (IntPtr)name;
+                header[i] = default;
+                header[i].Header.Name = (IntPtr)(&name);
                 header[i].Header.NameLength = AddressLength;
                 header[i].Header.Iov = (IntPtr)(vector + i);
                 header[i].Header.IovLength = 1;
@@ -128,7 +136,7 @@ internal static unsafe partial class LinuxUdp
 
             for (int i = 0; i < sent; i++)
             {
-                bytes += datagrams.Span[i].Length;
+                bytes += items[i].Length;
             }
 
             datagramsSent = sent;
@@ -136,33 +144,36 @@ internal static unsafe partial class LinuxUdp
         }
     }
 
-    private static bool SendSegment(int descriptor, byte[] storage, int width, SockAddrIn address)
+    private static bool SendSegment(int descriptor, byte* raw, int total, int width, SockAddrIn* name)
     {
-        var control = new SegmentControl
+        SegmentControl control = new()
         {
             Length = 18,
             Level = SolUdp,
             Type = UdpSegment,
             Size = (ushort)width,
         };
-        var headers = new MMsgHdr[1];
-        var vectors = new IoVector[1];
-        var names = new SockAddrIn[1];
-        names[0] = address;
-        fixed (byte* raw = storage)
-        fixed (MMsgHdr* header = headers)
-        fixed (IoVector* vector = vectors)
-        fixed (SockAddrIn* name = names)
-        {
-            vector[0] = new IoVector { Base = (IntPtr)raw, Length = (nuint)storage.Length };
-            header[0].Header.Name = (IntPtr)name;
-            header[0].Header.NameLength = AddressLength;
-            header[0].Header.Iov = (IntPtr)vector;
-            header[0].Header.IovLength = 1;
-            header[0].Header.Control = (IntPtr)(&control);
-            header[0].Header.ControlLength = 24;
-            return SendMany(descriptor, header, 1, 0) == 1;
-        }
+        IoVector vector = new() { Base = (IntPtr)raw, Length = (nuint)total };
+        MMsgHdr header = default;
+        header.Header.Name = (IntPtr)name;
+        header.Header.NameLength = AddressLength;
+        header.Header.Iov = (IntPtr)(&vector);
+        header.Header.IovLength = 1;
+        header.Header.Control = (IntPtr)(&control);
+        header.Header.ControlLength = 24;
+        return SendMany(descriptor, &header, 1, 0) == 1;
+    }
+
+    // The most datagrams one call takes. A segmented send is limited by the kernel to 64 pieces and 65,507 bytes, and a refused one falls back to sendmmsg.
+    private const int MaxSendBatch = 64;
+
+    [ThreadStatic]
+    private static byte[]? _sendScratch;
+
+    private static byte[] SendScratch
+    {
+        get => _sendScratch ??= GC.AllocateUninitializedArray<byte>(65536, pinned: true);
+        set => _sendScratch = value;
     }
 
     private static int Receive(int descriptor, Span<byte> buffer, Span<int> counts)
