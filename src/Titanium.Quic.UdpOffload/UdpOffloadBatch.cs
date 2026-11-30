@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 
 namespace Titanium.Quic.UdpOffload;
 
@@ -31,6 +32,38 @@ internal static class UdpOffloadBatch
             Probe();
             return _send;
         }
+    }
+
+    private static int _windowsState;
+
+    /// <summary>
+    /// True on Windows when the offload is not switched off and a probe saw one large send arrive as the datagrams it was cut into. The socket then takes
+    /// <c>UDP_SEND_MSG_SIZE</c> and a synchronous non-blocking send. Always false elsewhere.
+    /// </summary>
+    internal static bool WindowsSendEnabled
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows() || string.Equals(Environment.GetEnvironmentVariable("TITANIUM_UDP_OFFLOAD"), "0", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            int state = Volatile.Read(ref _windowsState);
+            if (state == 0)
+            {
+                state = WindowsUdp.Probe() ? 1 : 2;
+                Volatile.Write(ref _windowsState, state);
+            }
+
+            return state == 1;
+        }
+    }
+
+    /// <summary>Sets the size a large send is cut to on a Windows socket. Zero turns the cutting off. Returns false when the socket refuses.</summary>
+    internal static bool TrySetSendSegmentSize(Socket socket, int size)
+    {
+        return OperatingSystem.IsWindows() && WindowsUdp.TrySetSegmentSize(socket, size);
     }
 
     internal static bool SegmentSupported

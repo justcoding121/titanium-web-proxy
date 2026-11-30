@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
@@ -111,7 +112,25 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         _socket.Bind(local);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
         MaximumDatagramSize = local.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
+        if (local.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled)
+        {
+            // Sends go out with a plain SendTo and fall back to SendToAsync when the socket would block. Receives are overlapped and do not care.
+            _socket.Blocking = false;
+            _windowsSend = true;
+        }
     }
+
+    // Windows send offload: the socket is non-blocking, a send is synchronous, and a run of equal-sized datagrams goes out as one cut send (UDP_SEND_MSG_SIZE).
+    private readonly bool _windowsSend;
+
+    // The piece size now set on the socket, or zero. Only the holder of _send touches it.
+    private int _sendSegment;
+
+    // False once the socket refused a cut send. The datagrams then go one at a time.
+    private bool _cutSendUsable = true;
+
+    // Copies a run of datagrams that are not next to each other in memory. Only the holder of _send touches it.
+    private byte[]? _cutScratch;
 
     public IPEndPoint LocalEndpoint { get; }
 
@@ -222,7 +241,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             throw new ArgumentOutOfRangeException(nameof(datagram));
         }
 
-        await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!(_windowsSend && _send.Wait(0, cancellationToken)))
+        {
+            await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             // Sends run one at a time, so one address is written for each send and reused. It is not shared with the receives.
@@ -233,6 +256,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.Send(1);
+            }
+
+            if (_windowsSend)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ClearSegmentFor(datagram.Length);
+                if (TrySendNow(datagram.Span, address, out int sentNow))
+                {
+                    return sentNow;
+                }
             }
 
             return await _socket.SendToAsync(datagram, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
@@ -250,6 +283,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public async ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
+        if (_windowsSend && datagrams.Length > 1)
+        {
+            return await SendBatchWindowsAsync(datagrams, destination, cancellationToken).ConfigureAwait(false);
+        }
+
         if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int bytes))
         {
             if (QuicPathCounters.Enabled)
@@ -272,6 +310,172 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         return sent;
+    }
+
+    // A send on a non-blocking socket that finds no room in the send buffer reports WouldBlock. That returns false, and the caller sends it with SendToAsync.
+    private bool TrySendNow(ReadOnlySpan<byte> data, SocketAddress address, out int sent)
+    {
+        try
+        {
+            sent = _socket.SendTo(data, SocketFlags.None, address);
+            return true;
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+        {
+            sent = 0;
+            return false;
+        }
+    }
+
+    // A datagram longer than the piece size set on the socket would be cut, so the cutting is turned off before it is sent. The caller holds _send.
+    private void ClearSegmentFor(int length)
+    {
+        if (_sendSegment != 0 && length > _sendSegment)
+        {
+            UdpOffloadBatch.TrySetSendSegmentSize(_socket, 0);
+            _sendSegment = 0;
+        }
+    }
+
+    // How many datagrams from start go out as one cut send: equal-sized ones, then at most one shorter, within the size of one send.
+    private static int CutRun(ReadOnlySpan<ReadOnlyMemory<byte>> items, int start)
+    {
+        int width = items[start].Length;
+        if (width == 0)
+        {
+            return 1;
+        }
+
+        int total = width;
+        int next = start + 1;
+        while (next < items.Length && items[next].Length == width && total + width <= WindowsUdp.MaximumSendBytes)
+        {
+            total += width;
+            next++;
+        }
+
+        if (next < items.Length && items[next].Length is > 0 && items[next].Length < width && total + items[next].Length <= WindowsUdp.MaximumSendBytes)
+        {
+            next++;
+        }
+
+        return next - start;
+    }
+
+    // The bytes of the datagrams as one block. A batch from the session sits back to back in one buffer and is used in place. Anything else is copied.
+    private ReadOnlyMemory<byte> Join(ReadOnlySpan<ReadOnlyMemory<byte>> items)
+    {
+        if (MemoryMarshal.TryGetArray(items[0], out ArraySegment<byte> first) && first.Array is not null)
+        {
+            int end = first.Offset + first.Count;
+            bool adjacent = true;
+            for (int i = 1; i < items.Length; i++)
+            {
+                if (!MemoryMarshal.TryGetArray(items[i], out ArraySegment<byte> part) || !ReferenceEquals(part.Array, first.Array) || part.Offset != end)
+                {
+                    adjacent = false;
+                    break;
+                }
+
+                end += part.Count;
+            }
+
+            if (adjacent)
+            {
+                return new ReadOnlyMemory<byte>(first.Array, first.Offset, end - first.Offset);
+            }
+        }
+
+        byte[] scratch = _cutScratch ??= new byte[WindowsUdp.MaximumSendBytes];
+        int length = 0;
+        for (int i = 0; i < items.Length; i++)
+        {
+            items[i].Span.CopyTo(scratch.AsSpan(length));
+            length += items[i].Length;
+        }
+
+        return new ReadOnlyMemory<byte>(scratch, 0, length);
+    }
+
+    private async ValueTask<int> SendBatchWindowsAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        if (!_send.Wait(0, cancellationToken))
+        {
+            await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
+                ? kept
+                : _sendAddress = new SocketAddress(destination.AddressFamily);
+            Write(address, destination);
+            int sent = 0;
+            int index = 0;
+            while (index < datagrams.Length)
+            {
+                int run = _cutSendUsable ? CutRun(datagrams.Span, index) : 1;
+                ReadOnlyMemory<byte> block = run == 1 ? datagrams.Span[index] : Join(datagrams.Span.Slice(index, run));
+                if (run > 1)
+                {
+                    int width = datagrams.Span[index].Length;
+                    if (_sendSegment != width)
+                    {
+                        if (!UdpOffloadBatch.TrySetSendSegmentSize(_socket, width))
+                        {
+                            _cutSendUsable = false;
+                            continue;
+                        }
+
+                        _sendSegment = width;
+                    }
+                }
+                else
+                {
+                    ClearSegmentFor(block.Length);
+                }
+
+                bool sentNow;
+                int written = 0;
+                try
+                {
+                    sentNow = TrySendNow(block.Span, address, out written);
+                }
+                catch (SocketException) when (run > 1)
+                {
+                    // The stack refused a cut send. The run goes out one datagram at a time from here on.
+                    _cutSendUsable = false;
+                    UdpOffloadBatch.TrySetSendSegmentSize(_socket, 0);
+                    _sendSegment = 0;
+                    continue;
+                }
+
+                if (!sentNow)
+                {
+                    written = await _socket.SendToAsync(block, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (QuicPathCounters.Enabled)
+                {
+                    QuicPathCounters.Send(run);
+                }
+
+                sent += written;
+                index += run;
+            }
+
+            return sent;
+        }
+        catch (NullReferenceException)
+        {
+            // A close that overlaps this send clears the socket handle inside the operation.
+            return 0;
+        }
+        finally
+        {
+            _send.Release();
+        }
     }
 
     public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
