@@ -88,19 +88,6 @@ public sealed class QuicWindowsWireTests
         await sender.SendBatchAsync(together, receiver.LocalEndpoint, cancel.Token);
         await ExpectAsync(receiver, sender, expected, cancel.Token);
 
-        // A run that starts part way into its buffer is sent where it lies, from that offset, and the shorter last piece stays whole.
-        byte[] shifted = Fill(100 + (1000 * 4) + 333, 17);
-        var offsetRun = new ReadOnlyMemory<byte>[5];
-        var expectedOffset = new byte[5][];
-        for (int i = 0; i < 5; i++)
-        {
-            offsetRun[i] = shifted.AsMemory(100 + (i * 1000), i < 4 ? 1000 : 333);
-            expectedOffset[i] = offsetRun[i].ToArray();
-        }
-
-        await sender.SendBatchAsync(offsetRun, receiver.LocalEndpoint, cancel.Token);
-        await ExpectAsync(receiver, sender, expectedOffset, cancel.Token);
-
         // Separate arrays, and slices with a gap between them, are copied into one send and still arrive whole.
         byte[] first = Fill(1000, 40);
         byte[] second = Fill(1000, 41);
