@@ -222,6 +222,7 @@ static Titanium.Web.Proxy.Network.FirefoxCertificateTrust.TryResolveDefaultProfi
 static Titanium.Web.Proxy.Network.FirefoxCertificateTrust.TrustDefaultProfile(System.Security.Cryptography.X509Certificates.X509Certificate2! certificate, string! friendlyName) -> Titanium.Web.Proxy.Network.CertificateOsTrustResult!
 static Titanium.Web.Proxy.Network.FirefoxCertificateTrust.TrustInstalledProfiles(System.Security.Cryptography.X509Certificates.X509Certificate2! certificate, string! friendlyName) -> Titanium.Web.Proxy.Network.CertificateOsTrustResult!
 static Titanium.Web.Proxy.Network.FirefoxCertificateTrust.UntrustDefaultProfile(string! friendlyName) -> bool
+static Titanium.Web.Proxy.Network.FirefoxCertificateTrust.UntrustInstalledProfiles(string! friendlyName) -> bool
 Titanium.Web.Proxy.MitmExclusionDefaults
 static readonly Titanium.Web.Proxy.MitmExclusionDefaults.SystemProxyBypassRules -> string![]!
 static readonly Titanium.Web.Proxy.MitmExclusionDefaults.TunnelOnlyPinningDomains -> string![]!
