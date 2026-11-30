@@ -82,6 +82,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     private readonly Stack<SocketAddress> _addresses = new();
 
+    // The destination address of the send in progress. Only the holder of _send touches it.
+    private SocketAddress? _sendAddress;
+
     private readonly IPEndPoint?[] _remotes = new IPEndPoint?[RemoteCacheSize];
 
     private int _remoteNext;
@@ -120,12 +123,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             throw new ArgumentOutOfRangeException(nameof(datagram));
         }
 
-        // A pooled address can be issued again before the send uses it.
-        var address = new SocketAddress(destination.AddressFamily);
-        Write(address, destination);
         await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Sends run one at a time, so one address is written for each send and reused. It is not shared with the receives.
+            SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
+                ? kept
+                : _sendAddress = new SocketAddress(destination.AddressFamily);
+            Write(address, destination);
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.Send(1);
