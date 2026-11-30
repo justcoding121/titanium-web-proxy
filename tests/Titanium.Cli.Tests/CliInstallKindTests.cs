@@ -18,13 +18,6 @@ public class CliInstallKindTests
     private static readonly Func<string, bool> DefaultPackageOwnedProbe =
         CliInstallKindDetector.PackageOwnedProbeForTests;
 
-    /// <summary>Linux-only decision paths are skipped elsewhere; Unix paths do not exist on Windows.</summary>
-    private static void RequireLinux()
-    {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux install kinds only.");
-    }
-
     [TestCleanup]
     public void Cleanup()
     {
@@ -33,13 +26,13 @@ public class CliInstallKindTests
         CliInstallKindDetector.AppDirForTests = null;
         CliInstallKindDetector.AppImageExistsForTests = File.Exists;
         CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
+        CliInstallKindDetector.IsLinuxForTests = null;
     }
 
     [TestMethod]
     public void Detect_AppImage_WhenTheImageExists()
     {
-        RequireLinux();
-
+        CliInstallKindDetector.IsLinuxForTests = true;
         CliInstallKindDetector.AppImageExistsForTests = _ => true;
         CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli-linux-x64.AppImage";
         CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_x/usr/bin";
@@ -51,7 +44,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_IgnoresAnInheritedAppImage_WhenNotRunningFromItsMount()
     {
-        RequireLinux();
+        CliInstallKindDetector.IsLinuxForTests = true;
 
         // A shell started from an AppImage IDE exports APPIMAGE to every child. A deb CLI started
         // there must not think it is that image, or `titanium update` would replace another app.
@@ -67,7 +60,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_IgnoresAnInheritedAppImage_WhenNoAppDirIsSet()
     {
-        RequireLinux();
+        CliInstallKindDetector.IsLinuxForTests = true;
 
         CliInstallKindDetector.AppImageExistsForTests = _ => true;
         CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/OtherApp.AppImage";
@@ -80,7 +73,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_IgnoresAppImageEnv_WhenTheFileIsGone()
     {
-        RequireLinux();
+        CliInstallKindDetector.IsLinuxForTests = true;
 
         CliInstallKindDetector.AppImageExistsForTests = _ => false;
         CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/missing.AppImage";
@@ -93,8 +86,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_Deb_UnderThePackageRoot()
     {
-        RequireLinux();
-
+        CliInstallKindDetector.IsLinuxForTests = true;
         CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
         CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "deb";
 
@@ -104,8 +96,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_Rpm_UnderThePackageRoot()
     {
-        RequireLinux();
-
+        CliInstallKindDetector.IsLinuxForTests = true;
         CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
         CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "rpm";
 
@@ -115,8 +106,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_Zip_ForAUserInstall()
     {
-        RequireLinux();
-
+        CliInstallKindDetector.IsLinuxForTests = true;
         CliInstallKindDetector.BaseDirectoryForTests = "/home/u/.local/lib/titanium-cli";
         // Even with a package installed, a user-directory copy is a plain overlay.
         CliInstallKindDetector.PackageOwnedProbeForTests = _ => true;
@@ -127,10 +117,21 @@ public class CliInstallKindTests
     [TestMethod]
     public void Detect_Zip_WhenOptCopyIsUnowned()
     {
-        RequireLinux();
-
+        CliInstallKindDetector.IsLinuxForTests = true;
         CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
         CliInstallKindDetector.PackageOwnedProbeForTests = _ => false;
+
+        Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
+    }
+
+    [TestMethod]
+    public void Detect_Zip_OffLinux()
+    {
+        // The decision is Linux only; elsewhere the CLI is always a plain directory and
+        // 'titanium update' overlays the zip in place.
+        CliInstallKindDetector.IsLinuxForTests = false;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = _ => true;
 
         Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
     }
@@ -148,7 +149,7 @@ public class CliInstallKindTests
     [TestMethod]
     public void ServiceInstall_IsUnsafeFromAnAppImageMount()
     {
-        RequireLinux();
+        CliInstallKindDetector.IsLinuxForTests = true;
 
         Assert.IsTrue(CliInstallKindDetector.ServiceInstallIsUnsafe("/tmp/.mount_TitaniAbc/usr/bin/titanium"));
     }
@@ -156,7 +157,10 @@ public class CliInstallKindTests
     [TestMethod]
     public void ServiceInstall_IsSafeFromAPackagePath()
     {
-        RequireLinux();
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.AppImageEnvForTests = null;
+        CliInstallKindDetector.AppDirForTests = null;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
 
         Assert.IsFalse(CliInstallKindDetector.ServiceInstallIsUnsafe("/opt/titanium-cli/titanium"));
         Assert.IsFalse(CliInstallKindDetector.ServiceInstallIsUnsafe("/home/u/.local/lib/titanium-cli/titanium"));

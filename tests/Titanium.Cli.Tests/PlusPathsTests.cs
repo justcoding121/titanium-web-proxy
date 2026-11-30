@@ -213,11 +213,13 @@ public class PlusPathsTests
         var plugin = PlusPaths.Directory();
         Directory.CreateDirectory(plugin);
         File.Copy(typeof(PlusPaths).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+#pragma warning disable CA1416 // The test returns early off Linux.
         File.SetUnixFileMode(
             plugin,
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
             | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
             | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+#pragma warning restore CA1416
 
         try
         {
@@ -229,9 +231,11 @@ public class PlusPathsTests
         }
         finally
         {
+#pragma warning disable CA1416
             File.SetUnixFileMode(
                 plugin,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
         }
     }
 

@@ -40,6 +40,14 @@ internal static class CliInstallKindDetector
     /// <summary>Test hook: replaces the dpkg/rpm probe with a caller-supplied predicate.</summary>
     internal static Func<string, bool> PackageOwnedProbeForTests { get; set; } = DefaultPackageOwned;
 
+    /// <summary>
+    ///     Test hook: forces the Linux decision path. The install kinds only exist on Linux, and
+    ///     the coverage host is Windows, so without this the whole decision is untestable there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
     internal static string BaseDirectory =>
         (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -62,8 +70,13 @@ internal static class CliInstallKindDetector
         if (string.IsNullOrWhiteSpace(appDir))
             return null;
 
-        var mount = Path.TrimEndingDirectorySeparator(appDir);
-        if (!BaseDirectory.StartsWith(mount + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        // Compare on one separator so the decision matches on every host (the coverage host is
+        // Windows, where the separator differs from the Linux paths in the tests).
+        static string Normalize(string path) => path.Replace('\\', '/').TrimEnd('/');
+
+        var mount = Normalize(appDir);
+        var baseDir = Normalize(BaseDirectory);
+        if (!baseDir.StartsWith(mount + "/", StringComparison.Ordinal))
             return null;
 
         return AppImageExistsForTests(value) ? value : null;
@@ -73,7 +86,7 @@ internal static class CliInstallKindDetector
 
     internal static CliInstallKind Detect(string baseDirectory, string? appImage, Func<string, bool> packageOwned)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return CliInstallKind.Zip;
 
         if (appImage is not null)
@@ -81,8 +94,12 @@ internal static class CliInstallKindDetector
 
         var full = Path.GetFullPath(baseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var inPackageRoot = full.Equals(PackageRoot, StringComparison.Ordinal)
-            || full.StartsWith(PackageRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        // Compare the normalized root so the decision is the same on every host (the coverage
+        // host is Windows and normalizes "/opt/titanium-cli" to a drive-letter path).
+        var root = Path.GetFullPath(PackageRoot).TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var inPackageRoot = full.Equals(root, StringComparison.Ordinal)
+            || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal);
         if (!inPackageRoot)
             return CliInstallKind.Zip;
 
@@ -102,12 +119,20 @@ internal static class CliInstallKindDetector
             return false;
 
         var full = Path.GetFullPath(programPath);
-        if (full.StartsWith("/tmp/.mount_", StringComparison.Ordinal))
+        // Compare with one separator so the decision is the same on every host (the coverage
+        // host is Windows, where Path.GetFullPath turns /tmp/... into C:\tmp\...).
+        var normalized = full.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
+        if (normalized.StartsWith("/tmp/.mount_", StringComparison.Ordinal)
+            || normalized.Contains("/tmp/.mount_", StringComparison.Ordinal))
+        {
             return true;
+        }
 
         // Anywhere else on /tmp can be cleared by the system at any time.
-        var tmp = Path.GetFullPath(Path.GetTempPath());
-        return full.StartsWith(tmp, StringComparison.Ordinal) && RunningAppImage() is not null;
+        var tmp = Path.GetFullPath(Path.GetTempPath())
+            .Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/')
+            .TrimEnd('/');
+        return normalized.StartsWith(tmp + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
     }
 
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
