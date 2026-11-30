@@ -261,4 +261,148 @@ public class UpdateApplyScriptTests
             try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
         }
     }
+
+    /// <summary>A pid that has already exited, so the script's wait loop falls through immediately.</summary>
+    private static int FinishedPid()
+    {
+        using var trueProcess = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "/bin/true",
+            UseShellExecute = false,
+        })!;
+        trueProcess.WaitForExit();
+        return trueProcess.Id;
+    }
+
+    /// <summary>Run a generated script, returning the exit code, stdout and stderr.</summary>
+    private static (int Code, string StdOut, string StdErr) RunScript(string scriptPath, int timeoutMs)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "/bin/bash",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add(scriptPath);
+
+        using var process = System.Diagnostics.Process.Start(psi)!;
+        var stdout = process.StandardOutput.ReadToEnd();
+        var stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit(timeoutMs);
+        if (!process.HasExited)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            return (-1, stdout, stderr + "\n(script did not exit within the timeout)");
+        }
+
+        return (process.ExitCode, stdout, stderr);
+    }
+
+    /// <summary>
+    /// The AppImage apply script must really swap the image and drop its backup. Reading the
+    /// script text alone never proved the rename, the relaunch or the cleanup.
+    /// </summary>
+    [TestMethod]
+    public void AppImage_Script_SwapsInTheNewImage_AndDropsTheBackup()
+    {
+        if (!File.Exists("/bin/bash"))
+            Assert.Inconclusive("bash only.");
+
+        var dir = Path.Combine(Path.GetTempPath(), "ti-apply-run-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        int? relaunchedPid = null;
+        try
+        {
+            var installed = Path.Combine(dir, "Titanium.AppImage");
+            var replacement = Path.Combine(dir, "new.AppImage");
+            var pidFile = Path.Combine(dir, "pid");
+            File.WriteAllText(installed, "#!/bin/sh\n# old\nexit 0\n");
+            // The new image records its pid so the test can stop it, then stays up so the
+            // script's "is the new process still alive" check sees success.
+            File.WriteAllText(replacement, $"#!/bin/sh\n# new\necho $$ > '{pidFile}'\nsleep 30\n");
+            File.SetUnixFileMode(installed,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(replacement,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var script = UpdateApplyHelper.BuildUnixScript(
+                pid: FinishedPid(),
+                packagePath: replacement,
+                installDir: dir,
+                relaunchPath: installed,
+                version: "9.9.9",
+                channel: "Stable",
+                kind: UpdateApplyKind.AppImage);
+
+            var scriptPath = Path.Combine(dir, "apply.sh");
+            File.WriteAllText(scriptPath, script);
+
+            var (code, stdout, stderr) = RunScript(scriptPath, timeoutMs: 30_000);
+
+            Assert.AreEqual(0, code, $"apply script failed. stdout={stdout} stderr={stderr}");
+            var installedText = File.ReadAllText(installed);
+            StringAssert.Contains(installedText, "# new", "the image was not replaced");
+            Assert.IsFalse(File.Exists(installed + ".bak"), "the backup must be dropped once the new image runs");
+            var leftovers = Directory.GetFiles(dir, "Titanium.AppImage.new.*");
+            Assert.AreEqual(0, leftovers.Length, "the staged temp image must be renamed away, not left behind");
+
+            if (File.Exists(pidFile) && int.TryParse(File.ReadAllText(pidFile).Trim(), out var pid))
+                relaunchedPid = pid;
+        }
+        finally
+        {
+            if (relaunchedPid is { } pid)
+            {
+                try { System.Diagnostics.Process.GetProcessById(pid).Kill(entireProcessTree: true); }
+                catch { /* already gone */ }
+            }
+
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    /// <summary>A new image that dies at startup must put the previous one back.</summary>
+    [TestMethod]
+    public void AppImage_Script_RestoresThePreviousImage_WhenTheNewOneDiesAtStart()
+    {
+        if (!File.Exists("/bin/bash"))
+            Assert.Inconclusive("bash only.");
+
+        var dir = Path.Combine(Path.GetTempPath(), "ti-apply-run-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var installed = Path.Combine(dir, "Titanium.AppImage");
+            var replacement = Path.Combine(dir, "new.AppImage");
+            File.WriteAllText(installed, "#!/bin/sh\n# old\nexit 0\n");
+            File.WriteAllText(replacement, "#!/bin/sh\n# new\nexit 3\n");
+            File.SetUnixFileMode(installed,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(replacement,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var script = UpdateApplyHelper.BuildUnixScript(
+                pid: FinishedPid(),
+                packagePath: replacement,
+                installDir: dir,
+                relaunchPath: installed,
+                version: "9.9.9",
+                channel: "Stable",
+                kind: UpdateApplyKind.AppImage);
+
+            var scriptPath = Path.Combine(dir, "apply.sh");
+            File.WriteAllText(scriptPath, script);
+
+            var (code, _, stderr) = RunScript(scriptPath, timeoutMs: 40_000);
+
+            Assert.AreNotEqual(0, code, "a new image that dies must fail the apply script");
+            StringAssert.Contains(File.ReadAllText(installed), "# old", "the previous image was not restored");
+            StringAssert.Contains(stderr, "restored the previous version");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
 }
