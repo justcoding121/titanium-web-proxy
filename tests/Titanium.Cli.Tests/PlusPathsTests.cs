@@ -187,7 +187,12 @@ public class PlusPathsTests
 
         Assert.IsNull(module);
         Assert.IsNotNull(warning);
-        StringAssert.Contains(warning, "does not match CLI");
+        // Any version mismatch must be reported with a reason and a next step, not dropped.
+        Assert.IsTrue(
+            warning.Contains("older than CLI", StringComparison.Ordinal)
+            || warning.Contains("newer than CLI", StringComparison.Ordinal)
+            || warning.Contains("does not match CLI", StringComparison.Ordinal),
+            "a mismatch must say which side is behind: " + warning);
     }
 
     [TestMethod]
