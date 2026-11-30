@@ -47,6 +47,7 @@ internal sealed class QuicHeaderProtection : IDisposable
 {
     private readonly QuicHeaderCipher _cipher;
     private readonly Aes? _aes;
+    private readonly QuicAesBlock? _block;
     private byte[]? _chachaKey;
     private bool _disposed;
 
@@ -68,6 +69,15 @@ internal sealed class QuicHeaderProtection : IDisposable
         if (headerProtectionKey.Length != expected)
         {
             throw new ArgumentException("The AES header-protection key length does not match the cipher.", nameof(headerProtectionKey));
+        }
+
+        if (cipher == QuicHeaderCipher.Aes128)
+        {
+            _block = QuicAesBlock.TryCreate(headerProtectionKey);
+            if (_block is not null)
+            {
+                return;
+            }
         }
 
         _aes = Aes.Create();
@@ -93,6 +103,7 @@ internal sealed class QuicHeaderProtection : IDisposable
 
         _disposed = true;
         _aes?.Dispose();
+        _block?.Clear();
         if (_chachaKey is not null)
         {
             CryptographicOperations.ZeroMemory(_chachaKey);
@@ -154,7 +165,17 @@ internal sealed class QuicHeaderProtection : IDisposable
         }
 
         Span<byte> encrypted = stackalloc byte[16];
-        int written = _aes!.EncryptEcb(sample, encrypted, PaddingMode.None);
+        int written;
+        if (_block is not null)
+        {
+            _block.Encrypt(sample, encrypted);
+            written = 16;
+        }
+        else
+        {
+            written = _aes!.EncryptEcb(sample, encrypted, PaddingMode.None);
+        }
+
         if (written < 5)
         {
             return false;
