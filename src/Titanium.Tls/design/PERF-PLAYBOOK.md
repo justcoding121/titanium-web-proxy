@@ -296,6 +296,22 @@ Profile, once, with the tools that are installed:
 
 Reading: the transfer is 66 receive wakes on the listener, each followed by one flush, one reader notification, and a pool hop, and the pool is spending more time finding work than doing it. Steps 1 to 4 below attack the per-datagram cost and the number of wakes per datagram.
 
+#### Step 1: per-datagram costs (reverted)
+
+Commit `c7d49469b` removed the five per-datagram costs: the `CancelAfter` re-arm (the timer is now armed only for an earlier deadline), the `NextDelay` call that took every session's lock (each session caches its deadline behind a dirty flag), the `Convert.ToHexString` string key (a byte-span alternate lookup on the connection ID), the per-datagram `new byte[]` copy, and the repeated clock reads. Gates on Windows: `Titanium.Quic.Tests`, with `TITANIUM_UDP_OFFLOAD=0`, the Perf guards, the Net.Http tests, and the H3 proxy tests all passed.
+
+Re-measurement, linuxmini, `powersave`, the pre-step tree (`7e7b186d1`, in `~/twp-base`) against step 1 in the same session, alternated so neither tree always ran first, three BenchmarkDotNet runs per block, median of the run medians per block:
+
+| Block | Order | Bulk 64 KiB | Handshake | Small 100-byte |
+| --- | --- | ---: | ---: | ---: |
+| 1, before / after | before first | 734.0 / 656.0 µs (-10.6%) | 1191.7 / 1158.1 µs (-2.8%) | 31.29 / 32.53 µs (+4.0%) |
+| 2, before / after | before first | 731.8 / 677.9 µs (-7.4%) | 1153.9 / 1178.0 µs (+2.1%) | 31.65 / 35.02 µs (+10.7%) |
+| 3, before / after | after first | 727.3 / 671.4 µs (-7.7%) | 1159.7 / 1155.9 µs (-0.3%) | 32.24 / 33.38 µs (+3.5%) |
+
+The bulk cell improves by 7 to 11% and the handshake is noise (the sign changes between blocks), but the 100-byte cell is slower in all three blocks, by 3.5 to 10.7%, with the minimum nearly the same (30.5 against 30.6 µs in block 2) and the median moved, so the cost shows up in the tail of a request that wakes an idle loop. The rule allows 1%.
+
+- **Reverted** (the revert is its own commit). The bulk gain clears the 3% bar but the 100-byte cell breaches the 1% bar, so the step is not kept. The numbers stay here because steps 2 and 3 rework the same loop, and the next step is measured against the reverted tree.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
