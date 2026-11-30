@@ -17,6 +17,12 @@ public static class Program
         {
             var rest = new string[args.Length - 1];
             Array.Copy(args, 1, rest, 0, rest.Length);
+            if (rest.Length > 0 && string.Equals(rest[0], "crossproto", StringComparison.Ordinal))
+            {
+                CrossProtocolSanity.Run();
+                return;
+            }
+
             ProbeCommand.Run(rest);
             return;
         }

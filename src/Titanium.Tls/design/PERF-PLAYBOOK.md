@@ -58,6 +58,28 @@ The platform's resumed handshake is not faster than its own full handshake on li
 
 Every platform TLS cell on macmini failed in setup with `PlatformNotSupportedException: The requested security protocol is not supported`, raised from `System.Net.SslProtocolsValidation.ValidateContiguous` when `SslStream` is asked for `SslProtocols.Tls13`. A standalone probe on that machine confirmed the platform stack cannot complete TLS 1.3 at all, including against an OpenSSL 3.5.9 `s_server -tls1_3`; it negotiates TLS 1.2 when neither side forces 1.3. The managed stack speaks only TLS 1.3, so a TLS 1.2 platform cell would not be a peer. The platform TLS comparison stays on Windows and linuxmini.
 
+### macmini cross-protocol sanity
+
+This is one sanity check of the Mac data path, not a parity cell, and it carries no verdict. On macmini the platform stack cannot complete TLS 1.3 (see above), so the two arms cannot run the same protocol version. The platform arm is `SslStream` with `SslProtocols.Tls12` on both sides; the managed arm is `Titanium.Tls.TlsStream` with `SslProtocols.Tls13` on both sides. `TlsStream` still speaks TLS 1.3 only, and the official benchmark cells are unchanged and still ask both stacks for `Tls13`. `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` was unset for every run, and nothing was installed.
+
+Machine: Apple M1 (8 cores), 16 GB, macOS 26.6.2 (25G83), .NET SDK 10.0.404, runtime 10.0.15, Arm64. Three Release runs of `probe crossproto` on a freshly built tree at `87367eb8b`, ten iterations per cell per run, median of the three run medians. Each handshake iteration opens 20 connections and each exchange iteration performs 50 round trips. Bulk is 256 MiB over loopback in 16 KiB writes. Resumed handshakes are skipped because the two resumption mechanisms are not the same. The helper drives the same `TlsBenchHarness` transports and certificate as the official cells but is its own in-process loop rather than a BenchmarkDotNet job, so these absolute times are comparable within this check and not one-for-one with the BenchmarkDotNet rows in `perf-baselines/macmini`.
+
+Negotiated on both ends in all three runs: platform arm TLS 1.2 with `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, managed arm TLS 1.3 with `TLS_AES_128_GCM_SHA256`.
+
+Ratio is platform divided by managed, the same direction as every other TLS row in this file.
+
+| Cell | Platform TLS 1.2 | Managed TLS 1.3 | Ratio |
+| --- | ---: | ---: | ---: |
+| Full handshake, loopback | 10.74 ms | 8.27 ms | 1.30 |
+| Full handshake, in-memory | 16.88 ms | 11.60 ms | 1.45 |
+| 256 MiB, loopback, 16 KiB writes | 137.6 ms | 180.0 ms | 0.76 |
+| 100-byte exchange, loopback | 25.70 µs | 37.44 µs | 0.69 |
+| 1 KiB exchange, loopback | 26.94 µs | 38.55 µs | 0.70 |
+
+The three runs agree closely on every managed row except the in-memory handshake. Managed loopback handshakes were 8.266, 8.357, and 8.273 ms. Managed in-memory handshakes were 11.509, 11.600, and 12.520 ms, and the platform in-memory handshakes were 17.296, 16.394, and 16.877 ms. Managed bulk was 180.02, 178.83, and 179.98 ms against platform 137.56, 138.51, and 137.35 ms. The platform 100-byte exchange was 25.70, 25.73, and 25.65 µs against managed 38.75, 37.44, and 37.33 µs, and the 1 KiB exchange 27.19, 26.94, and 26.88 µs against 38.44, 38.55, and 38.74 µs.
+
+Read the handshake rows with the round-trip count in mind: TLS 1.3 finishes a full handshake in one fewer round trip than TLS 1.2, so the 1.30 and 1.45 rows are what the protocol difference predicts and are not a statement about the two implementations. The bulk and small-exchange rows are the part of this table that says something about the Mac data path. The managed bulk row moves 256 MiB at about 1.4 GiB/s and sits 15% behind the managed linuxmini row at the same 16 KiB write size (155 to 157 ms there, before the platform reference on that machine is considered). The two exchange rows cost the managed arm about 11 to 12 µs more per round trip than the platform arm, which is the same order as the per-record cost the managed stack shows on the other two machines. None of the five rows is far enough from the platform arm to suggest the Mac data path is behaving differently from the Windows and linuxmini paths.
+
 ### Where the remaining gap is
 
 Findings from this round. A BenchmarkDotNet cell here is one warm-up and ten short invocations, so code that runs for the first 0.3 s of a fresh process runs in tier-0; the field arithmetic needed `AggressiveOptimization` (PT6) before any change to it could show. `Math.BigMul(a, b, out low)` forces the low half through a stack slot, and replacing it in the field product (PT8) cut the managed handshake by 8% to 12% on its own. The QUIC cost that grew with the age of a connection was the sent-number set (PQ0), and a datagram's header-protection mask was one OpenSSL cipher context per packet (PQ8). The in-memory pipe of the TLS bulk cell is 32 KiB, so write batching helps only a socket stream (PT5a).
