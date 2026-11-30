@@ -52,7 +52,9 @@ internal static class ProbeCommand
             int transfers = args.Length > 1 && int.TryParse(args[1], out int parsedTransfers) ? parsedTransfers : 2000;
             int warmup = args.Length > 2 && int.TryParse(args[2], out int parsedTraceWarmup) ? parsedTraceWarmup : 3000;
             bool timeline = args.Length > 3 && string.Equals(args[3], "timeline", StringComparison.OrdinalIgnoreCase);
-            QuicTraceProbe.Run(transfers, warmup, timeline);
+            int idle = args.Length > 4 && int.TryParse(args[4], out int parsedIdle) ? parsedIdle : 0;
+            bool collect = args.Length > 5 && string.Equals(args[5], "gc", StringComparison.OrdinalIgnoreCase);
+            QuicTraceProbe.Run(transfers, warmup, timeline, idle, collect);
             return;
         }
 

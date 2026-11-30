@@ -15,12 +15,13 @@ namespace Titanium.Managed.Benchmarks;
 /// <summary>
 ///     <c>probe quic-trace</c>: a timeline of one managed 64 KiB transfer, taken from a preallocated Stopwatch ring that is compiled into
 ///     Titanium.Quic only when the build sets <c>-p:QuicTrace=true</c>. Recording allocates nothing and the normal build has no trace code.
-///     Usage: <c>probe quic-trace [transfers] [warmup] [timeline]</c>.
+///     Usage: <c>probe quic-trace [transfers] [warmup] [timeline|-] [idle-ms] [gc]</c>. A non-zero idle time sleeps between transfers, and <c>gc</c> runs a full
+///     collection before each one, to show what a cold start costs: the BenchmarkDotNet cell runs one invocation per iteration.
 /// </summary>
 internal static class QuicTraceProbe
 {
 #if !QUIC_TRACE
-    internal static void Run(int transfers, int warmup, bool timeline)
+    internal static void Run(int transfers, int warmup, bool timeline, int idleMilliseconds = 0, bool collect = false)
     {
         Console.WriteLine("quic-trace is compiled out. Rebuild with: dotnet run -c Release -p:QuicTrace=true -- probe quic-trace");
     }
@@ -33,7 +34,7 @@ internal static class QuicTraceProbe
 
     private readonly record struct Write(long Begin, long Staged, long End);
 
-    internal static void Run(int transfers, int warmup, bool timeline)
+    internal static void Run(int transfers, int warmup, bool timeline, int idleMilliseconds = 0, bool collect = false)
     {
         transfers = Math.Clamp(transfers, 10, MaxTransfers);
         using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
@@ -48,23 +49,35 @@ internal static class QuicTraceProbe
         var events = new QuicTrace.Event[QuicTrace.Capacity];
         QuicTrace.Reset();
         long allocatedBefore = GC.GetTotalAllocatedBytes();
-        long wallStart = Stopwatch.GetTimestamp();
         QuicTrace.Enabled = true;
+        long busyTicks = 0;
         for (int i = 0; i < transfers; i++)
         {
+            if (collect)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            if (idleMilliseconds > 0)
+            {
+                System.Threading.Thread.Sleep(idleMilliseconds);
+            }
+
+            long transferStart = Stopwatch.GetTimestamp();
             QuicTrace.Record(Kind.TransferBegin, 0, i);
             QuicBenchHarness.Transfer(opened, chunk, QuicBenchHarness.RepeatedBulkBytes).GetAwaiter().GetResult();
             QuicTrace.Record(Kind.TransferEnd, 0, i);
+            busyTicks += Stopwatch.GetTimestamp() - transferStart;
         }
 
         QuicTrace.Enabled = false;
-        long wallEnd = Stopwatch.GetTimestamp();
         long allocated = GC.GetTotalAllocatedBytes() - allocatedBefore;
         int count = QuicTrace.CopyTo(events);
         bool overflowed = QuicTrace.Overflowed;
         opened.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
-        Console.WriteLine($"quic-trace stack=Managed cell=bulk-64KiB transfers={transfers} warmup={warmup} events={count} events-per-transfer={(double)count / transfers:F1} us-per-transfer-with-trace={Us(wallEnd - wallStart) / transfers:F1} all-thread-bytes-per-transfer={allocated / transfers} ring-overflowed={overflowed}");
+        Console.WriteLine($"quic-trace stack=Managed cell=bulk-64KiB transfers={transfers} warmup={warmup} events={count} events-per-transfer={(double)count / transfers:F1} idle-ms={idleMilliseconds} gc={collect} us-per-transfer-with-trace={Us(busyTicks) / transfers:F1} all-thread-bytes-per-transfer={allocated / transfers} ring-overflowed={overflowed}");
         Analyze(events, count, timeline);
     }
 
