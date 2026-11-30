@@ -174,15 +174,6 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
   </p>
 
   <h3 :id="ch.id + '-inspector'">Inspector</h3>
-  <div v-if="detectedRow && detectedRow.startsWith('linux')" class="linux-quickstart">
-    <p><strong>Fastest on Linux.</strong> Verifies the release signature and adds Inspector to your application menu:</p>
-    <pre><code>curl -fsSL https://titaniumproxy.com/install.sh | sh</code></pre>
-    <p class="vp-muted">
-      For the CLI: <code>curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli</code>.
-      Needs 64-bit glibc. Prefer a system package? Use .deb or .rpm below.
-      <a href="/docs/install#which-linux-package">Linux install guide</a>.
-    </p>
-  </div>
   <p>
     Desktop HTTPS / HTTP debugger (decrypt on machines you control).
     <a href="/docs/inspector">Inspector guide</a>.
@@ -214,6 +205,15 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Intel Macs only.</span>
       <span v-if="detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
+    </div>
+    <div v-if="detectedRow && detectedRow.startsWith('linux')" class="linux-quickstart">
+      <p><strong>Fastest on Linux.</strong> Verifies the release signature and adds Inspector to your application menu:</p>
+      <pre><code>curl -fsSL https://titaniumproxy.com/install.sh | sh</code></pre>
+      <p class="vp-muted">
+        For the CLI: <code>curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli</code>.
+        Needs 64-bit glibc. Prefer a system package? Use .deb or .rpm below.
+        <a href="/docs/install#which-linux-package">Linux install guide</a>.
+      </p>
     </div>
     <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-x64' }">
       <strong>Linux (64-bit) AppImage</strong>

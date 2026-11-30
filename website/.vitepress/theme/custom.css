@@ -165,6 +165,9 @@
   display: grid;
   gap: 0.75rem;
   margin: 1rem 0 1.5rem;
+  /* Long asset names (TitaniumInspector-linux-musl-arm64.zip) must not stretch the grid
+     past the viewport on a phone. */
+  min-width: 0;
 }
 
 .download-row {
@@ -176,6 +179,17 @@
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   background: var(--vp-c-bg-soft);
+  min-width: 0;
+}
+
+.download-row a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.download-row .vp-muted,
+.download-row .badge-pre {
+  min-width: 0;
 }
 
 .download-row strong {
