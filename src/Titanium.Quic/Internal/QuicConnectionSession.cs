@@ -34,6 +34,8 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private readonly List<ManagedQuicStream> _streams = [];
 
+    private ManagedQuicStream[]? _notifyScratch;
+
     private Task? _loop;
 
     private bool _disposed;
@@ -398,16 +400,29 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void NotifyStreams()
     {
-        ManagedQuicStream[] streams;
+        // The streams are copied out of the lock because Notify takes the stream's own lock. The copy goes into an array that is kept between
+        // calls. A call that finds it taken (two passes at once) builds its own, so the result never depends on who got the kept one.
+        ManagedQuicStream[]? streams = Interlocked.Exchange(ref _notifyScratch, null);
+        int count;
         lock (_gate)
         {
-            streams = _streams.ToArray();
+            count = _streams.Count;
+            if (streams is null || streams.Length < count)
+            {
+                streams = new ManagedQuicStream[Math.Max(4, count)];
+            }
+
+            _streams.CopyTo(streams);
         }
 
-        for (int i = 0; i < streams.Length; i++)
+        for (int i = 0; i < count; i++)
         {
             streams[i].Notify();
         }
+
+        // The array must not keep a closed stream alive.
+        Array.Clear(streams, 0, count);
+        Volatile.Write(ref _notifyScratch, streams);
     }
 
     internal void SignalClosedHandshake()
