@@ -27,6 +27,8 @@ internal static class PlusLoader
             return TryLoadFrom(AppContext.BaseDirectory, out warning);
 
         // Linux: the plugin directory first, then a legacy copy beside the binary.
+        // A folder that cannot serve this CLI (a different version, or a half-written bundle) must not
+        // hide a good copy in the next folder, so remember the reason and keep looking.
         warning = null;
         foreach (var directory in PlusPaths.SearchDirectories())
         {
@@ -34,17 +36,67 @@ internal static class PlusLoader
             if (!File.Exists(dll))
                 continue;
 
-            if (!PlusPaths.VersionMatches(dll, out var plusVersion, out var cliVersion))
+            if (IsIncomplete(directory))
             {
-                warning = $"Plus {plusVersion} does not match CLI {cliVersion}. Run: titanium update --plus";
-                return null;
+                warning ??= $"Plus in {directory} is incomplete. Run: titanium update --plus";
+                continue;
             }
 
-            return TryLoadFrom(directory, out warning);
+            if (!PlusPaths.VersionMatches(dll, out var plusVersion, out var cliVersion))
+            {
+                warning ??= $"Plus {plusVersion} does not match CLI {cliVersion}. Run: titanium update --plus";
+                continue;
+            }
+
+            var module = TryLoadFrom(directory, out var loadWarning);
+            if (module is not null)
+            {
+                warning = loadWarning;
+                return module;
+            }
+
+            warning ??= loadWarning;
         }
 
-        warning = "Plus features enabled but Titanium.Plus.dll was not found. Install it with: titanium update --plus";
+        warning ??= "Plus features enabled but Titanium.Plus.dll was not found. Install it with: titanium update --plus";
         return null;
+    }
+
+    /// <summary>
+    /// True when <c>Titanium.Plus.files</c> lists an assembly that is not in the folder: an update
+    /// was interrupted between writing the list and the files, so loading it would fail partway.
+    /// </summary>
+    internal static bool IsIncomplete(string directory)
+    {
+        var listPath = Path.Combine(directory, UpdateCommand.PlusFileListName);
+        if (!File.Exists(listPath))
+            return false;
+
+        try
+        {
+            foreach (var raw in File.ReadAllLines(listPath))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0 || line.Contains("..", StringComparison.Ordinal) ||
+                    line.IndexOfAny(['/', '\\']) >= 0)
+                {
+                    continue;
+                }
+
+                if (!line.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (!File.Exists(Path.Combine(directory, line)))
+                    return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable list: let the load attempt surface the real error.
+            return false;
+        }
+
+        return false;
     }
 
     /// <summary>Load Plus from <paramref name="directory"/>. Tests stage a directory that is not the test host base.</summary>

@@ -34,6 +34,18 @@ public sealed partial class CliProcessHarness : IDisposable
     public string CliExePath { get; private set; }
     public SpawnMode Mode { get; }
 
+    /// <summary>
+    /// Per-harness <c>XDG_DATA_HOME</c>. The CLI keeps Plus in
+    /// <c>$XDG_DATA_HOME/TitaniumCli/plus</c> on Linux, so without this every test would share
+    /// (and pollute) the runner's real plugin directory.
+    /// </summary>
+    public string DataHome { get; }
+
+    /// <summary>Where <c>update --plus</c> installs Plus for this harness.</summary>
+    public string PlusDirectory => OperatingSystem.IsLinux()
+        ? Path.Combine(DataHome, "TitaniumCli", "plus")
+        : CliDirectory;
+
     public string StdOut
     {
         get { lock (_gate) return _stdout.ToString(); }
@@ -72,6 +84,7 @@ public sealed partial class CliProcessHarness : IDisposable
         }
 
         _ownsIsolatedDirectory = false;
+        DataHome = CreateDataHome();
     }
 
     private CliProcessHarness(string isolatedDir, SpawnMode mode)
@@ -80,6 +93,7 @@ public sealed partial class CliProcessHarness : IDisposable
         _ownsIsolatedDirectory = true;
         _isolatedDirectory = isolatedDir;
         CliDirectory = isolatedDir;
+        DataHome = CreateDataHome();
         CliDllPath = Path.Combine(isolatedDir, "titanium.dll");
         CliExePath = Path.Combine(
             isolatedDir,
@@ -93,6 +107,13 @@ public sealed partial class CliProcessHarness : IDisposable
         {
             throw new FileNotFoundException("Isolated CLI copy missing apphost.", CliExePath);
         }
+    }
+
+    private static string CreateDataHome()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "twp-cli-xdg-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
     }
 
     /// <summary>
@@ -741,6 +762,23 @@ public sealed partial class CliProcessHarness : IDisposable
 
             _isolatedDirectory = null;
         }
+
+        TryDeleteDataHome(DataHome);
+    }
+
+    private static void TryDeleteDataHome(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best-effort temp cleanup.
+        }
     }
 
     private void EnsureApphost()
@@ -814,10 +852,16 @@ public sealed partial class CliProcessHarness : IDisposable
             psi.ArgumentList.Add(a);
         }
 
+        var callerSetsDataHome = false;
         if (env is not null)
         {
             foreach (var (k, v) in env)
             {
+                if (string.Equals(k, "XDG_DATA_HOME", StringComparison.OrdinalIgnoreCase))
+                {
+                    callerSetsDataHome = true;
+                }
+
                 if (v is null)
                 {
                     psi.Environment.Remove(k);
@@ -832,6 +876,13 @@ public sealed partial class CliProcessHarness : IDisposable
         // Child processes must not open a certificate dialog or a UAC relaunch, even if a test scrubs the environment.
         psi.Environment["TITANIUM_SKIP_ROOT_STORE_UI"] = "1";
         psi.Environment["TITANIUM_NO_ELEVATE"] = "1";
+
+        // Keep the Linux plugin directory per harness. The CLI keeps Plus in
+        // $XDG_DATA_HOME/TitaniumCli/plus, so a shared home leaks a stale bundle into later tests.
+        if (!callerSetsDataHome)
+        {
+            psi.Environment["XDG_DATA_HOME"] = DataHome;
+        }
 
         var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start CLI.");
         process.OutputDataReceived += (_, e) =>

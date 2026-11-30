@@ -129,13 +129,21 @@ public class CliMetaAndUpdateE2ETests
             timeout: TimeSpan.FromMinutes(2),
             env: env);
         Assert.AreEqual(0, code, stdout + stderr);
-        Assert.IsTrue(File.Exists(Path.Combine(dir, "Titanium.Plus.dll")), "Plus.dll should be installed");
-        Assert.IsTrue(File.Exists(Path.Combine(dir, "Titanium.Plus.files")), "bundle file list should be installed");
+
+        // Linux installs Plus into the plugin directory, never into the CLI install directory,
+        // because an AppImage mount is read-only and /opt belongs to the package manager.
+        var plusDir = harness.PlusDirectory;
+        Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.dll")), "Plus.dll should be installed");
+        Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.files")), "bundle file list should be installed");
         Assert.IsTrue(
-            File.Exists(Path.Combine(dir, "StackExchange.Redis.dll"))
-            || File.Exists(Path.Combine(dir, "Titanium.Xds.dll")),
+            File.Exists(Path.Combine(plusDir, "StackExchange.Redis.dll"))
+            || File.Exists(Path.Combine(plusDir, "Titanium.Xds.dll")),
             "bundle should add a Plus dependency that the MIT CLI does not ship");
         StringAssert.Contains(stdout + stderr, "Plus", StringComparison.OrdinalIgnoreCase);
+        if (OperatingSystem.IsLinux())
+        {
+            CollectionAssert.AreEqual(before, SnapshotFileNames(dir), "update --plus must not write into the CLI directory");
+        }
 
         var (versionCode, versionOut, versionErr) = await harness.RunOnceAsync(
             ["version", "--plus"],
@@ -148,6 +156,7 @@ public class CliMetaAndUpdateE2ETests
 
         var (removeCode, removeOut, removeErr) = await harness.RunOnceAsync(["update", "--remove-plus"]);
         Assert.AreEqual(0, removeCode, removeOut + removeErr);
+        Assert.IsFalse(File.Exists(Path.Combine(plusDir, "Titanium.Plus.dll")), "remove-plus should clear the plugin directory");
         CollectionAssert.AreEqual(before, SnapshotFileNames(dir));
     }
 
@@ -169,9 +178,10 @@ public class CliMetaAndUpdateE2ETests
             timeout: TimeSpan.FromMinutes(2),
             env: env);
         Assert.AreEqual(0, code, stdout + stderr);
-        Assert.IsTrue(File.Exists(Path.Combine(dir, "Titanium.Plus.dll")));
+        var plusDir = harness.PlusDirectory;
+        Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.dll")));
         Assert.IsFalse(
-            File.Exists(Path.Combine(dir, "Titanium.Plus.files")),
+            File.Exists(Path.Combine(plusDir, "Titanium.Plus.files")),
             "legacy asset install must not write the bundle file list");
 
         var (removeCode, removeOut, removeErr) = await harness.RunOnceAsync(["update", "--remove-plus"]);
