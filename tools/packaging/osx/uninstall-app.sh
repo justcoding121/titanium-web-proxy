@@ -4,8 +4,10 @@ set -euo pipefail
 
 APP_PATH="${HOME}/Applications/Titanium Inspector.app"
 SYSTEM_APP="/Applications/Titanium Inspector.app"
-# install-app.sh writes the first id. The DMG (build-app-bundle.sh) writes the second.
-BUNDLE_IDS="com.justcoding121.titaniuminspector io.github.justcoding121.TitaniumInspector"
+# install-app.sh now writes the same id as the DMG (build-app-bundle.sh). The legacy
+# com.justcoding121.* id stays listed so installs created by older scripts are still
+# removable.
+BUNDLE_IDS="io.github.justcoding121.TitaniumInspector com.justcoding121.titaniuminspector"
 EXE=""
 if [[ -x "${APP_PATH}/Contents/MacOS/TitaniumInspector" ]]; then
   EXE="${APP_PATH}/Contents/MacOS/TitaniumInspector"

@@ -871,6 +871,9 @@ jobs:
           if ($rid -like 'osx*') {
             Copy-Item -Force tools/packaging/osx/install-app.sh, tools/packaging/osx/uninstall-app.sh $out
             Copy-Item -Force tools/packaging/icons/AppIcon.icns $out
+            # install-app.sh reads this so the zip-built bundle reports the real
+            # version instead of a hardcoded literal.
+            Set-Content -Path (Join-Path $out "TitaniumInspector.version") -Value $ver -NoNewline -Encoding ascii
           }
       - name: Verify host OpenSSL loads with bundled MsQuic (Inspector)
         if: matrix.rid == 'linux-x64' || matrix.rid == 'linux-musl-x64'
