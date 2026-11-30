@@ -201,6 +201,11 @@ Each entry, when it is tried, has:
 - Tests on this PC in Release: `Titanium.Tls.Tests` 241 of 241 (`Slow` and `TimingSideChannel` excluded), `Titanium.Quic.Tests` 209 of 209 (`Slow` excluded).
 - Re-measurement (linuxmini, 3 BenchmarkDotNet runs, median of the run medians, baseline taken immediately before on the committed tree in the same session): full handshake loopback managed 1.328 ms to 1.244 ms (-6.3%), platform 1.150 and 1.151 ms, ratio 0.866 to 0.926; full handshake in-memory 1.122 ms to 1.050 ms (-6.4%), platform 935.8 and 943.6 µs, ratio 0.834 to 0.899; resumed handshake loopback 960.9 to 878.9 µs (-8.5%); resumed in-memory 724.3 to 650.3 µs (-10.2%); QUIC handshake 1.380 to 1.357 ms (-1.7%). Allocation per handshake did not change.
 - **Keep.** Both full-handshake cells improved by more than 3% and nothing regressed. They are still below the 0.98 floor, so they stay `FAIL`; the accumulator carry is the next thing in the profile.
+### PT8. Field products without the stack round trip in `Math.BigMul`
+
+- Cells: linuxmini TLS full handshake, loopback (0.926 after PT7) and in-memory (0.899 after PT7). Second entry on these cells; PT7 was a keep, so the miss counter is at zero.
+- Evidence: the JIT listing of `Curve25519Field.Mul` (`DOTNET_JitDisasm`, Release, this PC) shows every `Accum` as `lea rbx, [rsp+0xD0]`, `mulx`, a store of the low half through that address, and a reload of the same stack slot (25 times in `Mul`), plus a further dozen spills of the `19 *` values and the inputs. `Math.BigMul(a, b, out low)` writes the low half through a pointer, which makes the local address-exposed even after inlining, so the low half of each product leaves and re-enters a register. `Mul` and `Square` are 21.6% of all samples in the PT7 profile.
+- Hypothesis: on x64 with BMI2, `Bmi2.X64.MultiplyNoFlags(a, b)` returns the high half in a register and `a * b` gives the low half with one `imul`, which keeps both in registers and drops the store and reload. On ARM64, `ArmBase.Arm64.MultiplyHigh`. Other CPUs keep `Math.BigMul`. Expected: 15% to 25% off `Mul` and `Square`, which is 3% to 5% of a handshake.
 ### Constant-time evidence
 
 C2 (`ScalarMultTimingDoesNotSeparateFixedFromRandom`, 100,000 samples) passed on the D1 ladder. The absolute Welch t stayed at or below 10, which is the test's bound.
