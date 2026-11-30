@@ -17,6 +17,9 @@ namespace Titanium.Quic;
 /// <summary>A UDP listener that accepts managed QUIC connections.</summary>
 public sealed class ManagedQuicListener : IAsyncDisposable
 {
+    // Datagrams one wake of the receive loop takes before it goes back to the timers.
+    private const int MaxBatch = 32;
+
     private readonly object _gate = new();
 
     private readonly IUdpPacketTransport _transport;
@@ -221,6 +224,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var wait = new QuicReceiveWait(cancellationToken);
         int immediate = 0;
+        ValueTask<UdpReceived> carried = default;
+        bool hasCarried = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -250,16 +255,66 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 wait.Arm(armed);
                 try
                 {
-                    UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
+                    ValueTask<UdpReceived> next;
+                    if (hasCarried)
+                    {
+                        next = carried;
+                        carried = default;
+                        hasCarried = false;
+                    }
+                    else
+                    {
+                        next = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                    }
+
+                    UdpReceived received = await next.ConfigureAwait(false);
                     immediate = 0;
                     if (QuicPathCounters.Enabled)
                     {
                         QuicPathCounters.ListenerPass(1);
                     }
 
-                    var copy = new byte[received.Count];
-                    buffer.AsSpan(0, received.Count).CopyTo(copy);
-                    await OnDatagramAsync(copy, received.Remote, cancellationToken).ConfigureAwait(false);
+                    await HandleReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+
+                    // Take what is already queued, up to MaxBatch datagrams for this wake, then go back to the timers. A receive that
+                    // does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a timer check.
+                    int taken = 1;
+                    while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
+                    {
+                        int queued = _transport.ReceiveQueued(MaxBatch - taken);
+                        if (queued > 0)
+                        {
+                            if (QuicPathCounters.Enabled)
+                            {
+                                QuicPathCounters.ListenerDrained(queued);
+                            }
+
+                            for (int i = 0; i < queued; i++)
+                            {
+                                await OnDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false);
+                            }
+
+                            taken += queued;
+                            continue;
+                        }
+
+                        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                        if (!more.IsCompleted)
+                        {
+                            carried = more;
+                            hasCarried = true;
+                            break;
+                        }
+
+                        UdpReceived again = await more.ConfigureAwait(false);
+                        if (QuicPathCounters.Enabled)
+                        {
+                            QuicPathCounters.ListenerDrained(1);
+                        }
+
+                        await HandleReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false);
+                        taken++;
+                    }
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -282,8 +337,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            // A kept receive still owns the buffer, so that buffer is left to the collector instead of going back to the pool.
+            if (!hasCarried)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
+    }
+
+    private Task HandleReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
+    {
+        var copy = new byte[received.Count];
+        buffer.AsSpan(0, received.Count).CopyTo(copy);
+        return OnDatagramAsync(copy, received.Remote, cancellationToken);
     }
 
     private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)

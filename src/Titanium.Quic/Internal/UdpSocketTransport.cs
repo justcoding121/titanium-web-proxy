@@ -46,6 +46,18 @@ internal interface IUdpPacketTransport : IDisposable
 
     /// <summary>Posts one receive. Callers overlap several of these.</summary>
     ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Takes up to <paramref name="limit"/> datagrams the socket already holds, without waiting, and returns how many. Zero means none are queued or this
+    /// transport has no batch read. Read them with <see cref="QueuedDatagram"/> and <see cref="QueuedRemote"/> before the next call. One reader only.
+    /// </summary>
+    int ReceiveQueued(int limit) => 0;
+
+    /// <summary>The payload of datagram <paramref name="index"/> from the last <see cref="ReceiveQueued"/>.</summary>
+    ReadOnlySpan<byte> QueuedDatagram(int index) => default;
+
+    /// <summary>The source address of datagram <paramref name="index"/> from the last <see cref="ReceiveQueued"/>.</summary>
+    IPEndPoint QueuedRemote(int index) => throw new InvalidOperationException("This transport has no batch read.");
 }
 
 /// <summary>UDP socket. Addresses are pooled. Each receive is one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.</summary>
@@ -66,6 +78,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     private readonly object _gate = new();
 
     private readonly SemaphoreSlim _send = new(1, 1);
+
+    // Storage for the batch read. Null when the offload is off or this is not Linux.
+    private LinuxUdp.ReceiveBatch? _batch;
+
+    private bool _batchTried;
 
     internal UdpSocketTransport(IPEndPoint? local = null)
     {
@@ -154,6 +171,31 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             ReturnAddress(address);
         }
     }
+
+    public int ReceiveQueued(int limit)
+    {
+        if (!_batchTried)
+        {
+            // Only a listener reads in batches, so a client connection never pays for the storage (2 MiB, pinned).
+            _batchTried = true;
+            if (_socket.AddressFamily == AddressFamily.InterNetwork)
+            {
+                _batch = UdpOffloadBatch.CreateReceiveBatch();
+            }
+        }
+
+        if (_batch is null)
+        {
+            return 0;
+        }
+
+        // A slice holds 65536 bytes and the largest UDP payload is 65527, so no datagram is cut short.
+        return UdpOffloadBatch.TryReceive(_socket, _batch, limit);
+    }
+
+    public ReadOnlySpan<byte> QueuedDatagram(int index) => _batch!.Datagram(index);
+
+    public IPEndPoint QueuedRemote(int index) => _batch!.Remote(index);
 
     /// <summary>Sets an outgoing ECN codepoint when the socket accepts it. Received ECN is not visible through this receive API.</summary>
     internal bool TrySetEcn(byte codepoint)

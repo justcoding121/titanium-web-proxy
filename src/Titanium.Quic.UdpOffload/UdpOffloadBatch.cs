@@ -15,6 +15,8 @@ internal static class UdpOffloadBatch
 
     private static bool _segment;
 
+    private static bool _receive;
+
     internal static bool IsEnabled
     {
         get
@@ -64,6 +66,44 @@ internal static class UdpOffloadBatch
         return LinuxUdp.Receive(socket, buffer, counts);
     }
 
+    /// <summary>Makes the storage for <see cref="TryReceive(Socket, LinuxUdp.ReceiveBatch, int)"/>, or returns null when the batch calls are off or not Linux.</summary>
+    internal static LinuxUdp.ReceiveBatch? CreateReceiveBatch()
+    {
+        if (!IsEnabled || !_receive || !OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        return new LinuxUdp.ReceiveBatch();
+    }
+
+    /// <summary>Stores the datagrams the socket already holds, up to <paramref name="limit"/>. Each keeps its own source address. Returns 0 when none are queued.</summary>
+    internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
+    {
+        return OperatingSystem.IsLinux() ? LinuxUdp.Receive(socket, batch, limit) : 0;
+    }
+
+    // Two senders, so a call that filled one address for every message would show here.
+    private static bool ProbeReceive(Socket left, Socket right)
+    {
+        using var other = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        other.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var target = (IPEndPoint)right.LocalEndPoint!;
+        left.SendTo(new byte[] { 1, 2, 3 }, target);
+        other.SendTo(new byte[] { 4 }, target);
+        var batch = new LinuxUdp.ReceiveBatch();
+
+        // Loopback delivery finishes inside SendTo, so both datagrams are queued by now.
+        int got = LinuxUdp.Receive(right, batch, 2);
+        return got == 2
+            && batch.Datagram(0).Length == 3
+            && batch.Datagram(1).Length == 1
+            && batch.Datagram(0)[0] == 1
+            && batch.Datagram(1)[0] == 4
+            && batch.Remote(0).Equals(left.LocalEndPoint)
+            && batch.Remote(1).Equals(other.LocalEndPoint);
+    }
+
     private static void Probe()
     {
         if (_probed || !OperatingSystem.IsLinux())
@@ -103,6 +143,7 @@ internal static class UdpOffloadBatch
                 }
 
                 _send = true;
+                _receive = ProbeReceive(left, right);
                 var same = new byte[] { 5, 6 };
                 ReadOnlyMemory<byte>[] pair = [same, same];
                 if (!LinuxUdp.Send(left, pair, (IPEndPoint)right.LocalEndPoint!, true, out int segmented, out _) || segmented != 2)
