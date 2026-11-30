@@ -27,9 +27,7 @@ internal static class PlusPaths
             : HomeForTests;
 
     private static bool IsRoot =>
-        IsRootForTests ?? (OperatingSystem.IsLinux()
-            ? Environment.UserName == "root"
-            : false);
+        IsRootForTests ?? (OperatingSystem.IsLinux() && Service.SystemdServiceManager.IsRoot());
 
     /// <summary>
     /// Directory the update writes to and the loader reads first. Root uses the shared

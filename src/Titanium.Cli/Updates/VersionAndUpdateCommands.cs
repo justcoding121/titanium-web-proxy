@@ -190,8 +190,10 @@ internal static class VersionCommand
 
     internal static string? TryGetLocalPlusInformationalVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
+        // Same DLL the version check reads. On Linux that is the plugin directory, not the
+        // directory beside the CLI, so this used to come back null.
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
         {
             return null;
         }
@@ -220,7 +222,7 @@ internal static class VersionCommand
         Print("Abstractions", typeof(Titanium.Web.Proxy.Abstractions.ReverseProxyOptions).Assembly);
         Print("Configuration", typeof(Titanium.Web.Proxy.Configuration.TwpConfigLoader).Assembly);
 
-        if (includePlus || File.Exists(Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll")))
+        if (includePlus || ResolveInstalledPlusDll() is not null)
         {
             var module = PlusLoader.TryLoad(out var warning);
             if (warning is not null)
@@ -407,6 +409,17 @@ internal static partial class UpdateCommand
         try
         {
             Directory.CreateDirectory(installDir);
+            // The root-owned plugin directory must be readable by every user who runs the CLI;
+            // a 0700 folder would break `titanium run` for anyone who is not root.
+            if (OperatingSystem.IsLinux()
+                && string.Equals(
+                    Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(PlusPaths.SystemDirectory).TrimEnd(Path.DirectorySeparatorChar),
+                    StringComparison.Ordinal))
+            {
+                TryWidenSystemDirectory(installDir);
+            }
+
             var probe = Path.Combine(installDir, ".plus-write-" + Guid.NewGuid().ToString("N"));
             File.WriteAllText(probe, "");
             File.Delete(probe);
@@ -415,6 +428,28 @@ internal static partial class UpdateCommand
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     Make <c>/var/lib/titanium/plus</c> mode 0755. A root-created directory is 0755 by default
+    ///     under the usual umask, but an explicit mode keeps a restrictive umask from producing a
+    ///     folder that only root can read.
+    /// </summary>
+    private static void TryWidenSystemDirectory(string installDir)
+    {
+        try
+        {
+            var readable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                           | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                           | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            if (File.GetUnixFileMode(installDir) != readable)
+                File.SetUnixFileMode(installDir, readable);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort; a permission problem surfaces on the write probe below.
         }
     }
 

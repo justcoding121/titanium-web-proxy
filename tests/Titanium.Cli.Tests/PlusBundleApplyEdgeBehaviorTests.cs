@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Cli.Config;
 using Titanium.Cli.Updates;
 
 namespace Titanium.Cli.Tests;
@@ -307,6 +308,74 @@ public class PlusBundleApplyEdgeBehaviorTests
         Assert.IsTrue(File.Exists(Path.Combine(_install, "unrelated.txt")), "files outside the list must be left alone");
     }
 
+    // Bug class: remove-plus always printed "nothing to remove" on Linux, even right after deleting Plus,
+    // so a user could not tell whether the command did anything.
+    [TestMethod]
+    public async Task RemovePlus_Linux_DoesNotClaimNothingToRemove_WhenItRemovedPlus()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux plugin directory only.");
+
+        var previousHome = PlusPaths.HomeForTests;
+        var previousXdg = PlusPaths.XdgDataHomeForTests;
+        var previousRoot = PlusPaths.IsRootForTests;
+        PlusPaths.HomeForTests = _root;
+        PlusPaths.XdgDataHomeForTests = null;
+        PlusPaths.IsRootForTests = false;
+        try
+        {
+            var plugin = PlusPaths.Directory();
+            Directory.CreateDirectory(plugin);
+            File.WriteAllText(Path.Combine(plugin, "Titanium.Plus.dll"), "x");
+            File.WriteAllText(
+                Path.Combine(plugin, UpdateCommand.PlusFileListName),
+                "Titanium.Plus.dll\n" + UpdateCommand.PlusFileListName + "\n");
+
+            var (code, output) = await CaptureAllAsync(() => UpdateCommand.RemovePlus());
+            var text = output.ToString();
+
+            Assert.AreEqual(0, code, text);
+            Assert.IsFalse(
+                text.Contains("not installed on this system", StringComparison.OrdinalIgnoreCase),
+                "it did remove Plus, so it must not say nothing was found: " + text);
+            Assert.IsFalse(File.Exists(Path.Combine(plugin, "Titanium.Plus.dll")));
+        }
+        finally
+        {
+            PlusPaths.HomeForTests = previousHome;
+            PlusPaths.XdgDataHomeForTests = previousXdg;
+            PlusPaths.IsRootForTests = previousRoot;
+        }
+    }
+
+    [TestMethod]
+    public async Task RemovePlus_Linux_SaysNothingToRemove_WhenPlusIsAbsent()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux plugin directory only.");
+
+        var previousHome = PlusPaths.HomeForTests;
+        var previousXdg = PlusPaths.XdgDataHomeForTests;
+        var previousRoot = PlusPaths.IsRootForTests;
+        PlusPaths.HomeForTests = _root;
+        PlusPaths.XdgDataHomeForTests = null;
+        PlusPaths.IsRootForTests = false;
+        try
+        {
+            var (code, output) = await CaptureAllAsync(() => UpdateCommand.RemovePlus());
+
+            Assert.AreEqual(0, code);
+            var occurrences = output.Split("not installed on this system", StringSplitOptions.None).Length - 1;
+            Assert.AreEqual(1, occurrences, "the message must appear exactly once: " + output);
+        }
+        finally
+        {
+            PlusPaths.HomeForTests = previousHome;
+            PlusPaths.XdgDataHomeForTests = previousXdg;
+            PlusPaths.IsRootForTests = previousRoot;
+        }
+    }
+
     private string WriteZip(params (string Name, string Content)[] entries)
     {
         var zip = Path.Combine(_root, "bundle-" + Guid.NewGuid().ToString("N") + ".zip");
@@ -345,6 +414,36 @@ public class PlusBundleApplyEdgeBehaviorTests
         finally
         {
             Console.SetError(previous);
+        }
+    }
+
+    /// <summary>Capture both streams, because the Linux remove path reports on stdout.</summary>
+    private static async Task<(int Code, string Output)> CaptureAllAsync(Func<int> action)
+    {
+        var outBuffer = new StringWriter();
+        var errBuffer = new StringWriter();
+        var outWriter = TextWriter.Synchronized(outBuffer);
+        var errWriter = TextWriter.Synchronized(errBuffer);
+        var previousOut = Console.Out;
+        var previousErr = Console.Error;
+        try
+        {
+            Console.SetOut(outWriter);
+            Console.SetError(errWriter);
+            var code = action();
+            await AsyncConsole.FlushAsync();
+            lock (outWriter)
+            {
+                lock (errWriter)
+                {
+                    return (code, outBuffer.ToString() + errBuffer.ToString());
+                }
+            }
+        }
+        finally
+        {
+            Console.SetOut(previousOut);
+            Console.SetError(previousErr);
         }
     }
 }

@@ -192,4 +192,57 @@ public class PlusPathsTests
         // The legacy single-asset install has no list; it is complete by definition.
         Assert.IsFalse(PlusLoader.IsIncomplete(plugin));
     }
+
+    [TestMethod]
+    public void VersionMatches_FalseForADifferentAssembly()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        // A different product version must be reported as a mismatch, not silently loaded.
+        Assert.IsFalse(PlusPaths.VersionMatches(
+            typeof(object).Assembly.Location, out _, out _));
+    }
+
+    [TestMethod]
+    public void TryLoad_RefusesAWorldWritablePluginDirectory()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        var plugin = PlusPaths.Directory();
+        Directory.CreateDirectory(plugin);
+        File.Copy(typeof(PlusPaths).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+        File.SetUnixFileMode(
+            plugin,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+
+        try
+        {
+            Assert.IsTrue(PlusLoader.IsWritableByOtherUsers(plugin));
+            var module = PlusLoader.TryLoad(out var warning);
+            Assert.IsNull(module);
+            Assert.IsNotNull(warning);
+            StringAssert.Contains(warning, "writable by other users");
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                plugin,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [TestMethod]
+    public void DescribeVersionMismatch_SaysWhichSideIsBehind()
+    {
+        Assert.IsTrue(
+            PlusLoader.DescribeVersionMismatch("8.0.10.0", "8.0.11.0").Contains(
+                "older", StringComparison.OrdinalIgnoreCase));
+        Assert.IsTrue(
+            PlusLoader.DescribeVersionMismatch("8.0.12.0", "8.0.11.0").Contains(
+                "newer", StringComparison.OrdinalIgnoreCase));
+    }
 }
