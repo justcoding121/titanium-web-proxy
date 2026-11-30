@@ -718,6 +718,39 @@ Read against the earlier official run at `92611a08d` (bulk 315.8 managed against
 
 No product code changed for this record. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, or `WarmupCount` change, no `OperationsPerInvoke`, no soak variable, no CI dispatch, no Inspector default flip, and candidate 3 (Windows USO) was not started.
 
+#### Phase C candidate 3: Windows wire (UDP_SEND_MSG_SIZE and a synchronous send) (kept)
+
+Screened on this Windows PC (build 26300) by the Tier 1 rule: `probe quic-loop managed bulk 5`, `probe quic-loop managed small 5`, `probe quic-handshake managed 5`, 5 runs of 5 seconds, the parent arm (`TITANIUM_UDP_OFFLOAD=0`, which is the parent's behaviour on Windows) and the candidate alternated in the same process image, with the platform arm (`TITANIUM_QUIC_PLATFORM_LISTENER=1`, run from the apphost that has the firewall rule) between them. No Tier 2 run.
+
+What changed, Windows and IPv4 only, off with `TITANIUM_UDP_OFFLOAD=0`, and nothing on Linux or macOS:
+
+- **UDP_SEND_MSG_SIZE.** Set with `Socket.SetRawSocketOption` (level 17, option 2), so there is no native import. A startup loopback probe sends 19 bytes with a piece size of 8 and requires 8, 8, and 3 on the other side, and then requires a whole datagram after the size is set back to zero. A run of equal-sized datagrams from the drain buffer (they sit back to back), with at most one shorter one at the end, goes out as one `SendTo` of the joined bytes, up to 65,507 bytes. Runs that are not adjacent in memory are copied into one scratch block. The size is set only when it changes, and a datagram longer than the size on the socket clears it first, so a path-MTU probe is never cut. A refused cut send turns the cutting off for that socket and the datagrams go one at a time.
+- **Synchronous send.** The socket is non-blocking, `SendTo` is called on the caller, and `SendToAsync` is the fallback on `WouldBlock`. Receives are overlapped and are not affected. `_send` is taken with a zero wait first, so an idle socket never builds an await.
+- **Receive coalescing was not added.** The platform listener's use of `UDP_COALESCED_INFO` could not be observed on this PC (no socket-option trace is available without a driver or an ETW session that needs elevation), and the managed timeline does not show receive dominating: the listener takes about 30 datagrams per wake on bulk.
+
+Bulk, µs per 64 KiB transfer, alternated, 5 runs:
+
+| Arm | Runs | Median |
+| --- | --- | ---: |
+| Parent (offload off) | 787.9, 790.3, 784.6, 777.2, 798.4 | **787.9** |
+| Candidate | 696.1, 671.4, 683.3, 708.6, 680.1 | **683.3** |
+| Platform | 366.6, 351.6, 366.9, 350.6, 350.7 | 351.6 |
+
+Bulk **-13.3%**. Send calls per transfer fall from 101 to about 40, and all-thread bytes from about 138,800 to 124,500. The Windows bulk ratio is still about 0.51 against the platform's 351.6 µs, so the Windows cell does not pass yet.
+
+| Cell | Parent median | Candidate median | Change |
+| --- | ---: | ---: | ---: |
+| 100-byte, 5 runs | 55.8 µs | 54.6 µs | -2.2% |
+| Handshake, 5 runs | 2812.2 µs | 2872.5 µs | +2.1% |
+| Handshake, 8 more runs, three arms rotated | 2844.5 µs | 2861.2 µs | +0.6% |
+| Handshake, 12 more runs, order flipped each run | 2844.4 µs | 2845.4 µs | +0.03% (means 2849.6 and 2875.9, +0.9%) |
+
+The first handshake block alone is over the 1% line. Longer blocks put the medians within 0.6%, and a variant that sends single datagrams with `SendToAsync` read the same as the candidate (2851.5 µs), so the single-datagram synchronous send is not the cause. The parent alone spans 2800 to 3151 µs between runs. The rule is read as met, and the commit is kept.
+
+linuxmini check (governor `powersave`, unchanged), the parent `87864a911` built from a clean archive against `1613408b2`, 5 alternated runs of 5 seconds, median: bulk 183.5 to 174.4 µs (-5.0%, run to run noise on the same code), 100-byte 27.4 to 26.8 µs (-2.2%), handshake 1074.9 to 1056.1 µs (-1.7%). Nothing regressed, as expected: the change is Windows only. The commit is `1613408b2`.
+
+Gates: `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, 224 of 224 with the offload on and 224 of 224 with `TITANIUM_UDP_OFFLOAD=0`. The new `QuicWindowsWireTests` check that runs, mixed sizes, adjacent and non-adjacent slices, and a long lone datagram after a cut size arrive whole and in order.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
