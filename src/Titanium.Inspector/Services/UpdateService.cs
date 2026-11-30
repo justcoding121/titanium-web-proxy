@@ -1093,6 +1093,12 @@ public sealed class ManifestAsset
 /// <summary>Spawns a detached helper that applies an update after this process exits.</summary>
 public static class UpdateApplyHelper
 {
+    /// <summary>Failure exit at the top level of a generated bash script.</summary>
+    private const string BashExitFailure = "  exit 1";
+
+    /// <summary>Failure exit inside a nested block (two extra spaces of indentation).</summary>
+    private const string BashExitFailureNested = "    exit 1";
+
     public static void StartDetached(
         int pid,
         UpdateApplyKind kind,
@@ -1212,7 +1218,7 @@ public static class UpdateApplyHelper
             // and keep one backup until the new process is confirmed alive.
             sb.AppendLine("if [[ ! -w \"$(dirname \"$relaunch\")\" ]]; then");
             sb.AppendLine("  echo \"Cannot replace $relaunch: folder is not writable.\" >&2");
-            sb.AppendLine("  exit 1");
+            sb.AppendLine(BashExitFailure);
             sb.AppendLine("fi");
             sb.AppendLine("tmp=\"$relaunch.new.$$\"");
             sb.AppendLine("cp -f \"$package\" \"$tmp\"");
@@ -1235,7 +1241,7 @@ public static class UpdateApplyHelper
             sb.AppendLine("    nohup \"$relaunch\" >/dev/null 2>&1 &");
             sb.AppendLine("  fi");
             sb.AppendLine("  echo 'The updated AppImage did not start; restored the previous version.' >&2");
-            sb.AppendLine("  exit 1");
+            sb.AppendLine(BashExitFailure);
             sb.AppendLine("fi");
             sb.AppendLine($"echo 'Updated Inspector to {version} ({channel}).'");
             return sb.ToString();
@@ -1294,7 +1300,7 @@ public static class UpdateApplyHelper
 
         sb.AppendLine("if [[ ! -w \"$install_dir\" && \"$relaunch\" != *.app ]]; then");
         sb.AppendLine("  echo \"Cannot update $install_dir (not writable). Use the .deb or .rpm package.\" >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("tmp=$(mktemp -d)");
         sb.AppendLine("unzip -qo \"$package\" -d \"$tmp\"");
@@ -1306,7 +1312,7 @@ public static class UpdateApplyHelper
         sb.AppendLine("  echo 'This release has no macOS disk image; refusing to overlay the zip into the app bundle.' >&2");
         sb.AppendLine("  echo 'Download the DMG from the release page and drag Titanium Inspector to Applications.' >&2");
         sb.AppendLine("  rm -rf \"$tmp\"");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("mkdir -p \"$install_dir\"");
         // Linux zip installs through 8.0.5 bundled libssl/libcrypto. Drop them before the
@@ -1347,7 +1353,7 @@ public static class UpdateApplyHelper
     {
         sb.AppendLine("if [[ \"$relaunch\" != *.app ]]; then");
         sb.AppendLine("  echo 'Update payload is a DMG but this install is not an app bundle.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         // Detach any stale mount of the same volume before attaching.
         sb.AppendLine("mount_root=''");
@@ -1362,7 +1368,7 @@ public static class UpdateApplyHelper
         sb.AppendLine("trap cleanup_mac EXIT");
         sb.AppendLine("attach_out=$(hdiutil attach \"$package\" -nobrowse -readonly 2>/dev/null) || {");
         sb.AppendLine("  echo \"Could not mount the update disk image.\" >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("}");
         sb.AppendLine("mount_root=$(printf '%s\\n' \"$attach_out\" | awk -F'\\t' '/\\/Volumes\\//{print $NF; exit}')");
         sb.AppendLine("if [[ -z \"$mount_root\" || ! -d \"$mount_root\" ]]; then");
@@ -1376,20 +1382,20 @@ public static class UpdateApplyHelper
         sb.AppendLine("fi");
         sb.AppendLine("if [[ -z \"$src_app\" ]]; then");
         sb.AppendLine("  echo 'No application bundle inside the update disk image.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         // Stage beside the destination so the swap is a rename on the same volume.
         sb.AppendLine("parent=$(dirname \"$relaunch\")");
         sb.AppendLine("rm -rf \"$stage\"/app");
         sb.AppendLine("ditto \"$src_app\" \"$stage/app\" || {");
         sb.AppendLine("  echo 'Could not copy the update payload out of the disk image.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("}");
         // Never replace a good install with a payload whose seal does not validate.
         sb.AppendLine("if command -v codesign >/dev/null 2>&1; then");
         sb.AppendLine("  if ! codesign --verify --deep --strict \"$stage/app\" >/dev/null 2>&1; then");
         sb.AppendLine("    echo 'Update payload failed code-signature verification; keeping the installed copy.' >&2");
-        sb.AppendLine("    exit 1");
+        sb.AppendLine(BashExitFailureNested);
         sb.AppendLine("  fi");
         sb.AppendLine("fi");
         sb.AppendLine("chmod -R u+w \"$relaunch\" 2>/dev/null || true");
@@ -1400,13 +1406,13 @@ public static class UpdateApplyHelper
         sb.AppendLine("  had_previous=1");
         sb.AppendLine("  mv \"$relaunch\" \"$backup\" || {");
         sb.AppendLine("    echo 'Could not move the installed app aside for the update.' >&2");
-        sb.AppendLine("    exit 1");
+        sb.AppendLine(BashExitFailureNested);
         sb.AppendLine("  }");
         sb.AppendLine("fi");
         sb.AppendLine("if ! mv \"$stage/app\" \"$relaunch\"; then");
         sb.AppendLine("  echo 'Could not place the updated app.' >&2");
         sb.AppendLine("  if [[ \"$had_previous\" == 1 ]]; then rm -rf \"$relaunch\"; mv \"$backup\" \"$relaunch\" || true; fi");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("rm -rf \"$backup\"");
         // Drop the quarantine flag the browser-facing download path may have set.
