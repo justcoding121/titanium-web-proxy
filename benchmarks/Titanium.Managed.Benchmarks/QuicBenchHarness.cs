@@ -1,4 +1,4 @@
-#pragma warning disable CA1416 // The platform stack is an optional peer. This process does not listen on Windows.
+#pragma warning disable CA1416 // The platform stack is an optional peer, started only when the listener flag is set.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -26,8 +26,7 @@ internal static class QuicBenchHarness
     private static readonly SslApplicationProtocol Protocol = new("test");
 
     internal static bool PlatformListenerAllowed =>
-        !OperatingSystem.IsWindows()
-        && string.Equals(Environment.GetEnvironmentVariable("TITANIUM_QUIC_PLATFORM_LISTENER"), "1", StringComparison.Ordinal);
+        string.Equals(Environment.GetEnvironmentVariable("TITANIUM_QUIC_PLATFORM_LISTENER"), "1", StringComparison.Ordinal);
 
     internal static IEnumerable<StackKind> Stacks()
     {
@@ -67,7 +66,7 @@ internal static class QuicBenchHarness
     {
         if (!PlatformListenerAllowed)
         {
-            throw new InvalidOperationException("A platform QUIC listener is not started on Windows.");
+            throw new InvalidOperationException("Set TITANIUM_QUIC_PLATFORM_LISTENER=1 to start the platform QUIC listener.");
         }
 
         if (!QuicListener.IsSupported)
@@ -190,7 +189,7 @@ internal static class QuicBenchHarness
     {
         if (!PlatformListenerAllowed)
         {
-            throw new InvalidOperationException("A platform QUIC listener is not started on Windows.");
+            throw new InvalidOperationException("Set TITANIUM_QUIC_PLATFORM_LISTENER=1 to start the platform QUIC listener.");
         }
 
         if (!QuicListener.IsSupported)
