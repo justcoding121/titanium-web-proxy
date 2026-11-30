@@ -866,6 +866,25 @@ Bulk fell 2.4%, under the 3% bar, and the run spread of one arm (170.5 to 183.1 
 
 Gates on the reverted head: `Titanium.Quic.Tests` Release with `TestCategory!=Slow&TestCategory!=Perf`, with the offload on and with `TITANIUM_UDP_OFFLOAD=0`.
 
+#### Phase C candidate 7: a dedicated listener thread with a blocking wait (reverted)
+
+Parent `68e4575bf`, candidate `1d3d6657b`, reverted by `5d175a129`. Tier 1 on linuxmini (governor `powersave`, unchanged): `probe quic-loop managed bulk 5`, `probe quic-loop managed small 5` and `probe quic-handshake managed 5`, the parent and the candidate alternated, 5 runs of 5 seconds, each arm built from a clean archive of its commit. No Tier 2 run, no official BenchmarkDotNet run, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount` or AES-GCM change.
+
+Change (`ManagedQuicListener`, `UdpSocketTransport`): on the offload-on path (Linux, IPv4, the batch read accepted by its probe) the listener starts one `Thread` instead of the async loop. The thread blocks in `Socket.Poll` (at most 50 ms, or until the next timer), reads what is queued with the existing `ReceiveQueued` batch call, and runs the pass (accept, send, wake) on that same thread. Only the reader notifications leave it, as continuations. No `Task.Wait`, `Task.Result`, `Thread.Sleep`, `Channel` or `Pipe`. A step that does not finish synchronously (a certificate callback, a send that would block) hands the rest of the pass to a continuation, the thread ends, and the continuation starts the next thread, so exactly one reader of the socket exists at any time. The async loop stays for `TITANIUM_UDP_OFFLOAD=0`, Windows, IPv6 and injected listeners. Dispose cancels, closes the socket and awaits a completion source that the last thread sets.
+
+| Tier 1 on linuxmini | Parent `68e4575bf` | `1d3d6657b` | Change |
+| --- | ---: | ---: | ---: |
+| Bulk, µs per 64 KiB transfer, median of 5 | 170.6 (167.0, 170.6, 169.7, 174.1, 177.9) | 173.1 (173.1, 164.5, 175.0, 179.6, 172.1) | +1.5% |
+| 100-byte exchange, median of 5 | 26.8 µs | 28.5 µs | +6.3% |
+| Handshake, median of 5 | 1061.5 µs | 1285.4 µs | +21.1% |
+| All-thread bytes per bulk transfer | about 86,100 to 86,440 | about 89,190 to 89,890 | +3.9% |
+
+Bulk did not move (the candidate's five runs straddle the parent's), and both short cells regressed well past the 1% limit. The handshake probe opens a listener per handshake, so it pays a thread start and its 245 KB of allocation (parent 125 KB), and the 100-byte exchange pays a poll system call on top of the batch read where the parent's receive was already armed on the socket's readiness.
+
+Cold probe, `probe quic-trace 2000 3000 - 2` (a 2 ms idle before each transfer), one run each, built with `-p:QuicTrace=true`: the parent reads 359.8 µs a transfer with the trace (median wall 327.4 µs) and the candidate 362.4 µs (median 342.2 µs). The first listener wake after the first send start moved from 68.3 µs to 50.6 µs, which is what the candidate was for, but the receiver's busy time and the transfer did not shrink: the wake is earlier and the batches are smaller (5.2 wakes of 10.9 datagrams against 2.9 wakes of 18.7), so the pass work is split into more, smaller passes with more ACKs (5.5 against 4.1). The cold gain on the first wake does not reach the transfer, and the warm rule rejected the change in any case.
+
+Verdict. Reverted, so candidate 7 is unseen by the Tier 1 rule. The source on the head is identical to `68e4575bf` (empty diff), with the candidate and its revert commit on top. This is the third candidate in a row that the Tier 1 rule could not see; whether that counts toward the stop rule is for the orchestrator.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
