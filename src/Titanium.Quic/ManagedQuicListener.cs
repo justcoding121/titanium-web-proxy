@@ -27,7 +27,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly CancellationTokenSource _stop = new();
 
-    private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+    private readonly Dictionary<byte[], Tracked> _connections = new(QuicConnectionIdComparer.Instance);
+
+    private readonly Dictionary<byte[], Tracked>.AlternateLookup<ReadOnlySpan<byte>> _lookup;
+
+    // Copy-on-write views of _connections, rebuilt under the gate when a connection is added or removed. The receive
+    // loop reads them without the gate. The lengths are the distinct local-ID lengths, longest first.
+    private Tracked[] _snapshot = [];
+
+    private int[] _idLengths = [];
 
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
@@ -43,6 +51,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _callback = callback;
         _handshakeTimeout = handshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : handshakeTimeout;
         _injected = injected;
+        _lookup = _connections.GetAlternateLookup<ReadOnlySpan<byte>>();
         LocalEndPoint = transport.LocalEndpoint;
         _loop = injected ? Task.CompletedTask : RunAsync(_stop.Token);
     }
@@ -112,9 +121,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         ArgumentNullException.ThrowIfNull(remote);
         cancellationToken.ThrowIfCancellationRequested();
-        var copy = new byte[datagram.Length];
-        datagram.Span.CopyTo(copy);
-        return new ValueTask(OnDatagramAsync(copy, remote, cancellationToken));
+        // The datagram is read before OnDatagramAsync first yields, so the caller may reuse the buffer once this task completes.
+        try
+        {
+            return OnDatagramAsync(datagram, remote, TimeProvider.System.GetUtcNow(), cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            return ValueTask.FromException(exception);
+        }
     }
 
     /// <summary>Runs handshake and loss timers for an injected listener. The caller supplies the clock tick.</summary>
@@ -199,6 +214,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             tracked = new Tracked[_connections.Count];
             _connections.Values.CopyTo(tracked, 0);
             _connections.Clear();
+            RebuildViewsLocked();
             waiters = _waiters.ToArray();
             _waiters.Clear();
         }
@@ -225,41 +241,46 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                DateTimeOffset now = TimeProvider.System.GetUtcNow();
-                TimeSpan waitFor = NextDelay(now);
-                TimeSpan? armed = null;
-                if (waitFor <= TimeSpan.Zero)
+                long dueTicks = NextDueTicks();
+                if (!wait.Covers(dueTicks))
                 {
-                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                    // The clock is read only when the timer has to change. A timer that is already armed for this
+                    // deadline or an earlier one needs neither the clock nor a re-arm.
+                    DateTimeOffset now = TimeProvider.System.GetUtcNow();
+                    if (dueTicks != QuicReceiveWait.NoDeadline)
                     {
-                        // Each session moves its next deadline past now, so the next pass reads a future one.
-                        immediate++;
-                        await OnTimeoutAsync(now).ConfigureAwait(false);
-                        continue;
+                        if (dueTicks - now.UtcTicks > 0)
+                        {
+                            immediate = 0;
+                        }
+                        else if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                        {
+                            // Each session moves its next deadline past now, so the next pass reads a future one.
+                            immediate++;
+                            await OnTimeoutAsync(now).ConfigureAwait(false);
+                            continue;
+                        }
+                        else
+                        {
+                            // A deadline that never advances would spin here. A datagram still wakes this wait.
+                            dueTicks = now.UtcTicks + QuicConnectionSession.StuckTimerRetry.Ticks;
+                        }
                     }
 
-                    // A deadline that never advances would spin here. A datagram still wakes this wait.
-                    armed = QuicConnectionSession.StuckTimerRetry;
-                }
-                else if (waitFor < TimeSpan.MaxValue)
-                {
-                    immediate = 0;
-                    armed = waitFor;
+                    wait.Arm(dueTicks, now.UtcTicks);
                 }
 
-                wait.Arm(armed);
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
+                    DateTimeOffset arrived = TimeProvider.System.GetUtcNow();
                     if (QuicPathCounters.Enabled)
                     {
                         QuicPathCounters.ListenerPass(1);
                     }
 
-                    var copy = new byte[received.Count];
-                    buffer.AsSpan(0, received.Count).CopyTo(copy);
-                    await OnDatagramAsync(copy, received.Remote, cancellationToken).ConfigureAwait(false);
+                    await OnDatagramAsync(buffer.AsMemory(0, received.Count), received.Remote, arrived, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -286,38 +307,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    // Routes and handles the datagram before the first yield, so the buffer is free for the next receive once this
+    // returns a task. Nothing after the handle reads the datagram.
+    private ValueTask OnDatagramAsync(ReadOnlyMemory<byte> datagram, IPEndPoint remote, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (!TryDestination(datagram, out byte[] id, out bool initial))
+        if (!TryRoute(datagram.Span, remote, now, out Tracked? tracked, out bool created))
         {
-            await ReplyToUnknownVersionAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        string key = Convert.ToHexString(id);
-        Tracked? tracked;
-        bool created = false;
-        lock (_gate)
-        {
-            if (!_connections.TryGetValue(key, out tracked) && initial)
-            {
-                tracked = StartServer(id, remote);
-                _connections.Add(key, tracked);
-                created = true;
-            }
+            return new ValueTask(ReplyToUnknownVersionAsync(datagram, remote, cancellationToken));
         }
 
         if (tracked is null)
         {
-            return;
+            return default;
         }
 
         if (tracked.Session.IsDisposed)
         {
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(key, tracked);
-            return;
+            Forget(tracked);
+            return default;
         }
 
         if (created)
@@ -326,7 +335,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         PathInfo path = QuicConnectionSession.PathOf(LocalEndPoint, tracked.Session.RemoteEndPoint);
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow());
+        tracked.Session.Handle(datagram.Span, path, now);
+        return FinishDatagramAsync(tracked, cancellationToken);
+    }
+
+    private async ValueTask FinishDatagramAsync(Tracked tracked, CancellationToken cancellationToken)
+    {
         if (tracked.Session.TakePendingHello(out string serverName))
         {
             await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
@@ -343,12 +357,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         Publish(tracked);
     }
 
-    private Tracked StartServer(byte[] localId, IPEndPoint remote)
+    private Tracked StartServer(byte[] localId, IPEndPoint remote, DateTimeOffset now)
     {
         var core = new QuicConnectionCore();
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
-        return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout);
+        return new Tracked(session, new ManagedQuicConnection(session), localId, now + _handshakeTimeout);
     }
 
     private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
@@ -383,18 +397,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private async Task OnTimeoutAsync(DateTimeOffset now)
     {
-        Tracked[] tracked;
-        lock (_gate)
-        {
-            tracked = new Tracked[_connections.Count];
-            _connections.Values.CopyTo(tracked, 0);
-        }
-
+        Tracked[] tracked = Volatile.Read(ref _snapshot);
         for (int i = 0; i < tracked.Length; i++)
         {
             if (tracked[i].Session.IsDisposed)
             {
-                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                Forget(tracked[i]);
                 continue;
             }
 
@@ -413,41 +421,58 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Forget(string key, Tracked tracked)
+    private void Forget(Tracked tracked)
     {
         lock (_gate)
         {
-            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
+            if (_connections.TryGetValue(tracked.LocalId, out Tracked? current) && ReferenceEquals(current, tracked))
             {
-                _connections.Remove(key);
+                _connections.Remove(tracked.LocalId);
+                RebuildViewsLocked();
             }
         }
     }
 
+    // Rebuilds the lock-free views after a connection was added or removed. The caller holds the gate.
+    private void RebuildViewsLocked()
+    {
+        var snapshot = new Tracked[_connections.Count];
+        _connections.Values.CopyTo(snapshot, 0);
+        var lengths = new List<int>();
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            int length = snapshot[i].LocalId.Length;
+            if (!lengths.Contains(length))
+            {
+                lengths.Add(length);
+            }
+        }
+
+        lengths.Sort(static (left, right) => right.CompareTo(left));
+        Volatile.Write(ref _idLengths, lengths.ToArray());
+        Volatile.Write(ref _snapshot, snapshot);
+    }
+
+    /// <summary>
+    /// The earliest deadline of any connection, as UTC ticks. A connection that no call has touched since the last
+    /// pass answers from its cache, so this takes no lock for it.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private TimeSpan NextDelay(DateTimeOffset now)
+    private long NextDueTicks()
     {
-        TimeSpan waitFor = TimeSpan.MaxValue;
-        lock (_gate)
+        Tracked[] tracked = Volatile.Read(ref _snapshot);
+        long soonest = QuicReceiveWait.NoDeadline;
+        for (int i = 0; i < tracked.Length; i++)
         {
-            foreach (Tracked tracked in _connections.Values)
+            long due = tracked[i].Session.NextDueTicks();
+            if (due < soonest)
             {
-                if (tracked.Session.NextTimeout() is not DateTimeOffset due)
-                {
-                    continue;
-                }
-
-                TimeSpan delay = due - now;
-                if (delay < waitFor)
-                {
-                    waitFor = delay;
-                }
+                soonest = due;
             }
         }
 
-        return waitFor;
+        return soonest;
     }
-
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Expire(Tracked tracked)
     {
@@ -519,10 +544,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return concrete;
     }
 
-    private async Task ReplyToUnknownVersionAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    private async Task ReplyToUnknownVersionAsync(ReadOnlyMemory<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
         byte[] reply = new byte[64];
-        if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+        if (!QuicDatagramReader.TryVersionNegotiation(datagram.Span, reply, out int written))
         {
             return;
         }
@@ -539,11 +564,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Finds the connection a datagram belongs to by its destination connection ID, probing the table with a slice of
+    /// the datagram so no key is built. An Initial for an unknown ID starts a connection.
+    /// </summary>
+    /// <returns><see langword="false"/> when the datagram has no usable destination ID. <paramref name="tracked"/> is <see langword="null"/> when it has one but names no connection.</returns>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TryDestination(ReadOnlySpan<byte> datagram, out byte[] id, out bool initial)
+    private bool TryRoute(ReadOnlySpan<byte> datagram, IPEndPoint remote, DateTimeOffset now, out Tracked? tracked, out bool created)
     {
-        id = [];
-        initial = false;
+        tracked = null;
+        created = false;
         if (datagram.IsEmpty)
         {
             return false;
@@ -551,27 +581,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if ((datagram[0] & 0x80) == 0)
         {
-            Tracked? match = null;
+            // A short header does not carry the ID length, so each local-ID length in use is tried, longest first.
+            int[] lengths = Volatile.Read(ref _idLengths);
             lock (_gate)
             {
-                foreach (Tracked tracked in _connections.Values)
+                for (int i = 0; i < lengths.Length; i++)
                 {
-                    if (datagram.Length > 1 + tracked.LocalId.Length
-                        && datagram.Slice(1, tracked.LocalId.Length).SequenceEqual(tracked.LocalId)
-                        && (match is null || tracked.LocalId.Length > match.LocalId.Length))
+                    int length = lengths[i];
+                    if (datagram.Length > 1 + length && _lookup.TryGetValue(datagram.Slice(1, length), out tracked))
                     {
-                        match = tracked;
+                        return true;
                     }
                 }
             }
 
-            if (match is null)
-            {
-                return false;
-            }
-
-            id = match.LocalId;
-            return true;
+            tracked = null;
+            return false;
         }
 
         if (!QuicDatagramReader.TryParse(datagram, 0, out QuicPacket packet)
@@ -580,11 +605,23 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return false;
         }
 
-        id = packet.DestinationConnectionId.ToArray();
-        initial = packet.Kind == QuicPacketKind.Initial;
+        ReadOnlySpan<byte> id = packet.DestinationConnectionId;
+        lock (_gate)
+        {
+            if (_lookup.TryGetValue(id, out tracked) || packet.Kind != QuicPacketKind.Initial)
+            {
+                return true;
+            }
+
+            byte[] key = id.ToArray();
+            tracked = StartServer(key, remote, now);
+            _connections.Add(key, tracked);
+            RebuildViewsLocked();
+            created = true;
+        }
+
         return true;
     }
-
     private sealed class Tracked
     {
         internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, DateTimeOffset deadline)

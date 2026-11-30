@@ -38,6 +38,12 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private bool _disposed;
 
+    // Set under the gate by every call that can move a deadline. A receive loop reads the cached deadline without the
+    // gate, and takes the gate to refresh it only for a session that changed.
+    private volatile bool _timerDirty = true;
+
+    private long _dueTicks = QuicReceiveWait.NoDeadline;
+
     internal QuicConnectionSession(QuicConnectionCore core, IUdpPacketTransport transport, IPEndPoint local, IPEndPoint remote, bool ownsTransport)
     {
         _core = core;
@@ -103,6 +109,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _core.HandleDatagram(now, datagram, path);
+            _timerDirty = true;
             ObserveHandshake();
         }
     }
@@ -119,6 +126,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _core.GrantStreamCredit(streamId, streamLimit, connectionLimit);
+            _timerDirty = true;
             return true;
         }
     }
@@ -137,6 +145,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             bool completed = _core.CompleteHello(certificate, applicationProtocols);
+            _timerDirty = true;
             ObserveHandshake();
             return completed;
         }
@@ -157,6 +166,8 @@ internal sealed class QuicConnectionSession : IDisposable
                 _core.HandleTimeout(now);
                 ObserveHandshake();
             }
+
+            _timerDirty = true;
         }
     }
 
@@ -169,11 +180,34 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// The earliest deadline as UTC ticks, or <see cref="QuicReceiveWait.NoDeadline"/>. A session that no call has touched
+    /// since the last read answers from a cache, without taking the gate.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal long NextDueTicks()
+    {
+        if (!_timerDirty)
+        {
+            return Volatile.Read(ref _dueTicks);
+        }
+
+        lock (_gate)
+        {
+            _timerDirty = false;
+            DateTimeOffset? due = _disposed ? null : _core.NextTimeout();
+            long ticks = due is DateTimeOffset value ? value.UtcTicks : QuicReceiveWait.NoDeadline;
+            Volatile.Write(ref _dueTicks, ticks);
+            return ticks;
+        }
+    }
+
     internal void Close(long errorCode)
     {
         lock (_gate)
         {
             _core.Close(errorCode < 0 ? 0 : (ulong)errorCode);
+            _timerDirty = true;
         }
     }
 
@@ -246,6 +280,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.SendKeepAlive();
+            _timerDirty = true;
         }
     }
 
@@ -255,6 +290,7 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
+            _timerDirty = true;
         }
     }
 
@@ -272,6 +308,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
+            _timerDirty = true;
             int queued = _core.SendStream(streamId, data);
             if (queued != data.Length && !_core.StreamSendBlocked)
             {
@@ -390,6 +427,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _disposed = true;
+            _timerDirty = true;
         }
 
         _stop.Cancel();
@@ -459,6 +497,8 @@ internal sealed class QuicConnectionSession : IDisposable
                 return 0;
             }
 
+            _timerDirty = true;
+
             int count = 0;
             int offset = 0;
             while (true)
@@ -507,44 +547,48 @@ internal sealed class QuicConnectionSession : IDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 NotifyStreams();
-                DateTimeOffset now = TimeProvider.System.GetUtcNow();
-                DateTimeOffset? due = NextTimeout();
-                TimeSpan? armed = null;
-                if (due is DateTimeOffset deadline)
+                long dueTicks = NextDueTicks();
+                if (!wait.Covers(dueTicks))
                 {
-                    TimeSpan delay = deadline - now;
-                    if (delay > TimeSpan.Zero)
+                    // The clock is read only when the timer has to change. A timer that is already armed for this
+                    // deadline or an earlier one needs neither the clock nor a re-arm.
+                    DateTimeOffset now = TimeProvider.System.GetUtcNow();
+                    if (dueTicks != QuicReceiveWait.NoDeadline)
                     {
-                        immediate = 0;
-                        armed = delay;
+                        if (dueTicks - now.UtcTicks > 0)
+                        {
+                            immediate = 0;
+                        }
+                        else if (immediate < MaxImmediateTimeouts)
+                        {
+                            // The core moves its next deadline past now, so the next pass reads a future one.
+                            immediate++;
+                            Timeout(now);
+                            await FlushAsync().ConfigureAwait(false);
+                            continue;
+                        }
+                        else
+                        {
+                            // A deadline that never advances would spin here. A datagram still wakes this wait.
+                            dueTicks = now.UtcTicks + StuckTimerRetry.Ticks;
+                        }
                     }
-                    else if (immediate < MaxImmediateTimeouts)
-                    {
-                        // The core moves its next deadline past now, so the next pass reads a future one.
-                        immediate++;
-                        Timeout(now);
-                        await FlushAsync().ConfigureAwait(false);
-                        continue;
-                    }
-                    else
-                    {
-                        // A deadline that never advances would spin here. A datagram still wakes this wait.
-                        armed = StuckTimerRetry;
-                    }
+
+                    wait.Arm(dueTicks, now.UtcTicks);
                 }
 
-                wait.Arm(armed);
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
+                    DateTimeOffset arrived = TimeProvider.System.GetUtcNow();
                     if (QuicPathCounters.Enabled)
                     {
                         QuicPathCounters.ClientPass(1);
                     }
 
                     PathInfo path = PathOf(LocalEndPoint, RemoteEndPoint);
-                    Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
+                    Handle(buffer.AsSpan(0, received.Count), path, arrived);
                     NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);
                 }
@@ -577,7 +621,11 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static PathInfo PathOf(IPEndPoint local, IPEndPoint remote)
     {
-        return new PathInfo(local.Address.GetAddressBytes(), local.Port, remote.Address.GetAddressBytes(), remote.Port);
+        Span<byte> localBytes = stackalloc byte[16];
+        Span<byte> remoteBytes = stackalloc byte[16];
+        local.Address.TryWriteBytes(localBytes, out int localLength);
+        remote.Address.TryWriteBytes(remoteBytes, out int remoteLength);
+        return new PathInfo(localBytes[..localLength], local.Port, remoteBytes[..remoteLength], remote.Port);
     }
 
     internal long DefaultStreamErrorCode { get; set; }
@@ -587,6 +635,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.ResetStream(streamId, errorCode, finalSize);
+            _timerDirty = true;
         }
     }
 
