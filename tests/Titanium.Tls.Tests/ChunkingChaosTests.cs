@@ -75,9 +75,11 @@ public sealed class ChunkingChaosTests
         corrupt.Arm();
         await client.WriteAsync(new byte[16]);
         Exception? caught = await server;
-        Assert.IsInstanceOfType<IOException>(caught);
-        var alert = caught.InnerException as TlsAlertException;
-        Assert.IsNotNull(alert);
+        // The flipped record is rejected as bad_record_mac. The server surfaces that as the
+        // alert itself, or as an IOException whose inner exception is the alert, depending on
+        // whether the socket had already closed.
+        var alert = caught as TlsAlertException ?? (caught as IOException)?.InnerException as TlsAlertException;
+        Assert.IsNotNull(alert, caught is null ? "server read returned" : caught.GetType().FullName);
         Assert.AreEqual(20, alert.Description);
     }
 
