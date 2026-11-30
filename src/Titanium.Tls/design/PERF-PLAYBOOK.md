@@ -435,6 +435,45 @@ Gates on the change: `Titanium.Quic.Tests` (216 tests, the `Slow` category exclu
 
 - **Reverted** (its own revert commit). Block 1 has bulk slower by 2.8% and the 100-byte cell slower by 4.8%; block 2 has bulk 13.5% faster but the handshake 3.3% slower; the pooled six-run medians have bulk 2.98% faster (just under the 3% bar) and the handshake 1.1% slower (over the 1% bar). No view clears both bars. The allocation target worked as designed (69 KB less per transfer and a third fewer gen0 collections), but the copy was not the serial cost of the transfer: the time per transfer in the probe moved by at most 5%, inside the spread. Stage 2 (pool the staged-packet buffers) is measured against the tree before this stage.
 
+#### Stage 2: staged-packet buffers and the per-datagram payload copy (reverted)
+
+Profile before the edit, linuxmini, tree `e9d5e8efd` (the tree with stage 1 reverted). Nothing was reinstalled; `sudo -n perf` and `sudo -n dotnet-trace collect-linux --profile cpu-sampling` (plain `dotnet-trace collect` still rejects the profile name) ran against the `probe quic-loop` process; governor `powersave`, `perf_event_paranoid` untouched.
+
+- `probe quic-loop managed bulk 6`, three runs: 233.8, 236.2, 240.5 µs per 64 KiB transfer (platform 117.0 µs). Allocation per transfer on all threads 228,960 to 229,340 bytes, 137.3 KB of it on the caller thread (platform 66.9 KB in total), 723 to 743 gen0 collections in 6 s (platform 412). Counters per transfer: 64.2 listener datagrams in 2.4 to 2.5 wakes (25.3 to 26.7 per wake), 4.4 client wakes, 4.3 ACK-only datagrams, 14.4 to 15.0 reader notifications, 12.4 to 12.5 send calls, 68.6 datagrams sent, 35.2 to 35.5 thread-pool items. `probe alloc` does not cover QUIC; the allocation counter is the probe's all-thread and caller-thread bytes per transfer.
+- `sudo -n perf record -F 5000 -g -p <pid>` with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0` (3 s, 90,348 samples; with write-xor-execute on, JIT frames land in a memfd mapping and perf cannot name them). By object: kernel 49.5%, `libcoreclr` 27.3% (one address, 18.4% self, with `sched_yield` 25% inclusive: idle pool threads), JIT code 10.1%, `libcrypto` 7.6%. By thread: pool workers 78.9%, the benchmark thread 17.1%, socket threads 3.9%. Inclusive on the managed side: `AcceptDatagram` 7.3%, `StageReady` 5.8%, `SealAndStage` 4.9% (of which `Seal` 4.2%), `Open` 4.6%, `PollTransmit` 1.1%, `QuicLossRecovery.OnAck` 0.7%, `TryStageTransmit` 0.43% (0.16% self). The rent, copy and add of a staged packet is under half a percent of the samples; its cost is the allocation and the gen0 work, not a hot frame.
+- `sudo -n dotnet-trace collect-linux --profile cpu-sampling -p <pid> --duration 00:00:03` (1.2 MB trace, written without error).
+
+Hypothesis: the staged buffers are already rented from `ArrayPool`, so what remains per datagram is the sealed packet being rented, sealed, and then copied into a second rented buffer, and a `payload.ToArray()` kept for retransmission (about 1.2 KB, about 69 per transfer, about 70 KB of the 229 KB). Handing the sealed buffer to the staged packet without the copy, and keeping the retransmission copy in a pooled buffer that goes back when the packet is acknowledged, should cut about 67 KB per transfer and the gen0 collections that go with it.
+
+Change (`QuicConnectionCore`, `QuicHandshake`, `QuicLossRecovery`): `SealAndStage` seals into a rented buffer and the staged packet takes ownership of that buffer (`TryStageSealed`), so there is no second rent and copy. For 1-RTT packets the retransmission copy is rented, carries its length (`QuicRetransmit.Length`, `Flight.PayloadLength`), is cleared over its used prefix (it holds plaintext) and returned when the packet is acknowledged, when it is never sent, or when the connection closes. A copy that a lost packet or a probe has handed to the retransmit list is not returned (the garbage collector takes it), and an acknowledged copy that the retransmit list still names is not returned either, because an acknowledgement that clears nothing replays that list. Initial and Handshake copies stay exact arrays (the client keeps its first Initial flight). AEAD lifetime, framing, wakes, the receive thread and the per-datagram copy on the receive side are untouched.
+
+Result, linuxmini, base tree `e9d5e8efd` against the change, each built from a clean copy, same session:
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| `probe quic-loop managed bulk 6`, µs per transfer | 233.8, 236.2, 240.5 | 237.3, 227.9, 231.3 |
+| Allocated per transfer, all threads (probe) | 228,960 to 229,340 B | 161,832 to 162,413 B (-29%) |
+| Allocated per transfer, caller thread (probe) | 137.3 KB | 69.9 KB |
+| gen0 collections per 6 s probe run | 723 to 743 | 503 to 522 |
+| Counters per transfer | 25.3 to 26.7 datagrams per wake, 12.4 sends, 35.2 pool items | 25.0 to 26.2 datagrams per wake, 12.3 to 12.6 sends, 35.4 to 35.8 pool items |
+| Allocated per transfer (BenchmarkDotNet, typical) | about 226 KB | about 159 KB |
+
+BenchmarkDotNet, Release, `--filter "*Quic*"` with the platform listener on, runs alternated between the two trees, median of the run medians per arm. The run medians are far apart (the managed bulk run medians alone span 256 to 469 µs), so the blocks disagree:
+
+| Block (runs per arm) | Bulk 64 KiB | Handshake | Small 100-byte |
+| --- | ---: | ---: | ---: |
+| A (3, the three-run measurement) | 334.74 to 313.12 µs, -6.5% | 1136.65 to 1092.65 µs, -3.9% | 38.15 to 33.65 µs, -11.8% |
+| B (3, change first) | 341.17 to 326.80 µs, -4.2% | 1205.40 to 1208.40 µs, +0.3% | 33.66 to 32.92 µs, -2.2% |
+| C (6) | 360.13 to 335.51 µs, -6.8% | 1171.61 to 1205.59 µs, +2.9% | 37.03 to 32.50 µs, -12.2% |
+| D (24) | 339.29 to 367.27 µs, +8.3% | 1194.67 to 1170.78 µs, -2.0% | 33.61 to 32.84 µs, -2.3% |
+| all four (36) | 340.39 to 347.75 µs, +2.2% | 1182.49 to 1172.34 µs, -0.9% | 34.34 to 32.89 µs, -4.2% |
+
+Platform medians over the 36 runs (change tree): bulk 145.27 µs, handshake 1808.48 µs, small 40.85 µs, which gives ratios (platform over managed) of bulk 0.418, handshake 1.543, small 1.242. The base tree reads bulk 0.417 (141.85 over 340.39), handshake 1.505, small 1.226.
+
+Gates on the change: `Titanium.Quic.Tests` (216 tests, the `Slow` category excluded) passed in Release on Windows with the offload on and with `TITANIUM_UDP_OFFLOAD=0`, so the two-peer batch, timer-under-load, starvation, and rebinding tests stayed green; the `Perf` guards (Quic 1 of 1, Tls 3 of 3) passed, and the H3 and MASQUE proxy integration tests passed (44 passed, 189 skipped on Windows, none failed).
+
+- **Reverted** (its own revert commit). The allocation target worked (67 KB less per transfer, 29%, and about 30% fewer gen0 collections), and the three-run block A and blocks B and C each cleared the 3% bulk bar, but block D read bulk 8.3% slower, and over all 36 runs bulk is 2.2% slower, so no gain of 3% is shown. The probe, which runs 25,000 transfers per run and is steadier, moved from 236.8 to 232.1 µs (-1.9%). As in stage 1, the allocation is not the serial cost of the transfer; the time per transfer sits in the kernel, the pool wake-ups and the cipher, not in the copies. Stage 3 (AEAD per packet) is measured against the tree before this stage.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
