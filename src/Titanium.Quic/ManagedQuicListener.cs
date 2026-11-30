@@ -444,40 +444,54 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
     private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
-        if (!TryDestination(datagram, out byte[] id, out bool initial))
+        Tracked? tracked = RecentFor(datagram);
+        bool created = false;
+        if (tracked is null)
         {
-            byte[] reply = new byte[64];
-            if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+            if (!TryDestination(datagram, out byte[] id, out bool initial))
+            {
+                byte[] reply = new byte[64];
+                if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+                {
+                    return new ValueTask<Tracked?>((Tracked?)null);
+                }
+
+                return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
+            }
+
+            string key = Convert.ToHexString(id);
+            lock (_gate)
+            {
+                if (!_connections.TryGetValue(key, out tracked) && initial)
+                {
+                    tracked = StartServer(id, remote);
+                    _connections.Add(key, tracked);
+                    created = true;
+                    if (id.Length > _longestId)
+                    {
+                        _longestId = id.Length;
+                    }
+                }
+            }
+
+            if (tracked is null)
             {
                 return new ValueTask<Tracked?>((Tracked?)null);
             }
 
-            return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
-        }
-
-        string key = Convert.ToHexString(id);
-        Tracked? tracked;
-        bool created = false;
-        lock (_gate)
-        {
-            if (!_connections.TryGetValue(key, out tracked) && initial)
+            if (tracked.Session.IsDisposed)
             {
-                tracked = StartServer(id, remote);
-                _connections.Add(key, tracked);
-                created = true;
+                // The owner disposed this connection. A late datagram for it is dropped, and it must
+                // not reach a core whose keys are gone, or the exception ends the receive loop.
+                Forget(key, tracked);
+                return new ValueTask<Tracked?>((Tracked?)null);
             }
-        }
 
-        if (tracked is null)
-        {
-            return new ValueTask<Tracked?>((Tracked?)null);
+            _recent = tracked;
         }
-
-        if (tracked.Session.IsDisposed)
+        else if (tracked.Session.IsDisposed)
         {
-            // The owner disposed this connection. A late datagram for it is dropped, and it must
-            // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(key, tracked);
+            Forget(Convert.ToHexString(tracked.LocalId), tracked);
             return new ValueTask<Tracked?>((Tracked?)null);
         }
 
@@ -486,8 +500,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             tracked.Session.SetRemote(remote);
         }
 
-        PathInfo path = QuicConnectionSession.PathOf(LocalEndPoint, tracked.Session.RemoteEndPoint);
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+        // The path of a connection is fixed by its remote address, so it is built once for each address object and not for every datagram.
+        IPEndPoint peer = tracked.Session.RemoteEndPoint;
+        PathMemo? memo = tracked.Memo;
+        if (memo is null || !ReferenceEquals(peer, memo.Peer))
+        {
+            memo = new PathMemo(peer, QuicConnectionSession.PathOf(LocalEndPoint, peer));
+            tracked.Memo = memo;
+        }
+
+        tracked.Session.Handle(datagram, memo.Path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
         if (tracked.Session.TakePendingHello(out string serverName))
         {
             return AcceptHelloAsync(tracked, serverName, cancellationToken);
@@ -595,6 +617,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
             {
                 _connections.Remove(key);
+            }
+
+            if (ReferenceEquals(_recent, tracked))
+            {
+                _recent = null;
             }
         }
     }
@@ -710,6 +737,33 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return null;
     }
 
+    // The connection that took the last datagram. A short-header datagram that starts with its ID goes straight to it. That ID is also the
+    // longest one this listener tracks, so no other connection could match with a longer ID, and the table lookup, the hex key, and the scan
+    // under the lock are skipped. Anything else takes the full lookup, which also decides when this hint is replaced.
+    private Tracked? _recent;
+
+    private int _longestId;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private Tracked? RecentFor(ReadOnlySpan<byte> datagram)
+    {
+        Tracked? recent = Volatile.Read(ref _recent);
+        if (recent is null || datagram.IsEmpty || (datagram[0] & 0x80) != 0)
+        {
+            return null;
+        }
+
+        byte[] id = recent.LocalId;
+        if (id.Length != Volatile.Read(ref _longestId)
+            || datagram.Length <= 1 + id.Length
+            || !datagram.Slice(1, id.Length).SequenceEqual(id))
+        {
+            return null;
+        }
+
+        return recent;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryDestination(ReadOnlySpan<byte> datagram, out byte[] id, out bool initial)
     {
@@ -775,6 +829,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         internal ManagedQuicConnection Connection { get; }
 
         internal bool Published { get; set; }
+
+        // Written whole and read by reference, so a datagram handled on another thread never sees a half-built path.
+        internal PathMemo? Memo { get; set; }
+    }
+
+    private sealed class PathMemo
+    {
+        internal PathMemo(IPEndPoint peer, PathInfo path)
+        {
+            Peer = peer;
+            Path = path;
+        }
+
+        internal IPEndPoint Peer { get; }
+
+        internal PathInfo Path { get; }
     }
 
     private sealed class CallbackTransport : IUdpPacketTransport
