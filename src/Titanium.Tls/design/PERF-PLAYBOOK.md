@@ -263,6 +263,16 @@ Each entry, when it is tried, has:
 - Re-measurement (linuxmini, 3 BenchmarkDotNet runs, median of the run medians, platform over managed; the baseline is the PQ9 set from the earlier session): QUIC bulk 64 KiB 738.6 to 714.4 µs (-3.3%, run medians 808, 673, 714), ratio 0.219 to 0.195 against a platform median that moved from 161.4 to 139.5 µs; probe `quic-loop bulk 6` three runs 565.6, 566.8, 562.7 µs managed against 608, 739, 628 µs before (-14%), platform 115.0, 138.6, 138.9 µs. QUIC small 100-byte 35.62 to 32.03 µs, QUIC handshake 1.142 ms to 1.027 ms (ratio 1.486); nothing regressed. The gain on the bulk cell is a third of what the hypothesis expected, so the flight cap was a small part of the cost and the per-datagram receive loop is most of it.
 - **Keep.** The bulk cell gains 3.3% in BenchmarkDotNet and 14% in the probe and no cell regressed, so it clears the 3% bar, which is inside the run-to-run spread of the cell. It still fails at 0.20. The miss counter on the bulk cell stays at one (PQ10).
 
+### Managed-stack request rate
+
+Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
+
+- Steady state, keep-alive `twp-reverse-http1-tls-ka-tiny`: baseline median 20175.5, candidate median 21734.2, ratio 1.077. The five pair ratios are 1.482, 1.080, 1.035, 1.069, and 1.060 (median 1.069). Mean paired delta +14.51%, 95% CI [-8.95%, +37.96%]. Gate PASS.
+- New connection `twp-reverse-http1-tls-nc-tiny`: baseline median 987.6, candidate median 998.9, ratio 1.011. The five pair ratios are 1.124, 1.016, 1.011, 1.067, and 0.999 (median 1.016). Mean paired delta +4.33%, 95% CI [-2.12%, +10.77%]. Gate PASS. Pair 5 alone is 0.999; the median of the five rates is above 1.00.
+- `INSPECTOR_FLIP_ELIGIBLE=true`. Both gates pass.
+
+The analyzer keep gate is a different rule (a 2% confidence-interval gain, and RSS). It failed ka-tiny because RSS rose 18.89% and nc-tiny because the request-rate gain sat inside the noise band. Those rows are not this parity gate. `twp-reverse-http1-tls-ka-256k` is not a gate (request rate +9.89%, noise). The linuxmini QUIC 64 KiB bulk cell is unchanged by this measurement.
+
 ### Constant-time evidence
 
 C2 (`ScalarMultTimingDoesNotSeparateFixedFromRandom`, 100,000 samples) passed on the D1 ladder. The absolute Welch t stayed at or below 10, which is the test's bound.
