@@ -632,12 +632,14 @@ internal sealed class QuicConnectionSession : IDisposable
                 NotifyStreams();
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 DateTimeOffset? due = NextTimeout();
-                bool stuck = false;
+                TimeSpan? armed = null;
                 if (due is DateTimeOffset deadline)
                 {
-                    if (deadline - now > TimeSpan.Zero)
+                    TimeSpan delay = deadline - now;
+                    if (delay > TimeSpan.Zero)
                     {
                         immediate = 0;
+                        armed = delay;
                     }
                     else if (immediate < MaxImmediateTimeouts)
                     {
@@ -650,19 +652,11 @@ internal sealed class QuicConnectionSession : IDisposable
                     else
                     {
                         // A deadline that never advances would spin here. A datagram still wakes this wait.
-                        stuck = true;
+                        armed = StuckTimerRetry;
                     }
                 }
 
-                if (stuck)
-                {
-                    wait.Arm(StuckTimerRetry);
-                }
-                else
-                {
-                    // The timer is re-armed only when the earliest deadline is not the one it already waits for.
-                    wait.ArmAt(due, now);
-                }
+                wait.Arm(armed);
                 try
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
