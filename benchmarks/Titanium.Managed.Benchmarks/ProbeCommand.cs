@@ -27,6 +27,16 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "bulk")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            TransportKind transport = args.Length > 2 && string.Equals(args[2], "memory", StringComparison.OrdinalIgnoreCase) ? TransportKind.Memory : TransportKind.Loopback;
+            int chunk = args.Length > 3 && int.TryParse(args[3], out int parsedChunk) ? parsedChunk : 64 * 1024;
+            int iterations = args.Length > 4 && int.TryParse(args[4], out int parsedIterations) ? parsedIterations : 4;
+            PrintBulk(stack, transport, chunk, iterations);
+            return;
+        }
+
         if (kind is "handshake-cold")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
@@ -76,6 +86,24 @@ internal static class ProbeCommand
             int count = args.Length > 1 && int.TryParse(args[1], out int parsed) ? parsed : 10_000;
             PrintStorm(count);
         }
+    }
+
+    private static void PrintBulk(StackKind stack, TransportKind transport, int chunk, int iterations)
+    {
+        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        using OpenedConnection connection = TlsBenchHarness.Open(stack, transport, certificate, gear: null);
+        var chunkBuffer = new byte[chunk];
+        var readBuffer = new byte[64 * 1024];
+        var line = new System.Text.StringBuilder();
+        for (int i = 0; i < iterations; i++)
+        {
+            var watch = Stopwatch.StartNew();
+            TlsBenchHarness.Transfer(connection.Client, connection.Server, chunkBuffer, readBuffer, TlsBenchHarness.BulkBytes);
+            watch.Stop();
+            line.Append($" {watch.Elapsed.TotalMilliseconds:F0}");
+        }
+
+        Console.WriteLine($"bulk stack={stack} transport={transport} chunk={chunk} ms-per-256MiB:{line}");
     }
 
     private static void PrintHandshakeCold(StackKind stack, TransportKind transport, int blocks)
