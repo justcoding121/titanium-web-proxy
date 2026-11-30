@@ -27,6 +27,15 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-loop")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            bool bulk = args.Length > 2 && string.Equals(args[2], "bulk", StringComparison.OrdinalIgnoreCase);
+            int seconds = args.Length > 3 && int.TryParse(args[3], out int parsedSeconds) ? parsedSeconds : 10;
+            PrintQuicLoop(stack, bulk, seconds);
+            return;
+        }
+
         if (kind is "bulk")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
@@ -86,6 +95,56 @@ internal static class ProbeCommand
             int count = args.Length > 1 && int.TryParse(args[1], out int parsed) ? parsed : 10_000;
             PrintStorm(count);
         }
+    }
+
+    private static void PrintQuicLoop(StackKind stack, bool bulk, int seconds)
+    {
+        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        using var stop = new CancellationTokenSource();
+        QuicBenchHarness.Opened opened = QuicBenchHarness.Open(stack, certificate).GetAwaiter().GetResult();
+        Task? echo = bulk ? null : QuicBenchHarness.Echo(opened, stop.Token);
+        byte[] payload = new byte[QuicBenchHarness.SmallBytes];
+        byte[] chunk = new byte[QuicBenchHarness.ChunkBytes];
+        void One()
+        {
+            if (bulk)
+            {
+                QuicBenchHarness.Transfer(opened, chunk, QuicBenchHarness.RepeatedBulkBytes).GetAwaiter().GetResult();
+            }
+            else
+            {
+                QuicBenchHarness.Exchange(opened, payload).GetAwaiter().GetResult();
+            }
+        }
+
+        for (int i = 0; i < 200; i++)
+        {
+            One();
+        }
+
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        var watch = Stopwatch.StartNew();
+        int count = 0;
+        var blocks = new System.Text.StringBuilder();
+        double blockStart = 0;
+        while (watch.Elapsed.TotalSeconds < seconds)
+        {
+            One();
+            count++;
+            if (count % 200 == 0 && count <= 4000)
+            {
+                double now = watch.Elapsed.TotalMicroseconds;
+                blocks.Append($" {(now - blockStart) / 200:F0}");
+                blockStart = now;
+            }
+        }
+
+        watch.Stop();
+        Console.WriteLine($"quic-loop blocks-of-200-us:{blocks}");
+        Console.WriteLine($"quic-loop stack={stack} cell={(bulk ? "bulk-64KiB" : "small-100")} count={count} us-per-op={watch.Elapsed.TotalMicroseconds / count:F1} caller-thread-bytes-per-op={(GC.GetAllocatedBytesForCurrentThread() - allocatedBefore) / count}");
+        stop.Cancel();
+        opened.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        echo?.GetAwaiter().GetResult();
     }
 
     private static void PrintBulk(StackKind stack, TransportKind transport, int chunk, int iterations)
