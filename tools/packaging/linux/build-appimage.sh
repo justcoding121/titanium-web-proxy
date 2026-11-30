@@ -100,11 +100,28 @@ case "${HOST_ARCH}" in
   *) TOOL_ARCH=x86_64 ;;
 esac
 
-TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${TOOL_ARCH}.AppImage"
+# Pinned appimagetool. The "continuous" tag is a moving target, which makes a release
+# unreproducible and is a supply-chain risk, so pin the version and verify the digest.
+APPIMAGETOOL_VERSION="1.9.1"
+case "${TOOL_ARCH}" in
+  x86_64) APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0" ;;
+  aarch64) APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158" ;;
+  *) echo "error: no pinned appimagetool digest for ${TOOL_ARCH}" >&2; exit 1 ;;
+esac
+
+TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${TOOL_ARCH}.AppImage"
 TOOL_IMG="${WORK}/appimagetool.AppImage"
-echo "Fetching appimagetool (${TOOL_ARCH} host) for target ARCH=${ARCH_HINT}"
+echo "Fetching appimagetool ${APPIMAGETOOL_VERSION} (${TOOL_ARCH}) for target ARCH=${ARCH_HINT}"
 echo "Output: ${OUT_ABS}"
 curl -fsSL "${TOOL_URL}" -o "${TOOL_IMG}"
+ACTUAL_SHA256="$(sha256sum "${TOOL_IMG}" | awk '{print $1}')"
+if [[ "${ACTUAL_SHA256}" != "${APPIMAGETOOL_SHA256}" ]]; then
+  echo "error: appimagetool checksum mismatch" >&2
+  echo "  expected ${APPIMAGETOOL_SHA256}" >&2
+  echo "  actual   ${ACTUAL_SHA256}" >&2
+  rm -f "${TOOL_IMG}"
+  exit 1
+fi
 chmod +x "${TOOL_IMG}"
 
 cd "${WORK}"
