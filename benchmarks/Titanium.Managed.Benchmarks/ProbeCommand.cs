@@ -38,6 +38,14 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-floor")
+        {
+            int seconds = args.Length > 1 && int.TryParse(args[1], out int parsedFloorSeconds) ? parsedFloorSeconds : 5;
+            int warmup = args.Length > 2 && int.TryParse(args[2], out int parsedFloorWarmup) ? parsedFloorWarmup : 500;
+            QuicFloorProbe.Run(seconds, warmup);
+            return;
+        }
+
         if (kind is "bulk")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
