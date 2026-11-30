@@ -263,6 +263,39 @@ Each entry, when it is tried, has:
 - Re-measurement (linuxmini, 3 BenchmarkDotNet runs, median of the run medians, platform over managed; the baseline is the PQ9 set from the earlier session): QUIC bulk 64 KiB 738.6 to 714.4 µs (-3.3%, run medians 808, 673, 714), ratio 0.219 to 0.195 against a platform median that moved from 161.4 to 139.5 µs; probe `quic-loop bulk 6` three runs 565.6, 566.8, 562.7 µs managed against 608, 739, 628 µs before (-14%), platform 115.0, 138.6, 138.9 µs. QUIC small 100-byte 35.62 to 32.03 µs, QUIC handshake 1.142 ms to 1.027 ms (ratio 1.486); nothing regressed. The gain on the bulk cell is a third of what the hypothesis expected, so the flight cap was a small part of the cost and the per-datagram receive loop is most of it.
 - **Keep.** The bulk cell gains 3.3% in BenchmarkDotNet and 14% in the probe and no cell regressed, so it clears the 3% bar, which is inside the run-to-run spread of the cell. It still fails at 0.20. The miss counter on the bulk cell stays at one (PQ10).
 
+### QUIC datagram path redesign
+
+Not a playbook entry and not PQ12. This is the staged redesign of the QUIC receive and send path (sub-plan 06b): five steps, each its own commit, each re-measured on linuxmini and then kept or reverted. A step is kept when the 64 KiB bulk cell improves by at least 3% and the QUIC handshake and 100-byte cells do not regress by more than 1%. The baseline for each step is a run of the tree just before it, measured in the same session. The numbers recorded for the older commits (714 µs managed against 139 µs platform at `458ff97b3`) are not the baseline for any step here.
+
+#### Step 0: counters and the baseline profile (no behavior change)
+
+Commit `59c961162` adds internal counters (`QuicPathCounters`, off unless a probe turns them on) and `probe quic-loop` prints them per operation: datagrams and wakes of the listener loop and of the client loop, datagrams per wake, ACK-only datagrams sent, reader notifications and reader wake-ups, send system calls, datagrams sent, and thread-pool work items (`ThreadPool.CompletedWorkItemCount`).
+
+Baseline measured on linuxmini at `59c961162` (governor `powersave`, `probe quic-loop <stack> bulk 6`, three runs each, per 64 KiB transfer; the counts are the same in every run, the time is not):
+
+| Counter, managed arm | Per 64 KiB transfer |
+| --- | ---: |
+| Datagrams read by the listener loop (client to server) | 66 |
+| Listener wakes | 66 (1.00 datagrams per wake) |
+| Datagrams read by the client loop (ACKs, server to client) | 34 |
+| Client wakes | 34 (1.00 datagrams per wake) |
+| ACK-only datagrams sent | 33.6 |
+| Reader notifications (`ManagedQuicStream.Notify`) | 133 |
+| Reader wake-ups (a parked `ReadAsync` resumed) | 65 |
+| Datagrams sent | 99.5 |
+| Send system calls | 47 to 48 |
+| Thread-pool work items | 224 (platform arm: 10 to 15) |
+
+`probe quic-loop` time per 64 KiB transfer on the same tree: managed 610.6, 565.2, 572.4 µs; platform 138.9, 117.9, 117.8 µs. Managed allocates about 356 KB per transfer on all threads against about 66 KB platform. BenchmarkDotNet baseline at `98535a645` (three runs, median of the run medians, same machine and session): bulk 744.5 µs managed against 151.0 µs platform (0.203), small 100-byte 33.42 µs against 43.75 µs (1.309), handshake 1131.5 µs against 1700.9 µs (1.503). The managed bulk run medians were 750.8, 744.5, and 667.2 µs, so one run differs from another by up to 12% and the 3% rule is decided on the three-run median with the long probe as a cross-check.
+
+Profile, once, with the tools that are installed:
+
+- `dotnet-counters collect --counters System.Runtime` around the managed bulk probe (8 s): 410,378 thread-pool work items per second, 6,737 monitor lock contentions per second (about 3.7 per transfer), 81 gen0 collections per second, 647 MB allocated per second, and the process burns 4.3 s of user plus 2.9 s of kernel time per second of wall time, which is about seven cores for one connection that moves one 64 KiB transfer at a time.
+- `dotnet-trace collect-linux --profile cpu-sampling` (`cpu-sampling` is a `collect-linux` profile in this tool version; `collect` rejects it, so the trace is system-wide and needs `sudo -n`), 6 s while the managed bulk probe ran: 48% of samples inclusive under `libcoreclr`, 14.7% in `LowLevelLifoSemaphore.Wait` (idle pool threads), 13.6% in `sched_yield` (pool workers spinning for work), 31.6% under a system call, and `UdpSocketTransport.ReceiveAsync` with every continuation it runs inline 6.5%. Task continuation dispatch (`Task.RunContinuations`, `AwaitTaskContinuation.RunOrScheduleAction`) is another 6.5%.
+- `sudo -n perf record -F 5000 -g` of the managed bulk probe (5 s, 191,992 samples): 29.6% inclusive in `sched_yield` and 44% inclusive under a system call, with `sendmsg` 11.2% (`udp_sendmsg` 10.5%). The JIT symbols did not resolve under `sudo`, so the managed frames are raw addresses; the kernel side is the usable part.
+
+Reading: the transfer is 66 receive wakes on the listener, each followed by one flush, one reader notification, and a pool hop, and the pool is spending more time finding work than doing it. Steps 1 to 4 below attack the per-datagram cost and the number of wakes per datagram.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
