@@ -246,6 +246,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         lock (_gate)
         {
+            _core.ObserveTime(TimeProvider.System.GetUtcNow());
             _core.FinishStream(streamId);
         }
     }
@@ -262,6 +263,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
             }
 
+            _core.ObserveTime(TimeProvider.System.GetUtcNow());
             int queued = _core.SendStream(streamId, data);
             if (queued != data.Length && !_core.StreamSendBlocked)
             {

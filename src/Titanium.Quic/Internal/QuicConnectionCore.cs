@@ -230,6 +230,7 @@ internal sealed partial class QuicConnectionCore
         Consider(PaceDeadline(), ref soonest);
         Consider(_idleDeadline, ref soonest);
         Consider(_keepAliveDeadline, ref soonest);
+        Consider(AckDeadline, ref soonest);
         return soonest;
     }
 
@@ -282,6 +283,7 @@ internal sealed partial class QuicConnectionCore
             return true;
         }
 
+        SendDueAcknowledgement(now);
         bool sentKeepAlive = false;
         if (KeepAliveDue(now))
         {
@@ -365,6 +367,17 @@ internal sealed partial class QuicConnectionCore
         if (IndexOf(path) < 0)
         {
             _paths.Add(new PathState { Path = path });
+        }
+    }
+
+    internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
+
+    /// <summary>Moves the clock forward for work the application starts between datagrams, so an acknowledgement it carries reports the time it waited.</summary>
+    internal void ObserveTime(DateTimeOffset now)
+    {
+        if (now > _now)
+        {
+            _now = now;
         }
     }
 

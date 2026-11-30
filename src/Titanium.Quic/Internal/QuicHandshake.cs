@@ -118,6 +118,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private QuicAckTracker _acksApplication = new();
 
+    // Application-space acknowledgements are held back: one packet waits for a second packet, for
+    // the next STREAM packet this endpoint sends, or for the delay below, whichever comes first.
+    private int _applicationUnacked;
+
+    private DateTimeOffset? _applicationAckDeadline;
+
+    private DateTimeOffset _applicationLargestAt;
+
+    internal DateTimeOffset? AckDeadline => _applicationAckDeadline;
+
     internal bool IsClosed { get; private set; }
 
     internal bool ClosedByStatelessReset { get; private set; }
@@ -415,6 +425,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 }
                 else
                 {
+                    ulong? previousLargest = Acks(kind).Largest;
+                    bool inOrder = previousLargest is null ? packetNumber == 0 : packetNumber == previousLargest.Value + 1;
                     Acks(kind).Accept(packetNumber);
                     if (hold)
                     {
@@ -427,7 +439,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         bool eliciting = TakePayload(kind, plain.AsSpan(0, plainLength));
                         if (eliciting && !IsClosed)
                         {
-                            StageAck(kind);
+                            AcknowledgeEliciting(kind, inOrder);
                         }
                     }
 
@@ -1685,6 +1697,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
         int used = 0;
+
+        // A pending acknowledgement rides in the first packet this call stages. It stays pending
+        // until that packet is staged, so a packet the window refuses does not lose it.
+        Span<byte> pendingAck = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
+        int ackLength = _applicationUnacked > 0 ? WriteApplicationAck(pendingAck) : 0;
+        if (frameRoom - ackLength <= StreamFrameHeaderMaximum)
+        {
+            ackLength = 0;
+        }
+
         try
         {
             for (int i = 0; i < ready.Count; i++)
@@ -1697,7 +1719,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     // Frame straight out of the stream's pooled block, so no intermediate array holds
                     // the payload. A frame never spans two blocks because the writer needs one span.
                     int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
-                    int chunk = (int)Math.Min(Math.Min(frameRoom - header, end - at), outgoing.UntilBlockEnd(at));
+                    int chunk = (int)Math.Min(Math.Min(frameRoom - ackLength - header, end - at), outgoing.UntilBlockEnd(at));
                     bool lastByte = at + chunk == end && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
                     var stream = new QuicFrame
                     {
@@ -1708,7 +1730,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         Fin = lastByte,
                         Data = outgoing.Slice(at, chunk),
                     };
-                    int count = QuicFrameWriter.Write(in stream, default, frame.AsSpan(0, frameRoom));
+                    int count = QuicFrameWriter.Write(in stream, default, frame.AsSpan(ackLength, frameRoom - ackLength));
+                    if (count > 0 && ackLength > 0)
+                    {
+                        pendingAck[..ackLength].CopyTo(frame);
+                        count += ackLength;
+                    }
+
                     used = count;
                     if (count == 0 || !_loss.Allows(held + count + 64))
                     {
@@ -1723,6 +1751,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     {
                         ReturnUnsent(ready, i, at);
                         return;
+                    }
+
+                    if (ackLength > 0)
+                    {
+                        AcknowledgementSent(QuicPacketKind.OneRtt);
+                        ackLength = 0;
                     }
 
                     held += stagedBytes;
@@ -1779,6 +1813,82 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    // Handshake packets and the Initial space are acknowledged at once, as is any 1-RTT packet that
+    // arrives out of order (RFC 9000 section 13.2.1). Otherwise the second unacknowledged packet is
+    // acknowledged at once and the first waits for the delay below or for a packet to ride in.
+    private void AcknowledgeEliciting(QuicPacketKind kind, bool inOrder)
+    {
+        if (kind != QuicPacketKind.OneRtt || !HandshakeComplete || !inOrder)
+        {
+            StageAck(kind);
+            return;
+        }
+
+        _applicationLargestAt = _now;
+        _applicationUnacked++;
+        if (_applicationUnacked >= 2)
+        {
+            StageAck(kind);
+            return;
+        }
+
+        _applicationAckDeadline = _now + QuicLossRecovery.MaxAckDelay;
+    }
+
+    internal void SendDueAcknowledgement(DateTimeOffset now)
+    {
+        if (_applicationAckDeadline is DateTimeOffset due && now >= due)
+        {
+            StageAck(QuicPacketKind.OneRtt);
+
+            // A deadline that outlives a refused acknowledgement would make the timer loop spin.
+            _applicationAckDeadline = null;
+        }
+    }
+
+    private void AcknowledgementSent(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            _applicationUnacked = 0;
+            _applicationAckDeadline = null;
+        }
+    }
+
+    // The ACK frame for the 1-RTT space with the delay since the largest packet arrived, or 0 when there is nothing to say.
+    private int WriteApplicationAck(Span<byte> frame)
+    {
+        Span<QuicAckRange> ranges = _ackRanges;
+        int rangeCount = _acksApplication.Fill(ranges, out ulong largest);
+        if (rangeCount == 0)
+        {
+            return 0;
+        }
+
+        var ack = new QuicFrame
+        {
+            Kind = QuicFrameKind.Ack,
+            LargestAcknowledged = largest,
+            AckDelay = AckDelayUnits(),
+            AckRangeCount = rangeCount,
+        };
+        return QuicFrameWriter.Write(in ack, ranges, frame);
+    }
+
+    // The peer's ack_delay_exponent is the default of 3, so one unit is 8 microseconds, or 80 ticks.
+    private ulong AckDelayUnits()
+    {
+        if (_applicationUnacked == 0 || _applicationLargestAt == default || _now <= _applicationLargestAt)
+        {
+            return 0;
+        }
+
+        long ticks = (_now - _applicationLargestAt).Ticks;
+        long units = ticks / 80;
+        long cap = (long)(QuicLossRecovery.MaxAckDelay.Ticks / 80);
+        return (ulong)(units > cap ? cap : units);
+    }
+
     private void StageAck(QuicPacketKind kind)
     {
         QuicPacketProtector? protector = Protector(kind, send: true);
@@ -1787,24 +1897,34 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        Span<QuicAckRange> ranges = _ackRanges;
-        int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
-        if (rangeCount == 0)
+        Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
+        int written;
+        if (kind == QuicPacketKind.OneRtt)
         {
-            return;
+            written = WriteApplicationAck(frame);
+        }
+        else
+        {
+            Span<QuicAckRange> ranges = _ackRanges;
+            int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
+            if (rangeCount == 0)
+            {
+                return;
+            }
+
+            var ack = new QuicFrame
+            {
+                Kind = QuicFrameKind.Ack,
+                LargestAcknowledged = largest,
+                AckRangeCount = rangeCount,
+            };
+            written = QuicFrameWriter.Write(in ack, ranges, frame);
         }
 
-        Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
-        var ack = new QuicFrame
-        {
-            Kind = QuicFrameKind.Ack,
-            LargestAcknowledged = largest,
-            AckRangeCount = rangeCount,
-        };
-        int written = QuicFrameWriter.Write(in ack, ranges, frame);
         if (written > 0)
         {
             SealAndStage(kind, protector, frame[..written], 0, countCongestion: false);
+            AcknowledgementSent(kind);
         }
 
         // The peer repeats an Initial when the ServerHello is lost. Answer that repeat immediately.

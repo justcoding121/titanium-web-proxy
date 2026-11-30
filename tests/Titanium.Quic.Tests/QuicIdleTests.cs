@@ -90,7 +90,7 @@ public sealed class QuicIdleTests
         var ack = new QuicFrame
         {
             Kind = QuicFrameKind.Ack,
-            LargestAcknowledged = 1,
+            LargestAcknowledged = client.LastSentApplication,
             AckRangeCount = 1,
         };
         int written = QuicFrameWriter.Write(in ack, ranges, frame);

@@ -160,6 +160,11 @@ public sealed class QuicCampaignTests
         server.HandleDatagram(time, buffer.AsSpan(0, count), Rebound);
         Assert.IsFalse(server.IsClosed);
         Assert.IsFalse(server.IsPathValidated(Rebound));
+
+        // A lone ack-eliciting packet is acknowledged when the acknowledgement delay runs out.
+        Assert.AreEqual(0, server.PollTransmit(time, buffer, out _));
+        time += QuicLossRecovery.MaxAckDelay;
+        server.HandleTimeout(time);
         int reply = server.PollTransmit(time, buffer, out PathInfo path);
         Assert.IsTrue(reply > 0);
         Assert.IsTrue(path.Equals(Rebound));
