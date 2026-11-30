@@ -183,6 +183,11 @@ EOF
 }
 
 package_install_present() {
+    # TITANIUM_IGNORE_PACKAGE_INSTALL=1 lets the smoke test exercise the launcher path on a
+    # machine that also has the deb/rpm installed (the default flow defers to the package).
+    if [ "${TITANIUM_IGNORE_PACKAGE_INSTALL:-}" = "1" ]; then
+        return 1
+    fi
     [ -x /opt/titanium-inspector/TitaniumInspector ]
 }
 
@@ -386,9 +391,14 @@ main() {
     else
         install_inspector "$root"
         say ""
-        say "Installed Titanium Inspector to $HOME/.local/share/TitaniumInspector"
-        say "Open it from your app menu (search for Titanium Inspector)."
-        path_hint
+        if package_install_present; then
+            say "The packaged version at /opt/titanium-inspector is the one on your app menu."
+            say "This installer did not add a second launcher."
+        else
+            say "Installed Titanium Inspector to $HOME/.local/share/TitaniumInspector"
+            say "Open it from your app menu (search for Titanium Inspector)."
+            path_hint
+        fi
         say ""
         say "Uninstall with: curl -fsSL $SITE/install.sh | sh -s -- --uninstall"
     fi

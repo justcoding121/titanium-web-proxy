@@ -303,11 +303,14 @@ public class UpdateServiceTests
             "8.0.4",
             "Stable",
             UpdateApplyKind.Deb);
-        StringAssert.Contains(script, "pkexec dpkg -i");
-        StringAssert.Contains(script, "sudo -n dpkg -i");
+        StringAssert.Contains(script, "/usr/bin/apt-get");
+        StringAssert.Contains(script, "install -y");
+        StringAssert.Contains(script, "pkexec");
         StringAssert.Contains(script, "nohup \"$relaunch\"");
         Assert.IsFalse(script.Contains("settings.json", StringComparison.Ordinal));
         Assert.IsFalse(script.Contains("unzip", StringComparison.Ordinal));
+        // dpkg remains only as the fallback when apt-get is absent.
+        Assert.IsFalse(script.Contains("sudo -n dpkg -i", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -356,8 +359,11 @@ public class UpdateServiceTests
             "9.0.0",
             "Stable",
             UpdateApplyKind.AppImage);
-        StringAssert.Contains(script, "cp -f \"$package\" \"$relaunch\"");
+        StringAssert.Contains(script, "mv -f \"$tmp\" \"$relaunch\"");
+        StringAssert.Contains(script, "chmod +x \"$tmp\"");
         Assert.IsFalse(script.Contains("unzip", StringComparison.Ordinal));
+        // The image is replaced atomically, never written over while it is running.
+        Assert.IsFalse(script.Contains("cp -f \"$package\" \"$relaunch\"", StringComparison.Ordinal));
     }
 
     [TestMethod]

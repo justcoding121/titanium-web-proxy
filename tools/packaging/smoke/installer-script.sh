@@ -22,6 +22,10 @@ if [ "$(id -u)" = "0" ]; then
   export TITANIUM_ALLOW_ROOT_INSTALL=1
 fi
 
+# Exercise the launcher path even when this host also has the deb/rpm installed;
+# otherwise the installer defers to the package and the assertions below test nothing.
+export TITANIUM_IGNORE_PACKAGE_INSTALL=1
+
 echo "Installing $product from $(basename "$img") into $HOME"
 if [ "$product" = "cli" ]; then
   sh "$script" cli --from-file "$img" >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
