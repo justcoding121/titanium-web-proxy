@@ -22,7 +22,9 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | Windows | TLS 1 KiB exchange, loopback | 1.47 | 1.08 | yes | `PASS` |
 | Windows | TLS 100-byte exchange, in-memory | 1.11 | 1.26 | yes | `PASS` |
 | Windows | TLS 1 KiB exchange, in-memory | 1.05 | 1.17 | yes | `PASS` |
-| Windows | QUIC handshake, small, bulk | — | — | — | managed-only, no platform listener on Windows |
+| Windows | QUIC handshake, loopback | — | 1.91 | n/a | `PASS` (2026-11-30, `TITANIUM_QUIC_PLATFORM_LISTENER=1`; no earlier platform run) |
+| Windows | QUIC 100-byte exchange, 50 on one stream | — | 1.30 | n/a | `PASS` (same run) |
+| Windows | QUIC 64 KiB, loopback, 8 KiB writes | — | 0.41 | n/a | `FAIL` (same run: 863 µs managed against 349 µs platform) |
 | linuxmini | TLS full handshake, loopback | 0.74 | 1.06 | yes | `PASS` |
 | linuxmini | TLS full handshake, in-memory | 0.69 | 1.07 | yes | `PASS` |
 | linuxmini | TLS resumed handshake, loopback | 0.81 | 1.62 | no | `PASS` |
@@ -35,14 +37,14 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | linuxmini | TLS 1 KiB exchange, loopback | 1.10 | 1.07 | yes | `PASS` |
 | linuxmini | TLS 100-byte exchange, in-memory | 0.97 | 0.997 | yes | `PASS (noise)` |
 | linuxmini | TLS 1 KiB exchange, in-memory | 0.99 | 1.03 | yes | `PASS` |
-| linuxmini | QUIC handshake, loopback | 0.68 | 1.49 | no | `PASS` |
-| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.35 | 1.20 | yes | `PASS` |
-| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.07 | 0.20 | no | `FAIL` |
+| linuxmini | QUIC handshake, loopback | 0.68 | 1.47 | no | `PASS` (2026-11-30, `92611a08d`) |
+| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.35 | 1.19 | yes | `PASS` (same run) |
+| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.07 | 0.45 | no | `FAIL` (same run: 315.8 µs managed against 141.3 µs platform; was 0.20) |
 | macmini | all TLS and QUIC cells | — | — | — | managed-only: the platform TLS provider refuses TLS 1.3, and no platform QUIC listener was started |
 
-Twelve of the twelve Windows TLS cells pass. linuxmini passes all twelve TLS cells (one of them, the in-memory 100-byte exchange at 0.997, in the noise band) and two of the three QUIC cells, the handshake (1.49) and the 100-byte exchange (1.20). The QUIC 64 KiB bulk (0.20) still fails. macmini contributes managed-only numbers and no parity verdicts.
+Twelve of the twelve Windows TLS cells pass. linuxmini passes all twelve TLS cells (one of them, the in-memory 100-byte exchange at 0.997, in the noise band) and two of the three QUIC cells, the handshake (1.47) and the 100-byte exchange (1.19). The QUIC 64 KiB bulk (0.45, was 0.20) still fails, and so does the same cell on Windows (0.41) now that the platform listener ran there. macmini contributes managed-only numbers and no parity verdicts. The QUIC rows were re-measured on 2026-11-30 at `92611a08d` after the datagram path redesign; the other rows on this page are from the dates stated above.
 
-Of the twenty-seven cells that carry a platform reference, twenty-six pass and one fails. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
+With the three Windows QUIC cells added on 2026-11-30 there are thirty cells that carry a platform reference, twenty-eight pass and two fail (the QUIC 64 KiB bulk on linuxmini at 0.45 and on Windows at 0.41); the paragraph that follows is the count before that run. Of the twenty-seven cells that carried a platform reference, twenty-six passed and one failed. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
 
 ### What the two linuxmini TLS bulk rows mean
 
@@ -361,15 +363,48 @@ Counters per 64 KiB transfer (3b to 4): send calls 23.2 to 12.5, ACK-only datagr
 
 - **Keep.** Bulk improves 41% and the other two cells did not regress.
 
+#### Step 5: dedicated listener receive thread (not run)
+
+The plan runs this step only if the bulk cell is still below 0.60 after steps 1 to 4, and it was (0.45). It was not run, for three reasons. The counters say the listener wake is no longer the cost: a transfer wakes the listener 2.5 times (66 before) and the client loop 4.5 times, so a thread that removes the listener's wake can save at most 2.5 pool hops of a 316 µs transfer. A listener thread has to run the same flush path, and that path awaits a send; blocking a thread on it would need `Task.Wait` or `.Result`, which `Titanium.Quic` bans, so the thread would hand the work back to the pool and keep the hop. And the step was specified as an experiment to measure against the async loop, with the bulk cell 2.2 times slower than the platform arm, so a gain of that size does not change the verdict. The measured per-step table below is the whole of the redesign.
+
+#### QUIC datagram path redesign: summary and accepted-shortfall candidate
+
+Per-step results on linuxmini (the tree before the step against the step, same session, alternated; the step-1 and step-2 rows are pooled or single-block numbers, see their sections):
+
+| Step | Change | Bulk 64 KiB | Handshake | Small 100-byte | Outcome |
+| --- | --- | ---: | ---: | ---: | --- |
+| 0 | counters | n/a | n/a | n/a | recorded |
+| 1 | per-datagram costs | -7 to -11% | -3 to +2% | +3.5 to +10.7% | reverted (100-byte over 1%) |
+| 2 | queued datagrams per wake | -4.7% (pooled) | +2.8% | +5.4% | reverted (re-applied inside step 3) |
+| 3a | one flush and one reader wake per batch | -21.1% | +2.5% | +4.5% (probe +0.9%) | kept |
+| 3b | acknowledge a batch once | -4.5% (probe -3.0%) | -0.3% | -1.4% | kept |
+| 4 | one segmented send for a short last datagram, no per-send allocations | -40.7% | -2.6% | -1.9% | kept |
+| 5 | dedicated receive thread | not run | | | see above |
+
+End to end, three Release BenchmarkDotNet runs on linuxmini, median of the run medians, platform over managed: before the redesign bulk 744.5 against 151.0 µs (0.203), small 33.42 against 43.75 µs (1.309), handshake 1131.5 against 1700.9 µs (1.503); after, at `92611a08d`, bulk 315.8 against 141.3 µs (0.447), small 35.46 against 42.27 µs (1.192), handshake 1259.9 against 1847.2 µs (1.466). A second set of three runs on the same code read bulk 324.7 against 127.8 µs (0.394), small 31.99 against 41.04 µs (1.283), handshake 1153.7 against 1785.9 µs (1.548); the platform bulk run medians alone moved between 112.4 and 166.1 µs in the first set, so the bulk ratio is 0.39 to 0.45. The Windows run with the platform listener read bulk 863.4 against 349.5 µs (0.405), small 67.8 against 87.9 µs (1.296), handshake 2287.9 against 4375.6 µs (1.913). The managed-only macmini cells (portable path, no batch calls) read bulk 1.408 ms, small 118.9 µs, handshake 9.63 ms, against 2.815 ms, 184.9 µs, and 12.53 ms before.
+
+Counters per 64 KiB transfer, managed arm (`probe quic-loop managed bulk`), before and after: listener wakes 66 to 2.5, datagrams per listener wake 1.00 to 25.4, client wakes 34 to 4.5, ACK-only datagrams 33.6 to 4.4, reader notifications 133 to 14.9, reader wake-ups 65 to 5.8, send calls 47 to 12.5, thread-pool work items 224 to 35 (platform 10 to 15). The probe time per transfer fell from 562.6 to 237.7 µs.
+
+Remaining cost, for an accepted-shortfall decision: the managed bulk cell is 316 µs for 56 data datagrams, which is about 5.6 µs a datagram against 2.5 µs for the platform stack (141 µs), and 2.2 times the platform time. The managed arm still allocates about 229 KB per transfer against 69 KB platform (a copy of each received datagram, the staged-packet buffers, and the per-datagram byte arrays), and does 35 thread-pool work items against 10 to 15. Those are per-datagram costs inside the cores (AEAD, framing, and the allocations), not wakes or system calls: the transfer is now 2.5 listener wakes, 4.5 client wakes, and 12.5 send calls. Closing the rest would take work on per-packet allocation and cryptography, which is a different redesign from this one, and a second redesign was not started.
+
+- **BLOCKED.** The linuxmini QUIC 64 KiB bulk cell is 0.45 (0.39 in a second set), below the 0.98 floor. The handshake (1.47) and 100-byte (1.19) cells pass. The shortfall is recorded here as a candidate for an accepted-shortfall decision; the Inspector default is not flipped.
+
 ### Managed-stack request rate
 
-Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
+Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
 
-- Steady state, keep-alive `twp-reverse-http1-tls-ka-tiny`: baseline median 20175.5, candidate median 21734.2, ratio 1.077. The five pair ratios are 1.482, 1.080, 1.035, 1.069, and 1.060 (median 1.069). Mean paired delta +14.51%, 95% CI [-8.95%, +37.96%]. Gate PASS.
-- New connection `twp-reverse-http1-tls-nc-tiny`: baseline median 987.6, candidate median 998.9, ratio 1.011. The five pair ratios are 1.124, 1.016, 1.011, 1.067, and 0.999 (median 1.016). Mean paired delta +4.33%, 95% CI [-2.12%, +10.77%]. Gate PASS. Pair 5 alone is 0.999; the median of the five rates is above 1.00.
-- `INSPECTOR_FLIP_ELIGIBLE=true`. Both gates pass.
+Run 46378182192 (current):
 
-The analyzer keep gate is a different rule (a 2% confidence-interval gain, and RSS). It failed ka-tiny because RSS rose 18.89% and nc-tiny because the request-rate gain sat inside the noise band. Those rows are not this parity gate. `twp-reverse-http1-tls-ka-256k` is not a gate (request rate +9.89%, noise). The linuxmini QUIC 64 KiB bulk cell is unchanged by this measurement.
+- Steady state, keep-alive `twp-reverse-http1-tls-ka-tiny`: baseline median 19523.1, candidate median 20553.5, ratio 1.053. The five pair ratios are 1.468, 1.099, 0.953, 1.040, and 1.004 (median 1.040). Mean paired delta +11.28%, 95% CI [-14.23%, +36.79%]. Gate PASS. The first pair's baseline (14133.9, the cold first run) is what makes the mean large; pair 3 alone is below 1.00 (0.953).
+- New connection `twp-reverse-http1-tls-nc-tiny`: baseline median 946.3, candidate median 972.9, ratio 1.028. The five pair ratios are 1.166, 1.028, 1.012, 1.003, and 1.017 (median 1.017). Mean paired delta +4.54%, 95% CI [-3.94%, +13.02%]. Gate PASS.
+- `INSPECTOR_FLIP_ELIGIBLE=true`. Both gates pass. The QUIC redesign does not touch this TCP and TLS path, so the change from the earlier run (steady 1.077 to 1.053, new-connection 1.011 to 1.028) is run-to-run noise.
+
+Run 46347364299 (earlier, before the QUIC redesign):
+
+- Steady state: baseline median 20175.5, candidate median 21734.2, ratio 1.077. The five pair ratios are 1.482, 1.080, 1.035, 1.069, and 1.060 (median 1.069). Mean paired delta +14.51%, 95% CI [-8.95%, +37.96%]. Gate PASS.
+- New connection: baseline median 987.6, candidate median 998.9, ratio 1.011. The five pair ratios are 1.124, 1.016, 1.011, 1.067, and 0.999 (median 1.016). Mean paired delta +4.33%, 95% CI [-2.12%, +10.77%]. Gate PASS.
+
+The analyzer keep gate is a different rule (a 2% confidence-interval gain, and RSS). In the earlier run it failed ka-tiny because RSS rose 18.89% and nc-tiny because the request-rate gain sat inside the noise band; in run 46378182192 it fails ka-tiny only (RSS +17.60%) and passes nc-tiny and ka-256k. Those rows are not this parity gate. `twp-reverse-http1-tls-ka-256k` is not a gate (request rate +14.33%, noise). The linuxmini QUIC 64 KiB bulk cell is unchanged by this measurement.
 
 ### Constant-time evidence
 

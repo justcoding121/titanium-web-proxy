@@ -380,11 +380,13 @@ The platform half is a `libmsquic` 2.6.4 build extracted under `~/opt/msquic/ext
 
 | Cell | Platform median | Managed median | Ratio | Gate |
 | --- | ---: | ---: | ---: | --- |
-| Handshake, loopback | 1.527 ms | 1.027 ms | 1.49 | 0.90, met |
-| 100-byte exchange, 50 on one stream | 38.55 µs | 32.03 µs | 1.20 | 0.90, met; 0.98 parity floor, met |
-| 64 KiB, loopback, 8 KiB writes | 139.5 µs | 714.4 µs | 0.20 | recorded; no portable numeric gate |
+| Handshake, loopback | 1.847 ms | 1.260 ms | 1.47 | 0.90, met |
+| 100-byte exchange, 50 on one stream | 42.27 µs | 35.46 µs | 1.19 | 0.90, met; 0.98 parity floor, met |
+| 64 KiB, loopback, 8 KiB writes | 141.3 µs | 315.8 µs | 0.45 | recorded; no portable numeric gate; below the 0.98 parity floor |
 
-These rows were re-measured on 2026-11-29 at `1715273f4` (three Release runs), after the fully optimized datagram path (PQ9) and the 64 KiB application flight cap (PQ11) recorded in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`. The small exchange moved from 0.95 to 1.20 because the benchmark cell runs for about 30 ms after setup and so measured tier-0 code; the bulk cell is still at 0.20 and is bound by the receive loop's per-datagram cost. The paragraph that follows describes the run at `6f958907b`, which is the one before those two entries.
+These rows were re-measured on 2026-11-30 at `92611a08d` (three Release runs, the median of the run medians), after the QUIC datagram path redesign recorded under "QUIC datagram path redesign" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`: the listener takes the queued datagrams of one wake as a batch (one `recvmmsg` that keeps each datagram's source address), sends and wakes readers once per connection per batch, acknowledges a batch once, and sends a flight whose last datagram is shorter as one segmented send. The 64 KiB bulk managed median moved from 744.5 µs (the same tree before the redesign, measured in the same session) to 315.8 µs, and the ratio from 0.20 to 0.45; a second set of three runs on the same code read 324.7 µs against 127.8 µs (0.39). It still fails the 0.98 floor. The platform bulk median moved between 112.4 and 166.1 µs across the three runs. Per 64 KiB transfer the listener now wakes 2.5 times (it woke 66 times) and takes 25 datagrams per wake. The remaining cost is about 5.6 µs per datagram against 2.5 µs for the platform stack, and the managed arm allocates about 229 KB per transfer against 69 KB. The handshake and the 100-byte exchange did not regress (steady-state probe: 100-byte +0.9%, inside the noise of the machine).
+
+The re-measurement before that one, on 2026-11-29 at `1715273f4` (three Release runs), came after the fully optimized datagram path (PQ9) and the 64 KiB application flight cap (PQ11) recorded in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`. The small exchange moved from 0.95 to 1.20 because the benchmark cell runs for about 30 ms after setup and so measured tier-0 code; the bulk cell is still at 0.20 and is bound by the receive loop's per-datagram cost. The paragraph that follows describes the run at `6f958907b`, which is the one before those two entries.
 
 The earlier re-measurement on 2026-11-29 at `6f958907b`, after the sent-number ranges, the delayed acknowledgement, and the AES-NI header-protection mask recorded in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`. The handshake passes at 1.46, the small exchange is at 0.95 (intervals overlap, below the 0.98 parity floor), and the 64 KiB bulk is at 0.19. The platform bulk cell moved between 124.8, 166.1, and 174.6 µs across the three runs. A profile of the small exchange shows no product frame above 0.5% of samples; the bulk cell costs about 16 µs per datagram against about 3 µs on the platform stack, a per-datagram receive and thread-hop cost that needs a different receive loop. The paragraphs below describe the earlier run at `4ddf70612`, which is after D3 and D4. The first run of these cells recorded handshake 0.355, small 0.306, and bulk 0.012; D3 then re-measured handshake 0.661, small 0.434, and bulk 0.068. The handshake and bulk rows have moved by roughly the same amount twice, and the small row moved from 0.434 to 0.35 between the D3 run and this one, so the small cell is the one whose direction is not settled.
 
@@ -392,17 +394,19 @@ The platform bulk cell moved between 112.2, 201.1, and 129.6 µs across the thre
 
 ## Managed QUIC on this PC and on macmini
 
-Neither of these machines ran a platform QUIC listener, so these are managed-only cells with no ratio. They are here so a reader can see the managed stack's own numbers on three machines.
+macmini has no platform QUIC listener, so its cells are managed-only with no ratio. This PC ran the platform listener for the 2026-11-30 re-measurement (`TITANIUM_QUIC_PLATFORM_LISTENER=1`, the platform arm on the same `System.Net.Quic`), so it carries a ratio. They are here so a reader can see the managed stack's own numbers on three machines.
 
 | | This PC | macmini |
 | --- | --- | --- |
 | OS | Windows 11 (10.0.26300) | macOS 26.6.2 (25G83) |
 | CPU | AMD Ryzen 5 7640HS | Apple M1, 8 cores |
-| Handshake, loopback | 3.878 ms | 12.53 ms |
-| 100-byte exchange, 50 on one stream | 160.8 µs | 184.9 µs |
-| 64 KiB, loopback, 8 KiB writes | 2.692 ms | 2.815 ms |
+| Handshake, loopback | 2.288 ms managed, 4.376 ms platform (ratio 1.91) | 9.63 ms |
+| 100-byte exchange, 50 on one stream | 67.8 µs managed, 87.9 µs platform (ratio 1.30) | 118.9 µs |
+| 64 KiB, loopback, 8 KiB writes | 863.4 µs managed, 349.5 µs platform (ratio 0.41) | 1.408 ms |
 
-Managed-only exports are in `src/Titanium.Quic/design/perf-baselines/local-windows/` and `src/Titanium.Quic/design/perf-baselines/macmini/`. The macmini handshake cell is wide (10.03 to 13.58 ms across runs) and the machine carries background window-server work, so treat that row as coarse.
+These cells were re-measured on 2026-11-30 at `92611a08d`, three Release runs, median of the run medians, after the datagram path redesign in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`. Before it, this PC's managed cells were 3.878 ms, 160.8 µs, and 2.692 ms, and macmini's were 12.53 ms, 184.9 µs, and 2.815 ms, so the portable path (the plain socket receive, with no batch call) did not regress on either machine; the 64 KiB cell is 3.1 times faster on this PC and 2.0 times faster on macmini. The Windows ratio at 64 KiB (0.41) fails the 0.98 floor like linuxmini's. The macmini rows are the portable path only: the batch read and the segmented send are Linux calls inside `Titanium.Quic.UdpOffload`, and the listener there takes a datagram that is already queued without a second wait.
+
+Earlier managed-only exports are in `src/Titanium.Quic/design/perf-baselines/local-windows/` and `src/Titanium.Quic/design/perf-baselines/macmini/`. The macmini handshake cell is wide (10.03 to 13.58 ms across runs) and the machine carries background window-server work, so treat that row as coarse.
 
 The handshake cell is connect, accept, and close, five times per invoke, and the median is one handshake. It does not open a stream. The small cell is fifty 100-byte echoes on the one bidirectional stream, and the median is one echo. The bulk cell is one 64 KiB transfer on a connection opened before the timed loop. The managed stream window is 1 MiB and is not raised, so the repeated cell stays at 64 KiB: one jitting call, one warmup, and ten iterations fit in that window.
 
