@@ -28,6 +28,9 @@ internal static class CliInstallKindDetector
     /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPIMAGE.</summary>
     internal static string? AppImageEnvForTests { get; set; }
 
+    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPDIR.</summary>
+    internal static string? AppDirForTests { get; set; }
+
     /// <summary>Test hook: replaces the AppImage existence probe.</summary>
     internal static Func<string, bool> AppImageExistsForTests { get; set; } = File.Exists;
 
@@ -41,12 +44,28 @@ internal static class CliInstallKindDetector
         (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-    /// <summary>The running AppImage path, or null when not AppImage-hosted.</summary>
+    /// <summary>
+    ///     The running AppImage path, or null when not AppImage-hosted.
+    /// </summary>
+    /// <remarks>
+    ///     <c>APPIMAGE</c> is inherited by every child process, so a deb or zip CLI started from
+    ///     an AppImage app's terminal would otherwise believe it is that AppImage and replace the
+    ///     wrong file. Require <c>APPDIR</c> to be the mount this process runs from.
+    /// </remarks>
     internal static string? RunningAppImage()
     {
         var value = AppImageEnvForTests ?? Environment.GetEnvironmentVariable("APPIMAGE");
         if (string.IsNullOrWhiteSpace(value))
             return null;
+
+        var appDir = AppDirForTests ?? Environment.GetEnvironmentVariable("APPDIR");
+        if (string.IsNullOrWhiteSpace(appDir))
+            return null;
+
+        var mount = Path.TrimEndingDirectorySeparator(appDir);
+        if (!BaseDirectory.StartsWith(mount + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            return null;
+
         return AppImageExistsForTests(value) ? value : null;
     }
 
@@ -101,14 +120,14 @@ internal static class CliInstallKindDetector
 
     private static bool DefaultPackageOwned(string kind)
     {
+        // Ask the package manager whether the package owns the binary, not just whether the
+        // package has any state. `dpkg-query -W` also succeeds for a removed package that left
+        // config files behind, which would report a deb install for a stale copy.
         if (kind == "deb")
-            return PackageQuerySucceeds("/usr/bin/dpkg-query", "-W", "titanium-cli");
+            return PackageQuerySucceeds("/usr/bin/dpkg-query", "-S", "/opt/titanium-cli/titanium");
 
         if (kind == "rpm")
-        {
-            // zypper and dnf both accept -q; try the absolute rpm path first.
-            return PackageQuerySucceeds("/usr/bin/rpm", "-q", "titanium-cli");
-        }
+            return PackageQuerySucceeds("/usr/bin/rpm", "-qf", "/opt/titanium-cli/titanium");
 
         return false;
     }

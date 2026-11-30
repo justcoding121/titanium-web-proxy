@@ -30,6 +30,7 @@ public class CliInstallKindTests
     {
         CliInstallKindDetector.BaseDirectoryForTests = null;
         CliInstallKindDetector.AppImageEnvForTests = null;
+        CliInstallKindDetector.AppDirForTests = null;
         CliInstallKindDetector.AppImageExistsForTests = File.Exists;
         CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
     }
@@ -42,16 +43,49 @@ public class CliInstallKindTests
         CliInstallKindDetector.AppImageExistsForTests = _ => true;
         CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli-linux-x64.AppImage";
         CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_x/usr/bin";
+        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x";
 
         Assert.AreEqual(CliInstallKind.AppImage, CliInstallKindDetector.Detect());
     }
 
     [TestMethod]
+    public void Detect_IgnoresAnInheritedAppImage_WhenNotRunningFromItsMount()
+    {
+        RequireLinux();
+
+        // A shell started from an AppImage IDE exports APPIMAGE to every child. A deb CLI started
+        // there must not think it is that image, or `titanium update` would replace another app.
+        CliInstallKindDetector.AppImageExistsForTests = _ => true;
+        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/OtherApp.AppImage";
+        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_other";
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "deb";
+
+        Assert.AreEqual(CliInstallKind.Deb, CliInstallKindDetector.Detect());
+    }
+
+    [TestMethod]
+    public void Detect_IgnoresAnInheritedAppImage_WhenNoAppDirIsSet()
+    {
+        RequireLinux();
+
+        CliInstallKindDetector.AppImageExistsForTests = _ => true;
+        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/OtherApp.AppImage";
+        CliInstallKindDetector.AppDirForTests = null;
+        CliInstallKindDetector.BaseDirectoryForTests = "/home/u/.local/lib/titanium-cli";
+
+        Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
+    }
+
+    [TestMethod]
     public void Detect_IgnoresAppImageEnv_WhenTheFileIsGone()
     {
+        RequireLinux();
+
         CliInstallKindDetector.AppImageExistsForTests = _ => false;
         CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/missing.AppImage";
-        CliInstallKindDetector.BaseDirectoryForTests = "/home/u/.local/lib/titanium-cli";
+        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_missing";
+        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_missing/usr/bin";
 
         Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
     }
@@ -134,18 +168,61 @@ public class CliInstallKindTests
     {
         // Even when the tool is missing in this container, the returned command must be a
         // package manager invocation rather than a file copy into the install directory.
-        var (debTool, debArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Deb, "/tmp/a.deb");
+        var (debTool, debArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Deb, "/tmp/a.deb", downgrade: false);
         var debIsApt = debTool.EndsWith("apt-get", StringComparison.Ordinal);
         var debIsDpkg = debTool.EndsWith("dpkg", StringComparison.Ordinal);
         Assert.IsTrue(debIsApt || debIsDpkg, "unexpected deb tool: " + debTool);
         CollectionAssert.Contains(debArgs, debIsApt ? "install" : "-i");
         CollectionAssert.Contains(debArgs, "/tmp/a.deb");
 
-        var (rpmTool, rpmArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Rpm, "/tmp/a.rpm");
+        var (rpmTool, rpmArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Rpm, "/tmp/a.rpm", downgrade: false);
         Assert.IsTrue(
             rpmTool.EndsWith("dnf", StringComparison.Ordinal) || rpmTool.EndsWith("rpm", StringComparison.Ordinal),
             "unexpected rpm tool: " + rpmTool);
         Assert.IsTrue(rpmArgs.Length > 0);
         CollectionAssert.Contains(rpmArgs, "/tmp/a.rpm");
+    }
+
+    [TestMethod]
+    public void PackageInstall_Downgrade_UsesOldPackageFlags()
+    {
+        // A channel switch to an older build is a legit downgrade; without these flags
+        // apt, dnf and rpm refuse the package and the update silently never applies.
+        var (debTool, debArgs) = UpdateCommand.PackageInstallCommand(
+            CliInstallKind.Deb, "/tmp/a.deb", downgrade: true);
+        if (debTool.EndsWith("apt-get", StringComparison.Ordinal))
+        {
+            CollectionAssert.Contains(debArgs, "--allow-downgrades");
+        }
+
+        var (rpmTool, rpmArgs) = UpdateCommand.PackageInstallCommand(
+            CliInstallKind.Rpm, "/tmp/a.rpm", downgrade: true);
+        if (rpmTool.EndsWith("dnf", StringComparison.Ordinal))
+        {
+            CollectionAssert.Contains(rpmArgs, "downgrade");
+        }
+        else if (rpmTool.EndsWith("zypper", StringComparison.Ordinal))
+        {
+            CollectionAssert.Contains(rpmArgs, "--oldpackage");
+        }
+        else
+        {
+            Assert.IsTrue(rpmTool.EndsWith("rpm", StringComparison.Ordinal), "unexpected rpm tool: " + rpmTool);
+            CollectionAssert.Contains(rpmArgs, "--oldpackage");
+        }
+    }
+
+    [TestMethod]
+    public void PackageInstall_Upgrade_HasNoDowngradeFlag()
+    {
+        var (debTool, debArgs) = UpdateCommand.PackageInstallCommand(
+            CliInstallKind.Deb, "/tmp/a.deb", downgrade: false);
+        if (debTool.EndsWith("dpkg", StringComparison.Ordinal))
+        {
+            CollectionAssert.DoesNotContain(debArgs, "downgrade");
+        }
+        // apt always passes --allow-downgrades: it is a no-op on an upgrade.
+        Assert.IsFalse(debArgs.Any(a => a.Contains("downgrade", StringComparison.Ordinal)
+                                        && debTool.EndsWith("dpkg", StringComparison.Ordinal)));
     }
 }

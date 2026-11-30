@@ -539,9 +539,13 @@ internal static partial class UpdateCommand
             : $"Switching to {remoteText} ({channelDisplay})";
         AsyncConsole.WriteLine($"{action}. Installing…");
 
+        // A channel switch to an older build needs the distribution tool's downgrade flags,
+        // otherwise apt/dnf refuse the package outright.
+        var downgrade = ReleaseVersion.ParseComparable(remoteText) < ReleaseVersion.ToComparable(local);
+
         // AppImage and package installs are not a directory overlay.
         if (kind is CliInstallKind.AppImage or CliInstallKind.Deb or CliInstallKind.Rpm)
-            return await UpdateNonZipAsync(kind, asset, remoteText, channelDisplay).ConfigureAwait(false);
+            return await UpdateNonZipAsync(kind, asset, remoteText, channelDisplay, downgrade).ConfigureAwait(false);
 
         AsyncConsole.WriteLine("Downloading…");
 
@@ -615,6 +619,15 @@ internal static partial class UpdateCommand
     internal static async Task<int> DownloadVerifiedAssetAsync(
         AssetBlock asset, string destPath, string shaMismatchMessage)
     {
+        // Refuse an asset we cannot verify before making any network call: a missing checksum is a
+        // metadata problem, and reporting "download failed" for it hides the real cause.
+        if (string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            AsyncConsole.WriteError(
+                "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
+            return 1;
+        }
+
         try
         {
             using var http = UpdateHttp.CreateClientForUrl(
@@ -623,14 +636,6 @@ internal static partial class UpdateCommand
                 UpdateHttp.IsLoopbackProxy);
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Titanium.Cli/7.0");
             var bytes = await http.GetByteArrayAsync(asset.Url);
-
-            // Refuse an asset we cannot verify rather than installing unverified bytes.
-            if (string.IsNullOrWhiteSpace(asset.Sha256))
-            {
-                AsyncConsole.WriteError(
-                    "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
-                return 1;
-            }
 
             AsyncConsole.WriteLine("Verifying SHA256…");
             {
@@ -917,12 +922,12 @@ internal static partial class UpdateCommand
     /// distribution tool. Neither path writes into the install directory.
     /// </summary>
     private static async Task<int> UpdateNonZipAsync(
-        CliInstallKind kind, AssetBlock asset, string remoteText, string channelDisplay)
+        CliInstallKind kind, AssetBlock asset, string remoteText, string channelDisplay, bool downgrade)
     {
         if (kind == CliInstallKind.AppImage)
             return await UpdateAppImageAsync(asset, remoteText, channelDisplay).ConfigureAwait(false);
 
-        return await UpdatePackageAsync(kind, asset, channelDisplay).ConfigureAwait(false);
+        return await UpdatePackageAsync(kind, asset, channelDisplay, downgrade).ConfigureAwait(false);
     }
 
     private static async Task<int> UpdateAppImageAsync(
@@ -976,11 +981,12 @@ internal static partial class UpdateCommand
     }
 
     private static async Task<int> UpdatePackageAsync(
-        CliInstallKind kind, AssetBlock asset, string channelDisplay)
+        CliInstallKind kind, AssetBlock asset, string channelDisplay, bool downgrade = false)
     {
         var ext = kind == CliInstallKind.Deb ? ".deb" : ".rpm";
-        var workDir = Path.Combine(Path.GetTempPath(), "TitaniumCli-update");
-        Directory.CreateDirectory(workDir);
+        // Private, owner-only folder: the package is installed as root, so a predictable shared
+        // /tmp folder would let another local user swap it after the SHA256 check.
+        var workDir = Directory.CreateTempSubdirectory("TitaniumCli-update-").FullName;
         var package = Path.Combine(workDir, "Titanium.Cli-update" + ext);
 
         var rc = await DownloadVerifiedAssetAsync(asset, package, "SHA256 mismatch — aborting update.")
@@ -988,9 +994,21 @@ internal static partial class UpdateCommand
         if (rc != 0)
             return rc;
 
+        // The file sat on disk between the download check and this elevated install. Verify it
+        // again so a file swapped in that window is never installed as root.
+        if (!string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(package)));
+            if (!actual.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                AsyncConsole.WriteError("The downloaded package changed after it was verified; refusing to install it.");
+                return 1;
+            }
+        }
+
         // The package manager owns /opt/titanium-cli. Overwriting files there would desync
         // dpkg/rpm from the real binary, so always install through the tool.
-        var (tool, args) = PackageInstallCommand(kind, package);
+        var (tool, args) = PackageInstallCommand(kind, package, downgrade);
         AsyncConsole.WriteLine($"Installing {Path.GetFileName(package)} with {Path.GetFileName(tool)}…");
 
         var exit = RunElevated(tool, args);
@@ -1007,19 +1025,37 @@ internal static partial class UpdateCommand
         return 0;
     }
 
-    internal static (string Tool, string[] Args) PackageInstallCommand(CliInstallKind kind, string packagePath)
+    /// <summary>
+    ///     The distribution tool that installs <paramref name="packagePath"/>. <paramref name="downgrade"/>
+    ///     asks for "install an older version" flags so a deliberate channel switch is not refused.
+    /// </summary>
+    internal static (string Tool, string[] Args) PackageInstallCommand(
+        CliInstallKind kind, string packagePath, bool downgrade)
     {
         if (kind == CliInstallKind.Rpm)
         {
             if (File.Exists("/usr/bin/dnf"))
-                return ("/usr/bin/dnf", ["install", "-y", packagePath]);
+            {
+                return downgrade
+                    ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
+                    : ("/usr/bin/dnf", ["install", "-y", packagePath]);
+            }
+
             if (File.Exists("/usr/bin/zypper"))
-                return ("/usr/bin/zypper", ["--non-interactive", "install", "--allow-unsigned-rpm", packagePath]);
-            return ("/usr/bin/rpm", ["-Uvh", packagePath]);
+            {
+                return ("/usr/bin/zypper",
+                    ["--non-interactive", "install", "--oldpackage", "--allow-unsigned-rpm", packagePath]);
+            }
+
+            return ("/usr/bin/rpm", ["-Uvh", "--oldpackage", packagePath]);
         }
 
         if (File.Exists("/usr/bin/apt-get"))
-            return ("/usr/bin/apt-get", ["install", "-y", packagePath]);
+        {
+            // --allow-downgrades is a no-op for an upgrade, so it is always safe to pass.
+            return ("/usr/bin/apt-get", ["install", "-y", "--allow-downgrades", packagePath]);
+        }
+
         return ("/usr/bin/dpkg", ["-i", packagePath]);
     }
 

@@ -36,10 +36,25 @@ public class UpdateChecksumGuardTests
             Sha256 = null,
         };
 
-        var rc = await UpdateCommand.DownloadVerifiedAssetAsync(asset, dest, "SHA256 mismatch");
+        var stderr = new StringWriter();
+        var previous = Console.Error;
+        int rc;
+        try
+        {
+            Console.SetError(stderr);
+            rc = await UpdateCommand.DownloadVerifiedAssetAsync(asset, dest, "SHA256 mismatch");
+            // Console output is queued to a background writer; flush so the captured text is complete.
+            await Titanium.Cli.AsyncConsole.FlushAsync();
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
 
         Assert.AreNotEqual(0, rc, "A missing checksum must fail the update.");
         Assert.IsFalse(File.Exists(dest), "Nothing may be written when the checksum is missing.");
+        // Reporting "download failed" here hid the real cause: the manifest has no digest.
+        StringAssert.Contains(stderr.ToString(), "has no SHA256 checksum");
     }
 
     [TestMethod]
