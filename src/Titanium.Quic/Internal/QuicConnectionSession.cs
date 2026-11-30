@@ -623,7 +623,15 @@ internal sealed class QuicConnectionSession : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static PathInfo PathOf(IPEndPoint local, IPEndPoint remote)
     {
-        return new PathInfo(local.Address.GetAddressBytes(), local.Port, remote.Address.GetAddressBytes(), remote.Port);
+        // PathInfo copies the address bytes into its own fields, so the two addresses are written to the stack.
+        Span<byte> localBytes = stackalloc byte[16];
+        Span<byte> remoteBytes = stackalloc byte[16];
+        if (!local.Address.TryWriteBytes(localBytes, out int localWritten) || !remote.Address.TryWriteBytes(remoteBytes, out int remoteWritten))
+        {
+            throw new ArgumentException("The address does not fit in a path.");
+        }
+
+        return new PathInfo(localBytes.Slice(0, localWritten), local.Port, remoteBytes.Slice(0, remoteWritten), remote.Port);
     }
 
     internal long DefaultStreamErrorCode { get; set; }
