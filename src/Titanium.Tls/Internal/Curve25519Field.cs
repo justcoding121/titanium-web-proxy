@@ -63,6 +63,7 @@ internal struct Curve25519Field
         return difference.IndexOfAnyExcept((byte)0) < 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static Curve25519Field FromBytes(ReadOnlySpan<byte> bytes)
     {
         ulong b0 = Load(bytes, 0);
@@ -79,6 +80,7 @@ internal struct Curve25519Field
         return value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal readonly void ToBytes(Span<byte> destination)
     {
         Curve25519Field reduced = CarryFull(this);
@@ -117,6 +119,7 @@ internal struct Curve25519Field
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal Curve25519Field Invert()
     {
         // z^(2^255 - 21), the public exponent p - 2. 254 squares and 11 multiplies.
@@ -177,6 +180,7 @@ internal struct Curve25519Field
         result._z4 = (left._z4 + 0xFFFFFFFFFFFFEUL) - right._z4;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void Mul(ref Curve25519Field result, in Curve25519Field left, in Curve25519Field right)
     {
         ulong b0 = right._z0;
@@ -222,6 +226,7 @@ internal struct Curve25519Field
         Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void Square(ref Curve25519Field result, in Curve25519Field value)
     {
         ulong a0 = value._z0;
@@ -254,6 +259,7 @@ internal struct Curve25519Field
         Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void MulSmall(ref Curve25519Field result, in Curve25519Field value, ulong small)
     {
         ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
@@ -265,6 +271,7 @@ internal struct Curve25519Field
         Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void SquareTimes(ref Curve25519Field result, in Curve25519Field value, int count)
     {
         Square(ref result, in value);
@@ -274,6 +281,7 @@ internal struct Curve25519Field
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void ConditionalSwap(ref Curve25519Field left, ref Curve25519Field right, uint swap)
     {
         ulong mask = 0UL - swap;
@@ -347,6 +355,7 @@ internal struct Curve25519Field
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Carry(
         ref Curve25519Field result,
         ulong z0, ulong z0h, ulong z1, ulong z1h, ulong z2, ulong z2h, ulong z3, ulong z3h, ulong z4, ulong z4h)
