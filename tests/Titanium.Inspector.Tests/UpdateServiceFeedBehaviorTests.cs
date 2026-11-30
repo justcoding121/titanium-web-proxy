@@ -334,6 +334,8 @@ public class UpdateServiceFeedBehaviorTests
             {
                 UpdateAvailable = true,
                 AssetUrl = "http://dl.test/i.zip",
+                // A checksum must be present, otherwise the verify guard runs before the request.
+                AssetSha256 = new string('0', 64),
                 RemoteVersion = "99.9.9",
                 ChannelDisplay = "Stable",
             });

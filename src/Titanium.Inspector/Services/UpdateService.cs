@@ -523,6 +523,13 @@ public sealed class UpdateService
         if (refuse is not null)
             return (false, refuse);
 
+        // Install only what we can verify. A manifest without a digest cannot be checked.
+        if (string.IsNullOrWhiteSpace(check.AssetSha256))
+        {
+            return (false,
+                "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
+        }
+
         var workDir = Path.Combine(Path.GetTempPath(), "TitaniumInspector-update");
         Directory.CreateDirectory(workDir);
         var fileName = PackageFileName(check.ApplyKind, check.RemoteVersion);
@@ -533,7 +540,6 @@ public sealed class UpdateService
             using var http = _httpFactory();
             http.DefaultRequestHeaders.UserAgent.ParseAdd("TitaniumInspector/7.0");
             var bytes = await http.GetByteArrayAsync(check.AssetUrl, cancellationToken);
-            if (!string.IsNullOrEmpty(check.AssetSha256))
             {
                 var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 if (!hash.Equals(check.AssetSha256, StringComparison.OrdinalIgnoreCase))

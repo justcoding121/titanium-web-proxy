@@ -591,7 +591,7 @@ internal static partial class UpdateCommand
         return relaunch;
     }
 
-    private static async Task<int> DownloadVerifiedAssetAsync(
+    internal static async Task<int> DownloadVerifiedAssetAsync(
         AssetBlock asset, string destPath, string shaMismatchMessage)
     {
         try
@@ -602,8 +602,16 @@ internal static partial class UpdateCommand
                 UpdateHttp.IsLoopbackProxy);
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Titanium.Cli/7.0");
             var bytes = await http.GetByteArrayAsync(asset.Url);
+
+            // Refuse an asset we cannot verify rather than installing unverified bytes.
+            if (string.IsNullOrWhiteSpace(asset.Sha256))
+            {
+                AsyncConsole.WriteError(
+                    "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
+                return 1;
+            }
+
             AsyncConsole.WriteLine("Verifying SHA256…");
-            if (!string.IsNullOrEmpty(asset.Sha256))
             {
                 var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                 if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
