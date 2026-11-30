@@ -473,7 +473,7 @@ internal sealed partial class QuicConnectionCore
             bool counts = staged.Track && !staged.Probe && !staged.Exempt;
             if (data)
             {
-                if (!counts || deferData || !_loss.Allows(staged.Length))
+                if (!counts || deferData || !_loss.Allows(staged.Length, staged.Kind))
                 {
                     if (counts)
                     {
@@ -523,7 +523,7 @@ internal sealed partial class QuicConnectionCore
         for (int i = 0; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
-            if (staged.Track && !staged.Probe && !_loss.Allows(staged.Length))
+            if (staged.Track && !staged.Probe && !_loss.Allows(staged.Length, staged.Kind))
             {
                 return _now + _loss.SmoothedRtt;
             }

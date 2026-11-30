@@ -2,7 +2,7 @@ This PC, 2026-11-29. Windows 11 (10.0.26300.10075), AMD Ryzen 5 7640HS (6 cores,
 
 Each `runN-<cell>.json` is the full exporter output for one class in one run. Medians in this file are the median of the three run medians.
 
-**These cells are managed-only.** This PC must not start a platform `QuicListener`, so `QuicHandshakeBenchmarks`, `QuicSmallFlowBenchmarks`, and `QuicBulkBenchmarks` report only the managed stack here and there is no platform median to divide by. Cell parity for QUIC is computed on linuxmini, where the platform listener is allowed.
+**These cells are managed-only.** This run did not set `TITANIUM_QUIC_PLATFORM_LISTENER=1`, so `QuicHandshakeBenchmarks`, `QuicSmallFlowBenchmarks`, and `QuicBulkBenchmarks` report only the managed stack here and there is no platform median to divide by. A later run can include the platform listener on this PC: inbound UDP for `C:\Program Files\dotnet\dotnet.exe` is already allowed on the Private and Domain profiles, and the benchmark apphost needs the same allow before `dotnet run` listens. Cell parity for QUIC on the 2026-11-29 table was computed on linuxmini.
 
 | Cell | Managed median | Allocated per operation |
 | --- | ---: | ---: |

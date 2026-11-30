@@ -89,14 +89,16 @@ internal sealed class QuicLossRecovery
 
     internal List<ulong> LostPmtu { get; } = [];
 
-    // A gap above the reassembly cap closes the connection, so flight stays inside that cap.
+    // A gap above a CRYPTO buffer's cap closes the connection, so Initial and Handshake flight stays inside that cap.
+    // Application data is bounded by the stream and connection windows the peer advertised, and by the cap below.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool Allows(long bytes)
+    internal bool Allows(long bytes, QuicPacketKind kind = QuicPacketKind.OneRtt)
     {
         long window = _controller.CongestionWindow;
-        if (window > QuicFlow.ReassemblyCap)
+        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.ApplicationFlightCap : QuicFlow.ReassemblyCap;
+        if (window > cap)
         {
-            window = QuicFlow.ReassemblyCap;
+            window = cap;
         }
 
         return _controller.BytesInFlight + bytes <= window;

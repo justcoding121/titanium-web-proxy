@@ -23,6 +23,9 @@ internal sealed class QuicFlow
 
     internal const int ReassemblyCap = 16384;
 
+    // Most application bytes in flight at once. The peer's advertised windows bound it as well. 64 KiB keeps one burst of datagrams inside a default UDP receive buffer.
+    internal const int ApplicationFlightCap = 65536;
+
     private readonly CryptoLevel _initialCrypto = new();
 
     private readonly CryptoLevel _handshakeCrypto = new();

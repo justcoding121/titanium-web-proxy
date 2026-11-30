@@ -157,8 +157,26 @@ public sealed class QuicLossEdgeTests
         Assert.IsTrue(credit.Allows(0));
         Assert.IsTrue(credit.OnAck(QuicPacketKind.OneRtt, 0, TimeSpan.Zero, Range(0), 1, Now));
         Assert.AreEqual(24000L, grown.CongestionWindow);
-        Assert.IsTrue(credit.Allows(16384));
-        Assert.IsFalse(credit.Allows(16385));
+        Assert.IsTrue(credit.Allows(16384, QuicPacketKind.Handshake));
+        Assert.IsFalse(credit.Allows(16385, QuicPacketKind.Handshake));
+        Assert.IsTrue(credit.Allows(24000));
+        Assert.IsFalse(credit.Allows(24001));
+
+        var wideWindow = new QuicNewReno();
+        var capped = new QuicLossRecovery(wideWindow);
+        ulong sent = 0;
+        foreach (int burst in new[] { 12000, 24000, 48000 })
+        {
+            capped.OnPacketSent(QuicPacketKind.OneRtt, sent, burst, Now, Payload);
+            Assert.IsTrue(capped.OnAck(QuicPacketKind.OneRtt, sent, TimeSpan.Zero, Range(sent), 1, Now));
+            sent++;
+        }
+
+        Assert.AreEqual(96000L, wideWindow.CongestionWindow);
+        Assert.IsTrue(capped.Allows(QuicFlow.ApplicationFlightCap));
+        Assert.IsFalse(capped.Allows(QuicFlow.ApplicationFlightCap + 1));
+        Assert.IsTrue(capped.Allows(QuicFlow.ReassemblyCap, QuicPacketKind.Initial));
+        Assert.IsFalse(capped.Allows(QuicFlow.ReassemblyCap + 1, QuicPacketKind.Initial));
     }
 
     [TestMethod]
