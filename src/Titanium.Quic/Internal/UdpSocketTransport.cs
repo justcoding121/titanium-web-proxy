@@ -97,6 +97,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.Send(1);
+            }
+
             return await _socket.SendToAsync(datagram, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
         }
         catch (NullReferenceException)
@@ -114,6 +119,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     {
         if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int bytes))
         {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.Send(datagramsSent);
+            }
+
             for (int i = datagramsSent; i < datagrams.Length; i++)
             {
                 bytes += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);

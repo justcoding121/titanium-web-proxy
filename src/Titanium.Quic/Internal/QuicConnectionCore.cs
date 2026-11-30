@@ -434,6 +434,11 @@ internal sealed partial class QuicConnectionCore
         state.Sent += staged.Length;
         _paths[pathIndex] = state;
         path = staged.Path;
+        if (staged.Exempt && !staged.Pmtu && !staged.Probe && QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.AckOnly();
+        }
+
         _ids.MarkUsed(DestinationId());
         if (staged.Track && staged.Payload is not null)
         {

@@ -538,6 +538,11 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ClientPass(1);
+                    }
+
                     PathInfo path = PathOf(LocalEndPoint, RemoteEndPoint);
                     Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
                     NotifyStreams();

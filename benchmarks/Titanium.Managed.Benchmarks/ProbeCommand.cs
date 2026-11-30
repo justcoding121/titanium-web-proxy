@@ -101,6 +101,7 @@ internal static class ProbeCommand
 
     private static void PrintQuicLoop(StackKind stack, bool bulk, int seconds, int warmup, int maxOperations)
     {
+        Titanium.Quic.QuicPathCounters.Enabled = true;
         using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
         using var stop = new CancellationTokenSource();
         QuicBenchHarness.Opened opened = QuicBenchHarness.Open(stack, certificate).GetAwaiter().GetResult();
@@ -137,6 +138,8 @@ internal static class ProbeCommand
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
         long totalBefore = GC.GetTotalAllocatedBytes();
         int gcBefore = GC.CollectionCount(0);
+        Titanium.Quic.QuicPathCounters.Snapshot countersBefore = Titanium.Quic.QuicPathCounters.Read();
+        long poolItemsBefore = ThreadPool.CompletedWorkItemCount;
         var watch = Stopwatch.StartNew();
         int count = 0;
         var blocks = new System.Text.StringBuilder();
@@ -154,7 +157,26 @@ internal static class ProbeCommand
         }
 
         watch.Stop();
+        Titanium.Quic.QuicPathCounters.Snapshot counters = Titanium.Quic.QuicPathCounters.Read().Since(countersBefore);
+        long poolItems = ThreadPool.CompletedWorkItemCount - poolItemsBefore;
         Console.WriteLine($"quic-loop blocks-of-200-us:{blocks}");
+        if (stack == StackKind.Managed)
+        {
+            // Per operation: a 64 KiB transfer on the bulk cell, one 100-byte exchange on the small cell.
+            double perOp = count;
+            long listenerWakes = Math.Max(1, counters.ListenerWakes);
+            long clientWakes = Math.Max(1, counters.ClientWakes);
+            Console.WriteLine(
+                $"quic-loop counters per-op: listener-datagrams={counters.ListenerDatagrams / perOp:F1} listener-wakes={counters.ListenerWakes / perOp:F1} listener-datagrams-per-wake={(double)counters.ListenerDatagrams / listenerWakes:F2} "
+                + $"client-datagrams={counters.ClientDatagrams / perOp:F1} client-wakes={counters.ClientWakes / perOp:F1} client-datagrams-per-wake={(double)counters.ClientDatagrams / clientWakes:F2} "
+                + $"ack-only-sent={counters.AckOnlyDatagrams / perOp:F1} reader-notifies={counters.ReaderNotifies / perOp:F1} reader-wakeups={counters.ReaderResumes / perOp:F1} "
+                + $"send-syscalls={counters.SendCalls / perOp:F1} sent-datagrams={counters.SentDatagrams / perOp:F1} threadpool-items={poolItems / perOp:F1}");
+        }
+        else
+        {
+            Console.WriteLine($"quic-loop counters per-op: threadpool-items={poolItems / (double)count:F1}");
+        }
+
         Console.WriteLine($"quic-loop stack={stack} cell={(bulk ? "bulk-64KiB" : "small-100")} count={count} us-per-op={watch.Elapsed.TotalMicroseconds / count:F1} caller-thread-bytes-per-op={(GC.GetAllocatedBytesForCurrentThread() - allocatedBefore) / count} all-thread-bytes-per-op={(GC.GetTotalAllocatedBytes() - totalBefore) / count} gen0-collections={GC.CollectionCount(0) - gcBefore}");
         stop.Cancel();
         opened.DisposeAsync().AsTask().GetAwaiter().GetResult();

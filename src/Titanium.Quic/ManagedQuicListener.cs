@@ -252,6 +252,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ListenerPass(1);
+                    }
+
                     var copy = new byte[received.Count];
                     buffer.AsSpan(0, received.Count).CopyTo(copy);
                     await OnDatagramAsync(copy, received.Remote, cancellationToken).ConfigureAwait(false);

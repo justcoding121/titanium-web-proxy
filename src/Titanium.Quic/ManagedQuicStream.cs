@@ -106,6 +106,10 @@ public sealed class ManagedQuicStream : Stream
             }
 
             await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderResume();
+            }
         }
     }
 
@@ -165,5 +169,9 @@ public sealed class ManagedQuicStream : Stream
         }
 
         current.TrySetResult(true);
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.ReaderNotify();
+        }
     }
 }
