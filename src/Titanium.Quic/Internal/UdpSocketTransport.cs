@@ -78,7 +78,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     private readonly Socket _socket;
 
+    private const int RemoteCacheSize = 8;
+
     private readonly Stack<SocketAddress> _addresses = new();
+
+    private readonly IPEndPoint?[] _remotes = new IPEndPoint?[RemoteCacheSize];
+
+    private int _remoteNext;
 
     private readonly object _gate = new();
 
@@ -170,7 +176,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         try
         {
             int count = await _socket.ReceiveFromAsync(buffer, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
-            return new UdpReceived(count, ToEndpoint(address));
+            return new UdpReceived(count, EndpointFor(address));
         }
         finally
         {
@@ -216,7 +222,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public ReadOnlySpan<byte> QueuedDatagram(int index) => _batch!.Datagram(index);
 
-    public IPEndPoint QueuedRemote(int index) => _batch!.Remote(index);
+    public IPEndPoint QueuedRemote(int index)
+    {
+        Span<byte> raw = stackalloc byte[4];
+        int port = _batch!.RemoteAddress(index, raw);
+        return EndpointFor(raw, port);
+    }
 
     /// <summary>Sets an outgoing ECN codepoint when the socket accepts it. Received ECN is not visible through this receive API.</summary>
     internal bool TrySetEcn(byte codepoint)
@@ -325,15 +336,47 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static IPEndPoint ToEndpoint(SocketAddress address)
+    private IPEndPoint EndpointFor(SocketAddress address)
     {
         ReadOnlySpan<byte> raw = address.Buffer.Span;
         int port = (raw[2] << 8) | raw[3];
-        if (address.Family == AddressFamily.InterNetwork)
+        return address.Family == AddressFamily.InterNetwork
+            ? EndpointFor(raw.Slice(4, 4), port)
+            : EndpointFor(raw.Slice(8, 16), port);
+    }
+
+    // A connection receives from one peer, so the source of one datagram is nearly always the source of the last. The endpoints of recent
+    // sources are kept and reused instead of building an IPAddress and an IPEndPoint for every datagram. A cached endpoint is compared by its
+    // current address and port, so one that a caller changed no longer matches. The cache is small and replaced round-robin, so a flood
+    // of spoofed sources costs the allocations it cost before and holds no more than RemoteCacheSize endpoints.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
+    {
+        Span<byte> known = stackalloc byte[16];
+        lock (_gate)
         {
-            return new IPEndPoint(new IPAddress(raw.Slice(4, 4)), port);
+            IPEndPoint?[] cache = _remotes;
+            for (int i = 0; i < cache.Length; i++)
+            {
+                IPEndPoint? candidate = cache[i];
+                if (candidate is not null
+                    && candidate.Port == port
+                    && candidate.Address.TryWriteBytes(known, out int written)
+                    && written == address.Length
+                    && known.Slice(0, written).SequenceEqual(address))
+                {
+                    return candidate;
+                }
+            }
         }
 
-        return new IPEndPoint(new IPAddress(raw.Slice(8, 16)), port);
+        var created = new IPEndPoint(new IPAddress(address), port);
+        lock (_gate)
+        {
+            _remotes[_remoteNext] = created;
+            _remoteNext = (_remoteNext + 1) % _remotes.Length;
+        }
+
+        return created;
     }
 }

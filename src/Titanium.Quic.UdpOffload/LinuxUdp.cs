@@ -270,6 +270,15 @@ internal static unsafe partial class LinuxUdp
 
         internal ReadOnlySpan<byte> Datagram(int index) => _storage.AsSpan(index * SliceBytes, (int)_headers[index].Length);
 
+        /// <summary>Writes the four address bytes of datagram <paramref name="index"/> in network order and returns its port, without allocating.</summary>
+        internal int RemoteAddress(int index, Span<byte> address)
+        {
+            SockAddrIn name = _names[index];
+            // The address is stored as the kernel wrote it (network order), so copying its memory keeps that order.
+            System.Runtime.InteropServices.MemoryMarshal.Write(address, in name.Address);
+            return (name.Port >> 8) | ((name.Port & 0xff) << 8);
+        }
+
         internal IPEndPoint Remote(int index)
         {
             SockAddrIn name = _names[index];
