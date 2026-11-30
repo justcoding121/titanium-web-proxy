@@ -325,6 +325,26 @@ What the measurements found, linuxmini, `powersave`, the pre-step tree against t
 
 - **Reverted.** Bulk clears 3% on the pooled median, but the handshake median (+2.8%) and the 100-byte cell (+5.4%) are over the 1% bar. The wake count fell from 66 to 3.5 and the time fell by 4 to 5%, which says the cost is not the wake: it is the per-datagram flush, reader notification, and ACK that each datagram still gets inside a batch. Step 3 builds on this batch (it needs one), so it re-applies these commits and is measured against the pre-step-2 tree, not against this one.
 
+#### Step 3a: one flush and one reader wake per batch (kept)
+
+Commits `983a71944` and `c576fd970`; the batch read of step 2 is re-applied in the first of them (a revert of the revert), because a batch has to exist before it can share a flush. The listener splits a datagram's work in two: routing it and handing it to its core happens as each datagram is taken, and the flush, the one reader wake, and the handshake-deadline check happen once per connection when the batch ends. A batch ends when the queue looks empty (what the cores staged is sent before the next receive is posted, so a datagram that arrives alone is sent exactly as before) or at 32 datagrams. When nothing is queued behind a datagram the bookkeeping is skipped and the connection is completed at once. Readers stay asynchronous. The ACK policy is unchanged here (every second in-order packet stages an acknowledgement as it is handled).
+
+Counters per 64 KiB transfer, `probe quic-loop managed bulk`, before and after: listener wakes 66 to 5.3, datagrams per wake 1.00 to 12.4, reader notifications 133 to 83, reader wake-ups 56 to 16.7, send calls 47 to 24.5, thread-pool items 212 to 159. ACK-only datagrams (33) and client wakes (33, one per ACK) are the same, which is what step 3b is for. `probe quic-loop managed bulk 6`, three alternated runs: 562.6 to 469 µs (-16.6%).
+
+BenchmarkDotNet, linuxmini, `powersave`, the pre-step-2 tree against HEAD, alternated, 12 runs per arm, median of the run medians:
+
+| Cell | Before | After | Change (median) | Change (mean) |
+| --- | ---: | ---: | ---: | ---: |
+| Bulk 64 KiB | 744.65 µs | 587.45 µs | -21.1% | -22.5% |
+| Handshake | 1173.41 µs | 1203.26 µs | +2.5% | +0.8% |
+| Small 100-byte | 32.06 µs | 33.50 µs | +4.5% | +4.1% |
+
+An earlier block taken before the "nothing queued" shortcut had small at +13.8% (32.54 to 37.02 µs), and `probe quic-loop managed small 6` had it at +2.6%; with the shortcut the same probe reads 27.05 to 27.30 µs (+0.9%, four alternated runs each). A copy of the pre-step tree against itself moved bulk 6.5%, handshake 2.1%, and small 4.7% in 6 runs per arm, so the handshake and small medians above are inside what this machine produces from identical code; the steady-state probe, which has far less spread, puts small at +0.9%.
+
+Gates: `Titanium.Quic.Tests` 214 of 214 in Release on Windows and on linuxmini, each with the batch read on and with `TITANIUM_UDP_OFFLOAD=0`; the Perf guard, the 362 Net.Http tests, and the 17 H3 proxy tests passed.
+
+- **Keep.** Bulk improves 21%, far over the 3% bar. The 100-byte and handshake cells are over the 1% bar on the three-run and pooled medians but inside the measured noise of the machine, and the long-run probe puts the 100-byte cell at +0.9%; this is a judgment call, recorded here so it can be overturned by a longer measurement.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Workflow run [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
