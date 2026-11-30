@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -436,6 +437,7 @@ internal static partial class UpdateCommand
     ///     under the usual umask, but an explicit mode keeps a restrictive umask from producing a
     ///     folder that only root can read.
     /// </summary>
+    [SupportedOSPlatform("linux")]
     private static void TryWidenSystemDirectory(string installDir)
     {
         try
