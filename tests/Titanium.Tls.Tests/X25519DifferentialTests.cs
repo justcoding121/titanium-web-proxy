@@ -140,6 +140,43 @@ public sealed class X25519DifferentialTests
     }
 
     [TestMethod]
+    public void RandomLimbsAtEveryBoundMatchBigInteger()
+    {
+        var random = new Random(51_19);
+        int[] widths = [51, 52, 53, 54];
+        foreach (int width in widths)
+        {
+            ulong mask = (1UL << width) - 1;
+            for (int i = 0; i < 4000; i++)
+            {
+                ulong[] a = new ulong[5];
+                ulong[] b = new ulong[5];
+                for (int limb = 0; limb < 5; limb++)
+                {
+                    a[limb] = (ulong)random.NextInt64() & mask;
+                    b[limb] = (ulong)random.NextInt64() & mask;
+                }
+
+                Curve25519Field left = Curve25519Field.FromLimbs(a[0], a[1], a[2], a[3], a[4]);
+                Curve25519Field right = Curve25519Field.FromLimbs(b[0], b[1], b[2], b[3], b[4]);
+                BigInteger leftValue = Limbs(a[0], a[1], a[2], a[3], a[4]);
+                BigInteger rightValue = Limbs(b[0], b[1], b[2], b[3], b[4]);
+                Curve25519Field product = default;
+                Curve25519Field.Mul(ref product, in left, in right);
+                AssertField(product, leftValue * rightValue);
+                Curve25519Field square = default;
+                Curve25519Field.Square(ref square, in left);
+                AssertField(square, leftValue * leftValue);
+
+                // The output feeds the next multiply, as it does in the ladder.
+                Curve25519Field chained = default;
+                Curve25519Field.Mul(ref chained, in product, in square);
+                AssertField(chained, leftValue * rightValue * (leftValue * leftValue));
+            }
+        }
+    }
+
+    [TestMethod]
     [TestCategory("Slow")]
     [Timeout(900000)]
     public void ScalarMultMatchesBigIntegerOnOneHundredThousandPairs()

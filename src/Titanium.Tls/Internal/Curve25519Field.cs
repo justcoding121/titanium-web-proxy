@@ -197,33 +197,49 @@ internal struct Curve25519Field
         ulong a2 = left._z2;
         ulong a3 = left._z3;
         ulong a4 = left._z4;
-        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
-        Accum(ref z0, ref z0h, a0, b0);
-        Accum(ref z0, ref z0h, a1, b4_19);
-        Accum(ref z0, ref z0h, a2, b3_19);
-        Accum(ref z0, ref z0h, a3, b2_19);
-        Accum(ref z0, ref z0h, a4, b1_19);
-        Accum(ref z1, ref z1h, a0, b1);
-        Accum(ref z1, ref z1h, a1, b0);
-        Accum(ref z1, ref z1h, a2, b4_19);
-        Accum(ref z1, ref z1h, a3, b3_19);
-        Accum(ref z1, ref z1h, a4, b2_19);
-        Accum(ref z2, ref z2h, a0, b2);
-        Accum(ref z2, ref z2h, a1, b1);
-        Accum(ref z2, ref z2h, a2, b0);
-        Accum(ref z2, ref z2h, a3, b4_19);
-        Accum(ref z2, ref z2h, a4, b3_19);
-        Accum(ref z3, ref z3h, a0, b3);
-        Accum(ref z3, ref z3h, a1, b2);
-        Accum(ref z3, ref z3h, a2, b1);
-        Accum(ref z3, ref z3h, a3, b0);
-        Accum(ref z3, ref z3h, a4, b4_19);
-        Accum(ref z4, ref z4h, a0, b4);
-        Accum(ref z4, ref z4h, a1, b3);
-        Accum(ref z4, ref z4h, a2, b2);
-        Accum(ref z4, ref z4h, a3, b1);
-        Accum(ref z4, ref z4h, a4, b0);
-        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+
+        // One column at a time. The carry out of a column is the starting value of the next
+        // column's low accumulator, so only one 128-bit accumulator is live and no carry is added later.
+        ulong lo = 0, hi = 0;
+        Accum(ref lo, ref hi, a0, b0);
+        Accum(ref lo, ref hi, a1, b4_19);
+        Accum(ref lo, ref hi, a2, b3_19);
+        Accum(ref lo, ref hi, a3, b2_19);
+        Accum(ref lo, ref hi, a4, b1_19);
+        ulong z0 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0, b1);
+        Accum(ref lo, ref hi, a1, b0);
+        Accum(ref lo, ref hi, a2, b4_19);
+        Accum(ref lo, ref hi, a3, b3_19);
+        Accum(ref lo, ref hi, a4, b2_19);
+        ulong z1 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0, b2);
+        Accum(ref lo, ref hi, a1, b1);
+        Accum(ref lo, ref hi, a2, b0);
+        Accum(ref lo, ref hi, a3, b4_19);
+        Accum(ref lo, ref hi, a4, b3_19);
+        ulong z2 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0, b3);
+        Accum(ref lo, ref hi, a1, b2);
+        Accum(ref lo, ref hi, a2, b1);
+        Accum(ref lo, ref hi, a3, b0);
+        Accum(ref lo, ref hi, a4, b4_19);
+        ulong z3 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0, b4);
+        Accum(ref lo, ref hi, a1, b3);
+        Accum(ref lo, ref hi, a2, b2);
+        Accum(ref lo, ref hi, a3, b1);
+        Accum(ref lo, ref hi, a4, b0);
+        ulong z4 = lo & LimbMask;
+        Fold(ref result, z0, z1, z2, z3, z4, Shift51(lo, hi));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -240,23 +256,36 @@ internal struct Curve25519Field
         ulong a3_38 = a3 * 38;
         ulong a4_19 = a4 * 19;
         ulong a4_38 = a4 * 38;
-        ulong z0 = 0, z0h = 0, z1 = 0, z1h = 0, z2 = 0, z2h = 0, z3 = 0, z3h = 0, z4 = 0, z4h = 0;
-        Accum(ref z0, ref z0h, a0, a0);
-        Accum(ref z0, ref z0h, a1, a4_38);
-        Accum(ref z0, ref z0h, a2, a3_38);
-        Accum(ref z1, ref z1h, a0_2, a1);
-        Accum(ref z1, ref z1h, a2, a4_38);
-        Accum(ref z1, ref z1h, a3, a3_19);
-        Accum(ref z2, ref z2h, a0_2, a2);
-        Accum(ref z2, ref z2h, a1, a1);
-        Accum(ref z2, ref z2h, a3, a4_38);
-        Accum(ref z3, ref z3h, a0_2, a3);
-        Accum(ref z3, ref z3h, a1_2, a2);
-        Accum(ref z3, ref z3h, a4, a4_19);
-        Accum(ref z4, ref z4h, a0_2, a4);
-        Accum(ref z4, ref z4h, a1_2, a3);
-        Accum(ref z4, ref z4h, a2, a2);
-        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+        ulong lo = 0, hi = 0;
+        Accum(ref lo, ref hi, a0, a0);
+        Accum(ref lo, ref hi, a1, a4_38);
+        Accum(ref lo, ref hi, a2, a3_38);
+        ulong z0 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0_2, a1);
+        Accum(ref lo, ref hi, a2, a4_38);
+        Accum(ref lo, ref hi, a3, a3_19);
+        ulong z1 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0_2, a2);
+        Accum(ref lo, ref hi, a1, a1);
+        Accum(ref lo, ref hi, a3, a4_38);
+        ulong z2 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0_2, a3);
+        Accum(ref lo, ref hi, a1_2, a2);
+        Accum(ref lo, ref hi, a4, a4_19);
+        ulong z3 = lo & LimbMask;
+        lo = Shift51(lo, hi);
+        hi = 0;
+        Accum(ref lo, ref hi, a0_2, a4);
+        Accum(ref lo, ref hi, a1_2, a3);
+        Accum(ref lo, ref hi, a2, a2);
+        ulong z4 = lo & LimbMask;
+        Fold(ref result, z0, z1, z2, z3, z4, Shift51(lo, hi));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -385,6 +414,13 @@ internal struct Curve25519Field
         AddCarry(ref z4, ref z4h, carry);
         carry = Shift51(z4, z4h);
         z4 &= LimbMask;
+        Fold(ref result, z0, z1, z2, z3, z4, carry);
+    }
+
+    /// <summary>Folds the carry out of the top limb back into the bottom, and leaves every limb below 2^52.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fold(ref Curve25519Field result, ulong z0, ulong z1, ulong z2, ulong z3, ulong z4, ulong carry)
+    {
         z0 += carry * 19;
         carry = z0 >> LimbBits;
         z0 &= LimbMask;
