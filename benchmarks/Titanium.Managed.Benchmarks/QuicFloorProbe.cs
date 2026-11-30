@@ -18,7 +18,8 @@ namespace Titanium.Managed.Benchmarks;
 /// (<see cref="UdpSocketTransport.ReceiveAsync(Memory{byte}, CancellationToken)"/> followed by a
 /// <see cref="UdpSocketTransport.ReceiveQueued(int)"/> drain), and opens each one. The peer echoes what it received, so
 /// one transfer is the wire volume and the AEAD count of one 64 KiB bulk transfer with the framing, the
-/// acknowledgements, the stream bookkeeping, and the wake-ups removed.
+/// acknowledgements, the stream bookkeeping, and the wake-ups removed. A cipher per direction per peer, which is what
+/// the managed protector keeps, means no cipher is used by two threads at once.
 /// </para>
 /// <para>
 /// Datagrams leave in flights of <see cref="FlightDatagrams"/>, which is the shape the real cell has: one
@@ -35,11 +36,9 @@ internal static class QuicFloorProbe
 
     private const int ReceiveSlice = 65536;
 
-    private const int MaxDrain = 32;
-
     private const int FlightDatagrams = 8;
 
-    private static readonly TimeSpan TransferBudget = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan TransferBudget = TimeSpan.FromSeconds(30);
 
     // The shapes measured on the wire in Phase B1. The managed arm sends 56 datagrams of 1200 bytes for one 64 KiB
     // transfer. The platform stack sends 1472-byte segments in one GSO call (about 48 data datagrams per transfer,
@@ -73,12 +72,12 @@ internal static class QuicFloorProbe
     }
 
     /// <summary>
-    /// Takes up to <paramref name="wanted"/> datagrams that are already queued, one wake plus one batch drain, and opens
-    /// each into <paramref name="opened"/>. Returns how many it took. Datagrams that have not arrived yet are not waited
-    /// for, so the caller decides when a transfer is short.
+    /// Takes up to <paramref name="wanted"/> datagrams, one wake plus one batch drain, and opens each into
+    /// <paramref name="opened"/>. Returns how many it took; 0 means the budget ran out before one arrived.
     /// </summary>
-    private static int Drain(UdpSocketTransport transport, byte[] receive, byte[] opened, AesGcm key, int wanted, int plaintext)
+    private static int Drain(UdpSocketTransport transport, byte[] receive, byte[] opened, AesGcm key, int wanted, int plaintext, CancellationToken cancellationToken)
     {
+        int got = 0;
         int queued = transport.ReceiveQueued(wanted);
         if (queued > 0)
         {
@@ -94,12 +93,24 @@ internal static class QuicFloorProbe
                 transport.ReleaseQueued();
             }
 
-            return queued;
+            got = queued;
+        }
+        else
+        {
+            UdpReceived first;
+            try
+            {
+                first = transport.ReceiveAsync(receive, cancellationToken).AsTask().GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                return 0;
+            }
+
+            Open(key, receive.AsSpan(0, first.Count), plaintext, opened);
+            got = 1;
         }
 
-        UdpReceived first = transport.ReceiveAsync(receive, CancellationToken.None).AsTask().GetAwaiter().GetResult();
-        Open(key, receive.AsSpan(0, first.Count), plaintext, opened);
-        int got = 1;
         while (got < wanted)
         {
             int more = transport.ReceiveQueued(wanted - got);
@@ -129,7 +140,15 @@ internal static class QuicFloorProbe
     private static void RunOne(int datagrams, int size, int seconds, int warmup)
     {
         int plaintext = size - SequenceSize - TagSize;
-        using var key = new AesGcm(new byte[32], TagSize);
+        // One cipher per direction, as the managed protector keeps them, and each direction has its own key, so no
+        // cipher and no nonce is used by two threads or two directions at once.
+        byte[] clientKeyBytes = new byte[32];
+        byte[] serverKeyBytes = new byte[32];
+        clientKeyBytes[0] = 1;
+        using var clientSend = new AesGcm(clientKeyBytes, TagSize);
+        using var serverOpenKey = new AesGcm(clientKeyBytes, TagSize);
+        using var serverSend = new AesGcm(serverKeyBytes, TagSize);
+        using var clientOpenKey = new AesGcm(serverKeyBytes, TagSize);
         using var stop = new CancellationTokenSource();
         using var server = new UdpSocketTransport();
         using var client = new UdpSocketTransport();
@@ -141,8 +160,8 @@ internal static class QuicFloorProbe
         byte[] serverFlight = GC.AllocateUninitializedArray<byte>(FlightDatagrams * size);
         byte[] clientReceive = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
         byte[] serverReceive = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
-        byte[] clientOpen = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
-        byte[] serverOpen = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
+        byte[] clientOpenBuffer = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
+        byte[] serverOpenBuffer = GC.AllocateUninitializedArray<byte>(ReceiveSlice);
         var clientViews = new ReadOnlyMemory<byte>[FlightDatagrams];
         var serverViews = new ReadOnlyMemory<byte>[FlightDatagrams];
         for (int i = 0; i < FlightDatagrams; i++)
@@ -154,17 +173,23 @@ internal static class QuicFloorProbe
         long echoSequence = 0;
         Task echo = Task.Run(() =>
         {
+            using var receiveBudget = new CancellationTokenSource();
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
-                    int taken = Drain(server, serverReceive, serverOpen, key, FlightDatagrams, plaintext);
-                    for (int i = 0; i < taken; i++)
+                    int taken = Drain(server, serverReceive, serverOpenBuffer, serverOpenKey, FlightDatagrams, plaintext, receiveBudget.Token);
+                    if (taken == 0)
                     {
-                        Seal(key, serverFlight, i, size, plaintext, Interlocked.Increment(ref echoSequence));
+                        continue;
                     }
 
-                    server.SendBatchAsync(serverViews.AsMemory(0, taken), clientEndPoint, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                    for (int i = 0; i < taken; i++)
+                    {
+                        Seal(serverSend, serverFlight, i, size, plaintext, Interlocked.Increment(ref echoSequence));
+                    }
+
+                    server.SendBatchAsync(serverViews.AsMemory(0, taken), clientEndPoint, receiveBudget.Token).AsTask().GetAwaiter().GetResult();
                 }
             }
             catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or System.Net.Sockets.SocketException)
@@ -175,6 +200,7 @@ internal static class QuicFloorProbe
         long sendSequence = 0;
         void One()
         {
+            using var transferBudget = new CancellationTokenSource(TransferBudget);
             int sent = 0;
             int received = 0;
             while (received < datagrams)
@@ -184,23 +210,24 @@ internal static class QuicFloorProbe
                     int flight = Math.Min(FlightDatagrams, datagrams - sent);
                     for (int i = 0; i < flight; i++)
                     {
-                        Seal(key, clientFlight, i, size, plaintext, ++sendSequence);
+                        Seal(clientSend, clientFlight, i, size, plaintext, ++sendSequence);
                     }
 
                     client.SendBatchAsync(clientViews.AsMemory(0, flight), serverEndPoint, CancellationToken.None).AsTask().GetAwaiter().GetResult();
                     sent += flight;
                 }
 
-                int got = Drain(client, clientReceive, clientOpen, key, datagrams - received, plaintext);
+                int got = Drain(client, clientReceive, clientOpenBuffer, clientOpenKey, datagrams - received, plaintext, transferBudget.Token);
                 if (got == 0)
                 {
-                    throw new TimeoutException($"The floor probe stopped receiving at {received} of {datagrams} datagrams of {size} bytes.");
+                    throw new TimeoutException($"The floor probe stopped at {received} of {datagrams} datagrams of {size} bytes after {TransferBudget.TotalSeconds:F0} seconds.");
                 }
 
                 received += got;
             }
         }
 
+        // Warm the send path and the cipher before the measurement.
         for (int i = 0; i < warmup; i++)
         {
             One();
