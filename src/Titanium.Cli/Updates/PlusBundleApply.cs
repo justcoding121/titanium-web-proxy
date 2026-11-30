@@ -23,7 +23,7 @@ internal static partial class UpdateCommand
     {
         // Linux installs Plus into the plugin directory; an older build put it beside the CLI,
         // so clear both. A caller-supplied directory (tests) replaces the whole list.
-        if (string.IsNullOrWhiteSpace(installDir) && OperatingSystem.IsLinux())
+        if (string.IsNullOrWhiteSpace(installDir) && PlusPaths.IsLinux)
         {
             var withPlus = PlusPaths.SearchDirectories()
                 .Where(d => File.Exists(Path.Combine(d, PlusFileListName))

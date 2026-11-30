@@ -28,7 +28,11 @@ internal static class PlusPaths
     /// </summary>
     internal static bool? IsLinuxForTests { get; set; }
 
-    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+    /// <summary>
+    /// True on Linux, including when a test forces the decision. Other code that moves Plus
+    /// between locations uses this so the branch is exercised off Linux too.
+    /// </summary>
+    internal static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
 
     /// <summary>
     /// The effective-UID root check. Injectable so the decision can be exercised without a

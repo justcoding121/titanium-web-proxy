@@ -188,6 +188,15 @@ public class CliInstallKindTests
     }
 
     [TestMethod]
+    public void PackageManagerFor_NamesTheDistributionTool()
+    {
+        Assert.AreEqual("apt", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Deb));
+        Assert.AreEqual("dnf", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Rpm));
+        Assert.AreEqual("", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Zip));
+        Assert.AreEqual("", CliInstallKindDetector.PackageManagerFor(CliInstallKind.AppImage));
+    }
+
+    [TestMethod]
     public void PackageInstall_Downgrade_UsesOldPackageFlags()
     {
         // A channel switch to an older build is a legit downgrade; without these flags
