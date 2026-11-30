@@ -122,4 +122,74 @@ public class PlusPathsTests
         Assert.IsTrue(PlusPaths.VersionMatches(path, out var plusVersion, out _));
         Assert.IsNull(plusVersion);
     }
+
+    [TestMethod]
+    public void TryLoad_SkipsAnIncompletePluginFolder()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        // A bundle whose file list names an assembly that is not there is a half-finished update.
+        var plugin = PlusPaths.Directory();
+        Directory.CreateDirectory(plugin);
+        File.Copy(typeof(PlusPaths).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+        File.WriteAllLines(
+            Path.Combine(plugin, "Titanium.Plus.files"),
+            ["Titanium.Plus.dll", "Missing.Dependency.dll", "Titanium.Plus.files"]);
+
+        var module = PlusLoader.TryLoad(out var warning);
+
+        Assert.IsNull(module);
+        Assert.IsNotNull(warning);
+        StringAssert.Contains(warning, plugin);
+        StringAssert.Contains(warning, "incomplete");
+    }
+
+    [TestMethod]
+    public void TryLoad_SkipsAMismatchedPluginFolder()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        // A different product version must be reported, not silently abandoned with no reason.
+        var plugin = PlusPaths.Directory();
+        Directory.CreateDirectory(plugin);
+        File.Copy(typeof(object).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+
+        var module = PlusLoader.TryLoad(out var warning);
+
+        Assert.IsNull(module);
+        Assert.IsNotNull(warning);
+        StringAssert.Contains(warning, "does not match CLI");
+    }
+
+    [TestMethod]
+    public void IsIncomplete_FalseForACompleteBundle()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        var plugin = PlusPaths.Directory();
+        Directory.CreateDirectory(plugin);
+        File.WriteAllText(Path.Combine(plugin, "Titanium.Plus.dll"), "placeholder");
+        File.WriteAllLines(
+            Path.Combine(plugin, "Titanium.Plus.files"),
+            ["Titanium.Plus.dll", "Titanium.Plus.files"]);
+
+        Assert.IsFalse(PlusLoader.IsIncomplete(plugin));
+    }
+
+    [TestMethod]
+    public void IsIncomplete_FalseWithoutAFileList()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        var plugin = PlusPaths.Directory();
+        Directory.CreateDirectory(plugin);
+        File.WriteAllText(Path.Combine(plugin, "Titanium.Plus.dll"), "placeholder");
+
+        // The legacy single-asset install has no list; it is complete by definition.
+        Assert.IsFalse(PlusLoader.IsIncomplete(plugin));
+    }
 }
