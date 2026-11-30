@@ -509,7 +509,9 @@ internal static partial class UpdateCommand
         }
 
         var rid = ResolveRid();
-        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(rid);
+        var kind = CliInstallKindDetector.Detect();
+        var assetKey = AssetKeyFor(kind, rid);
+        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(assetKey);
         if (asset?.Url is null)
         {
             AsyncConsole.WriteError(
@@ -522,6 +524,11 @@ internal static partial class UpdateCommand
             ? $"Update {localDisplay} → {remoteText} ({channelDisplay})"
             : $"Switching to {remoteText} ({channelDisplay})";
         AsyncConsole.WriteLine($"{action}. Installing…");
+
+        // AppImage and package installs are not a directory overlay.
+        if (kind is CliInstallKind.AppImage or CliInstallKind.Deb or CliInstallKind.Rpm)
+            return await UpdateNonZipAsync(kind, asset, remoteText, channelDisplay).ConfigureAwait(false);
+
         AsyncConsole.WriteLine("Downloading…");
 
         var workDir = Path.Combine(Path.GetTempPath(), "TitaniumCli-update");
@@ -880,6 +887,210 @@ internal static partial class UpdateCommand
     }
 
     private static string ResolveRid() => Http3DepsCommand.SuggestRid();
+
+    /// <summary>Manifest key for the asset that matches how this copy was installed.</summary>
+    internal static string AssetKeyFor(CliInstallKind kind, string rid) => kind switch
+    {
+        CliInstallKind.AppImage => rid + ".AppImage",
+        CliInstallKind.Deb => rid + ".deb",
+        CliInstallKind.Rpm => rid + ".rpm",
+        _ => rid,
+    };
+
+    /// <summary>
+    /// Replaces the running AppImage, or installs the matching package through the
+    /// distribution tool. Neither path writes into the install directory.
+    /// </summary>
+    private static async Task<int> UpdateNonZipAsync(
+        CliInstallKind kind, AssetBlock asset, string remoteText, string channelDisplay)
+    {
+        if (kind == CliInstallKind.AppImage)
+            return await UpdateAppImageAsync(asset, remoteText, channelDisplay).ConfigureAwait(false);
+
+        return await UpdatePackageAsync(kind, asset, channelDisplay).ConfigureAwait(false);
+    }
+
+    private static async Task<int> UpdateAppImageAsync(
+        AssetBlock asset, string remoteText, string channelDisplay)
+    {
+        var appImage = CliInstallKindDetector.RunningAppImage();
+        if (string.IsNullOrEmpty(appImage))
+        {
+            AsyncConsole.WriteError("APPIMAGE is not set; cannot replace the running image.");
+            return 1;
+        }
+
+        var dir = Path.GetDirectoryName(Path.GetFullPath(appImage));
+        if (string.IsNullOrEmpty(dir) || !DirectoryIsWritable(dir))
+        {
+            AsyncConsole.WriteError(
+                $"Cannot replace {appImage}: its folder is not writable. " +
+                "Move the AppImage to a folder you own, or use the installer: " +
+                "curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli");
+            return 1;
+        }
+
+        var staged = Path.Combine(dir, Path.GetFileName(appImage) + ".new");
+        var rc = await DownloadVerifiedAssetAsync(asset, staged, "SHA256 mismatch — aborting update.")
+            .ConfigureAwait(false);
+        if (rc != 0)
+            return rc;
+
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(staged,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+            // Renaming over a running AppImage is safe on Linux: the old inode stays mapped.
+            File.Move(staged, appImage, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            try { File.Delete(staged); } catch { /* best-effort */ }
+            AsyncConsole.WriteError($"Could not replace {appImage}: {ex.Message}");
+            return 1;
+        }
+
+        RestartServiceIfInstalled();
+        AsyncConsole.WriteLine(
+            $"Updated {appImage} to {remoteText} ({channelDisplay}). Restart it to use the new version.");
+        return 0;
+    }
+
+    private static async Task<int> UpdatePackageAsync(
+        CliInstallKind kind, AssetBlock asset, string channelDisplay)
+    {
+        var ext = kind == CliInstallKind.Deb ? ".deb" : ".rpm";
+        var workDir = Path.Combine(Path.GetTempPath(), "TitaniumCli-update");
+        Directory.CreateDirectory(workDir);
+        var package = Path.Combine(workDir, "Titanium.Cli-update" + ext);
+
+        var rc = await DownloadVerifiedAssetAsync(asset, package, "SHA256 mismatch — aborting update.")
+            .ConfigureAwait(false);
+        if (rc != 0)
+            return rc;
+
+        // The package manager owns /opt/titanium-cli. Overwriting files there would desync
+        // dpkg/rpm from the real binary, so always install through the tool.
+        var (tool, args) = PackageInstallCommand(kind, package);
+        AsyncConsole.WriteLine($"Installing {Path.GetFileName(package)} with {Path.GetFileName(tool)}…");
+
+        var exit = RunElevated(tool, args);
+        if (exit != 0)
+        {
+            AsyncConsole.WriteLine(
+                "The package install did not complete without elevation. Run:\n  sudo " +
+                tool + " " + string.Join(' ', args));
+            return exit;
+        }
+
+        RestartServiceIfInstalled();
+        AsyncConsole.WriteLine($"Updated the CLI package ({channelDisplay}). Run: titanium version");
+        return 0;
+    }
+
+    internal static (string Tool, string[] Args) PackageInstallCommand(CliInstallKind kind, string packagePath)
+    {
+        if (kind == CliInstallKind.Rpm)
+        {
+            if (File.Exists("/usr/bin/dnf"))
+                return ("/usr/bin/dnf", ["install", "-y", packagePath]);
+            if (File.Exists("/usr/bin/zypper"))
+                return ("/usr/bin/zypper", ["--non-interactive", "install", "--allow-unsigned-rpm", packagePath]);
+            return ("/usr/bin/rpm", ["-Uvh", packagePath]);
+        }
+
+        if (File.Exists("/usr/bin/apt-get"))
+            return ("/usr/bin/apt-get", ["install", "-y", packagePath]);
+        return ("/usr/bin/dpkg", ["-i", packagePath]);
+    }
+
+    private static int RunElevated(string tool, string[] args)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = tool,
+                UseShellExecute = false,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+
+            // The CLI has a terminal, so an interactive sudo can prompt here.
+            if (Environment.UserName != "root" && File.Exists("/usr/bin/sudo"))
+            {
+                info.ArgumentList.Clear();
+                info.FileName = "/usr/bin/sudo";
+                info.ArgumentList.Add(tool);
+                foreach (var arg in args)
+                    info.ArgumentList.Add(arg);
+            }
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return 1;
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        catch (Exception ex)
+        {
+            AsyncConsole.WriteError($"Could not run {tool}: {ex.Message}");
+            return 1;
+        }
+    }
+
+    /// <summary>Bounces an installed <c>titanium service</c> so it runs the new binary.</summary>
+    internal static void RestartServiceIfInstalled()
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux() || !File.Exists("/etc/systemd/system/titanium.service"))
+                return;
+
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "/usr/bin/systemctl",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            info.ArgumentList.Add("restart");
+            info.ArgumentList.Add("titanium.service");
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return;
+            process.WaitForExit(20_000);
+            AsyncConsole.WriteLine(process.ExitCode == 0
+                ? "Restarted the titanium service."
+                : "Could not restart the titanium service; run: sudo systemctl restart titanium");
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    private static bool DirectoryIsWritable(string dir)
+    {
+        try
+        {
+            var probe = Path.Combine(dir, ".ti-probe-" + Guid.NewGuid().ToString("N"));
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>Detached helper that replaces the CLI install after this process exits.</summary>

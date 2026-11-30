@@ -1,0 +1,145 @@
+namespace Titanium.Cli.Updates;
+
+/// <summary>How this CLI copy was installed. Decides how an update may be applied.</summary>
+internal enum CliInstallKind
+{
+    /// <summary>Plain directory (zip, or the installer's ~/.local payload).</summary>
+    Zip,
+
+    /// <summary>Running from an AppImage mount; only the image file can be replaced.</summary>
+    AppImage,
+
+    /// <summary>Installed by the deb package under /opt/titanium-cli.</summary>
+    Deb,
+
+    /// <summary>Installed by the rpm package under /opt/titanium-cli.</summary>
+    Rpm,
+}
+
+/// <summary>
+/// Detects the install kind and the commands needed to update it. Paths and the package
+/// query are injectable so the decision can be tested without a real install.
+/// </summary>
+internal static class CliInstallKindDetector
+{
+    /// <summary>Package-managed install root written by the deb/rpm packaging.</summary>
+    internal const string PackageRoot = "/opt/titanium-cli";
+
+    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPIMAGE.</summary>
+    internal static string? AppImageEnvForTests { get; set; }
+
+    /// <summary>Test hook: replaces the AppImage existence probe.</summary>
+    internal static Func<string, bool> AppImageExistsForTests { get; set; } = File.Exists;
+
+    /// <summary>Test hook: overrides <c>AppContext.BaseDirectory</c>.</summary>
+    internal static string? BaseDirectoryForTests { get; set; }
+
+    /// <summary>Test hook: replaces the dpkg/rpm probe with a caller-supplied predicate.</summary>
+    internal static Func<string, bool> PackageOwnedProbeForTests { get; set; } = DefaultPackageOwned;
+
+    internal static string BaseDirectory =>
+        (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    /// <summary>The running AppImage path, or null when not AppImage-hosted.</summary>
+    internal static string? RunningAppImage()
+    {
+        var value = AppImageEnvForTests ?? Environment.GetEnvironmentVariable("APPIMAGE");
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        return AppImageExistsForTests(value) ? value : null;
+    }
+
+    internal static CliInstallKind Detect() => Detect(BaseDirectory, RunningAppImage(), PackageOwnedProbeForTests);
+
+    internal static CliInstallKind Detect(string baseDirectory, string? appImage, Func<string, bool> packageOwned)
+    {
+        if (!OperatingSystem.IsLinux())
+            return CliInstallKind.Zip;
+
+        if (appImage is not null)
+            return CliInstallKind.AppImage;
+
+        var full = Path.GetFullPath(baseDirectory).TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var inPackageRoot = full.Equals(PackageRoot, StringComparison.Ordinal)
+            || full.StartsWith(PackageRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        if (!inPackageRoot)
+            return CliInstallKind.Zip;
+
+        if (packageOwned("deb"))
+            return CliInstallKind.Deb;
+        if (packageOwned("rpm"))
+            return CliInstallKind.Rpm;
+
+        // A writable /opt copy that no package owns behaves like a plain directory.
+        return CliInstallKind.Zip;
+    }
+
+    /// <summary>True when installing a service from here would point at a temporary path.</summary>
+    internal static bool ServiceInstallIsUnsafe(string? programPath)
+    {
+        if (string.IsNullOrWhiteSpace(programPath))
+            return false;
+
+        var full = Path.GetFullPath(programPath);
+        if (full.StartsWith("/tmp/.mount_", StringComparison.Ordinal))
+            return true;
+
+        // Anywhere else on /tmp can be cleared by the system at any time.
+        var tmp = Path.GetFullPath(Path.GetTempPath());
+        return full.StartsWith(tmp, StringComparison.Ordinal) && RunningAppImage() is not null;
+    }
+
+    /// <summary>Package that owns the current install, used in user-facing messages.</summary>
+    internal static string PackageManagerFor(CliInstallKind kind) => kind switch
+    {
+        CliInstallKind.Deb => "apt",
+        CliInstallKind.Rpm => "dnf",
+        _ => "",
+    };
+
+    private static bool DefaultPackageOwned(string kind)
+    {
+        if (kind == "deb")
+            return PackageQuerySucceeds("/usr/bin/dpkg-query", "-W", "titanium-cli");
+
+        if (kind == "rpm")
+        {
+            // zypper and dnf both accept -q; try the absolute rpm path first.
+            return PackageQuerySucceeds("/usr/bin/rpm", "-q", "titanium-cli");
+        }
+
+        return false;
+    }
+
+    private static bool PackageQuerySucceeds(string fileName, params string[] args)
+    {
+        try
+        {
+            if (!File.Exists(fileName))
+                return false;
+
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return false;
+            process.WaitForExit(10_000);
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
