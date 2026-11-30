@@ -127,6 +127,47 @@ public class SessionCacheLocationTests
     }
 
     [TestMethod]
+    public void Migration_LeavesNoPartialDestination_WhenTheCopyFails()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux path only.");
+
+        var legacy = Path.Combine(_root, "legacy");
+        var target = Path.Combine(_root, "new", "session-cache");
+        Directory.CreateDirectory(Path.Combine(legacy, "20260101-000000-000"));
+        File.WriteAllText(Path.Combine(legacy, "20260101-000000-000", "1.har"), "captured");
+
+        var previous = SessionBodyDiskCache.CopyTreeForTests;
+        SessionBodyDiskCache.CopyTreeForTests = (_, dest) =>
+        {
+            Directory.CreateDirectory(dest);
+            File.WriteAllText(Path.Combine(dest, "partial.har"), "half");
+            throw new IOException("simulated interruption");
+        };
+
+        try
+        {
+            Assert.IsFalse(SessionBodyDiskCache.MigrateLegacyLinuxDirectory(legacy, target),
+                "An interrupted migration must report that nothing was migrated.");
+
+            // Either the destination is complete or it does not exist; a partial copy would make
+            // the next launch think the migration already happened and never retry.
+            Assert.IsFalse(Directory.Exists(target), "a partial destination must not be left behind");
+            Assert.IsTrue(
+                File.Exists(Path.Combine(legacy, "20260101-000000-000", "1.har")),
+                "the legacy folder must be intact so the next launch retries");
+            Assert.AreEqual(
+                0,
+                Directory.GetDirectories(_root, "session-cache.migrating-*", SearchOption.AllDirectories).Length,
+                "the temp migration folder must be cleaned up");
+        }
+        finally
+        {
+            SessionBodyDiskCache.CopyTreeForTests = previous;
+        }
+    }
+
+    [TestMethod]
     public void InstallToLocalShare_KeepsCapturedSessions()
     {
         if (!OperatingSystem.IsLinux())

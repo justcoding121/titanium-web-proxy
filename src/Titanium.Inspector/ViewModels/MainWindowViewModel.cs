@@ -728,7 +728,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         // would shadow it with a copy the package manager does not track.
         if (LinuxAppRelocation.IsPackageInstallPresent())
         {
-            var packageExe = LinuxAppRelocation.PackageExecutableForTests;
+            var packageExe = LinuxAppRelocation.PackageExecutablePath;
             var openPackaged = await SimpleConfirmDialog.ShowAsync(
                 TryGetMainWindow(),
                 "Titanium Inspector is already installed",
@@ -737,7 +737,13 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 cancel: "Stay on AppImage",
                 height: 240).ConfigureAwait(true);
             if (!openPackaged)
+            {
+                // Remember the choice, the same way "Open installed app" does, so the prompt
+                // does not come back on the next launch.
+                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+                _settings.Save();
                 return false;
+            }
 
             LinuxAppRelocation.RelaunchInstalled(Path.GetDirectoryName(packageExe)!);
             _settings.Current.LinuxAppImageInstallPromptDismissed = true;
