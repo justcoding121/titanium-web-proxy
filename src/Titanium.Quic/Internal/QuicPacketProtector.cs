@@ -132,6 +132,70 @@ internal sealed class QuicPacketProtector : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Opens a packet without changing it. Only the header bytes up to the packet-number field are copied, so header protection is removed
+    /// on that small copy and the ciphertext is read in place from the caller's buffer.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool OpenFrom(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, out ulong packetNumber, Span<byte> plaintext, out int plaintextLength, out byte firstByte)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        packetNumber = 0;
+        plaintextLength = 0;
+        firstByte = 0;
+        if (packetNumberOffset < 1 || packet.Length < packetNumberOffset + 4 + 16)
+        {
+            return false;
+        }
+
+        int copyLength = packetNumberOffset + 4;
+        Span<byte> header = copyLength <= 128 ? stackalloc byte[128] : new byte[copyLength];
+        header = header[..copyLength];
+        packet[..copyLength].CopyTo(header);
+        if (!_header.Remove(header, packetNumberOffset, packet.Slice(copyLength, 16)))
+        {
+            return false;
+        }
+
+        int packetNumberLength = (header[0] & 0x03) + 1;
+        if (packet.Length < packetNumberOffset + packetNumberLength + 16)
+        {
+            return false;
+        }
+
+        if (!QuicPacketNumber.TryDecode(largest, header.Slice(packetNumberOffset, packetNumberLength), out packetNumber))
+        {
+            return false;
+        }
+
+        int headerLength = packetNumberOffset + packetNumberLength;
+        int cipherLength = packet.Length - headerLength - 16;
+        if (cipherLength < 0 || plaintext.Length < cipherLength)
+        {
+            return false;
+        }
+
+        Span<byte> nonce = stackalloc byte[12];
+        Nonce(packetNumber, nonce);
+        try
+        {
+            _aead.Decrypt(
+                nonce,
+                packet.Slice(headerLength, cipherLength),
+                packet[^16..],
+                plaintext[..cipherLength],
+                header[..headerLength]);
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            return false;
+        }
+
+        firstByte = header[0];
+        plaintextLength = cipherLength;
+        return true;
+    }
+
     public void Dispose()
     {
         if (_disposed)

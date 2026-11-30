@@ -65,6 +65,44 @@ public sealed class QuicPacketProtectorTests
     }
 
     [TestMethod]
+    public void OpenFromReadsThePacketInPlaceAndMatchesOpen()
+    {
+        using var protector = QuicPacketProtector.FromInitial(DestinationId, client: true);
+        byte[] wide = new byte[64];
+        int written = QuicPackets.SealShort(wide, DestinationId, 0x0201, Payload, protector);
+        byte[] packet = wide[..written];
+        byte[] before = (byte[])packet.Clone();
+        int offset = 1 + DestinationId.Length;
+        byte[] plain = new byte[Payload.Length];
+        Assert.IsTrue(protector.OpenFrom(packet, offset, largest: 0, out ulong number, plain, out int plainLength, out byte first));
+        CollectionAssert.AreEqual(before, packet);
+        Assert.AreEqual(0x0201UL, number);
+        CollectionAssert.AreEqual(Payload, plain[..plainLength]);
+        byte[] viaOpen = (byte[])packet.Clone();
+        Assert.IsTrue(protector.Open(viaOpen, offset, largest: 0, out _, new byte[Payload.Length], out _));
+        Assert.AreEqual(viaOpen[0], first);
+
+        byte[] damaged = (byte[])packet.Clone();
+        damaged[^1] ^= 0x01;
+        Assert.IsFalse(protector.OpenFrom(damaged, offset, largest: 0, out _, plain, out _, out _));
+        Assert.IsFalse(protector.OpenFrom(packet, packetNumberOffset: 0, largest: 0, out _, plain, out _, out _));
+        Assert.IsFalse(protector.OpenFrom(packet.AsSpan(0, offset + 19), offset, largest: 0, out _, plain, out _, out _));
+        Assert.IsFalse(protector.OpenFrom(packet, offset, QuicPacketNumber.MaxValue, out _, plain, out _, out _));
+        Assert.IsFalse(protector.OpenFrom(packet, offset, largest: 0, out _, new byte[Payload.Length - 1], out _, out _));
+
+        // A long header with a token reaches past the stack copy of the header.
+        byte[] token = new byte[200];
+        byte[] initial = new byte[512];
+        int longWritten = QuicPackets.SealLong(initial, QuicPacketKind.Initial, DestinationId, SourceId, 7, Payload, protector, 0, token);
+        int longOffset = longWritten - Payload.Length - 16 - 2;
+        Assert.IsTrue(longOffset + 4 > 128);
+        byte[] longPlain = new byte[Payload.Length];
+        Assert.IsTrue(protector.OpenFrom(initial.AsSpan(0, longWritten), longOffset, largest: 0, out ulong longNumber, longPlain, out int longLength, out _));
+        Assert.AreEqual(7UL, longNumber);
+        CollectionAssert.AreEqual(Payload, longPlain[..longLength]);
+    }
+
+    [TestMethod]
     public void ALongPacketPadsToTheMinimumAndCarriesAToken()
     {
         using var protector = QuicPacketProtector.FromSecret(new byte[32]);

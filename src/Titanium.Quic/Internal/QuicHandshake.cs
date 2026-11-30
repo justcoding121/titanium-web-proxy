@@ -321,6 +321,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _applicationSend?.Dispose();
         _applicationRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
+        CryptographicOperations.ZeroMemory(_openPlain);
         _flow.Discard();
         ReleaseStaged();
         for (int i = 0; i < _heldApplication.Count; i++)
@@ -334,6 +335,21 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool _sawInitialPath;
 
     private PathInfo _initialPath;
+
+    // The plaintext of the packet being taken. Packets are taken one at a time under the session's gate, nothing keeps a span of it past
+    // TakePayload, and it never leaves this core, so it is wiped when the core is disposed and not after every packet.
+    private byte[] _openPlain = [];
+
+    private byte[] OpenPlain(int length)
+    {
+        if (_openPlain.Length < length)
+        {
+            CryptographicOperations.ZeroMemory(_openPlain);
+            _openPlain = new byte[Math.Max(length, 2048)];
+        }
+
+        return _openPlain;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AcceptDatagram(ReadOnlySpan<byte> datagram)
@@ -356,14 +372,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return;
             }
 
-            byte[] rented = ArrayPool<byte>.Shared.Rent(packetLength);
-            byte[] plain = ArrayPool<byte>.Shared.Rent(packetLength);
+            // The packet is opened straight from the caller's datagram: only its header is copied, and the plaintext goes to a buffer this core owns.
+            byte[] plain = OpenPlain(packetLength);
             bool opened = false;
             int plainLength = 0;
-            try
             {
-                datagram[..packetLength].CopyTo(rented);
-                if (!TryOpen(kind, rented.AsSpan(0, packetLength), packetNumberOffset, plain, out ulong packetNumber, out plainLength))
+                if (!TryOpen(kind, datagram[..packetLength], packetNumberOffset, plain, out ulong packetNumber, out plainLength))
                 {
                     if (_openError != 0)
                     {
@@ -456,13 +470,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         NotePeerPacket();
                     }
                 }
-            }
-            finally
-            {
-                // The received packet is ciphertext. Only the decrypted prefix of the plaintext buffer needs zeroing.
-                ArrayPool<byte>.Shared.Return(rented);
-                CryptographicOperations.ZeroMemory(plain.AsSpan(0, plainLength));
-                ArrayPool<byte>.Shared.Return(plain);
             }
 
             if (!opened || packetLength >= datagram.Length)
@@ -579,19 +586,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private ulong _openError;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TryOpen(QuicPacketKind kind, Span<byte> packet, int packetNumberOffset, Span<byte> plaintext, out ulong packetNumber, out int plaintextLength)
+    private bool TryOpen(QuicPacketKind kind, ReadOnlySpan<byte> packet, int packetNumberOffset, Span<byte> plaintext, out ulong packetNumber, out int plaintextLength)
     {
         _openError = 0;
         QuicPacketProtector? protector = Protector(kind, send: false);
+        byte firstByte = 0;
         if (protector is null
-            || !protector.Open(packet, packetNumberOffset, Largest(kind), out packetNumber, plaintext, out plaintextLength))
+            || !protector.OpenFrom(packet, packetNumberOffset, Largest(kind), out packetNumber, plaintext, out plaintextLength, out firstByte))
         {
             packetNumber = 0;
             plaintextLength = 0;
             return false;
         }
 
-        if (QuicPacket.ReservedBitsSet(packet[0]))
+        if (QuicPacket.ReservedBitsSet(firstByte))
         {
             _openError = QuicFrameReader.ProtocolViolation;
             packetNumber = 0;
