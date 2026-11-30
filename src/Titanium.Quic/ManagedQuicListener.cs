@@ -47,7 +47,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _handshakeTimeout = handshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : handshakeTimeout;
         _injected = injected;
         LocalEndPoint = transport.LocalEndpoint;
-        _loop = injected ? Task.CompletedTask : RunAsync(_stop.Token);
+        _loop = injected
+            ? Task.CompletedTask
+            : transport is UdpSocketTransport { BlockingReceiveCapable: true } ? StartThread() : RunAsync(_stop.Token);
     }
 
     /// <summary>Gets the bound local endpoint.</summary>
@@ -392,6 +394,253 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 ArrayPool<byte>.Shared.Return(buffer);
             }
         }
+    }
+
+    // The longest one blocking wait lasts. A dispose also unblocks it, and this bounds the delay where the platform does not.
+    private const int MaxBlockMilliseconds = 50;
+
+    private readonly TaskCompletionSource _threadDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private Task StartThread()
+    {
+        SpawnThread();
+        return _threadDone.Task;
+    }
+
+    private void SpawnThread()
+    {
+        new Thread(RunThread) { IsBackground = true, Name = "Titanium.Quic.Listener" }.Start();
+    }
+
+    // The offload-on receive path: one dedicated thread blocks in a poll on the socket, reads what is queued with one batch call, and runs the
+    // pass (accept, send, wake) on that same thread. Only the reader notifications leave it, as continuations. Nothing here waits on a task. A step
+    // that does not finish synchronously (a certificate callback, a send that would block) hands the rest of the pass to a continuation, this thread
+    // ends, and the continuation starts the next thread (or the async loop, when the socket gave no datagram after it reported one). Exactly one
+    // reader of the socket exists at any time.
+    private void RunThread()
+    {
+        CancellationToken cancellationToken = _stop.Token;
+        var transport = (UdpSocketTransport)_transport;
+        var touched = new List<Tracked>(4);
+        int immediate = 0;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                DateTimeOffset now = TimeProvider.System.GetUtcNow();
+                TimeSpan waitFor = NextDelay(now);
+                int blockFor = MaxBlockMilliseconds;
+                bool timerArmed = false;
+                if (waitFor <= TimeSpan.Zero)
+                {
+                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                    {
+                        // Each session moves its next deadline past now, so the next pass reads a future one.
+                        immediate++;
+                        Task timeout = OnTimeoutAsync(now);
+                        if (!timeout.IsCompleted)
+                        {
+                            _ = ResumeAsync(timeout, toAsyncLoop: false);
+                            return;
+                        }
+
+                        timeout.GetAwaiter().GetResult();
+                        continue;
+                    }
+
+                    // A deadline that never advances would spin here. A datagram still ends this wait.
+                    blockFor = 1;
+                    timerArmed = true;
+                }
+                else if (waitFor < TimeSpan.MaxValue)
+                {
+                    immediate = 0;
+                    double milliseconds = Math.Ceiling(waitFor.TotalMilliseconds);
+                    if (milliseconds <= MaxBlockMilliseconds)
+                    {
+                        blockFor = Math.Max(1, (int)milliseconds);
+                        timerArmed = true;
+                    }
+                }
+
+                bool readable;
+                try
+                {
+                    readable = transport.WaitReadable(blockFor);
+                }
+                catch (SocketException)
+                {
+                    continue;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (!readable)
+                {
+                    if (timerArmed)
+                    {
+                        Task timeout = OnTimeoutAsync(TimeProvider.System.GetUtcNow());
+                        if (!timeout.IsCompleted)
+                        {
+                            _ = ResumeAsync(timeout, toAsyncLoop: false);
+                            return;
+                        }
+
+                        timeout.GetAwaiter().GetResult();
+                    }
+
+                    continue;
+                }
+
+                bool first = true;
+                while (!cancellationToken.IsCancellationRequested)
+                {
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
+                    int queued;
+                    try
+                    {
+                        queued = _transport.ReceiveQueued(MaxBatch);
+                    }
+                    catch (SocketException)
+                    {
+                        break;
+                    }
+
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
+                    if (queued == 0)
+                    {
+                        if (first)
+                        {
+                            // The socket said readable and gave nothing. The async loop owns that case, so this thread never spins on it.
+                            _ = ResumeAsync(Task.CompletedTask, toAsyncLoop: true);
+                            return;
+                        }
+
+                        break;
+                    }
+
+                    first = false;
+                    immediate = 0;
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
+#endif
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ListenerPass(1);
+                        QuicPathCounters.ListenerDrained(queued - 1);
+                    }
+
+                    touched.Clear();
+                    Task pass = ProcessQueuedAsync(queued, touched, cancellationToken);
+                    if (!pass.IsCompleted)
+                    {
+                        _ = ResumeAsync(pass, toAsyncLoop: false);
+                        return;
+                    }
+
+                    pass.GetAwaiter().GetResult();
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, queued);
+#endif
+                    if (queued < MaxBatch)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+        catch (Exception exception)
+        {
+            _threadDone.TrySetException(exception);
+            return;
+        }
+
+        _threadDone.TrySetResult();
+    }
+
+    // The datagrams one batch read returned, each to its connection, then one send, wake, and handshake check for every connection touched.
+    private async Task ProcessQueuedAsync(int queued, List<Tracked> touched, CancellationToken cancellationToken)
+    {
+        try
+        {
+            for (int i = 0; i < queued; i++)
+            {
+                NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+            }
+        }
+        finally
+        {
+            _transport.ReleaseQueued();
+        }
+
+        await CompleteBatchAsync(touched).ConfigureAwait(false);
+    }
+
+    // Finishes a step the thread could not finish synchronously, then goes on reading: on a new thread, or on the async loop.
+    private async Task ResumeAsync(Task pending, bool toAsyncLoop)
+    {
+        CancellationToken cancellationToken = _stop.Token;
+        try
+        {
+            await pending.ConfigureAwait(false);
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                if (toAsyncLoop)
+                {
+                    await RunAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    SpawnThread();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SocketException)
+        {
+            if (!cancellationToken.IsCancellationRequested && !toAsyncLoop)
+            {
+                SpawnThread();
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!cancellationToken.IsCancellationRequested && !toAsyncLoop)
+            {
+                SpawnThread();
+                return;
+            }
+        }
+        catch (Exception exception)
+        {
+            _threadDone.TrySetException(exception);
+            return;
+        }
+
+        _threadDone.TrySetResult();
     }
 
     // The datagram is read straight from the pooled receive buffer. The loop posts its next receive into that buffer only after this
