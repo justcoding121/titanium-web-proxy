@@ -185,6 +185,35 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
+    public async Task MultiRecordWritesStayInOrderAcrossKeyUpdates()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null);
+        await using TlsStream client = pair.Client;
+        await using TlsStream server = pair.Server;
+        int[] sizes = [16385, 65536, 4 * 16384 + 1, 300_000];
+        foreach (int size in sizes)
+        {
+            foreach (bool async in new[] { false, true })
+            {
+                client.UpdateKeys();
+                byte[] payload = Random(size);
+                Task<byte[]> reading = ReadExact(server, size);
+                if (async)
+                {
+                    await client.WriteAsync(payload);
+                }
+                else
+                {
+                    await Task.Run(() => client.Write(payload));
+                }
+
+                CollectionAssert.AreEqual(SHA256.HashData(payload), SHA256.HashData(await reading));
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task KeyUpdateKeepsTheFollowingRecordReadable()
     {
         using X509Certificate2 certificate = Certificate();

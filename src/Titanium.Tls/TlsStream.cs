@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -17,12 +19,16 @@ public sealed class TlsStream : Stream
     private const string ShutdownWrite = "Write operations are not allowed after the channel was shutdown.";
 
     private readonly Stream _inner;
+    private readonly bool _batchWrites;
     private readonly bool _leaveInnerOpen;
     private readonly TlsStreamOptions _options;
     private readonly SemaphoreSlim _readLock = new(1, 1);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength];
+    private const int MaxRecordLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength;
+    private const int RecordsPerTransportWrite = 4;
+    private const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;
     private TlsEngine? _engine;
@@ -71,6 +77,7 @@ public sealed class TlsStream : Stream
     {
         ArgumentNullException.ThrowIfNull(inner);
         _inner = inner;
+        _batchWrites = inner is NetworkStream;
         _leaveInnerOpen = leaveInnerStreamOpen;
         _options = options ?? new TlsStreamOptions();
     }
@@ -495,6 +502,12 @@ public sealed class TlsStream : Stream
                 return;
             }
 
+            if (_batchWrites && buffer.Length > TlsRecordProtector.MaxPlaintext)
+            {
+                await WriteBatchedAsync(buffer, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             ReadOnlyMemory<byte> rest = buffer;
             while (rest.Length > 0)
             {
@@ -520,6 +533,56 @@ public sealed class TlsStream : Stream
         }
     }
 
+    private async Task WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        int used = 0;
+        try
+        {
+            ReadOnlyMemory<byte> rest = buffer;
+            while (rest.Length > 0)
+            {
+                if (KeyUpdatePending())
+                {
+                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+                    await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+                if (used + MaxRecordLength > BatchCapacity)
+                {
+                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+                }
+
+                used += _engine!.ProtectApplication(rest.Span[..count], batch.AsSpan(used));
+                rest = rest[count..];
+            }
+
+            await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
+    }
+
+    private async ValueTask<int> FlushBatchAsync(byte[] batch, int used, CancellationToken cancellationToken)
+    {
+        if (used > 0)
+        {
+            try
+            {
+                await _inner.WriteAsync(batch.AsMemory(0, used), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _broken = true;
+                throw;
+            }
+        }
+
+        return 0;
+    }
     /// <inheritdoc />
     public override void Flush()
     {
@@ -1293,6 +1356,12 @@ public sealed class TlsStream : Stream
             return;
         }
 
+        if (_batchWrites && buffer.Length > TlsRecordProtector.MaxPlaintext)
+        {
+            WriteBatchedLocked(buffer);
+            return;
+        }
+
         ReadOnlySpan<byte> rest = buffer;
         while (rest.Length > 0)
         {
@@ -1303,6 +1372,55 @@ public sealed class TlsStream : Stream
             rest = rest[count..];
         }
     }
+
+    /// <summary>
+    /// A write that spans several records over a socket stream, where each transport write is a system call, seals up to <see cref="RecordsPerTransportWrite"/> of them into one rented buffer and hands that to the transport in one call.
+    /// A pending key update flushes the batch first, so the records leave in the order they were sealed.
+    /// </summary>
+    private void WriteBatchedLocked(ReadOnlySpan<byte> buffer)
+    {
+        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        int used = 0;
+        try
+        {
+            ReadOnlySpan<byte> rest = buffer;
+            while (rest.Length > 0)
+            {
+                if (KeyUpdatePending())
+                {
+                    FlushBatchSync(batch, ref used);
+                    SendPendingKeyUpdateSync();
+                }
+
+                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+                if (used + MaxRecordLength > BatchCapacity)
+                {
+                    FlushBatchSync(batch, ref used);
+                }
+
+                used += _engine!.ProtectApplication(rest[..count], batch.AsSpan(used));
+                rest = rest[count..];
+            }
+
+            FlushBatchSync(batch, ref used);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
+    }
+
+    private void FlushBatchSync(byte[] batch, ref int used)
+    {
+        if (used > 0)
+        {
+            int length = used;
+            used = 0;
+            _inner.Write(batch.AsSpan(0, length));
+        }
+    }
+
+    private bool KeyUpdatePending() => _engine!.KeyUpdateResponseNeeded || _engine.WriteKeyUpdateDue || _engine.SendKeyUpdate;
 
     private void SendPendingKeyUpdateSync()
     {
