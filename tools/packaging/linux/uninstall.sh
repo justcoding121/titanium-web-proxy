@@ -21,7 +21,15 @@ for size in 16 32 48 128 256 512; do
   rm -f "${HICOLOR_ROOT}/${size}x${size}/apps/${ICON_ID}.png"
 done
 rm -f "${HICOLOR_ROOT}/256x256/apps/${ICON_ID}.ico"
-rm -rf "${APP_DIR}"
+# Remove the payload but keep captured sessions; deleting them is the user's call.
+if [[ -d "${APP_DIR}" ]]; then
+  find "${APP_DIR}" -mindepth 1 -maxdepth 1 ! -name session-cache -exec rm -rf {} +
+  if [[ -d "${APP_DIR}/session-cache" ]]; then
+    echo "Kept captured sessions in ${APP_DIR}/session-cache"
+    echo "  Delete that folder to reclaim the space."
+  fi
+  rmdir "${APP_DIR}" 2>/dev/null || true
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APPS_DIR}" >/dev/null 2>&1 || true

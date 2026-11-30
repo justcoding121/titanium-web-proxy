@@ -86,15 +86,115 @@ public sealed class SessionBodyDiskCache : IDisposable
         }
     }
 
+    /// <summary>Unit tests point this at a scratch directory instead of the real profile.</summary>
+    internal static string? HomeForTests { get; set; }
+
+    /// <summary>Unit tests set this to fake <c>XDG_CACHE_HOME</c> without touching the process environment.</summary>
+    internal static string? XdgCacheHomeForTests { get; set; }
+
+    private static string Home =>
+        string.IsNullOrWhiteSpace(HomeForTests)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : HomeForTests;
+
     /// <summary>
-    /// Default spill root under LocalApplicationData (Windows LocalAppData,
-    /// Linux ~/.local/share, macOS Application Support). Per-run subfolders live under this.
+    /// Default spill root. Windows LocalAppData and macOS Application Support keep the
+    /// original location. Linux uses the XDG cache directory because the cache used to sit
+    /// inside <c>~/.local/share/TitaniumInspector</c>, the AppImage local install directory,
+    /// so replacing the app deleted the user's captures.
     /// </summary>
-    public static string GetDefaultDirectory() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TitaniumInspector",
-            "session-cache");
+    public static string GetDefaultDirectory()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TitaniumInspector",
+                "session-cache");
+        }
+
+        return Path.Combine(XdgCacheHome(), "TitaniumInspector", "session-cache");
+    }
+
+    /// <summary>Linux cache root: absolute <c>XDG_CACHE_HOME</c>, otherwise <c>~/.cache</c>.</summary>
+    private static string XdgCacheHome()
+    {
+        var xdg = XdgCacheHomeForTests ?? Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (!string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg))
+            return xdg;
+        return Path.Combine(Home, ".cache");
+    }
+
+    /// <summary>
+    /// Linux cache root before the move to the XDG cache directory. Only used to migrate.
+    /// </summary>
+    internal static string GetLegacyLinuxDirectory() =>
+        Path.Combine(Home, ".local", "share", "TitaniumInspector", "session-cache");
+
+    /// <summary>
+    /// Moves a pre-XDG Linux cache into the current location once. Best-effort and
+    /// idempotent: a missing legacy folder, or an existing destination, does nothing.
+    /// </summary>
+    /// <returns>True when a legacy folder was moved.</returns>
+    internal static bool MigrateLegacyLinuxDirectory(string? legacyRoot = null, string? newRoot = null)
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+
+        legacyRoot ??= GetLegacyLinuxDirectory();
+        newRoot ??= GetDefaultDirectory();
+        if (string.Equals(
+                Path.GetFullPath(legacyRoot),
+                Path.GetFullPath(newRoot),
+                StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!Directory.Exists(legacyRoot) || Directory.Exists(newRoot))
+            return false;
+
+        try
+        {
+            var parent = Path.GetDirectoryName(newRoot);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+
+            try
+            {
+                Directory.Move(legacyRoot, newRoot);
+            }
+            catch (IOException)
+            {
+                // Different filesystem (cache on another mount): copy, then drop the original.
+                CopyTree(legacyRoot, newRoot);
+                Directory.Delete(legacyRoot, recursive: true);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Leave the old cache in place; a later launch retries.
+            return false;
+        }
+    }
+
+    private static void CopyTree(string source, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, dir);
+            Directory.CreateDirectory(Path.Combine(dest, rel));
+        }
+
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, file);
+            File.Copy(file, Path.Combine(dest, rel), overwrite: true);
+        }
+    }
 
     /// <summary>Cache root that holds all run folders (Open cache folder target).</summary>
     public string RootDirectoryPath => _rootDirectory;

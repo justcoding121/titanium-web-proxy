@@ -25,9 +25,12 @@ fi
 mkdir -p "${APP_DIR}" "${BIN_DIR}" "${APPS_DIR}" "${HICOLOR_ROOT}"
 
 echo "Installing payload to ${APP_DIR} ..."
-# Refresh install dir; keep a clean copy of the zip contents (including helpers).
-rm -rf "${APP_DIR}"
-mkdir -p "${APP_DIR}"
+# Refresh the install dir, but keep captured sessions older builds stored inside it.
+if [[ -d "${APP_DIR}" ]]; then
+  find "${APP_DIR}" -mindepth 1 -maxdepth 1 ! -name session-cache -exec rm -rf {} +
+else
+  mkdir -p "${APP_DIR}"
+fi
 cp -a "${SCRIPT_DIR}/." "${APP_DIR}/"
 chmod +x "${APP_DIR}/${EXE_NAME}" "${APP_DIR}/install.sh" "${APP_DIR}/uninstall.sh" 2>/dev/null || true
 

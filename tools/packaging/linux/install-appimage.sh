@@ -41,8 +41,12 @@ elif [[ -x "${SRC}/TitaniumInspector" ]]; then
 fi
 
 mkdir -p "${APP_DIR}" "${BIN_DIR}" "${APPS_DIR}"
-rm -rf "${APP_DIR}"
-mkdir -p "${APP_DIR}"
+# Replace the payload but keep captured sessions older builds stored inside the app dir.
+if [[ -d "${APP_DIR}" ]]; then
+  find "${APP_DIR}" -mindepth 1 -maxdepth 1 ! -name session-cache -exec rm -rf {} +
+else
+  mkdir -p "${APP_DIR}"
+fi
 
 if [[ -x "${SRC}/usr/bin/TitaniumInspector" ]]; then
   # Full AppDir tree under share for assets next to the binary helpers.

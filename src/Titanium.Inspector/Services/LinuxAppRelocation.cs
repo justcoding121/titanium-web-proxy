@@ -23,6 +23,9 @@ internal static class LinuxAppRelocation
 {
     internal const string AppDirName = "TitaniumInspector";
     internal const string ExeName = "TitaniumInspector";
+
+    /// <summary>Captured sessions kept inside the install directory by older builds.</summary>
+    internal const string SessionCacheFolderName = "session-cache";
     private const string UserLocalDirName = ".local";
 
     /// <summary>Unit tests set this so the AppImage decision runs on the Windows coverage host.</summary>
@@ -148,6 +151,7 @@ internal static class LinuxAppRelocation
             DirectoryAtomicReplace.TryDelete(staging);
             Directory.CreateDirectory(staging);
             CopyDirectory(sourceDir, staging);
+            AdoptExistingSessionCache(dest, staging);
 
             var stagedExe = Path.Combine(staging, ExeName);
             if (File.Exists(stagedExe))
@@ -164,6 +168,29 @@ internal static class LinuxAppRelocation
         TryWriteWrapper(dest, registrationRoot);
         TryWriteDesktopEntry(dest, registrationRoot);
         return dest;
+    }
+
+    /// <summary>
+    ///     Moves a captured-session folder from the current install into the staged copy so the
+    ///     atomic swap does not delete the user's data. Older builds kept the cache inside the
+    ///     install directory.
+    /// </summary>
+    private static void AdoptExistingSessionCache(string dest, string staging)
+    {
+        var existing = Path.Combine(dest, SessionCacheFolderName);
+        if (!Directory.Exists(existing))
+            return;
+
+        try
+        {
+            var target = Path.Combine(staging, SessionCacheFolderName);
+            DirectoryAtomicReplace.TryDelete(target);
+            Directory.Move(existing, target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Keep going: a failed data move must not block installing the app.
+        }
     }
 
     private static void TryChmodExecutable(string exe)
