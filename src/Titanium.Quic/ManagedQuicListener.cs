@@ -252,17 +252,27 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
-                    var copy = new byte[received.Count];
-                    buffer.AsSpan(0, received.Count).CopyTo(copy);
-                    await OnDatagramAsync(copy, received.Remote, cancellationToken).ConfigureAwait(false);
+                    await OnReceivedAsync(buffer, received, defer: true, cancellationToken).ConfigureAwait(false);
+
+                    // Datagrams that are already queued run through Handle alone. The flush, the reader wake-ups, and the
+                    // publish check happen once for the burst, and handshake datagrams still take the one-at-a-time path.
+                    for (int burst = 0; burst < QuicConnectionSession.MaxReceiveBurst && _transport.DatagramPending; burst++)
+                    {
+                        received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
+                        await OnReceivedAsync(buffer, received, defer: true, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await FlushDirtyAsync().ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    await TryFlushDirtyAsync().ConfigureAwait(false);
                     await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
                 }
                 catch (SocketException)
                 {
                     // An unreachable peer is reported on the next receive. The listener stays up.
+                    await TryFlushDirtyAsync().ConfigureAwait(false);
                 }
             }
         }
@@ -281,7 +291,51 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    // The connection whose Handle ran in the current burst and whose flush, reader notification, and publish check are still owed.
+    private Tracked? _dirty;
+
+    private Task OnReceivedAsync(byte[] buffer, UdpReceived received, bool defer, CancellationToken cancellationToken)
+    {
+        var copy = new byte[received.Count];
+        buffer.AsSpan(0, received.Count).CopyTo(copy);
+        return OnDatagramAsync(copy, received.Remote, cancellationToken, defer);
+    }
+
+    private async ValueTask FlushDirtyAsync()
+    {
+        Tracked? dirty = _dirty;
+        if (dirty is null)
+        {
+            return;
+        }
+
+        _dirty = null;
+        await dirty.Session.FlushAsync().ConfigureAwait(false);
+        dirty.Session.NotifyStreams();
+        if (Expire(dirty))
+        {
+            await dirty.Session.FlushAsync().ConfigureAwait(false);
+            return;
+        }
+
+        Publish(dirty);
+    }
+
+    private async ValueTask TryFlushDirtyAsync()
+    {
+        try
+        {
+            await FlushDirtyAsync().ConfigureAwait(false);
+        }
+        catch (SocketException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken, bool defer = false)
     {
         if (!TryDestination(datagram, out byte[] id, out bool initial))
         {
@@ -325,6 +379,23 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         if (tracked.Session.TakePendingHello(out string serverName))
         {
             await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (defer && !created && tracked.Published)
+        {
+            // A connection that is past its handshake. The caller finishes this burst with FlushDirtyAsync.
+            if (_dirty is not null && !ReferenceEquals(_dirty, tracked))
+            {
+                await FlushDirtyAsync().ConfigureAwait(false);
+            }
+
+            _dirty = tracked;
+            return;
+        }
+
+        if (ReferenceEquals(_dirty, tracked))
+        {
+            _dirty = null;
         }
 
         await tracked.Session.FlushAsync().ConfigureAwait(false);
