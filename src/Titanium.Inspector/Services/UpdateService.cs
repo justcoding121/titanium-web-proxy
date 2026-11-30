@@ -645,13 +645,8 @@ public sealed class UpdateService
             using var http = _httpFactory();
             http.DefaultRequestHeaders.UserAgent.ParseAdd("TitaniumInspector/7.0");
             var bytes = await http.GetByteArrayAsync(check.AssetUrl, cancellationToken);
-            {
-                var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (!hash.Equals(check.AssetSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, "SHA256 mismatch — aborting update.");
-                }
-            }
+            if (!HashMatches(bytes, check.AssetSha256))
+                return (false, "SHA256 mismatch — aborting update.");
 
             await File.WriteAllBytesAsync(packagePath, bytes, cancellationToken);
 
@@ -659,14 +654,15 @@ public sealed class UpdateService
 
             UpdateApplyHelper.StartDetached(
                 Environment.ProcessId,
-                check.ApplyKind,
                 packagePath,
                 installDir,
                 relaunchPath,
                 check.RemoteVersion ?? "",
                 check.ChannelDisplay,
-                downgrade: check.IsDowngrade,
-                expectedSha256: check.AssetSha256);
+                new UpdateScriptOptions(
+                    Kind: check.ApplyKind,
+                    Downgrade: check.IsDowngrade,
+                    ExpectedSha256: check.AssetSha256));
 
             // Persist after the helper starts so a failed spawn does not claim the build is installed.
             // If MSI UAC is cancelled later, tag may ahead of assembly — ShouldOffer re-offers when they differ.
@@ -683,6 +679,11 @@ public sealed class UpdateService
                 + UpdateHttp.FormatFailure(ex, _updateTrafficMayBeCaptured()));
         }
     }
+
+    /// <summary>True when the downloaded bytes match the expected lowercase-hex digest.</summary>
+    private static bool HashMatches(byte[] bytes, string? expectedSha256) =>
+        !string.IsNullOrEmpty(expectedSha256)
+        && Convert.ToHexString(SHA256.HashData(bytes)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     ///     Install directory and relaunch path for the apply helper. Mac bundles relaunch
@@ -985,29 +986,9 @@ public sealed class UpdateService
         }
 
         var rid = SuggestRid();
-        var linuxKind = DetectLinuxPackageKind(AppContext.BaseDirectory);
-        if (linuxKind == UpdateApplyKind.Deb
-            && assets.TryGetValue(rid + ".deb", out var deb)
-            && !string.IsNullOrEmpty(deb.Url))
-        {
-            return (UpdateApplyKind.Deb, deb);
-        }
-
-        if (linuxKind == UpdateApplyKind.Rpm
-            && assets.TryGetValue(rid + ".rpm", out var rpm)
-            && !string.IsNullOrEmpty(rpm.Url))
-        {
-            return (UpdateApplyKind.Rpm, rpm);
-        }
-
-        if (linuxKind == UpdateApplyKind.AppImage)
-        {
-            // An AppImage can only be replaced by another AppImage. The RID zip would be written
-            // into the read-only squashfs mount, so offer nothing rather than a doomed overlay.
-            return assets.TryGetValue(rid + ".AppImage", out var appImage) && !string.IsNullOrEmpty(appImage.Url)
-                ? (UpdateApplyKind.AppImage, appImage)
-                : (UpdateApplyKind.AppImage, null);
-        }
+        var linux = ResolveLinuxAsset(assets, rid, DetectLinuxPackageKind(AppContext.BaseDirectory));
+        if (linux is not null)
+            return linux.Value;
 
         // macOS .app installs must come from the signed, notarized DMG. The RID zip below is
         // publish output: ad-hoc apphost, no bundle seal. Overlaying it into a Developer ID
@@ -1032,6 +1013,34 @@ public sealed class UpdateService
         }
 
         return (UpdateApplyKind.Zip, null);
+    }
+
+    /// <summary>
+    ///     The package for a Linux install kind, or null when this install kind does not apply so
+    ///     the caller can fall through to the portable formats.
+    /// </summary>
+    private static (UpdateApplyKind Kind, ManifestAsset? Asset)? ResolveLinuxAsset(
+        Dictionary<string, ManifestAsset> assets, string rid, UpdateApplyKind linuxKind)
+    {
+        static bool HasAsset(Dictionary<string, ManifestAsset> map, string key, out ManifestAsset asset) =>
+            map.TryGetValue(key, out asset!) && !string.IsNullOrEmpty(asset.Url);
+
+        switch (linuxKind)
+        {
+            case UpdateApplyKind.Deb when HasAsset(assets, rid + ".deb", out var deb):
+                return (UpdateApplyKind.Deb, deb);
+            case UpdateApplyKind.Rpm when HasAsset(assets, rid + ".rpm", out var rpm):
+                return (UpdateApplyKind.Rpm, rpm);
+            case UpdateApplyKind.AppImage:
+                // An AppImage can only be replaced by another AppImage. The RID zip would be
+                // written into the read-only squashfs mount, so offer nothing rather than a
+                // doomed overlay.
+                return HasAsset(assets, rid + ".AppImage", out var appImage)
+                    ? (UpdateApplyKind.AppImage, appImage)
+                    : (UpdateApplyKind.AppImage, null);
+            default:
+                return null;
+        }
     }
 
     private static async Task<InspectorReleaseManifest?> TryGetManifestAsync(
@@ -1158,6 +1167,18 @@ public sealed class ManifestAsset
     public string? Sha256 { get; set; }
 }
 
+/// <summary>
+/// The per-update options the generated apply helper needs beyond the paths and versions, which
+/// are the same for every apply. Grouped so the script builders keep a readable signature.
+/// </summary>
+public sealed record UpdateScriptOptions(
+    UpdateApplyKind Kind = UpdateApplyKind.Zip,
+    bool Downgrade = false,
+    string? ExpectedSha256 = null)
+{
+    public static UpdateScriptOptions ForKind(UpdateApplyKind kind) => new(kind);
+}
+
 /// <summary>Spawns a detached helper that applies an update after this process exits.</summary>
 public static class UpdateApplyHelper
 {
@@ -1169,20 +1190,22 @@ public static class UpdateApplyHelper
 
     public static void StartDetached(
         int pid,
-        UpdateApplyKind kind,
         string packagePath,
         string installDir,
         string relaunchPath,
         string version,
         string channel,
-        bool downgrade = false,
-        string? expectedSha256 = null)
+        UpdateScriptOptions? options = null)
     {
         var workDir = Path.GetDirectoryName(packagePath) ?? Path.GetTempPath();
+        options ??= new UpdateScriptOptions();
         if (OperatingSystem.IsWindows())
         {
             var ps1 = Path.Combine(workDir, "apply-update.ps1");
-            File.WriteAllText(ps1, BuildWindowsScript(pid, kind, packagePath, installDir, relaunchPath, version, channel), Encoding.UTF8);
+            File.WriteAllText(
+                ps1,
+                BuildWindowsScript(pid, options.Kind, packagePath, installDir, relaunchPath, version, channel),
+                Encoding.UTF8);
             Process.Start(new ProcessStartInfo
             {
                 // Absolute path: Sonar S4036 (PATH lookup for powershell.exe is a vulnerability).
@@ -1199,7 +1222,7 @@ public static class UpdateApplyHelper
         var sh = Path.Combine(workDir, "apply-update.sh");
         File.WriteAllText(
             sh,
-            BuildUnixScript(pid, packagePath, installDir, relaunchPath, version, channel, kind, downgrade, expectedSha256),
+            BuildUnixScript(pid, packagePath, installDir, relaunchPath, version, channel, options),
             new UTF8Encoding(false));
         Process.Start(new ProcessStartInfo
         {
@@ -1271,10 +1294,9 @@ public static class UpdateApplyHelper
         string relaunchPath,
         string version,
         string channel,
-        UpdateApplyKind kind = UpdateApplyKind.Zip,
-        bool downgrade = false,
-        string? expectedSha256 = null)
+        UpdateScriptOptions? options = null)
     {
+        options ??= new UpdateScriptOptions();
         var plistVersion = StripPrereleaseSuffix(version);
         var sb = new StringBuilder();
         sb.AppendLine("#!/usr/bin/env bash");
@@ -1287,7 +1309,7 @@ public static class UpdateApplyHelper
         sb.AppendLine($"plist_version={BashQuote(plistVersion)}");
         sb.AppendLine("while kill -0 \"$pid\" 2>/dev/null; do sleep 0.4; done");
         sb.AppendLine("sleep 1");
-        if (kind == UpdateApplyKind.AppImage)
+        if (options.Kind == UpdateApplyKind.AppImage)
         {
             // Replace the image atomically: write a sibling temp file, rename over the target,
             // and keep one backup until the new process is confirmed alive.
@@ -1322,16 +1344,16 @@ public static class UpdateApplyHelper
             return sb.ToString();
         }
 
-        if (kind is UpdateApplyKind.Deb or UpdateApplyKind.Rpm)
+        if (options.Kind is UpdateApplyKind.Deb or UpdateApplyKind.Rpm)
         {
             // Use the distribution tool so a release that adds a dependency still installs.
             // apt-get needs a path (absolute or ./-prefixed); $package is absolute.
             sb.AppendLine("if [[ \"$package\" != /* ]]; then package=\"./$package\"; fi");
-            if (!string.IsNullOrWhiteSpace(expectedSha256))
+            if (!string.IsNullOrWhiteSpace(options.ExpectedSha256))
             {
                 // Verify again here: the file sat on disk between the download check and this
                 // root install, so a swap in that window would otherwise be installed as root.
-                sb.AppendLine($"expected_sha={BashQuote(expectedSha256.ToLowerInvariant())}");
+                sb.AppendLine($"expected_sha={BashQuote(options.ExpectedSha256.ToLowerInvariant())}");
                 sb.AppendLine("actual_sha=$(sha256sum \"$package\" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 \"$package\" | cut -d' ' -f1)");
                 sb.AppendLine("if [[ \"$actual_sha\" != \"$expected_sha\" ]]; then");
                 sb.AppendLine("  echo 'The downloaded package changed after it was verified; refusing to install it.' >&2");
@@ -1339,7 +1361,7 @@ public static class UpdateApplyHelper
                 sb.AppendLine("fi");
             }
 
-            if (kind == UpdateApplyKind.Deb)
+            if (options.Kind == UpdateApplyKind.Deb)
             {
                 // --allow-downgrades makes a deliberate channel switch work on apt; it is a
                 // no-op for an upgrade. The dpkg fallback needs no flag.
@@ -1352,7 +1374,7 @@ public static class UpdateApplyHelper
             else
             {
                 sb.AppendLine("if [[ -x /usr/bin/dnf ]]; then");
-                sb.AppendLine(downgrade
+                sb.AppendLine(options.Downgrade
                     ? "  tool=/usr/bin/dnf; tool_args=(downgrade -y \"$package\")"
                     : "  tool=/usr/bin/dnf; tool_args=(install -y \"$package\")");
                 sb.AppendLine("elif [[ -x /usr/bin/zypper ]]; then");
@@ -1383,7 +1405,7 @@ public static class UpdateApplyHelper
             return sb.ToString();
         }
 
-        if (kind == UpdateApplyKind.MacDmg)
+        if (options.Kind == UpdateApplyKind.MacDmg)
         {
             AppendMacDmgApplyScript(sb, channel);
             return sb.ToString();

@@ -1866,6 +1866,18 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public ICommand UninstallLinuxCommand { get; }
 
     /// <summary>Drives menu items that only make sense on Linux.</summary>
+    /// <remarks>
+    /// Read by an Avalonia <c>{Binding IsLinuxHost}</c>, which needs an instance property; the
+    /// binding engine does not read a static one.
+    /// </remarks>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Minor Code Smell",
+        "S2325:Methods and properties that don't access instance data should be static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
     public bool IsLinuxHost => OperatingSystem.IsLinux();
     public ICommand OpenDocumentationCommand { get; }
     public ICommand OpenReportIssueCommand { get; }

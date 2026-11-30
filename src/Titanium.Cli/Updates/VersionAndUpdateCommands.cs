@@ -675,13 +675,11 @@ internal static partial class UpdateCommand
             var bytes = await http.GetByteArrayAsync(asset.Url);
 
             AsyncConsole.WriteLine("Verifying SHA256…");
+            var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    AsyncConsole.WriteError(shaMismatchMessage);
-                    return 1;
-                }
+                AsyncConsole.WriteError(shaMismatchMessage);
+                return 1;
             }
 
             await File.WriteAllBytesAsync(destPath, bytes);
@@ -1035,7 +1033,8 @@ internal static partial class UpdateCommand
         // again so a file swapped in that window is never installed as root.
         if (!string.IsNullOrWhiteSpace(asset.Sha256))
         {
-            var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(package)));
+            var bytes = await File.ReadAllBytesAsync(package).ConfigureAwait(false);
+            var actual = Convert.ToHexString(SHA256.HashData(bytes));
             if (!actual.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
             {
                 AsyncConsole.WriteError("The downloaded package changed after it was verified; refusing to install it.");
@@ -1168,10 +1167,8 @@ internal static partial class UpdateCommand
         try
         {
             var probe = Path.Combine(dir, ".ti-probe-" + Guid.NewGuid().ToString("N"));
-            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
-            {
-            }
-
+            // Opening with DeleteOnClose is the whole probe: if this succeeds the folder is writable.
+            using var _ = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

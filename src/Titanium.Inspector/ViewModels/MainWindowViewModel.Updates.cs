@@ -91,7 +91,7 @@ public sealed partial class MainWindowViewModel
             }
 
             // Wait for it, or the app reports success while the uninstall may still have failed.
-            await process.WaitForExitAsync().ConfigureAwait(true);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
             if (process.ExitCode != 0)
             {
                 SetOutcomeStatus(

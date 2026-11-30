@@ -18,7 +18,7 @@ public class UpdateApplyScriptTests
             relaunchPath: "/home/u/Applications/TitaniumInspector-7.0.0.AppImage",
             version: "7.1.0",
             channel: "Stable",
-            kind: kind);
+            options: new UpdateScriptOptions(Kind: kind));
     [TestCleanup]
     public void Cleanup()
     {
@@ -88,8 +88,7 @@ public class UpdateApplyScriptTests
             relaunchPath: "/home/u/Applications/TitaniumInspector-7.0.0.AppImage",
             version: "7.0.0",
             channel: "Beta",
-            kind: UpdateApplyKind.Rpm,
-            downgrade: true);
+            options: new UpdateScriptOptions(Kind: UpdateApplyKind.Rpm, Downgrade: true));
 
         StringAssert.Contains(script, "downgrade -y");
         StringAssert.Contains(script, "--oldpackage");
@@ -106,8 +105,7 @@ public class UpdateApplyScriptTests
             relaunchPath: "/opt/titanium-inspector/TitaniumInspector",
             version: "7.1.0",
             channel: "Stable",
-            kind: UpdateApplyKind.Deb,
-            expectedSha256: sha);
+            options: new UpdateScriptOptions(Kind: UpdateApplyKind.Deb, ExpectedSha256: sha));
 
         // The file sat on disk between the download check and this elevated install, so it is
         // verified again immediately before the package manager runs as root.
@@ -335,7 +333,7 @@ public class UpdateApplyScriptTests
                 relaunchPath: installed,
                 version: "9.9.9",
                 channel: "Stable",
-                kind: UpdateApplyKind.AppImage);
+                options: UpdateScriptOptions.ForKind(UpdateApplyKind.AppImage));
 
             var scriptPath = Path.Combine(dir, "apply.sh");
             File.WriteAllText(scriptPath, script);
@@ -393,7 +391,7 @@ public class UpdateApplyScriptTests
                 relaunchPath: installed,
                 version: "9.9.9",
                 channel: "Stable",
-                kind: UpdateApplyKind.AppImage);
+                options: UpdateScriptOptions.ForKind(UpdateApplyKind.AppImage));
 
             var scriptPath = Path.Combine(dir, "apply.sh");
             File.WriteAllText(scriptPath, script);

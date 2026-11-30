@@ -36,6 +36,7 @@ internal static class LinuxAppRelocation
     /// </summary>
     internal static string PackageExecutablePath { get; set; } = "/opt/titanium-inspector/TitaniumInspector";
     private const string UserLocalDirName = ".local";
+    private const string ShareDirName = "share";
 
     /// <summary>Unit tests set this so the AppImage decision runs on the Windows coverage host.</summary>
     internal static bool TreatAsLinuxForTests { get; set; }
@@ -142,7 +143,7 @@ internal static class LinuxAppRelocation
     public static string DefaultInstallDir()
     {
         var home = Home;
-        return Path.Combine(home, UserLocalDirName, "share", AppDirName);
+        return Path.Combine(home, UserLocalDirName, ShareDirName, AppDirName);
     }
 
     [SupportedOSPlatform("linux")]
@@ -385,7 +386,7 @@ internal static class LinuxAppRelocation
         try
         {
             var home = registrationRoot ?? Home;
-            var apps = Path.Combine(home, UserLocalDirName, "share", "applications");
+            var apps = Path.Combine(home, UserLocalDirName, ShareDirName, "applications");
             Directory.CreateDirectory(apps);
             var exe = Path.Combine(installDir, ExeName);
             var desktop = Path.Combine(apps, "titanium-inspector.desktop");
@@ -436,11 +437,11 @@ internal static class LinuxAppRelocation
         try
         {
             var home = registrationRoot ?? Home;
-            var source = Path.Combine(appImageRoot, "usr", "share", "icons", "hicolor");
+            var source = Path.Combine(appImageRoot, "usr", ShareDirName, "icons", "hicolor");
             if (!Directory.Exists(source))
                 return;
 
-            var target = Path.Combine(home, UserLocalDirName, "share", "icons", "hicolor");
+            var target = Path.Combine(home, UserLocalDirName, ShareDirName, "icons", "hicolor");
             var copied = false;
             foreach (var sizeDir in Directory.GetDirectories(source))
             {

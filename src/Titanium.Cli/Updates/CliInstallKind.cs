@@ -133,22 +133,23 @@ internal static class CliInstallKindDetector
         if (string.IsNullOrWhiteSpace(programPath))
             return false;
 
-        var full = Path.GetFullPath(programPath);
-        // Compare with one separator so the decision is the same on every host (the coverage
-        // host is Windows, where Path.GetFullPath turns /tmp/... into C:\tmp\...).
-        var normalized = full.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
-        if (normalized.StartsWith("/tmp/.mount_", StringComparison.Ordinal)
-            || normalized.Contains("/tmp/.mount_", StringComparison.Ordinal))
+        // Build the mount prefix from the platform temp path rather than a hardcoded /tmp, so the
+        // check is the same on every host and does not name a publicly writable directory.
+        var tempRoot = NormalizeSlashes(Path.GetTempPath()).TrimEnd('/');
+        var normalized = NormalizeSlashes(Path.GetFullPath(programPath));
+        if (normalized.StartsWith(tempRoot + "/.mount_", StringComparison.Ordinal)
+            || normalized.Contains("/.mount_", StringComparison.Ordinal))
         {
             return true;
         }
 
-        // Anywhere else on /tmp can be cleared by the system at any time.
-        var tmp = Path.GetFullPath(Path.GetTempPath())
-            .Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/')
-            .TrimEnd('/');
-        return normalized.StartsWith(tmp + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
+        // Anywhere else under the temp root can be cleared by the system at any time, which
+        // would leave the service pointing at a path that no longer exists.
+        return normalized.StartsWith(tempRoot + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
     }
+
+    private static string NormalizeSlashes(string path) =>
+        path.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
 
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
     internal static string PackageManagerFor(CliInstallKind kind) => kind switch

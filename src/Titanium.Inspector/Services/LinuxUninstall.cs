@@ -35,11 +35,14 @@ internal sealed record LinuxUninstallOptions
 /// </summary>
 internal static class LinuxUninstall
 {
+    private const string LocalDirName = ".local";
+    private const string ShareDirName = "share";
+
     private static readonly string[] LauncherFiles =
     [
-        Path.Combine(".local", "bin", "titanium-inspector"),
-        Path.Combine(".local", "share", "applications", "titanium-inspector.desktop"),
-        Path.Combine(".local", "share", "applications", "TitaniumInspector.desktop"),
+        Path.Combine(LocalDirName, "bin", "titanium-inspector"),
+        Path.Combine(LocalDirName, ShareDirName, "applications", "titanium-inspector.desktop"),
+        Path.Combine(LocalDirName, ShareDirName, "applications", "TitaniumInspector.desktop"),
         Path.Combine(".config", "autostart", "titanium-inspector-clear-proxy.desktop"),
     ];
 
@@ -199,35 +202,41 @@ internal static class LinuxUninstall
         if (certutil is null)
             return false;
 
-        var expectedPem = TryReadRootCertificatePem(home);
+        var expectedPem = UntrustRootCertificatePem ?? TryReadRootCertificatePem(home);
         var nicknames = new List<string> { friendlyName };
         nicknames.AddRange(LegacyFriendlyNames);
-        if (UntrustRootCertificatePem is not null)
-            expectedPem = UntrustRootCertificatePem;
 
         var removed = false;
-        foreach (var db in NssDatabaseDirectories(home))
+        foreach (var db in NssDatabaseDirectories(home).Where(Directory.Exists))
         {
-            if (!Directory.Exists(db))
-                continue;
-
             foreach (var nickname in nicknames.Distinct(StringComparer.Ordinal))
             {
                 if (expectedPem is not null && !NicknameHoldsOurCertificate(certutil, db, nickname, expectedPem))
                     continue;
 
-                for (var attempt = 0; attempt < 4; attempt++)
-                {
-                    var result = TryRun(certutil, "-D", "-d", "sql:" + db, "-n", nickname);
-                    if (!result)
-                        break;
-                    removed = true;
-                }
+                removed |= DeleteNickname(certutil, db, nickname);
             }
         }
 
         if (removed)
             log("Removed the root CA from the browser certificate store.");
+        return removed;
+    }
+
+    /// <summary>
+    /// Delete one nickname, repeating because a database can hold the same certificate under
+    /// several entries left by older builds. Returns true when at least one delete succeeded.
+    /// </summary>
+    private static bool DeleteNickname(string certutil, string db, string nickname)
+    {
+        var removed = false;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            if (!TryRun(certutil, "-D", "-d", "sql:" + db, "-n", nickname))
+                break;
+            removed = true;
+        }
+
         return removed;
     }
 
@@ -268,17 +277,8 @@ internal static class LinuxUninstall
     }
 
     /// <summary>Strips whitespace so the same certificate compares equal across line endings.</summary>
-    internal static string NormalizePem(string pem)
-    {
-        var builder = new System.Text.StringBuilder(pem.Length);
-        foreach (var c in pem)
-        {
-            if (!char.IsWhiteSpace(c))
-                builder.Append(c);
-        }
-
-        return builder.ToString();
-    }
+    internal static string NormalizePem(string pem) =>
+        new(pem.Where(c => !char.IsWhiteSpace(c)).ToArray());
 
     /// <summary>
     ///     NSS databases that can hold the root CA. Mirrors
@@ -311,19 +311,19 @@ internal static class LinuxUninstall
         foreach (var size in IconSizes)
         {
             TryDelete(
-                Path.Combine(home, ".local", "share", "icons", "hicolor", size, "apps",
+                Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor", size, "apps",
                     LinuxAppRelocation.IconId + ".png"),
                 log);
         }
 
-        var apps = Path.Combine(home, ".local", "share", "applications");
+        var apps = Path.Combine(home, LocalDirName, ShareDirName, "applications");
         Run("update-desktop-database", apps);
-        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, ".local", "share", "icons", "hicolor"));
+        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor"));
     }
 
     private static void RemoveInstallDirectory(string home, Action<string> log)
     {
-        var dir = Path.Combine(home, ".local", "share", LinuxAppRelocation.AppDirName);
+        var dir = Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName);
         if (!Directory.Exists(dir))
             return;
 
@@ -354,7 +354,7 @@ internal static class LinuxUninstall
         TryDeleteDirectory(ConfigDirectory(home, options), log);
         TryDeleteDirectory(SessionCacheDirectory(home, options), log);
         TryDeleteDirectory(
-            Path.Combine(home, ".local", "share", LinuxAppRelocation.AppDirName,
+            Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
                 LinuxAppRelocation.SessionCacheFolderName),
             log);
     }

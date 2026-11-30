@@ -250,7 +250,7 @@ public class UpdateServiceTests
             "/Applications/Titanium Inspector.app",
             "8.0.10-beta",
             "Beta",
-            UpdateApplyKind.MacDmg);
+            UpdateScriptOptions.ForKind(UpdateApplyKind.MacDmg));
 
         // Mount, copy the sealed bundle out, verify, swap, relaunch.
         StringAssert.Contains(script, "hdiutil attach");
@@ -304,7 +304,7 @@ public class UpdateServiceTests
             "/opt/titanium-inspector/TitaniumInspector",
             "8.0.4",
             "Stable",
-            UpdateApplyKind.Deb);
+            UpdateScriptOptions.ForKind(UpdateApplyKind.Deb));
         StringAssert.Contains(script, "/usr/bin/apt-get");
         StringAssert.Contains(script, "install -y");
         StringAssert.Contains(script, "pkexec");
@@ -387,7 +387,7 @@ public class UpdateServiceTests
             "/home/user/Downloads/TitaniumInspector.AppImage",
             "9.0.0",
             "Stable",
-            UpdateApplyKind.AppImage);
+            UpdateScriptOptions.ForKind(UpdateApplyKind.AppImage));
         StringAssert.Contains(script, "mv -f \"$tmp\" \"$relaunch\"");
         StringAssert.Contains(script, "chmod +x \"$tmp\"");
         Assert.IsFalse(script.Contains("unzip", StringComparison.Ordinal));
