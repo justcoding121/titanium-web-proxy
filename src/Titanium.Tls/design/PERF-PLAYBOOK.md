@@ -408,6 +408,60 @@ Profiling commands for these runs (already installed on this PC, linuxmini, and 
 
 `dotnet-trace` on linuxmini needs `collect-linux`; plain `dotnet-trace collect --profile cpu-sampling` is rejected by this tool version. Run `sudo -n perf` with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0` set in the profiled process, or the JIT frames land in an unnamed memfd mapping. Report active-CPU shares with `sched_yield` and `LowLevelLifoSemaphore.Wait` excluded; those two are idle-pool sampling, not work. `perf_event_paranoid` is 4 on linuxmini; do not change that sysctl.
 
+#### Phase B1: what the wire costs, measured against a floor (measurement, not a candidate)
+
+This section is the Phase B measurement, not a product change. It answers two questions that decide whether the rest of Phase C can reach 0.98 at all: what the platform stack actually puts on the wire for one 64 KiB bulk transfer, and how long a transfer takes when the same managed socket path and the same `AesGcm` calls move that volume with no QUIC in the way.
+
+**The platform arm's wire shape.** `strace -ff` with a trace of only the socket calls, `probe quic-loop platform bulk 3` with the first 200 transfers measured, linuxmini, governor `powersave`, 200 transfers:
+
+| Per 64 KiB transfer | Platform (`msquic`) |
+| --- | ---: |
+| data `sendmsg` calls | 8.06 |
+| wire datagrams sent (after GSO split) | 47.98 |
+| data bytes sent | 67,359 |
+| receive syscalls (`recvmmsg`) | 12.71 |
+| ACK-sized sends (64 bytes and under) | 4.65 |
+| `setsockopt` `SOL_UDP` `UDP_GRO` (`[1]`) | set on every socket |
+| `UDP_SEGMENT` (`SOL_UDP` option 103, cmsg type `0x67`) | 1,608 of 1,612 data sends |
+| GSO segment size in the `UDP_SEGMENT` control message | 1472 bytes |
+| largest datagram observed | **1476 bytes** |
+
+Two details matter. The 64 KiB payload leaves in about 8 `sendmsg` calls carrying 1472-byte segments, so msquic sends one GSO call per stream write rather than one datagram at a time. And the receive side asks for `UDP_GRO` (option `SOL_UDP`, control message type `0x68`) and gets 1472-byte segments back on 1,608 of 1,612 receives, so a whole flight arrives in one `recvmmsg`. The platform's DPLPMTUD ceiling is therefore 1472, not the 65,536-byte loopback MTU: every data datagram on the wire is 1472 bytes except the shorter last piece (1,060 or 1,066 bytes), and no probe above 1476 appears at all.
+
+**The managed arm's wire shape.** Same method, same session, `probe quic-loop managed bulk 3`, 200 transfers. The managed arm sends 64.2 listener datagrams and 66.4 datagrams of all kinds per transfer, in 11.16 send syscalls, every data datagram 1200 bytes: `UDP_SEGMENT` is used (a `sendmmsg` of 8,471 bytes with a `0x67` control message saying 1200, so one call carries seven datagrams), but the segment size is the hardcoded 1200 and not a discovered 1472. It never sets `UDP_GRO`; the only `setsockopt` calls it makes are `IP_MTU_DISCOVER` and `SO_LINGER`. So the managed arm spends 66 kernel deliveries and 66 `AesGcm` entries per direction where the platform arm spends 48, and it carries each receive syscall's datagrams at 1200 bytes with no coalescing control message where the platform asks for and gets 1472-byte GRO segments. That matches the review's hypothesis: the wire shape, not crypto or bookkeeping, is where the transfer time is.
+
+`strace -f -c` on the same two arms, 3 s each (system-call time, all threads): platform 78,041 `recvmmsg` for 3,875 transfers and 61,836 `sendmsg`; managed 42,473 `recvmsg` plus 18,015 `recvmmsg` plus 43,854 `sendmmsg` for 4,719 transfers. The managed arm's `recvmsg` count is the one-wake read the listener posts per batch, and its `recvmmsg` count is the drain.
+
+**Active CPU, with the idle spin excluded.** `sudo -n perf record -F 5000 -g` on the profiled process with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0`, 5 s per arm, then the flat leaf symbols with `sched_yield` and `LowLevelLifoSemaphore.Wait` removed:
+
+| Active-CPU share | Platform | Managed |
+| --- | ---: | ---: |
+| kernel | 65.8% | 67.4% |
+| managed JIT code (the perf map) | 3.2% | 15.9% |
+| `libc.so.6` | 15.3% | 5.2% |
+| `libmsquic` | 8.5% | n/a |
+| `libcrypto` | 0.9% | **6.8%** |
+| idle samples removed (`sched_yield` + `LowLevelLifoSemaphore.Wait`) | 4.5% | 6.1% |
+
+`libcrypto` is 6.8% of active CPU on the managed arm, and `ERR_clear_error`, `CRYPTO_free` and `cfree` together are about 7% of active CPU, which is the review's corrected figure of about 11% for the old profile and not the overstated 16 to 20%. The kernel is about two thirds of active CPU on both arms. `System.Security.Cryptography.AesGcm.EncryptCore` and `DecryptCore` are 0.88% and 0.84% of active CPU. So a crypto rewrite cannot close this gap, and neither can removing allocations: the wire shape and the per-datagram kernel work lead, as the review said.
+
+**The floor.** `probe quic-floor` in the benchmark project, which is the only thing in this section that is code rather than measurement. It moves datagrams over loopback with the same socket path the managed connection uses — `UdpSocketTransport.SendBatchAsync` (so `sendmmsg` with `UDP_SEGMENT` where the probe accepted it, and one send per datagram on Windows) and `ReceiveAsync` followed by a `ReceiveQueued` drain — seals and opens every datagram with `AesGcm`, and does nothing else: no QUIC framing, no loss recovery, no streams, no flow control, no acknowledgements, no reader notifications. A transfer is 56 datagrams of 1200 bytes in each direction, which is the managed arm's measured shape for 64 KiB and the echo, and the flight size is 8 datagrams because that is what one 8 KiB `WriteAsync` stages before it flushes. A larger single burst is dropped by the default receive window on Windows, and a smaller flight measures the hand-off instead of the wire.
+
+| `probe quic-floor`, 4 s, 500 warm transfers, median of 5 runs | linuxmini | Windows |
+| --- | ---: | ---: |
+| 56 datagrams of 1200 bytes each way | **258.5 µs** | **504.4 µs** |
+| 48 datagrams of 1472 bytes each way | **372.0 µs** | **419.3 µs** |
+
+For reference on the same idle session, `probe quic-loop` over 3 alternated runs reads platform 117.1, 117.3, 117.3 µs and managed 240.6, 241.4, 247.1 µs per 64 KiB transfer, so the linuxmini managed cell is 244 µs against 117.3 µs platform (ratio 0.48 by the Tier 1 probe; the official Tier 2 runs read 0.447).
+
+**What the floor says.** On linuxmini, moving the managed arm's own shape (56 × 1200 each way) with no QUIC at all costs 258.5 µs, which is already more than the 241 µs the whole managed cell takes. The floor is not below the cell — it is above it — because the cell overlaps its two directions and flushes in batches while this probe alternates one send and one drain per flight, so the probe pays a hand-off the cell does not. That is the honest reading of the linuxmini number: this measurement does **not** establish a lower bound under the cell, and it therefore does not on its own prove or disprove that 0.98 is reachable. What it does establish is the wire shape (48 datagrams at 1472 versus 66 at 1200) and that neither `AesGcm` nor allocation removal is the lever, because `libcrypto` is 6.8% of active CPU and the kernel is about two thirds. The two shapes at the same serialization differ by `+44%` on linuxmini and `-17%` on Windows, in opposite directions, which says the probe's per-flight hand-off, not the datagram size, dominates it; the datagram size should be judged on the cell in Phase C, not on this probe.
+
+Because of that, the Phase B floor gate is not decided by comparing 258.5 µs with 117 µs. The gate the plan sets is whether the floor at the largest fair datagram size, plus an irreducible managed core, can reach 0.98 of the platform cell; this measurement cannot answer it either way, and it shows the floor probe as written is the wrong instrument for a threshold. The orchestrator needs that stated plainly rather than a number that looks like a verdict.
+
+The conclusion for the Phase B gate is therefore stated in terms of the shape and not the floor's absolute number. The managed arm puts 66.4 datagrams on the wire per transfer where the platform puts 48 (a quarter more), and it pays 66.4 `AesGcm` seal or open calls per direction where the platform's msquic pays 48. Its 64.2 listener datagrams arrive in 2.5 batch wakes and 8.87 receive syscalls, so its receive syscall count is already *lower* than the platform's 12.71 `recvmmsg` calls — the receiver's wake count is not the gap. The gap is the number of datagrams each one of those calls has to carry, and the per-datagram kernel and cipher work that goes with each: the platform carries 1472-byte segments and coalesces them with `UDP_GRO`, the managed arm carries 1200 and coalesces nothing. Reaching 0.98 means cutting the datagram count by about a quarter and the per-datagram work with it, which is what the Phase C candidates for MTU (1472, capped at the platform's measured maximum of 1476) and GRO (on, because B1 shows the platform uses it) are for. Those are Phase C, not this measurement.
+
+Nothing in this section is a keep or a revert: `probe quic-floor` is a benchmark-project probe and `PERF-PLAYBOOK.md` records numbers. No `TlsBenchmarkConfig` or `QuicBenchmarks.cs` change is in this section, no official benchmark warm-up changed, and no Tier 2 baseline was run. Tier 2 was skipped because the only product-side change since `92611a08d` is the overflow fix (`f87fe606b`) and the soak gate (`fab05711c`), neither of which is on the bulk path.
+
 #### Stage 1: decrypt a received datagram in the pooled receive buffer (reverted)
 
 Profile before the edit, linuxmini, tree `5577d4a1a`:
