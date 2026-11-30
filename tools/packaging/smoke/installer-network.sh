@@ -22,7 +22,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   exit 0
 fi
 
-version="${1:-8.0.10-beta}"
+version="${1:-8.0.11-beta}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
