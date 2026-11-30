@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unit test for tools/packaging/linux/cli-prerm.sh.
-# Verifies the script removes only systemd units whose ExecStart runs /opt/titanium-cli,
-# and leaves unrelated units alone. Runs against a fake unit directory; no systemd needed.
+# Runs the real script against a fake unit directory and a fake systemctl, so an upgrade
+# guard or a broken predicate actually fails here. No systemd and no root needed.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,45 +12,114 @@ if [[ ! -f "${script}" ]]; then
   exit 1
 fi
 
+# The workflow calls this with --self-test for consistency with the other smoke scripts;
+# this script has no network or image dependency, so it just runs.
+if [[ "${1:-}" == "--self-test" ]]; then
+  shift
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
-# The predicate the script uses, mirrored here so a change in either place fails loudly.
-unit_points_at_cli() {
-  local unit="$1"
-  [[ -f "${unit}" ]] || return 1
-  grep -qE "^ExecStart=.*(/opt/titanium-cli/|/opt/titanium-cli\.?)" "${unit}" 2>/dev/null
-}
+mkdir -p "${work}/bin" "${work}/home"
 
-mkdir -p "${work}"
-titanium_unit="${work}/titanium.service"
-other_unit="${work}/other.service"
+# Fake systemctl: record the arguments so the test can prove units were disabled.
+cat > "${work}/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "${SYSTEMCTL_LOG}"
+EOF
+chmod +x "${work}/bin/systemctl"
+export SYSTEMCTL_LOG="${work}/systemctl.log"
+: > "${SYSTEMCTL_LOG}"
 
-cat > "${titanium_unit}" <<'EOF'
+# Fake sudo: drop the arguments up to and including -H, then run the rest.
+cat > "${work}/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -H) shift; break ;;
+    -u) shift 2 ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+EOF
+chmod +x "${work}/bin/sudo"
+
+export PATH="${work}/bin:${PATH}"
+export TITANIUM_PRERM_SYSTEMCTL="${work}/bin/systemctl"
+export TITANIUM_PRERM_SYSTEM_UNIT_DIR="${work}/system"
+export TITANIUM_PRERM_USERS=""
+
+seed() {
+  rm -rf "${work}/system"
+  mkdir -p "${work}/system"
+  cat > "${work}/system/titanium.service" <<'EOF'
 [Service]
 ExecStart=/opt/titanium-cli/titanium run -c /etc/titanium/config.json --service
 EOF
-
-cat > "${other_unit}" <<'EOF'
+  # A quoted ExecStart must still match.
+  cat > "${work}/system/quoted.service" <<'EOF'
+[Service]
+ExecStart="/opt/titanium-cli/titanium" --service
+EOF
+  cat > "${work}/system/other.service" <<'EOF'
 [Service]
 ExecStart=/usr/bin/something-else --flag
 EOF
+  : > "${SYSTEMCTL_LOG}"
+}
 
-unit_points_at_cli "${titanium_unit}" || { echo "ASSERT: titanium unit not detected" >&2; exit 1; }
-if unit_points_at_cli "${other_unit}"; then
-  echo "ASSERT: unrelated unit was matched" >&2
+for arg in upgrade 1 failed-upgrade; do
+  seed
+  bash "${script}" "${arg}" || { echo "ASSERT: cli-prerm exited non-zero for '${arg}'" >&2; exit 1; }
+  for unit in titanium.service quoted.service other.service; do
+    [[ -f "${work}/system/${unit}" ]] || {
+      echo "ASSERT: '${arg}' removed ${unit}; an upgrade must keep service units" >&2
+      exit 1
+    }
+  done
+  if grep -q disable "${SYSTEMCTL_LOG}"; then
+    echo "ASSERT: '${arg}' disabled a unit; an upgrade must keep service units" >&2
+    cat "${SYSTEMCTL_LOG}" >&2
+    exit 1
+  fi
+done
+
+for arg in remove purge 0; do
+  seed
+  bash "${script}" "${arg}" || { echo "ASSERT: cli-prerm exited non-zero for '${arg}'" >&2; exit 1; }
+  for unit in titanium.service quoted.service; do
+    [[ ! -e "${work}/system/${unit}" ]] || {
+      echo "ASSERT: '${arg}' left ${unit} behind" >&2
+      exit 1
+    }
+  done
+  [[ -f "${work}/system/other.service" ]] || {
+    echo "ASSERT: '${arg}' removed an unrelated unit" >&2
+    exit 1
+  }
+  for unit in titanium.service quoted.service; do
+    grep -q "disable --now ${unit}" "${SYSTEMCTL_LOG}" || {
+      echo "ASSERT: '${arg}' did not disable ${unit}" >&2
+      cat "${SYSTEMCTL_LOG}" >&2
+      exit 1
+    }
+  done
+  if grep -q "other.service" "${SYSTEMCTL_LOG}"; then
+    echo "ASSERT: '${arg}' touched an unrelated unit" >&2
+    exit 1
+  fi
+done
+
+# A dangling enablement symlink must not survive either.
+seed
+mkdir -p "${work}/system/multi-user.target.wants"
+ln -sf "${work}/system/titanium.service" "${work}/system/multi-user.target.wants/titanium.service"
+bash "${script}" remove || { echo "ASSERT: cli-prerm failed with an enabled unit" >&2; exit 1; }
+[[ ! -e "${work}/system/multi-user.target.wants/titanium.service" ]] || {
+  echo "ASSERT: the enablement symlink survived removal" >&2
   exit 1
-fi
+}
 
-# A unit with the old /opt/titanium-cli path style must match too.
-cat > "${work}/legacy.service" <<'EOF'
-[Service]
-ExecStart=/opt/titanium-cli/titanium --service
-EOF
-unit_points_at_cli "${work}/legacy.service" || { echo "ASSERT: legacy path not detected" >&2; exit 1; }
-
-echo "cli-prerm unit predicate ok"
-
-# Syntax check the real script; running it would touch the host's systemd.
-bash -n "${script}" || { echo "ASSERT: cli-prerm.sh has a syntax error" >&2; exit 1; }
-echo "cli-prerm syntax ok"
+echo "cli-prerm ok"

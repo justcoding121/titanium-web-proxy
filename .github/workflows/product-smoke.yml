@@ -110,6 +110,7 @@ jobs:
         run: |
           chmod +x tools/packaging/smoke/cli-update-ignores-proxy.sh tools/packaging/smoke/cli-upgrade-from-published.sh \
             tools/packaging/smoke/cli-package-lifecycle.sh tools/packaging/smoke/cli-update-package-managed.sh \
+            tools/packaging/smoke/cli-prerm-units.sh tools/packaging/smoke/inspector-prerm-actions.sh \
             tools/packaging/smoke/enforce.sh
           bash tools/packaging/smoke/cli-update-ignores-proxy.sh --self-test
           bash tools/packaging/smoke/cli-upgrade-from-published.sh --self-test
@@ -117,11 +118,15 @@ jobs:
           bash tools/packaging/smoke/cli-update-package-managed.sh --self-test
           bash tools/packaging/smoke/cli-service-lifecycle.sh --self-test
           bash tools/packaging/smoke/plus-lifecycle.sh --self-test
+          bash tools/packaging/smoke/cli-prerm-units.sh --self-test
+          bash tools/packaging/smoke/inspector-prerm-actions.sh --self-test
           pwsh -NoProfile -File tools/packaging/smoke/cli-service-lifecycle.ps1 -SelfTest
           pwsh -NoProfile -File tools/packaging/smoke/plus-lifecycle.ps1 -SelfTest
           bash -n tools/packaging/smoke/kind-chart-common.sh
           bash -n tools/packaging/smoke/kind-chart-lifecycle.sh
           bash -n tools/packaging/smoke/manager-state-volume.sh
+          bash -n tools/packaging/smoke/installer-script.sh
+          bash -n tools/packaging/smoke/appimage-mount-run.sh
           bash tools/packaging/smoke/helm-static.sh --self-test
 
   packages-windows:
