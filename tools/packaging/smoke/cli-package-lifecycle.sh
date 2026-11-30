@@ -68,9 +68,30 @@ case "$kind" in
     test -x /opt/titanium-cli/titanium
     /opt/titanium-cli/titanium version >&2
     append_proof upgrade "$from_v" "$to_v" "$installed" false
+
+    # A service installed from the package must not outlive it, or it fails on every boot.
+    service_unit=/etc/systemd/system/titanium.service
+    if command -v systemctl >/dev/null 2>&1; then
+      if /opt/titanium-cli/titanium service install >&2; then
+        if [[ ! -f "$service_unit" ]]; then
+          echo "ASSERT: service install did not write $service_unit" >&2
+          exit 1
+        fi
+      else
+        echo "note: service install unavailable in this environment; skipping unit assertion" >&2
+        service_unit=""
+      fi
+    else
+      service_unit=""
+    fi
+
     sudo dpkg -r titanium-cli >&2
     if [[ -x /opt/titanium-cli/titanium ]]; then
       echo "ASSERT: CLI deb left /opt/titanium-cli/titanium after dpkg -r" >&2
+      exit 1
+    fi
+    if [[ -n "$service_unit" && -f "$service_unit" ]]; then
+      echo "ASSERT: CLI deb left $service_unit pointing at a removed binary" >&2
       exit 1
     fi
     append_proof uninstall "$from_v" "$to_v" "" true

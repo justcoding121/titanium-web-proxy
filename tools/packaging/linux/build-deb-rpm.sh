@@ -139,6 +139,10 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
   POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postinst.sh"
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-prerm.sh"
   chmod 755 "${POSTINST}" "${PRERM}"
+elif [[ "${PRODUCT}" == "cli" ]]; then
+  # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
+  PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
+  chmod 755 "${PRERM}"
 fi
 
 pkg_dirs=(opt usr)
