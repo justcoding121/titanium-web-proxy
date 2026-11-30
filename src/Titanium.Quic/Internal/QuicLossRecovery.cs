@@ -23,7 +23,7 @@ internal sealed class QuicLossRecovery
 
     private readonly ICongestionController _controller;
 
-    private readonly HashSet<ulong>[] _sent = [new(), new(), new()];
+    private readonly QuicNumberRanges[] _sent = [new(), new(), new()];
 
     private readonly List<Flight>[] _flight = [[], [], []];
 
@@ -537,19 +537,16 @@ internal sealed class QuicLossRecovery
 
     private bool AcksUnsent(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount)
     {
-        if (!_sent[space].Contains(largest))
+        if (!_sent[space].ContainsAll(largest, largest))
         {
             return true;
         }
 
         ulong end = largest;
         ulong start = largest - ranges[0].Length;
-        for (ulong number = start; number <= end; number++)
+        if (start <= end && !_sent[space].ContainsAll(start, end))
         {
-            if (!_sent[space].Contains(number))
-            {
-                return true;
-            }
+            return true;
         }
 
         ulong smallest = start;
@@ -567,12 +564,9 @@ internal sealed class QuicLossRecovery
             }
 
             ulong rangeStart = rangeEnd - ranges[i].Length;
-            for (ulong number = rangeStart; number <= rangeEnd; number++)
+            if (!_sent[space].ContainsAll(rangeStart, rangeEnd))
             {
-                if (!_sent[space].Contains(number))
-                {
-                    return true;
-                }
+                return true;
             }
 
             smallest = rangeStart;
