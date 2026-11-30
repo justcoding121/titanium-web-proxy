@@ -38,6 +38,14 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-handshake")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            int seconds = args.Length > 2 && int.TryParse(args[2], out int parsedHandshakeSeconds) ? parsedHandshakeSeconds : 5;
+            PrintQuicHandshakeLoop(stack, seconds);
+            return;
+        }
+
         if (kind is "quic-floor")
         {
             int seconds = args.Length > 1 && int.TryParse(args[1], out int parsedFloorSeconds) ? parsedFloorSeconds : 5;
@@ -201,6 +209,28 @@ internal static class ProbeCommand
         stop.Cancel();
         opened.DisposeAsync().AsTask().GetAwaiter().GetResult();
         echo?.GetAwaiter().GetResult();
+    }
+
+    // Repeats the benchmark's QUIC handshake (connect, then close) for a fixed time after a warm-up of 50, the same shape as the 100-byte and bulk loops.
+    private static void PrintQuicHandshakeLoop(StackKind stack, int seconds)
+    {
+        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        for (int i = 0; i < 50; i++)
+        {
+            QuicBenchHarness.Handshake(stack, certificate).GetAwaiter().GetResult();
+        }
+
+        long totalBefore = GC.GetTotalAllocatedBytes();
+        var watch = Stopwatch.StartNew();
+        int count = 0;
+        while (watch.Elapsed.TotalSeconds < seconds)
+        {
+            QuicBenchHarness.Handshake(stack, certificate).GetAwaiter().GetResult();
+            count++;
+        }
+
+        watch.Stop();
+        Console.WriteLine($"quic-handshake stack={stack} count={count} us-per-handshake={watch.Elapsed.TotalMicroseconds / count:F1} all-thread-bytes-per-handshake={(GC.GetTotalAllocatedBytes() - totalBefore) / count}");
     }
 
     private static void PrintBulk(StackKind stack, TransportKind transport, int chunk, int iterations)
