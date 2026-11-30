@@ -849,6 +849,23 @@ No commit reached the 3% bar, so none is kept. Run spreads for bulk were about 1
 
 **Verdict.** All three parts are reverted, so candidate 5 is unseen by the Tier 1 rule. The head has the same source as `9ca14f386`, with the revert commits and this record on top. Whether this counts toward the stop rule is for the orchestrator.
 
+#### Phase C candidate 6: send the flight from the drain buffer, without the second copy (reverted)
+
+Parent `52acc64c3`, candidate `8b1ee9708`, reverted by `2e15efd1b`. Tier 1 on linuxmini (governor `powersave`, unchanged): `probe quic-loop managed bulk 5`, `probe quic-loop managed small 5` and `probe quic-handshake managed 5`, the parent and the candidate alternated with the order flipped each run, 5 runs of 5 seconds, each arm built from a clean archive of its commit. No Tier 2 run, no official BenchmarkDotNet run, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs` or `WarmupCount` change, and the eight `WriteAsync` flushes were not coalesced (Phase B2 measured 0.2 µs between them, and the sender ends about 52 µs before the receiver).
+
+Change (`LinuxUdp.Send`): a flight whose datagrams are slices of one array, back to back, which is what `Drain` produces, is pinned with `fixed` and sent from where it lies, for both the segmented send and the `sendmmsg` fallback. Only a flight that is not adjacent is copied into `SendScratch`, as before. The send path was split into the adjacency check and `SendPinned`, which holds the unchanged GSO chunking (a short last datagram, 64 pieces, 65,507 bytes) and the `sendmmsg` fallback. No allocation was added. The Windows send already used the drain buffer in place (`Join`), so it was not touched, and `TITANIUM_UDP_OFFLOAD=0` is unchanged. The commit also added a test case to `QuicWindowsWireTests` for a run that starts part way into its buffer.
+
+| Tier 1 on linuxmini | Parent `52acc64c3` | `8b1ee9708` | Change |
+| --- | ---: | ---: | ---: |
+| Bulk, µs per 64 KiB transfer, median of 5 | 181.9 (181.9, 173.6, 170.5, 183.1, 182.2) | 177.6 (177.4, 167.0, 177.6, 180.0, 183.9) | -2.4% |
+| 100-byte exchange, median of 5 | 27.5 µs | 27.3 µs | -0.7% |
+| Handshake, median of 5 | 1061.9 µs | 1061.2 µs | -0.1% |
+| All-thread bytes per bulk transfer | about 86,100 to 86,560 | about 86,120 to 86,600 | unchanged |
+
+Bulk fell 2.4%, under the 3% bar, and the run spread of one arm (170.5 to 183.1 µs) is larger than the difference. The short cells did not regress. The 64 KiB copy into `SendScratch` is about 1,200 bytes a datagram in cache, a fraction of a microsecond a datagram, and it is on the sender, which Phase B2 measured as not on the critical path (the receiver is the long pole), so there was little for it to save. Not kept.
+
+Gates on the reverted head: `Titanium.Quic.Tests` Release with `TestCategory!=Slow&TestCategory!=Perf`, with the offload on and with `TITANIUM_UDP_OFFLOAD=0`.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
