@@ -126,8 +126,15 @@ internal static class LinuxAppRelocation
     ///     Atomic install: copy into a sibling temp directory, swap into place, restore the
     ///     previous install if the swap fails. Test hook takes explicit paths.
     /// </summary>
+    /// <param name="sourceDir">Payload to copy (the AppImage mount root).</param>
+    /// <param name="dest">Directory to become the install.</param>
+    /// <param name="registrationRoot">
+    ///     Home used for the <c>.local/bin</c> wrapper and desktop entry. Defaults to the real home.
+    ///     Tests pass their scratch root so an install into a temp directory never rewrites the
+    ///     developer's real launcher to point at a path that cleanup then deletes.
+    /// </param>
     [SupportedOSPlatform("linux")]
-    internal static string InstallToLocalShare(string sourceDir, string dest)
+    internal static string InstallToLocalShare(string sourceDir, string dest, string? registrationRoot = null)
     {
         sourceDir = sourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         dest = dest.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -154,8 +161,8 @@ internal static class LinuxAppRelocation
             throw;
         }
 
-        TryWriteWrapper(dest);
-        TryWriteDesktopEntry(dest);
+        TryWriteWrapper(dest, registrationRoot);
+        TryWriteDesktopEntry(dest, registrationRoot);
         return dest;
     }
 
@@ -255,11 +262,11 @@ internal static class LinuxAppRelocation
     }
 
     [SupportedOSPlatform("linux")]
-    private static void TryWriteWrapper(string installDir)
+    private static void TryWriteWrapper(string installDir, string? registrationRoot = null)
     {
         try
         {
-            var home = Home;
+            var home = registrationRoot ?? Home;
             var wrapper = Path.Combine(home, UserLocalDirName, "bin", "titanium-inspector");
             Directory.CreateDirectory(Path.GetDirectoryName(wrapper)!);
             var exe = Path.Combine(installDir, ExeName);
@@ -278,11 +285,11 @@ internal static class LinuxAppRelocation
         }
     }
 
-    private static void TryWriteDesktopEntry(string installDir)
+    private static void TryWriteDesktopEntry(string installDir, string? registrationRoot = null)
     {
         try
         {
-            var home = Home;
+            var home = registrationRoot ?? Home;
             var apps = Path.Combine(home, UserLocalDirName, "share", "applications");
             Directory.CreateDirectory(apps);
             var exe = Path.Combine(installDir, ExeName);
