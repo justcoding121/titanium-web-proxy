@@ -1,4 +1,4 @@
-# Installs an OpenSSL 3.5+ "oracle" for the TLS tests and points TITANIUM_OPENSSL at it.
+﻿# Installs an OpenSSL 3.5+ "oracle" for the TLS tests and points TITANIUM_OPENSSL at it.
 #
 # The tests in tests/Titanium.Tls.Tests that compare against a real TLS peer ask OpenSslOracle for a
 # binary and are Inconclusive without one. With TITANIUM_REQUIRE_ORACLE=1 they fail instead, so the
@@ -32,11 +32,12 @@ function Resolve-Candidate([string[]] $Paths, [string] $Source) {
     foreach ($path in $Paths) {
         $version = Get-OpenSslVersion $path
         if ($null -ne $version -and $version -ge $minimum) {
-            Write-Host "$Source: $path is OpenSSL $version"
+            # ${Source} not "$Source:" — PowerShell reads `$Source:` as a scope-qualified variable.
+            Write-Host "${Source}: $path is OpenSSL $version"
             return $path
         }
         if ($null -ne $version) {
-            Write-Host "$Source: $path is OpenSSL $version (below $minimum)"
+            Write-Host "${Source}: $path is OpenSSL $version (below $minimum)"
         }
     }
 

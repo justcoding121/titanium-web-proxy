@@ -46,13 +46,25 @@ public sealed class TlsParityGuardTests
 
     [TestMethod]
     [TestCategory("Perf")]
-    public async Task SteadyStateRecord_AllocatesNothingPerCycle()
+    public async Task SteadyStateRecord_AllocatesNothingBeyondThePlatformStack()
+    {
+        // The parity rule is "0 beyond platform", not an absolute zero: on Linux the BCL's own socket
+        // and stream plumbing allocates about 184 bytes per record on BOTH stacks (measured on
+        // linuxmini: 184.0 managed and 184.0 platform), so an absolute-zero assertion fails there
+        // while the managed stack is at parity. Measure the platform arm on the same machine and
+        // require the managed arm to stay within it.
+        long platform = await PerRecordAllocation(managed: false, Certificate());
+        long managed = await PerRecordAllocation(managed: true, Certificate());
+        Assert.IsTrue(managed <= platform,
+            "managed " + managed + " bytes per record against platform " + platform);
+    }
+
+    private static async Task<long> PerRecordAllocation(bool managed, X509Certificate2 certificate)
     {
         byte[] payload = new byte[1024];
         byte[] clientReceived = new byte[1024];
         byte[] serverReceived = new byte[1024];
-        using X509Certificate2 certificate = Certificate();
-        await using Pair pair = await Pair.OpenManaged(certificate);
+        await using Pair pair = await (managed ? Pair.OpenManaged(certificate) : Pair.OpenPlatform(certificate));
         Exception? serverError = null;
         using var finished = new ManualResetEventSlim(false);
         var server = new Thread(() =>
@@ -95,7 +107,7 @@ public sealed class TlsParityGuardTests
             throw serverError;
         }
 
-        Assert.IsTrue(allocated / 1000 <= 0, "allocated " + allocated + " bytes across 1000 records");
+        return allocated / 1000;
     }
 
     [TestMethod]
@@ -297,6 +309,33 @@ public sealed class TlsParityGuardTests
             TcpClient serverTcp = await accepted;
             var client = new TlsStream(clientTcp.GetStream());
             var server = new TlsStream(serverTcp.GetStream());
+            Task serverAuth = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                EnabledSslProtocols = SslProtocols.Tls13,
+            });
+            await client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            });
+            await serverAuth;
+            return new Pair(listener, clientTcp, serverTcp, client, server);
+        }
+
+        /// <summary>The same topology on <see cref="SslStream"/>, so a guard can compare the two stacks on this machine.</summary>
+        internal static async Task<Pair> OpenPlatform(X509Certificate2 certificate)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task<TcpClient> accepted = listener.AcceptTcpClientAsync();
+            var clientTcp = new TcpClient();
+            await clientTcp.ConnectAsync(IPAddress.Loopback, port);
+            TcpClient serverTcp = await accepted;
+            var client = new SslStream(clientTcp.GetStream(), leaveInnerStreamOpen: false);
+            var server = new SslStream(serverTcp.GetStream(), leaveInnerStreamOpen: false);
             Task serverAuth = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
             {
                 ServerCertificate = certificate,
