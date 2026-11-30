@@ -55,6 +55,17 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal Task Handshake => _handshake.Task;
 
+    internal int PathMtu
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _core.PathMtu;
+            }
+        }
+    }
+
     internal bool IsClosed
     {
         get
@@ -111,7 +122,63 @@ internal sealed class QuicConnectionSession : IDisposable
 
             _core.HandleDatagram(now, datagram, path);
             ObserveHandshake();
+            if (!_pathProbeDone)
+            {
+                _pathProbeBytes += datagram.Length;
+                AdvancePathMtu();
+            }
         }
+    }
+
+    // The search for a larger datagram starts when the handshake is done and runs on the acknowledgements that come back, one probe at a time. The
+    // transport names the largest size it may try (zero for none), so a path that cannot take more than the base size is never probed.
+    private int _pathProbeLimit = -1;
+
+    private bool _pathProbeCapped;
+
+    // The search waits for a connection that moves data. A handshake that closes, or a few small exchanges, never pays for a probe.
+    private long _pathProbeBytes;
+
+    private const long PathProbeAfterBytes = 32 * 1024;
+
+    private bool _pathProbeDone;
+
+    private void AdvancePathMtu()
+    {
+        if (_pathProbeLimit < 0)
+        {
+            _pathProbeLimit = _transport.PathProbeLimit;
+        }
+
+        if (_pathProbeLimit == 0 || _core.IsClosed)
+        {
+            _pathProbeDone = true;
+            return;
+        }
+
+        if (!_core.HandshakeComplete || _pathProbeBytes < PathProbeAfterBytes)
+        {
+            return;
+        }
+
+        if (!_pathProbeCapped)
+        {
+            _core.ReportTunnelMaximum(_pathProbeLimit);
+            _pathProbeCapped = true;
+        }
+
+        if (_core.PathMtuProbeInFlight)
+        {
+            return;
+        }
+
+        if (_core.PathMtuSearchFinished)
+        {
+            _pathProbeDone = true;
+            return;
+        }
+
+        _core.SendPathMtuProbe();
     }
 
     /// <summary>Ends the hold that <see cref="Handle"/> started. The packets taken since the last acknowledgement are acknowledged once.</summary>
@@ -308,6 +375,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
             _core.ObserveTime(TimeProvider.System.GetUtcNow());
             int queued = _core.SendStream(streamId, data);
+            _pathProbeBytes += queued;
             if (queued != data.Length && !_core.StreamSendBlocked)
             {
                 throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");

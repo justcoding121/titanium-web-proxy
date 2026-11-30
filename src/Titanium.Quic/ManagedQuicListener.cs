@@ -67,6 +67,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         var transport = new UdpSocketTransport(options.ListenEndPoint);
         try
         {
+            // The listener loop is the only reader of this socket.
+            transport.EnableReceiveOffload();
             return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false));
         }
         catch

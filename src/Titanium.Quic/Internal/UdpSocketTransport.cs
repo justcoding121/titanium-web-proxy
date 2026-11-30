@@ -63,6 +63,9 @@ internal interface IUdpPacketTransport : IDisposable
 
     /// <summary>The source address of datagram <paramref name="index"/> from the last <see cref="ReceiveQueued"/>.</summary>
     IPEndPoint QueuedRemote(int index) => throw new InvalidOperationException("This transport has no batch read.");
+
+    /// <summary>The largest datagram a path-MTU search on this transport may probe. Zero means no search: the path stays at the base size.</summary>
+    int PathProbeLimit => 0;
 }
 
 /// <summary>UDP socket. Addresses are pooled. Each receive is one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.</summary>
@@ -114,7 +117,103 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public int MaximumDatagramSize { get; }
 
-    public bool DatagramPending => _socket.Available > 0;
+    public bool DatagramPending => _socket.Available > 0 || (_gro && _batch is { HasPending: true });
+
+    /// <summary>
+    /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
+    /// never goes toward the loopback MTU. Zero where the offload is off, which also leaves the path at 1200.
+    /// </summary>
+    internal const int ProbeCeiling = 1476;
+
+    public int PathProbeLimit => OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.IsEnabled ? ProbeCeiling : 0;
+
+    /// <summary>
+    /// Lets this transport ask the kernel to hand a run of datagrams over as one read (<c>UDP_GRO</c>) and cut it at the size the kernel reports. Only a
+    /// transport with one reader can take it, because every read then goes through the coalescing path and a read that overlaps another would wait for
+    /// datagrams that the first already took. The coalescing read costs a peek and a <c>recvmmsg</c> where a plain read costs one call, so it is started by
+    /// bulk traffic (a run of full-size datagrams) and not by the first read; a handshake or a short exchange never pays it. With
+    /// <paramref name="immediately"/> it starts now. Returns false, and changes nothing, off Linux, with the offload off, or when the probe did not accept it.
+    /// </summary>
+    internal bool EnableReceiveOffload(bool immediately = false)
+    {
+        if (_gro)
+        {
+            return true;
+        }
+
+        if (_groState == 0)
+        {
+            _groState = OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.GroSupported ? 1 : 2;
+        }
+
+        if (_groState != 1)
+        {
+            return false;
+        }
+
+        return !immediately || StartCoalescing();
+    }
+
+    /// <summary>True once the coalescing read is on for this transport.</summary>
+    internal bool ReceiveOffloadActive => _gro;
+
+    // 0 not asked, 1 allowed and waiting for bulk traffic, 2 not available here.
+    private int _groState;
+
+    // The coalescing read is on. Reads then wait with a peek and take their datagrams with recvmmsg.
+    private bool _gro;
+
+    private bool _bulk;
+
+    private int _largeRun;
+
+    // A datagram at least this long counts toward bulk traffic, and this many in a row start the coalescing read. A handshake has a few
+    // full-size datagrams, and a short exchange has none.
+    private const int BulkDatagramBytes = 1000;
+
+    private const int BulkRun = 16;
+
+    private bool StartCoalescing()
+    {
+        if (_gro)
+        {
+            return true;
+        }
+
+        if (!UdpOffloadBatch.TryEnableGro(_socket))
+        {
+            _groState = 2;
+            return false;
+        }
+
+        _gro = true;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteReceived(int length)
+    {
+        if (_groState != 1 || _gro)
+        {
+            return;
+        }
+
+        if (length < BulkDatagramBytes)
+        {
+            _largeRun = 0;
+        }
+        else if (++_largeRun >= BulkRun)
+        {
+            _bulk = true;
+        }
+    }
+
+    private readonly object _groGate = new();
+
+    private readonly byte[] _peek = new byte[1];
+
+    // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
+    private const int CoalescedMessages = 16;
 
     public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
@@ -175,12 +274,119 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         return sent;
     }
 
-    public async ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (!_gro && !(_bulk && StartCoalescing()))
+        {
+            return ReceiveSocketAsync(buffer, cancellationToken);
+        }
+
+        // Datagrams already cut out of an earlier read come first, with no system call.
+        return TakeOne(buffer.Span, fetch: false, out UdpReceived held)
+            ? new ValueTask<UdpReceived>(held)
+            : WaitCoalescedAsync(buffer, cancellationToken);
+    }
+
+    // The socket has UDP_GRO on, so a plain receive would return a whole run as one datagram without the size of its pieces. The wait is a peek of one
+    // byte, which leaves the datagram queued, and the read that follows takes it with the control message that carries the size.
+    private async ValueTask<UdpReceived> WaitCoalescedAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        SocketAddress address = RentAddress();
+        try
+        {
+            while (true)
+            {
+                address.Size = address.Buffer.Length;
+                await _socket.ReceiveFromAsync(_peek, SocketFlags.Peek, address, cancellationToken).ConfigureAwait(false);
+                if (TakeOne(buffer.Span, fetch: true, out UdpReceived received))
+                {
+                    return received;
+                }
+            }
+        }
+        finally
+        {
+            ReturnAddress(address);
+        }
+    }
+
+    private bool TakeOne(Span<byte> destination, bool fetch, out UdpReceived received)
+    {
+        received = default;
+        lock (_groGate)
+        {
+            LinuxUdp.ReceiveBatch? batch = _batch;
+            if (batch is null || !batch.HasPending)
+            {
+                if (!fetch)
+                {
+                    return false;
+                }
+
+                batch ??= UdpOffloadBatch.RentReceiveBatch();
+                if (FetchCoalesced(batch) == 0)
+                {
+                    return false;
+                }
+            }
+
+            _batch = batch;
+            if (batch.Take(1) == 0)
+            {
+                ReleaseDrained();
+                return false;
+            }
+
+            ReadOnlySpan<byte> datagram = batch.Taken(0);
+            int count = Math.Min(datagram.Length, destination.Length);
+            datagram[..count].CopyTo(destination);
+            Span<byte> raw = stackalloc byte[4];
+            int port = batch.TakenRemoteAddress(0, raw);
+            received = new UdpReceived(count, EndpointFor(raw, port));
+            ReleaseDrained();
+            return true;
+        }
+    }
+
+    // Reads the queued messages into the batch. When none came, or the socket is gone, the batch goes back to the pool and the transport holds nothing.
+    // The caller holds the gate.
+    private int FetchCoalesced(LinuxUdp.ReceiveBatch batch)
+    {
+        int messages = 0;
+        try
+        {
+            messages = UdpOffloadBatch.TryReceiveCoalesced(_socket, batch, CoalescedMessages);
+        }
+        finally
+        {
+            if (messages == 0)
+            {
+                _batch = null;
+                UdpOffloadBatch.ReturnReceiveBatch(batch);
+            }
+        }
+
+        return messages;
+    }
+
+    // Gives the storage back once every datagram it held has been handed out. The caller holds the gate.
+    private void ReleaseDrained()
+    {
+        LinuxUdp.ReceiveBatch? batch = _batch;
+        if (batch is not null && !batch.HasPending)
+        {
+            _batch = null;
+            UdpOffloadBatch.ReturnReceiveBatch(batch);
+        }
+    }
+
+    private async ValueTask<UdpReceived> ReceiveSocketAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         SocketAddress address = RentAddress();
         try
         {
             int count = await _socket.ReceiveFromAsync(buffer, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
+            NoteReceived(count);
             return new UdpReceived(count, EndpointFor(address));
         }
         finally
@@ -191,6 +397,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public int ReceiveQueued(int limit)
     {
+        if (_gro || (_bulk && StartCoalescing()))
+        {
+            return ReceiveQueuedCoalesced(limit);
+        }
+
         if (_batchMode == 0)
         {
             _batchMode = _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.ReceiveEnabled ? 1 : 2;
@@ -212,11 +423,55 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         _batch = batch;
+        if (_groState == 1)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                NoteReceived(batch.Datagram(i).Length);
+            }
+        }
+
         return count;
+    }
+
+    private int ReceiveQueuedCoalesced(int limit)
+    {
+        lock (_groGate)
+        {
+            LinuxUdp.ReceiveBatch? batch = _batch;
+            if (batch is null || !batch.HasPending)
+            {
+                batch ??= UdpOffloadBatch.RentReceiveBatch();
+                if (FetchCoalesced(batch) == 0)
+                {
+                    return 0;
+                }
+            }
+
+            _batch = batch;
+            int taken = batch.Take(limit);
+            if (taken == 0)
+            {
+                ReleaseDrained();
+            }
+
+            return taken;
+        }
     }
 
     public void ReleaseQueued()
     {
+        if (_gro)
+        {
+            // Datagrams the read has not handed out yet stay in the batch for the next read.
+            lock (_groGate)
+            {
+                ReleaseDrained();
+            }
+
+            return;
+        }
+
         LinuxUdp.ReceiveBatch? batch = _batch;
         if (batch is not null)
         {
@@ -225,12 +480,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    public ReadOnlySpan<byte> QueuedDatagram(int index) => _batch!.Datagram(index);
+    public ReadOnlySpan<byte> QueuedDatagram(int index) => _gro ? _batch!.Taken(index) : _batch!.Datagram(index);
 
     public IPEndPoint QueuedRemote(int index)
     {
         Span<byte> raw = stackalloc byte[4];
-        int port = _batch!.RemoteAddress(index, raw);
+        int port = _gro ? _batch!.TakenRemoteAddress(index, raw) : _batch!.RemoteAddress(index, raw);
         return EndpointFor(raw, port);
     }
 
@@ -273,7 +528,23 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    public void Dispose() => _socket.Dispose();
+    public void Dispose()
+    {
+        _socket.Dispose();
+        if (_gro)
+        {
+            // A read that was cut short leaves datagrams in the batch. The storage is large, so it goes back to the pool instead of to the collector.
+            lock (_groGate)
+            {
+                LinuxUdp.ReceiveBatch? held = _batch;
+                _batch = null;
+                if (held is not null)
+                {
+                    UdpOffloadBatch.ReturnReceiveBatch(held);
+                }
+            }
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private SocketAddress RentAddress()

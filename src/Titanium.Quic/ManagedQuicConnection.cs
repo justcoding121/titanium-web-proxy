@@ -22,6 +22,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
     internal bool HandshakeCompleted => _session.Handshake.IsCompletedSuccessfully;
 
+    /// <summary>The largest datagram this connection sends now: 1200 until a path-MTU probe is acknowledged.</summary>
+    internal int PathMtu => _session.PathMtu;
+
     /// <summary>Connects to a server and waits for the handshake.</summary>
     /// <param name="options">The remote endpoint, the server name, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels the handshake.</param>
@@ -67,6 +70,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
         ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
         var transport = new UdpSocketTransport(local);
+
+        // The connection's receive loop is the only reader of this socket.
+        transport.EnableReceiveOffload();
         var core = new QuicConnectionCore();
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
         try

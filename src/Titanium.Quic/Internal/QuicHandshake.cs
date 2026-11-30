@@ -1465,6 +1465,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal void ReportTunnelMaximum(int bytes) => _mtu.SetMaximum(bytes);
 
+    /// <summary>True while a path-MTU probe is sent and not yet acknowledged or lost.</summary>
+    internal bool PathMtuProbeInFlight => _mtu.InFlight;
+
+    /// <summary>True when the path-MTU search has no size left to try.</summary>
+    internal bool PathMtuSearchFinished => _mtu.Finished;
+
     internal bool SendPathMtuProbe(bool confirm = false)
     {
         if (IsClosed || _applicationSend is null)

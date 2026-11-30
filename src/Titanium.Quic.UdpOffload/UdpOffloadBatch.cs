@@ -17,6 +17,8 @@ internal static class UdpOffloadBatch
 
     private static bool _receive;
 
+    private static bool _gro;
+
     internal static bool IsEnabled
     {
         get
@@ -90,6 +92,85 @@ internal static class UdpOffloadBatch
     internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
     {
         return OperatingSystem.IsLinux() ? LinuxUdp.Receive(socket, batch, limit) : 0;
+    }
+
+    /// <summary>True when the kernel takes <c>UDP_GRO</c> and the probe saw a coalescing read cut its datagrams correctly.</summary>
+    internal static bool GroSupported => IsEnabled && _gro && OperatingSystem.IsLinux();
+
+    /// <summary>
+    /// Turns on <c>UDP_GRO</c> for an IPv4 socket whose every read goes through <see cref="TryReceiveCoalesced"/>. A read that does not know about the
+    /// segment-size control message sees a run of datagrams as one. Returns false, and leaves the socket alone, when the probe has not accepted it.
+    /// </summary>
+    internal static bool TryEnableGro(Socket socket)
+    {
+        return GroSupported && socket.AddressFamily == AddressFamily.InterNetwork && LinuxUdp.TryEnableGro(socket);
+    }
+
+    /// <summary>Stores up to <paramref name="limit"/> queued messages of a socket that has <c>UDP_GRO</c> on. Cut them with <see cref="LinuxUdp.ReceiveBatch.Take"/>.</summary>
+    internal static int TryReceiveCoalesced(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
+    {
+        return OperatingSystem.IsLinux() ? LinuxUdp.ReceiveCoalesced(socket, batch, limit) : 0;
+    }
+
+    // A fresh pair, so the sockets that carry traffic never see the option unless a caller asks for it. Plain sends of unequal sizes and, where the
+    // segmented send works, a run of equal ones: either way the read must hand back the datagrams that were sent, whether the kernel merged them or not.
+    private static bool ProbeGro()
+    {
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        using var receiver = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        sender.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        receiver.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        if (!LinuxUdp.TryEnableGro(receiver))
+        {
+            return false;
+        }
+
+        var target = (IPEndPoint)receiver.LocalEndPoint!;
+        var senderEndpoint = (IPEndPoint)sender.LocalEndPoint!;
+        var batch = new LinuxUdp.ReceiveBatch();
+        sender.SendTo(new byte[] { 1, 2, 3 }, target);
+        sender.SendTo(new byte[] { 4 }, target);
+        if (LinuxUdp.ReceiveCoalesced(receiver, batch, 4) != 2 || batch.Take(8) != 2)
+        {
+            return false;
+        }
+
+        if (batch.Taken(0).Length != 3 || batch.Taken(1).Length != 1 || batch.Taken(0)[2] != 3 || batch.Taken(1)[0] != 4 || batch.HasPending)
+        {
+            return false;
+        }
+
+        Span<byte> address = stackalloc byte[4];
+        if (batch.TakenRemoteAddress(1, address) != senderEndpoint.Port || !address.SequenceEqual(IPAddress.Loopback.GetAddressBytes()))
+        {
+            return false;
+        }
+
+        if (!_segment)
+        {
+            return true;
+        }
+
+        ReadOnlyMemory<byte>[] run = [new byte[] { 10, 11, 12, 13 }, new byte[] { 20, 21, 22, 23 }, new byte[] { 30, 31 }];
+        if (!LinuxUdp.Send(sender, run, target, true, out int sent, out _) || sent != 3)
+        {
+            return false;
+        }
+
+        if (LinuxUdp.ReceiveCoalesced(receiver, batch, 4) < 1 || batch.Take(8) != 3 || batch.HasPending)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < run.Length; i++)
+        {
+            if (!batch.Taken(i).SequenceEqual(run[i].Span))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // Two senders, so a call that filled one address for every message would show here.
@@ -166,6 +247,8 @@ internal static class UdpOffloadBatch
                 {
                     _segment = true;
                 }
+
+                _gro = _receive && ProbeGro();
             }
             catch (SocketException)
             {

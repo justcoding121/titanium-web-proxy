@@ -11,6 +11,12 @@ internal static unsafe partial class LinuxUdp
 
     internal const int UdpSegment = 103;
 
+    // The socket option that asks the kernel to hand a run of equal-sized datagrams over as one message, and the control message type
+    // that reports the size of each piece.
+    internal const int UdpGro = 104;
+
+    private const int CmsgHeaderBytes = 16;
+
     private const int MessageDontWait = 0x40;
 
     private const int AddressLength = 16;
@@ -106,11 +112,37 @@ internal static unsafe partial class LinuxUdp
         fixed (byte* raw = storage)
         {
             SockAddrIn name = address;
-            if (segment && segmentable && count > 1 && SendSegment(descriptor, raw, total, width, &name))
+            if (segment && segmentable && count > 1)
             {
-                datagramsSent = count;
-                bytes = total;
-                return true;
+                // A segmented send carries at most 64 pieces and 65,507 bytes, so a long flight of full packets goes out as a few of them.
+                // A flight that the kernel refuses part way reports what it sent, and the caller sends the rest one at a time.
+                int perCall = Math.Min(MaxSendBatch, MaxSegmentedBytes / width);
+                int done = 0;
+                int doneBytes = 0;
+                while (perCall >= 2 && count - done >= 2)
+                {
+                    int take = Math.Min(perCall, count - done);
+                    int chunk = 0;
+                    for (int i = 0; i < take; i++)
+                    {
+                        chunk += items[done + i].Length;
+                    }
+
+                    if (!SendSegment(descriptor, raw + doneBytes, chunk, width, &name))
+                    {
+                        break;
+                    }
+
+                    done += take;
+                    doneBytes += chunk;
+                }
+
+                if (done > 0)
+                {
+                    datagramsSent = done;
+                    bytes = doneBytes;
+                    return true;
+                }
             }
 
             MMsgHdr* header = stackalloc MMsgHdr[count];
@@ -166,6 +198,8 @@ internal static unsafe partial class LinuxUdp
 
     // The most datagrams one call takes. A segmented send is limited by the kernel to 64 pieces and 65,507 bytes, and a refused one falls back to sendmmsg.
     private const int MaxSendBatch = 64;
+
+    private const int MaxSegmentedBytes = 65507;
 
     [ThreadStatic]
     private static byte[]? _sendScratch;
@@ -232,6 +266,11 @@ internal static unsafe partial class LinuxUdp
 
         internal const int SliceBytes = 65536;
 
+        // The most datagrams one Take hands out.
+        internal const int TakeCapacity = 256;
+
+        private const int ControlBytes = 64;
+
         private readonly byte[] _storage = GC.AllocateUninitializedArray<byte>(Capacity * SliceBytes, pinned: true);
 
         private readonly MMsgHdr[] _headers = GC.AllocateArray<MMsgHdr>(Capacity, pinned: true);
@@ -240,6 +279,25 @@ internal static unsafe partial class LinuxUdp
 
         private readonly SockAddrIn[] _names = GC.AllocateArray<SockAddrIn>(Capacity, pinned: true);
 
+        // One control-message area per message. The kernel writes the segment size of a coalesced message here.
+        private readonly byte[] _controls = GC.AllocateArray<byte>(Capacity * ControlBytes, pinned: true);
+
+        private readonly int[] _segmentSize = new int[Capacity];
+
+        // The messages the last coalescing read stored and how far they have been handed out as datagrams.
+        private int _messages;
+
+        private int _cursorMessage;
+
+        private int _cursorOffset;
+
+        // The datagrams the last Take handed out: where each one starts in the storage, how long it is, and which message it came from.
+        private readonly int[] _takenStart = new int[TakeCapacity];
+
+        private readonly int[] _takenLength = new int[TakeCapacity];
+
+        private readonly int[] _takenMessage = new int[TakeCapacity];
+
         private int _count;
 
         internal ReceiveBatch()
@@ -247,6 +305,7 @@ internal static unsafe partial class LinuxUdp
             unsafe
             {
                 byte* raw = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _storage[0]);
+                byte* control = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _controls[0]);
                 for (int i = 0; i < Capacity; i++)
                 {
                     _vectors[i] = new IoVector { Base = (IntPtr)(raw + ((long)i * SliceBytes)), Length = SliceBytes };
@@ -256,6 +315,7 @@ internal static unsafe partial class LinuxUdp
                         _headers[i].Header.Iov = (IntPtr)vector;
                         _headers[i].Header.IovLength = 1;
                         _headers[i].Header.Name = (IntPtr)name;
+                        _headers[i].Header.Control = (IntPtr)(control + (i * ControlBytes));
                     }
                 }
             }
@@ -264,7 +324,132 @@ internal static unsafe partial class LinuxUdp
         /// <summary>Gets how many datagrams the last <see cref="LinuxUdp.Receive(Socket, ReceiveBatch, int)"/> stored.</summary>
         internal int Count => _count;
 
-        internal void Clear() => _count = 0;
+        internal void Clear()
+        {
+            _count = 0;
+            _messages = 0;
+            _cursorMessage = 0;
+            _cursorOffset = 0;
+        }
+
+        /// <summary>True while a coalescing read still holds datagrams that <see cref="Take"/> has not handed out.</summary>
+        internal bool HasPending => _cursorMessage < _messages;
+
+        /// <summary>Hands out up to <paramref name="limit"/> of the datagrams a coalescing read stored, cutting each coalesced message at its segment size. Returns how many.</summary>
+        internal int Take(int limit)
+        {
+            limit = Math.Min(limit, TakeCapacity);
+            int taken = 0;
+            while (taken < limit && _cursorMessage < _messages)
+            {
+                int length = (int)_headers[_cursorMessage].Length;
+                int remaining = length - _cursorOffset;
+                if (remaining <= 0)
+                {
+                    _cursorMessage++;
+                    _cursorOffset = 0;
+                    continue;
+                }
+
+                int segment = _segmentSize[_cursorMessage];
+                int size = segment > 0 && segment < remaining ? segment : remaining;
+                _takenStart[taken] = (_cursorMessage * SliceBytes) + _cursorOffset;
+                _takenLength[taken] = size;
+                _takenMessage[taken] = _cursorMessage;
+                taken++;
+                _cursorOffset += size;
+                if (_cursorOffset >= length)
+                {
+                    _cursorMessage++;
+                    _cursorOffset = 0;
+                }
+            }
+
+            _count = taken;
+            return taken;
+        }
+
+        /// <summary>The bytes of datagram <paramref name="index"/> from the last <see cref="Take"/>.</summary>
+        internal ReadOnlySpan<byte> Taken(int index) => _storage.AsSpan(_takenStart[index], _takenLength[index]);
+
+        /// <summary>Writes the four address bytes of the source of datagram <paramref name="index"/> from the last <see cref="Take"/> and returns its port.</summary>
+        internal int TakenRemoteAddress(int index, Span<byte> address) => RemoteAddress(_takenMessage[index], address);
+
+        internal unsafe int FillCoalesced(int descriptor, int limit)
+        {
+            limit = Math.Min(limit, Capacity);
+            for (int i = 0; i < limit; i++)
+            {
+                _headers[i].Header.NameLength = AddressLength;
+                _headers[i].Header.Flags = 0;
+                _headers[i].Header.ControlLength = ControlBytes;
+                _headers[i].Length = 0;
+                _segmentSize[i] = 0;
+            }
+
+            int got;
+            fixed (MMsgHdr* header = _headers)
+            {
+                got = ReceiveMany(descriptor, header, (uint)limit, MessageDontWait, IntPtr.Zero);
+            }
+
+            if (got <= 0)
+            {
+                _messages = 0;
+                _cursorMessage = 0;
+                _cursorOffset = 0;
+                return 0;
+            }
+
+            fixed (byte* control = _controls)
+            {
+                for (int i = 0; i < got; i++)
+                {
+                    _segmentSize[i] = SegmentSizeOf(control + (i * ControlBytes), (int)Math.Min(_headers[i].Header.ControlLength, (nuint)ControlBytes));
+                }
+            }
+
+            _messages = got;
+            _cursorMessage = 0;
+            _cursorOffset = 0;
+            return got;
+        }
+
+        // Walks the control messages of one received message for the UDP_GRO one, which carries the size of every piece but the last.
+        private static unsafe int SegmentSizeOf(byte* control, int length)
+        {
+            int at = 0;
+            while (at + CmsgHeaderBytes <= length)
+            {
+                nuint size = *(nuint*)(control + at);
+                int level = *(int*)(control + at + 8);
+                int type = *(int*)(control + at + 12);
+                if (size < CmsgHeaderBytes || at + (long)size > length)
+                {
+                    return 0;
+                }
+
+                if (level == SolUdp && type == UdpGro)
+                {
+                    int data = (int)size - CmsgHeaderBytes;
+                    if (data >= 4)
+                    {
+                        return *(int*)(control + at + CmsgHeaderBytes);
+                    }
+
+                    if (data >= 2)
+                    {
+                        return *(ushort*)(control + at + CmsgHeaderBytes);
+                    }
+
+                    return 0;
+                }
+
+                at += (int)((size + 7) & ~(nuint)7);
+            }
+
+            return 0;
+        }
 
         internal void Set(int count) => _count = count;
 
@@ -293,6 +478,7 @@ internal static unsafe partial class LinuxUdp
             {
                 _headers[i].Header.NameLength = AddressLength;
                 _headers[i].Header.Flags = 0;
+                _headers[i].Header.ControlLength = 0;
                 _headers[i].Length = 0;
             }
 
@@ -322,6 +508,47 @@ internal static unsafe partial class LinuxUdp
         int got = batch.Fill(lease.Value, limit);
         batch.Set(got);
         return got;
+    }
+
+    /// <summary>
+    /// Stores up to <paramref name="limit"/> queued messages in <paramref name="batch"/> without waiting, for a socket that has <c>UDP_GRO</c> on, and
+    /// returns how many. Each message can hold several datagrams; <see cref="ReceiveBatch.Take"/> cuts them. Returns 0 when none are queued.
+    /// </summary>
+    internal static int ReceiveCoalesced(Socket socket, ReceiveBatch batch, int limit)
+    {
+        batch.Clear();
+        if (socket.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return 0;
+        }
+
+        using DescriptorLease lease = DescriptorLease.Open(socket);
+        if (!lease.Held)
+        {
+            return 0;
+        }
+
+        return batch.FillCoalesced(lease.Value, limit);
+    }
+
+    /// <summary>Turns on <c>UDP_GRO</c> through the base library's raw socket option. Returns false when the kernel does not take it.</summary>
+    internal static bool TryEnableGro(Socket socket)
+    {
+        try
+        {
+            Span<byte> on = stackalloc byte[4];
+            BitConverter.TryWriteBytes(on, 1);
+            socket.SetRawSocketOption(SolUdp, UdpGro, on);
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static bool TryAddress(IPEndPoint destination, out SockAddrIn address)

@@ -20,6 +20,12 @@ internal sealed class QuicPathMtu
 
     internal int Ceiling { get; private set; } = Base;
 
+    /// <summary>True while a probe has been sent and neither acknowledged nor lost.</summary>
+    internal bool InFlight => _probe is not null;
+
+    /// <summary>True when no size between the confirmed one and the limit is left to try.</summary>
+    internal bool Finished => _probe is null && _limit - _confirmed <= 0;
+
     internal void SetMaximum(int bytes)
     {
         if (bytes < Base)
@@ -59,7 +65,7 @@ internal sealed class QuicPathMtu
         else
         {
             int span = _limit - _confirmed;
-            size = _confirmed + (span / 2);
+            size = _confirmed + ((span + 1) / 2);
             if (size <= _confirmed || size > _limit)
             {
                 return 0;
