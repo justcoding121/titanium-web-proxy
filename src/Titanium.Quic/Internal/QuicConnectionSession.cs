@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Net.Security;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -91,6 +92,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now)
     {
         lock (_gate)
@@ -106,6 +108,7 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     /// <summary>Raises the flow-control window after the application read. Returns true when credit was staged and needs a flush.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool ExtendReadWindow(ulong streamId, int consumed)
     {
         lock (_gate)
@@ -139,6 +142,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Timeout(DateTimeOffset now)
     {
         lock (_gate)
@@ -156,6 +160,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal DateTimeOffset? NextTimeout()
     {
         lock (_gate)
@@ -218,6 +223,7 @@ internal sealed class QuicConnectionSession : IDisposable
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int CopyDelivered(ulong streamId, int offset, Span<byte> destination)
     {
         lock (_gate)
@@ -226,6 +232,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool IsStreamReadClosed(ulong streamId, int offset)
     {
         lock (_gate)
@@ -251,6 +258,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data)
     {
         lock (_gate)
@@ -272,20 +280,39 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    internal async ValueTask FlushAsync()
+    // A flush with nothing queued is the common case after a datagram. The first drain runs here, so that case never
+    // builds an async state machine, and the state machine only starts once there is a datagram to send.
+    internal ValueTask FlushAsync()
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
         ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        int count;
+        bool more;
+        try
+        {
+            count = Drain(buffer, slices, out more);
+        }
+        catch
+        {
+            ReturnDrainBuffers(buffer, slices);
+            throw;
+        }
+
+        if (count == 0)
+        {
+            ReturnDrainBuffers(buffer, slices);
+            return default;
+        }
+
+        return FlushQueuedAsync(buffer, slices, count, more);
+    }
+
+    private async ValueTask FlushQueuedAsync(byte[] buffer, ReadOnlyMemory<byte>[] slices, int count, bool more)
+    {
         try
         {
             while (true)
             {
-                int count = Drain(buffer, slices, out bool more);
-                if (count == 0)
-                {
-                    return;
-                }
-
                 if (count == 1)
                 {
                     await _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token).ConfigureAwait(false);
@@ -299,14 +326,25 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     return;
                 }
+
+                count = Drain(buffer, slices, out more);
+                if (count == 0)
+                {
+                    return;
+                }
             }
         }
         finally
         {
-            // Datagrams are ciphertext. The slices hold references to the buffer, so they are cleared for the collector.
-            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices, clearArray: true);
-            ArrayPool<byte>.Shared.Return(buffer);
+            ReturnDrainBuffers(buffer, slices);
         }
+    }
+
+    private static void ReturnDrainBuffers(byte[] buffer, ReadOnlyMemory<byte>[] slices)
+    {
+        // Datagrams are ciphertext. The slices hold references to the buffer, so they are cleared for the collector.
+        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices, clearArray: true);
+        ArrayPool<byte>.Shared.Return(buffer);
     }
 
     internal void AddStream(ManagedQuicStream stream)
@@ -317,6 +355,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void NotifyStreams()
     {
         ManagedQuicStream[] streams;
@@ -409,6 +448,7 @@ internal sealed class QuicConnectionSession : IDisposable
     private const int DrainRoom = 2048;
 
     /// <summary>Polls datagrams into one buffer and records one slice per datagram. <paramref name="more"/> is true when the batch stopped for space.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int Drain(byte[] buffer, ReadOnlyMemory<byte>[] slices, out bool more)
     {
         more = false;
@@ -443,6 +483,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ObserveHandshake()
     {
         if (_core.HandshakeComplete)
@@ -528,6 +569,7 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static PathInfo PathOf(IPEndPoint local, IPEndPoint remote)
     {
         return new PathInfo(local.Address.GetAddressBytes(), local.Port, remote.Address.GetAddressBytes(), remote.Port);

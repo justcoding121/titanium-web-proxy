@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -17,6 +18,7 @@ internal sealed class QuicAckTracker
     internal ulong? Largest => _ranges.Count == 0 ? null : _ranges[0].Largest;
 
     /// <summary>Records a received number. The caller has already rejected duplicates.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Accept(ulong number)
     {
         for (int i = 0; i < _ranges.Count; i++)
@@ -56,6 +58,7 @@ internal sealed class QuicAckTracker
     }
 
     /// <summary>Writes the ranges newest first. Returns the count, or 0 when nothing is held.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int Fill(Span<QuicAckRange> destination, out ulong largest)
     {
         largest = 0;
@@ -84,6 +87,7 @@ internal sealed class QuicAckTracker
 
     internal void Clear() => _ranges.Clear();
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Join(int index)
     {
         if (index + 1 >= _ranges.Count)
@@ -102,6 +106,7 @@ internal sealed class QuicAckTracker
         _ranges.RemoveAt(index + 1);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Prune()
     {
         if (_ranges.Count <= MaxRanges)

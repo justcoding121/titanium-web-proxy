@@ -57,6 +57,7 @@ internal sealed class QuicAesBlock
     }
 
     /// <summary>Encrypts one 16-byte block.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Encrypt(ReadOnlySpan<byte> input, Span<byte> output)
     {
         Vector128<byte> state = Sse2.Xor(Vector128.Create(input), _round[0]);

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net.Quic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -153,6 +154,7 @@ public sealed class ManagedQuicStream : Stream
 
     internal string CloseDiagnostics() => _session.CloseDiagnostics();
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Notify()
     {
         TaskCompletionSource<bool> current;

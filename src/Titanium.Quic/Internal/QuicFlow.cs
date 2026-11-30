@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -146,6 +147,7 @@ internal sealed class QuicFlow
         _handshakeCrypto.Discard();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int Queue(ulong streamId, ReadOnlySpan<byte> data, out bool blocked)
     {
         blocked = false;
@@ -166,6 +168,7 @@ internal sealed class QuicFlow
         return pendingBefore + data.Length - stream.Send.Pending;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryExtendReadWindow(ulong streamId, int consumed, out ulong streamLimit, out ulong connectionLimit)
     {
         streamLimit = 0;
@@ -270,6 +273,7 @@ internal sealed class QuicFlow
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool AcceptStream(ulong streamId, ulong offset, ReadOnlySpan<byte> data, out ulong error, bool fin = false)
     {
         error = 0;
@@ -337,6 +341,7 @@ internal sealed class QuicFlow
     internal bool TryAllocateRemote(bool unidirectional, out ulong id) =>
         TryAllocate(unidirectional, local: false, out id);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int CopyDelivered(ulong streamId, int offset, Span<byte> destination)
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < 0 || destination.IsEmpty)
@@ -421,6 +426,7 @@ internal sealed class QuicFlow
     private bool ReceiveOnly(ulong streamId) => (streamId & 2) != 0 && !LocallyInitiated(streamId);
 
     /// <summary>Puts unframed bytes back at the front of the stream's ready region.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void ReturnReady(ulong streamId, ulong offset)
     {
         if (_streams.TryGetValue(streamId, out StreamFlow? stream))
@@ -429,6 +435,7 @@ internal sealed class QuicFlow
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryFinishOffset(ulong streamId, out ulong offset)
     {
         offset = 0;
@@ -458,6 +465,7 @@ internal sealed class QuicFlow
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal IReadOnlyList<Outgoing> TakeReady()
     {
         var ready = new List<Outgoing>();
@@ -483,6 +491,7 @@ internal sealed class QuicFlow
         return ready;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Flush()
     {
         foreach (KeyValuePair<ulong, StreamFlow> pair in _streams)
@@ -516,6 +525,7 @@ internal sealed class QuicFlow
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int PendingBytes()
     {
         int count = 0;
@@ -598,6 +608,7 @@ internal sealed class QuicFlow
         return sequence < limit;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private StreamFlow Open(ulong streamId)
     {
         if (_streams.TryGetValue(streamId, out StreamFlow? stream))
@@ -756,6 +767,7 @@ internal sealed class QuicSendBuffer
 
     internal int Ready => (int)(_credited - _framed);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Write(ReadOnlySpan<byte> data)
     {
         // Blocks the frames have finished with go back to the pool before this write asks for more,
@@ -791,6 +803,7 @@ internal sealed class QuicSendBuffer
     internal void Frame(int count) => _framed += count;
 
     /// <summary>Puts bytes a frame refused back at the front of the ready region.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Rewind(long offset)
     {
         if (_blocks.Count > 0 && offset < _framed && offset >= _blocks[0].Start)
@@ -800,6 +813,7 @@ internal sealed class QuicSendBuffer
     }
 
     /// <summary>Returns blocks the frames no longer need.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Collect()
     {
         while (_blocks.Count > 0 && _blocks[0].Start + BlockSize <= _framed)
@@ -815,6 +829,7 @@ internal sealed class QuicSendBuffer
         return (int)(block.Start + BlockSize - at);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal ReadOnlySpan<byte> Read(long at, int count)
     {
         Block block = _blocks[BlockOf(at)];
@@ -838,6 +853,7 @@ internal sealed class QuicSendBuffer
         _blocks.Clear();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Copy(long at, Span<byte> destination)
     {
         int written = 0;
@@ -891,6 +907,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
     internal int Held => (int)(_end - _base);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Write(long offset, ReadOnlySpan<byte> data)
     {
         if (offset == 0 && !data.IsEmpty)
@@ -920,6 +937,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
         _end = offset;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int CopyTo(long offset, Span<byte> destination)
     {
         if (offset < _base || offset >= _end || destination.IsEmpty)
@@ -945,6 +963,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
     internal byte First() => _first;
 
     /// <summary>Drops blocks the application already read.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Release(long below)
     {
         if (below > _end)
@@ -1003,6 +1022,7 @@ internal sealed class QuicCryptoWriter : IReceiveSink
 
     public long End => _length;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Write(long offset, ReadOnlySpan<byte> data)
     {
         int at = (int)offset;
@@ -1031,6 +1051,7 @@ internal sealed class QuicCryptoWriter : IReceiveSink
         _length = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Grow(int need)
     {
         int size = _buffer is null ? 4096 : _buffer.Length * 2;
@@ -1094,6 +1115,7 @@ internal sealed class QuicReassembly
         _held = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Push(ulong offset, ReadOnlySpan<byte> data, ulong overflowError, IReceiveSink sink, out ulong error)
     {
         error = 0;
@@ -1147,6 +1169,7 @@ internal sealed class QuicReassembly
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Drain(IReceiveSink sink)
     {
         bool moved = true;

@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -406,6 +407,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Forget(string key, Tracked tracked)
     {
         lock (_gate)
@@ -417,6 +419,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan NextDelay(DateTimeOffset now)
     {
         TimeSpan waitFor = TimeSpan.MaxValue;
@@ -440,6 +443,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return waitFor;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Expire(Tracked tracked)
     {
         if (tracked.Published || tracked.Connection.HandshakeCompleted || TimeProvider.System.GetUtcNow() <= tracked.Deadline)
@@ -452,6 +456,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Publish(Tracked tracked)
     {
         if (!tracked.Connection.HandshakeCompleted || tracked.Published)
@@ -529,6 +534,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryDestination(ReadOnlySpan<byte> datagram, out byte[] id, out bool initial)
     {
         id = [];

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -109,6 +110,7 @@ internal ref struct QuicFrameReader
 
     internal bool Completed => Error == 0 && _rest.IsEmpty && _sawFrame;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryNext(Span<QuicAckRange> ranges, out QuicFrame frame)
     {
         frame = default;
@@ -156,6 +158,7 @@ internal ref struct QuicFrameReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool ReadBody(ulong type, Span<QuicAckRange> ranges, ref QuicFrame frame)
     {
         switch (type)
@@ -233,6 +236,7 @@ internal ref struct QuicFrameReader
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool ReadAck(bool ecn, Span<QuicAckRange> ranges, ref QuicFrame frame)
     {
         frame.Kind = QuicFrameKind.Ack;
@@ -275,6 +279,7 @@ internal ref struct QuicFrameReader
         return Take(out frame.Ect0) && Take(out frame.Ect1) && Take(out frame.Ce);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool ReadStream(ulong type, ref QuicFrame frame)
     {
         frame.Kind = QuicFrameKind.Stream;
@@ -344,6 +349,7 @@ internal ref struct QuicFrameReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Take(out ulong value)
     {
         if (!QuicVarInt.TryDecode(_rest, out value, out int used))
@@ -356,6 +362,7 @@ internal ref struct QuicFrameReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TakeBytes(out ReadOnlySpan<byte> data)
     {
         data = default;
@@ -374,6 +381,7 @@ internal ref struct QuicFrameReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TakeFixed(int length, out ReadOnlySpan<byte> data)
     {
         data = default;
@@ -387,6 +395,7 @@ internal ref struct QuicFrameReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TakeRest(out ReadOnlySpan<byte> data)
     {
         data = _rest;
@@ -421,6 +430,7 @@ internal ref struct QuicFrameReader
         return 8;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool Allowed(in QuicFrame frame, QuicPacketKind packet)
     {
         bool initial = packet == QuicPacketKind.Initial;
@@ -456,6 +466,7 @@ internal ref struct QuicFrameReader
 
 internal static class QuicFrameWriter
 {
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int Write(in QuicFrame frame, ReadOnlySpan<QuicAckRange> ranges, Span<byte> destination)
     {
         int at = frame.Kind switch
@@ -486,6 +497,7 @@ internal static class QuicFrameWriter
         return at;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WriteAck(in QuicFrame frame, ReadOnlySpan<QuicAckRange> ranges, Span<byte> destination)
     {
         if (frame.AckRangeCount < 1 || ranges.Length < frame.AckRangeCount)
@@ -531,6 +543,7 @@ internal static class QuicFrameWriter
         return ecn == 0 ? 0 : at + ecn;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WriteStream(in QuicFrame frame, Span<byte> destination)
     {
         ulong type = 0x08;
@@ -644,6 +657,7 @@ internal static class QuicFrameWriter
         return at + frame.Data.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WritePrefixed(ulong type, ulong offset, ReadOnlySpan<byte> data, Span<byte> destination)
     {
         int at = Put(type, offset, (ulong)data.Length, destination);
@@ -656,6 +670,7 @@ internal static class QuicFrameWriter
         return at + data.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WritePrefixed(ulong type, ReadOnlySpan<byte> data, Span<byte> destination)
     {
         int at = Put(type, (ulong)data.Length, destination);
@@ -668,6 +683,7 @@ internal static class QuicFrameWriter
         return at + data.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WriteFixed(ulong type, ReadOnlySpan<byte> data, int length, Span<byte> destination)
     {
         if (data.Length != length)
@@ -678,6 +694,7 @@ internal static class QuicFrameWriter
         return WriteTail(type, data, destination);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int WriteTail(ulong type, ReadOnlySpan<byte> data, Span<byte> destination)
     {
         int at = Put(type, destination);

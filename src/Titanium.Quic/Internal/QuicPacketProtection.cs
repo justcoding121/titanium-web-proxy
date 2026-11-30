@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Titanium.Tls;
 
@@ -84,11 +85,13 @@ internal sealed class QuicHeaderProtection : IDisposable
         _aes.Key = headerProtectionKey.ToArray();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Protect(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)
     {
         return Apply(packet, packetNumberOffset, sample, remove: false);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Remove(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample)
     {
         return Apply(packet, packetNumberOffset, sample, remove: true);
@@ -111,6 +114,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Apply(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> sample, bool remove)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -152,6 +156,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Mask(ReadOnlySpan<byte> sample, Span<byte> mask)
     {
         if (_cipher == QuicHeaderCipher.ChaCha20)
@@ -186,6 +191,7 @@ internal sealed class QuicHeaderProtection : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void XorPacketNumber(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> mask, int length)
     {
         for (int i = 0; i < length; i++)

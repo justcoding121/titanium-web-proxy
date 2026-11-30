@@ -1,5 +1,6 @@
 using System;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -10,6 +11,7 @@ internal static class QuicPacketNumber
 {
     internal const ulong MaxValue = (1UL << 62) - 1;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static bool TryEncode(ulong full, ulong? largestAcked, Span<byte> destination, out int written)
     {
         written = 0;
@@ -49,6 +51,7 @@ internal static class QuicPacketNumber
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static bool TryDecode(ulong? largest, ReadOnlySpan<byte> truncated, out ulong full)
     {
         full = 0;
@@ -88,6 +91,7 @@ internal static class QuicPacketNumber
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static ulong Read(ReadOnlySpan<byte> truncated)
     {
         ulong value = 0;

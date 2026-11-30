@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
 namespace Titanium.Quic;
@@ -56,6 +57,7 @@ internal sealed class QuicIdentity
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal byte[]? ActivePeer()
     {
         Peer? chosen = null;
@@ -90,6 +92,7 @@ internal sealed class QuicIdentity
         _peers.Add(new Peer { Sequence = (ulong)_peers.Count, Id = id.ToArray() });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Owns(ReadOnlySpan<byte> id)
     {
         foreach (Issued issued in _issued)
@@ -103,6 +106,7 @@ internal sealed class QuicIdentity
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal byte[]? LongestOwnedPrefix(ReadOnlySpan<byte> datagram)
     {
         byte[]? match = null;
@@ -249,6 +253,7 @@ internal sealed class QuicIdentity
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void MarkUsed(ReadOnlySpan<byte> connectionId)
     {
         if (connectionId.IsEmpty || Used(connectionId))
@@ -295,6 +300,7 @@ internal sealed class QuicIdentity
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool MatchesReset(ReadOnlySpan<byte> datagram)
     {
         if (datagram.Length < 21)
@@ -330,6 +336,7 @@ internal sealed class QuicIdentity
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Used(ReadOnlySpan<byte> connectionId)
     {
         foreach (byte[] used in _used)
@@ -343,6 +350,7 @@ internal sealed class QuicIdentity
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Peer? FindPeer(ReadOnlySpan<byte> id)
     {
         foreach (Peer peer in _peers)

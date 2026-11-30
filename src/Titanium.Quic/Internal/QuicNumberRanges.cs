@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -14,6 +15,7 @@ internal sealed class QuicNumberRanges
 
     internal int RangeCount => _ranges.Count;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Add(ulong number)
     {
         for (int i = 0; i < _ranges.Count; i++)
@@ -49,6 +51,7 @@ internal sealed class QuicNumberRanges
     }
 
     /// <summary>True when every number from <paramref name="smallest"/> through <paramref name="largest"/> was added.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool ContainsAll(ulong smallest, ulong largest)
     {
         for (int i = 0; i < _ranges.Count; i++)
@@ -68,6 +71,7 @@ internal sealed class QuicNumberRanges
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Join(int index)
     {
         if (index + 1 >= _ranges.Count)

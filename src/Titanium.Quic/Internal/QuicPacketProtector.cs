@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
 namespace Titanium.Quic;
@@ -46,6 +47,7 @@ internal sealed class QuicPacketProtector : IDisposable
         return protector;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<byte> plaintext)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -74,6 +76,7 @@ internal sealed class QuicPacketProtector : IDisposable
         return total;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Open(Span<byte> packet, int packetNumberOffset, ulong? largest, out ulong packetNumber, Span<byte> plaintext, out int plaintextLength)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -142,6 +145,7 @@ internal sealed class QuicPacketProtector : IDisposable
         CryptographicOperations.ZeroMemory(_iv);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Nonce(ulong packetNumber, Span<byte> nonce)
     {
         _iv.AsSpan().CopyTo(nonce);
@@ -154,6 +158,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
 internal static class QuicPackets
 {
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int SealLong(
         Span<byte> destination,
         QuicPacketKind kind,
@@ -241,6 +246,7 @@ internal static class QuicPackets
         return written;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int SealShort(
         Span<byte> destination,
         ReadOnlySpan<byte> destinationId,

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -124,6 +125,7 @@ internal ref struct QuicDatagramReader
         _shortDestinationIdLength = shortDestinationIdLength;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryRead(out QuicPacket packet)
     {
         packet = default;
@@ -146,6 +148,7 @@ internal ref struct QuicDatagramReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static bool TryParse(ReadOnlySpan<byte> source, int shortDestinationIdLength, out QuicPacket packet)
     {
         packet = default;
@@ -162,6 +165,7 @@ internal ref struct QuicDatagramReader
         return TryParseLong(source, out packet);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool TryParseShort(ReadOnlySpan<byte> source, int shortDestinationIdLength, out QuicPacket packet)
     {
         packet = default;
@@ -188,6 +192,7 @@ internal ref struct QuicDatagramReader
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool TryParseLong(ReadOnlySpan<byte> source, out QuicPacket packet)
     {
         packet = default;

@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -210,6 +211,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         SendStream(0, [value]);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int SendStream(ulong streamId, ReadOnlySpan<byte> data)
     {
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
@@ -230,6 +232,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool IsStreamReadClosed(ulong streamId, int offset) => _flow.IsStreamReadClosed(streamId, offset);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void FinishStream(ulong streamId)
     {
         if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null || !_flow.TryFinishOffset(streamId, out ulong offset))
@@ -253,6 +256,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void GrantStreamCredit(ulong streamId, ulong streamLimit, ulong connectionLimit)
     {
         if (_applicationSend is null)
@@ -328,6 +332,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private PathInfo _initialPath;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AcceptDatagram(ReadOnlySpan<byte> datagram)
     {
         while (_hasPath && !datagram.IsEmpty && !IsClosed && _engine is not null)
@@ -466,6 +471,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryLocate(
         ReadOnlySpan<byte> datagram,
         out QuicPacketKind kind,
@@ -569,6 +575,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong _openError;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryOpen(QuicPacketKind kind, Span<byte> packet, int packetNumberOffset, Span<byte> plaintext, out ulong packetNumber, out int plaintextLength)
     {
         _openError = 0;
@@ -624,6 +631,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return ref _replayInitial;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TakePayload(QuicPacketKind kind, ReadOnlySpan<byte> plaintext)
     {
         bool eliciting = false;
@@ -1020,6 +1028,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         SealAndStage(kind, protector, payload, kind == QuicPacketKind.Initial ? 1200 : 0, probe: true, countCongestion: countCongestion);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true)
     {
         byte[] packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payload.Length) + 128 + _initialToken.Length);
@@ -1228,6 +1237,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong? Largest(QuicPacketKind kind) => Window(kind).Largest;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private QuicPacketProtector? Protector(QuicPacketKind kind, bool send)
     {
         if (kind == QuicPacketKind.Handshake)
@@ -1473,6 +1483,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void AcknowledgeApplication(ulong number, DateTimeOffset now)
     {
         _now = now;
@@ -1496,6 +1507,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ObservePathMtu()
     {
         if (_probeNumber is ulong number)
@@ -1588,6 +1600,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         && _keepAliveDeadline is DateTimeOffset due
         && now >= due;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ArmKeepAlive()
     {
         if (_keepAliveDeadline is not null
@@ -1626,12 +1639,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ArmIdle(_now);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NotePeerPacket()
     {
         _sentSinceReceive = false;
         ArmIdle(_now);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void NoteAckElicitingSend()
     {
         if (_sentSinceReceive)
@@ -1643,6 +1658,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ArmIdle(_now);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ArmIdle(DateTimeOffset now)
     {
         ulong chosen = _localIdleMs;
@@ -1666,6 +1682,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _idleDeadline = now + period;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void StageReady()
     {
         if (_applicationSend is null || IsClosed)
@@ -1788,6 +1805,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private static int VarIntSize(ulong value) => value < 64 ? 1 : value < 16384 ? 2 : value < 1073741824 ? 4 : 8;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)
     {
         ulong streamId = ready[index].StreamId;
@@ -1802,6 +1820,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ReturnUnsent(IReadOnlyList<Outgoing> ready, int index, long at)
     {
         // A refused packet only moves the stream's hand-out cursor back, so the bytes it would
@@ -1816,6 +1835,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // Handshake packets and the Initial space are acknowledged at once, as is any 1-RTT packet that
     // arrives out of order (RFC 9000 section 13.2.1). Otherwise the second unacknowledged packet is
     // acknowledged at once and the first waits for the delay below or for a packet to ride in.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AcknowledgeEliciting(QuicPacketKind kind, bool inOrder)
     {
         if (kind != QuicPacketKind.OneRtt || !HandshakeComplete || !inOrder)
@@ -1835,6 +1855,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _applicationAckDeadline = _now + QuicLossRecovery.MaxAckDelay;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void SendDueAcknowledgement(DateTimeOffset now)
     {
         if (_applicationAckDeadline is DateTimeOffset due && now >= due)
@@ -1846,6 +1867,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AcknowledgementSent(QuicPacketKind kind)
     {
         if (kind == QuicPacketKind.OneRtt)
@@ -1856,6 +1878,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     // The ACK frame for the 1-RTT space with the delay since the largest packet arrived, or 0 when there is nothing to say.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int WriteApplicationAck(Span<byte> frame)
     {
         Span<QuicAckRange> ranges = _ackRanges;
@@ -1876,6 +1899,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     // The peer's ack_delay_exponent is the default of 3, so one unit is 8 microseconds, or 80 ticks.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ulong AckDelayUnits()
     {
         if (_applicationUnacked == 0 || _applicationLargestAt == default || _now <= _applicationLargestAt)
@@ -1889,6 +1913,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return (ulong)(units > cap ? cap : units);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void StageAck(QuicPacketKind kind)
     {
         QuicPacketProtector? protector = Protector(kind, send: true);
@@ -2106,6 +2131,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private byte[] DestinationId()
     {
         if (!_client)

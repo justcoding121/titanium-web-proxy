@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -7,6 +8,7 @@ internal static class QuicVarInt
 {
     internal const ulong MaxValue = (1UL << 62) - 1;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int Encode(ulong value, Span<byte> destination)
     {
         int length = Length(value);
@@ -34,6 +36,7 @@ internal static class QuicVarInt
         return length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static bool TryDecode(ReadOnlySpan<byte> source, out ulong value, out int consumed)
     {
         value = 0;

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace Titanium.Quic;
@@ -27,6 +28,7 @@ internal sealed class QuicReceiveWait : IDisposable
 
     /// <summary>Prepares the source for the next receive. A source that already fired is replaced.</summary>
     /// <param name="delay">The time after which the receive is cancelled, or <see langword="null" /> to wait without a timer.</param>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Arm(TimeSpan? delay)
     {
         if (!_source.TryReset())

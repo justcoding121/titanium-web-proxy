@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -45,11 +46,13 @@ internal sealed class QuicNewReno : ICongestionController
 
     private long SlowStartThreshold { get; set; }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OnSent(int bytes)
     {
         BytesInFlight += bytes;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OnAcked(int bytes, DateTimeOffset sent, DateTimeOffset now, bool grow)
     {
         _ = now;
@@ -166,11 +169,13 @@ internal sealed class QuicCubic : ICongestionController
 
     private long SlowStartThreshold { get; set; }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OnSent(int bytes)
     {
         BytesInFlight += bytes;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OnAcked(int bytes, DateTimeOffset sent, DateTimeOffset now, bool grow)
     {
         BytesInFlight -= bytes;

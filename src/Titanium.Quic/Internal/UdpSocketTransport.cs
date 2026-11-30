@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
@@ -173,6 +174,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public void Dispose() => _socket.Dispose();
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private SocketAddress RentAddress()
     {
         lock (_gate)
@@ -188,6 +190,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         return new SocketAddress(_socket.AddressFamily);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ReturnAddress(SocketAddress address)
     {
         lock (_gate)
@@ -218,6 +221,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Write(SocketAddress address, IPEndPoint endpoint)
     {
         Span<byte> raw = address.Buffer.Span;
@@ -235,6 +239,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         address.Size = 28;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static IPEndPoint ToEndpoint(SocketAddress address)
     {
         ReadOnlySpan<byte> raw = address.Buffer.Span;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -89,6 +90,7 @@ internal sealed class QuicLossRecovery
     internal List<ulong> LostPmtu { get; } = [];
 
     // A gap above the reassembly cap closes the connection, so flight stays inside that cap.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Allows(long bytes)
     {
         long window = _controller.CongestionWindow;
@@ -100,6 +102,7 @@ internal sealed class QuicLossRecovery
         return _controller.BytesInFlight + bytes <= window;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false)
     {
         int space = Space(kind);
@@ -127,6 +130,7 @@ internal sealed class QuicLossRecovery
         Arm(sent);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool OnAck(QuicPacketKind kind, ulong largest, TimeSpan ackDelay, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, DateTimeOffset now, bool grow = true)
     {
         int space = Space(kind);
@@ -362,6 +366,7 @@ internal sealed class QuicLossRecovery
         return TimeSpan.FromTicks(pto * 3);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void UpdateRtt(TimeSpan ackDelay, DateTimeOffset now)
     {
         if (!_hasSample)
@@ -405,6 +410,7 @@ internal sealed class QuicLossRecovery
         _smoothed = TimeSpan.FromTicks((_smoothed.Ticks * 7 / 8) + (adjusted.Ticks / 8));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Arm(DateTimeOffset now)
     {
         _ = now;
@@ -442,6 +448,7 @@ internal sealed class QuicLossRecovery
         Timeout = pto;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan PtoPeriod(bool includeAckDelay)
     {
         long duration = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks);
@@ -454,6 +461,7 @@ internal sealed class QuicLossRecovery
         return TimeSpan.FromTicks(duration << shift);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private TimeSpan LossDelay()
     {
         long larger = Math.Max(_latest.Ticks, _smoothed.Ticks);
@@ -466,6 +474,7 @@ internal sealed class QuicLossRecovery
         return TimeSpan.FromTicks(scaled);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int? EarliestLoss()
     {
         int? space = null;
@@ -516,6 +525,7 @@ internal sealed class QuicLossRecovery
     private static bool IsFinalStream(byte[] payload) =>
         payload.Length > 0 && (payload[0] & 0xF8) == 0x08 && (payload[0] & 0x01) != 0;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Flight? Oldest(int space)
     {
         Flight? oldest = null;
@@ -535,6 +545,7 @@ internal sealed class QuicLossRecovery
         return oldest;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool AcksUnsent(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount)
     {
         if (!_sent[space].ContainsAll(largest, largest))
@@ -575,6 +586,7 @@ internal sealed class QuicLossRecovery
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void RemoveAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
     {
         Span<ulong> wanted = stackalloc ulong[64];
@@ -602,6 +614,7 @@ internal sealed class QuicLossRecovery
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void CollectAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
     {
         for (int i = _flight[space].Count - 1; i >= 0; i--)
@@ -614,6 +627,7 @@ internal sealed class QuicLossRecovery
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool Remember(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, Span<ulong> wanted, ref int count)
     {
         ulong end = largest;
@@ -649,6 +663,7 @@ internal sealed class QuicLossRecovery
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool Covers(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ulong number)
     {
         ulong end = largest;

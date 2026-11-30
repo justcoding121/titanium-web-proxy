@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -20,6 +21,7 @@ internal struct QuicPacketReplayWindow
     internal ulong? Largest => _largest;
 
     /// <summary>True when this number already arrived, or is older than the window keeps.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool IsDuplicate(ulong number)
     {
         if (_largest is not ulong largest)
@@ -37,6 +39,7 @@ internal struct QuicPacketReplayWindow
     }
 
     /// <summary>True when this number is new. A replay returns false and leaves the window unchanged.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryAccept(ulong number)
     {
         if (_largest is not ulong largest)

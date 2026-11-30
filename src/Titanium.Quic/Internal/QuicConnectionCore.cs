@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Quic;
 
@@ -218,6 +219,7 @@ internal sealed partial class QuicConnectionCore
 
     private readonly List<Staged> _staged = [];
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal DateTimeOffset? NextTimeout()
     {
         // A connection that timed out or took a stateless reset sends nothing more, so no timer can still be due.
@@ -234,6 +236,7 @@ internal sealed partial class QuicConnectionCore
         return soonest;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Consider(DateTimeOffset? candidate, ref DateTimeOffset? soonest)
     {
         if (candidate is null)
@@ -247,6 +250,7 @@ internal sealed partial class QuicConnectionCore
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void HandleDatagram(DateTimeOffset now, ReadOnlySpan<byte> datagram, in PathInfo path)
     {
         _now = now;
@@ -266,6 +270,7 @@ internal sealed partial class QuicConnectionCore
         ArmKeepAlive();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HandleTimeout(DateTimeOffset now)
     {
         _now = now;
@@ -373,6 +378,7 @@ internal sealed partial class QuicConnectionCore
     internal TimeSpan SmoothedRtt => _loss.SmoothedRtt;
 
     /// <summary>Moves the clock forward for work the application starts between datagrams, so an acknowledgement it carries reports the time it waited.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void ObserveTime(DateTimeOffset now)
     {
         if (now > _now)
@@ -391,6 +397,7 @@ internal sealed partial class QuicConnectionCore
         return index >= 0 && _paths[index].Validated;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int PollTransmit(DateTimeOffset now, Span<byte> destination, out PathInfo path)
     {
         _now = now;
@@ -446,6 +453,7 @@ internal sealed partial class QuicConnectionCore
         return staged.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SelectStaged(int destinationLength, bool data)
     {
         bool deferData = false;
@@ -493,6 +501,7 @@ internal sealed partial class QuicConnectionCore
     }
 
     /// <summary>Bytes of staged, unsent packets that count against the congestion window.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private long StagedCountedBytes()
     {
         long bytes = 0;
@@ -508,6 +517,7 @@ internal sealed partial class QuicConnectionCore
         return bytes;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private DateTimeOffset? PaceDeadline()
     {
         for (int i = 0; i < _staged.Count; i++)
@@ -534,6 +544,7 @@ internal sealed partial class QuicConnectionCore
         return index < 0 ? 0 : _paths[index].Sent;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AddReceived(in PathInfo path, int length)
     {
         int index = IndexOf(path);
@@ -548,6 +559,7 @@ internal sealed partial class QuicConnectionCore
         _paths[index] = state;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Fits(in PathInfo path, int length, out int pathIndex)
     {
         pathIndex = IndexOf(path);
@@ -566,6 +578,7 @@ internal sealed partial class QuicConnectionCore
         return state.Sent <= budget - length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int IndexOf(in PathInfo path)
     {
         for (int i = 0; i < _paths.Count; i++)
