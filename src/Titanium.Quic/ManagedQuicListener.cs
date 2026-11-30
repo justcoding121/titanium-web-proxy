@@ -30,7 +30,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly CancellationTokenSource _stop = new();
 
-    private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+    // Keyed by the connection ID bytes. A datagram's destination ID is looked up as a span, so no key is built per datagram.
+    private readonly Dictionary<byte[], Tracked> _connections = new(ConnectionIdComparer.Instance);
 
     private readonly Queue<ManagedQuicConnection> _ready = new();
 
@@ -442,7 +443,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
     private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
-        if (!TryDestination(datagram, out byte[] id, out bool initial))
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out bool initial))
         {
             byte[] reply = new byte[64];
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
@@ -453,14 +454,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
         }
 
-        string key = Convert.ToHexString(id);
         Tracked? tracked;
         bool created = false;
         lock (_gate)
         {
-            if (!_connections.TryGetValue(key, out tracked) && initial)
+            if (!_connections.GetAlternateLookup<ReadOnlySpan<byte>>().TryGetValue(id, out tracked) && initial)
             {
-                tracked = StartServer(id, remote);
+                // The first datagram of a connection is the one that needs a stored copy of the ID.
+                byte[] key = id.ToArray();
+                tracked = StartServer(key, remote);
                 _connections.Add(key, tracked);
                 created = true;
             }
@@ -475,7 +477,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(key, tracked);
+            Forget(tracked.LocalId, tracked);
             return new ValueTask<Tracked?>((Tracked?)null);
         }
 
@@ -567,7 +569,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             if (tracked[i].Session.IsDisposed)
             {
-                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                Forget(tracked[i].LocalId, tracked[i]);
                 continue;
             }
 
@@ -586,7 +588,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Forget(string key, Tracked tracked)
+    private void Forget(byte[] key, Tracked tracked)
     {
         lock (_gate)
         {
@@ -709,9 +711,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TryDestination(ReadOnlySpan<byte> datagram, out byte[] id, out bool initial)
+    private bool TryDestination(ReadOnlySpan<byte> datagram, out ReadOnlySpan<byte> id, out bool initial)
     {
-        id = [];
+        id = default;
         initial = false;
         if (datagram.IsEmpty)
         {
@@ -749,11 +751,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return false;
         }
 
-        id = packet.DestinationConnectionId.ToArray();
+        id = packet.DestinationConnectionId;
         initial = packet.Kind == QuicPacketKind.Initial;
         return true;
     }
 
+    // Compares connection IDs by their bytes, and looks one up from a span so a received datagram's ID needs no copy.
+    private sealed class ConnectionIdComparer : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
+    {
+        internal static readonly ConnectionIdComparer Instance = new();
+
+        public bool Equals(byte[]? x, byte[]? y) => x is not null && y is not null && x.AsSpan().SequenceEqual(y);
+
+        public int GetHashCode(byte[] obj) => Hash(obj);
+
+        public bool Equals(ReadOnlySpan<byte> alternate, byte[] other) => alternate.SequenceEqual(other);
+
+        public int GetHashCode(ReadOnlySpan<byte> alternate) => Hash(alternate);
+
+        public byte[] Create(ReadOnlySpan<byte> alternate) => alternate.ToArray();
+
+        private static int Hash(ReadOnlySpan<byte> value)
+        {
+            // The hash seed is random per process, so a peer cannot pick connection IDs that collide.
+            var hash = new HashCode();
+            hash.AddBytes(value);
+            return hash.ToHashCode();
+        }
+    }
     private sealed class Tracked
     {
         internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, DateTimeOffset deadline)
