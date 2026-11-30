@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace Titanium.Tls;
 
@@ -458,10 +460,31 @@ internal struct Curve25519Field
         hi += lo < carry ? 1UL : 0UL;
     }
 
+    /// <summary>
+    /// The high 64 bits of a 64 by 64 bit product, in a register. <c>Math.BigMul</c> with an <c>out</c> low half
+    /// keeps the low half in a stack slot, which costs a store and a reload on every product.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong High(ulong left, ulong right)
+    {
+        if (Bmi2.X64.IsSupported)
+        {
+            return Bmi2.X64.MultiplyNoFlags(left, right);
+        }
+
+        if (ArmBase.Arm64.IsSupported)
+        {
+            return ArmBase.Arm64.MultiplyHigh(left, right);
+        }
+
+        return Math.BigMul(left, right, out _);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Accum(ref ulong lo, ref ulong hi, ulong left, ulong right)
     {
-        ulong high = Math.BigMul(left, right, out ulong low);
+        ulong low = left * right;
+        ulong high = High(left, right);
         lo += low;
         hi += high + (lo < low ? 1UL : 0UL);
     }
