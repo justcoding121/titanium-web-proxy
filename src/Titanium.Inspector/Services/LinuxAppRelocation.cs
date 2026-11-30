@@ -26,6 +26,12 @@ internal static class LinuxAppRelocation
 
     /// <summary>Captured sessions kept inside the install directory by older builds.</summary>
     internal const string SessionCacheFolderName = "session-cache";
+
+    /// <summary>Freedesktop icon name shared by the desktop entry and the deb/rpm packages.</summary>
+    internal const string IconId = "titanium-inspector";
+
+    /// <summary>Command line of a package install, if one is present.</summary>
+    internal static string PackageExecutableForTests { get; set; } = "/opt/titanium-inspector/TitaniumInspector";
     private const string UserLocalDirName = ".local";
 
     /// <summary>Unit tests set this so the AppImage decision runs on the Windows coverage host.</summary>
@@ -55,6 +61,14 @@ internal static class LinuxAppRelocation
         return baseDir.Contains("/.mount_", StringComparison.Ordinal)
                || baseDir.Contains("/appimage_", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    ///     True when a deb/rpm install owns the system launcher. A local install would write
+    ///     <c>~/.local</c> files that take precedence over the package and point at a copy the
+    ///     package manager does not know about.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    public static bool IsPackageInstallPresent() => File.Exists(PackageExecutableForTests);
 
     /// <summary>
     ///     Offer Install locally when running from AppImage (or re-offer when newer than install).
@@ -167,6 +181,7 @@ internal static class LinuxAppRelocation
 
         TryWriteWrapper(dest, registrationRoot);
         TryWriteDesktopEntry(dest, registrationRoot);
+        TryInstallIcons(ResolveAppImageRootFrom(sourceDir), registrationRoot);
         return dest;
     }
 
@@ -204,6 +219,36 @@ internal static class LinuxAppRelocation
                 UseShellExecute = false,
                 CreateNoWindow = true,
             })?.WaitForExit(5_000);
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    private static void TryChmodFile(string path, string mode)
+    {
+        RunQuiet("", "/bin/chmod", mode, path);
+    }
+
+    /// <summary>Runs a helper and waits briefly. Never throws; a missing helper is ignored.</summary>
+    private static void RunQuiet(string workingDirectory, string fileName, params string[] args)
+    {
+        try
+        {
+            var info = new ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            if (!string.IsNullOrEmpty(workingDirectory))
+                info.WorkingDirectory = workingDirectory;
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+            Process.Start(info)?.WaitForExit(5_000);
         }
         catch
         {
@@ -321,17 +366,80 @@ internal static class LinuxAppRelocation
             Directory.CreateDirectory(apps);
             var exe = Path.Combine(installDir, ExeName);
             var desktop = Path.Combine(apps, "titanium-inspector.desktop");
+            var quoted = "\"" + exe.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
             File.WriteAllText(desktop,
                 "[Desktop Entry]\n" +
                 "Type=Application\n" +
                 "Name=Titanium Inspector\n" +
-                "Exec=\"" + exe.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"\n" +
+                "Comment=Desktop MITM traffic debugger\n" +
+                "Exec=" + quoted + "\n" +
+                "TryExec=" + exe + "\n" +
+                "Icon=" + IconId + "\n" +
                 "Terminal=false\n" +
-                "Categories=Network;Development;\n");
+                "Categories=Development;\n" +
+                "StartupNotify=true\n");
+            TryChmodFile(desktop, "644");
+            RunQuiet("", "update-desktop-database", apps);
         }
         catch
         {
             // best-effort
         }
+    }
+
+    /// <summary>
+    ///     Copies the hicolor icon set from the AppImage mount into the user's icon theme so the
+    ///     desktop entry shows the app icon instead of a generic placeholder.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    internal static void TryInstallIcons(string appImageRoot, string? registrationRoot = null)
+    {
+        try
+        {
+            var home = registrationRoot ?? Home;
+            var source = Path.Combine(appImageRoot, "usr", "share", "icons", "hicolor");
+            if (!Directory.Exists(source))
+                return;
+
+            var target = Path.Combine(home, UserLocalDirName, "share", "icons", "hicolor");
+            var copied = false;
+            foreach (var sizeDir in Directory.GetDirectories(source))
+            {
+                var appsSource = Path.Combine(sizeDir, "apps");
+                if (!Directory.Exists(appsSource))
+                    continue;
+
+                var appsTarget = Path.Combine(target, Path.GetFileName(sizeDir), "apps");
+                Directory.CreateDirectory(appsTarget);
+                foreach (var icon in Directory.GetFiles(appsSource, IconId + ".*"))
+                {
+                    File.Copy(icon, Path.Combine(appsTarget, Path.GetFileName(icon)), overwrite: true);
+                    copied = true;
+                }
+            }
+
+            if (copied)
+                RunQuiet("", "gtk-update-icon-cache", "-f", "-t", target);
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    /// <summary>Path of the AppImage mount root, derived from <c>APPIMAGE</c>'s payload layout.</summary>
+    [SupportedOSPlatform("linux")]
+    internal static string ResolveAppImageRoot() =>
+        ResolveAppImageRootFrom(AppContext.BaseDirectory);
+
+    /// <summary>Mount root for a payload directory that is either <c>&lt;root&gt;/usr/bin</c> or the root itself.</summary>
+    [SupportedOSPlatform("linux")]
+    internal static string ResolveAppImageRootFrom(string payloadDir)
+    {
+        var baseDir = payloadDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // AppRun layout: <root>/usr/bin
+        if (baseDir.EndsWith(Path.Combine("usr", "bin"), StringComparison.Ordinal))
+            return Path.GetDirectoryName(Path.GetDirectoryName(baseDir)) ?? baseDir;
+        return baseDir;
     }
 }

@@ -1,0 +1,135 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Inspector.Services;
+
+namespace Titanium.Inspector.Tests;
+
+/// <summary>
+/// The desktop entry a local install writes must be complete enough for the app menu to
+/// show the right name and icon, and must not shadow a deb/rpm install.
+/// </summary>
+[TestClass]
+public class LinuxLauncherTests
+{
+    private string _root = "";
+
+    [TestInitialize]
+    public void Setup()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "ti-launcher-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+        LinuxAppRelocation.PackageExecutableForTests = Path.Combine(_root, "no-package", "TitaniumInspector");
+    }
+
+    [TestCleanup]
+    public void Cleanup()
+    {
+        LinuxAppRelocation.HomeForTests = null;
+        LinuxAppRelocation.PackageExecutableForTests = "/opt/titanium-inspector/TitaniumInspector";
+        try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
+    }
+
+    private string Install()
+    {
+        var source = Path.Combine(_root, "payload");
+        Directory.CreateDirectory(source);
+        File.WriteAllText(Path.Combine(source, LinuxAppRelocation.ExeName), "binary");
+        var dest = Path.Combine(_root, ".local", "share", LinuxAppRelocation.AppDirName);
+#pragma warning disable CA1416
+        return LinuxAppRelocation.InstallToLocalShare(source, dest, _root);
+#pragma warning restore CA1416
+    }
+
+    [TestMethod]
+    public void DesktopEntry_HasIconTryExecSingleCategoryAndStartupNotify()
+    {
+        _ = Install();
+
+        var entry = Path.Combine(_root, ".local", "share", "applications", "titanium-inspector.desktop");
+        Assert.IsTrue(File.Exists(entry), "Desktop entry was not written.");
+
+        var text = File.ReadAllText(entry);
+        StringAssert.Contains(text, "Icon=titanium-inspector");
+        StringAssert.Contains(text, "TryExec=" + Path.Combine(_root, ".local", "share", LinuxAppRelocation.AppDirName, LinuxAppRelocation.ExeName));
+        StringAssert.Contains(text, "Categories=Development;");
+        StringAssert.Contains(text, "StartupNotify=true");
+        StringAssert.Contains(text, "Comment=Desktop MITM traffic debugger");
+
+        // One main category only; two makes the menu list the app twice.
+        Assert.IsFalse(text.Contains("Categories=Network;", StringComparison.Ordinal));
+        Assert.AreEqual(1, text.Split('\n').Count(l => l.StartsWith("Categories=", StringComparison.Ordinal)));
+        Assert.AreEqual(1, text.Split('\n').Count(l => l.StartsWith("Icon=", StringComparison.Ordinal)));
+
+        if (OperatingSystem.IsLinux())
+        {
+            var mode = File.GetUnixFileMode(entry);
+            Assert.AreEqual(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead,
+                mode & (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead));
+            Assert.IsFalse(mode.HasFlag(UnixFileMode.UserExecute), "Desktop entry must not be executable.");
+        }
+    }
+
+    [TestMethod]
+    public void Icons_CopiedIntoUserIconTheme()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux icon layout only.");
+
+        var source = Path.Combine(_root, "payload", "usr", "bin");
+        Directory.CreateDirectory(source);
+        File.WriteAllText(Path.Combine(source, LinuxAppRelocation.ExeName), "binary");
+        var iconDir = Path.Combine(_root, "payload", "usr", "share", "icons", "hicolor", "256x256", "apps");
+        Directory.CreateDirectory(iconDir);
+        var icon = Path.Combine(iconDir, LinuxAppRelocation.IconId + ".png");
+        File.WriteAllBytes(icon, [0x89, 0x50, 0x4E, 0x47]);
+
+        var dest = Path.Combine(_root, ".local", "share", LinuxAppRelocation.AppDirName);
+#pragma warning disable CA1416
+        _ = LinuxAppRelocation.InstallToLocalShare(source, dest, _root);
+#pragma warning restore CA1416
+
+        var expected = Path.Combine(
+            _root, ".local", "share", "icons", "hicolor", "256x256", "apps",
+            LinuxAppRelocation.IconId + ".png");
+        Assert.IsTrue(File.Exists(expected), $"Icon was not copied to {expected}.");
+    }
+
+    [TestMethod]
+    public void Install_DoesNotShadowPackageInstall()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        var packageExe = Path.Combine(_root, "opt", "TitaniumInspector");
+        Directory.CreateDirectory(Path.GetDirectoryName(packageExe)!);
+        File.WriteAllText(packageExe, "packaged");
+        LinuxAppRelocation.PackageExecutableForTests = packageExe;
+
+#pragma warning disable CA1416
+        Assert.IsTrue(LinuxAppRelocation.IsPackageInstallPresent());
+#pragma warning restore CA1416
+
+        // With no package, the same check is false and the local install path is offered.
+        LinuxAppRelocation.PackageExecutableForTests = Path.Combine(_root, "absent", "TitaniumInspector");
+#pragma warning disable CA1416
+        Assert.IsFalse(LinuxAppRelocation.IsPackageInstallPresent());
+#pragma warning restore CA1416
+    }
+
+    [TestMethod]
+    public void ResolveAppImageRoot_StripsUsrBin()
+    {
+        var payload = Path.Combine(_root, "mount", "usr", "bin");
+        Directory.CreateDirectory(payload);
+
+#pragma warning disable CA1416
+        Assert.AreEqual(
+            Path.Combine(_root, "mount"),
+            LinuxAppRelocation.ResolveAppImageRootFrom(payload));
+        // A payload that is already a root directory is returned unchanged.
+        Assert.AreEqual(
+            Path.Combine(_root, "mount"),
+            LinuxAppRelocation.ResolveAppImageRootFrom(Path.Combine(_root, "mount")));
+#pragma warning restore CA1416
+    }
+}

@@ -723,6 +723,27 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         if (!LinuxAppRelocation.ShouldOfferInstall(_settings.Current))
             return false;
 
+        // A deb/rpm install already provides a system launcher. Writing ~/.local files here
+        // would shadow it with a copy the package manager does not track.
+        if (LinuxAppRelocation.IsPackageInstallPresent())
+        {
+            var packageExe = LinuxAppRelocation.PackageExecutableForTests;
+            var openPackaged = await SimpleConfirmDialog.ShowAsync(
+                TryGetMainWindow(),
+                "Titanium Inspector is already installed",
+                "This machine has the packaged Titanium Inspector installed. Open that copy instead of adding a second one from this AppImage?",
+                accept: "Open installed app",
+                cancel: "Stay on AppImage",
+                height: 240).ConfigureAwait(true);
+            if (!openPackaged)
+                return false;
+
+            LinuxAppRelocation.RelaunchInstalled(Path.GetDirectoryName(packageExe)!);
+            _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+            _settings.Save();
+            return true;
+        }
+
         var action = LinuxAppRelocation.DecideRelocateAction();
         var owner = TryGetMainWindow();
 
@@ -750,20 +771,20 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         var title = action == LinuxRelocateAction.Replace
             ? "Update Titanium Inspector"
-            : "Install Titanium Inspector";
+            : "Add Titanium Inspector to your app menu?";
         var body = action == LinuxRelocateAction.Replace
-            ? "A newer Titanium Inspector is in this AppImage. Replace the local ~/.local install with this version (recommended)."
-            : "Titanium Inspector is running from an AppImage. Install it under ~/.local for updates and a desktop entry (recommended).";
+            ? "A newer Titanium Inspector is in this AppImage. Replace the copy in your home folder with this version?"
+            : "Installs into your home folder so you can open it from the app menu and get updates. You can delete the downloaded file afterwards.";
         var accept = action == LinuxRelocateAction.Replace
-            ? "Update local install"
-            : "Install locally";
+            ? "Update"
+            : "Install";
 
         var install = await SimpleConfirmDialog.ShowAsync(
             owner,
             title,
             body,
             accept: accept,
-            cancel: "Not Now",
+            cancel: "Not now",
             height: 240).ConfigureAwait(true);
 
         if (!install)

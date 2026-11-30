@@ -76,10 +76,28 @@ cat > "${APPS_DIR}/titanium-inspector.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Titanium Inspector
+Comment=Desktop MITM traffic debugger
 Exec="${APP_DIR}/TitaniumInspector"
+TryExec=${APP_DIR}/TitaniumInspector
+Icon=titanium-inspector
 Terminal=false
-Categories=Network;Development;
+Categories=Development;
+StartupNotify=true
 EOF
+chmod 644 "${APPS_DIR}/titanium-inspector.desktop"
+
+# Copy the icon theme so the app menu entry shows the Inspector icon.
+if [[ -d "${SRC}/usr/share/icons/hicolor" ]]; then
+  for size_dir in "${SRC}"/usr/share/icons/hicolor/*/apps; do
+    [[ -d "${size_dir}" ]] || continue
+    size_name="$(basename "$(dirname "${size_dir}")")"
+    mkdir -p "${HOME}/.local/share/icons/hicolor/${size_name}/apps"
+    cp -f "${size_dir}/titanium-inspector."* "${HOME}/.local/share/icons/hicolor/${size_name}/apps/" 2>/dev/null || true
+  done
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+fi
 
 AUTOSTART_DIR="${HOME}/.config/autostart"
 CLEAR_BIN="${APP_DIR}/titanium-inspector-clear"
