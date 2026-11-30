@@ -137,8 +137,12 @@ internal static class QuicFloorProbe
     private static void RunOne(int datagrams, int size, int seconds, int warmup)
     {
         int plaintext = size - SequenceSize - TagSize;
-        using var clientKey = new AesGcm(new byte[32], TagSize);
-        using var serverKey = new AesGcm(new byte[32], TagSize);
+        // Four instances, one per direction per side, so no cipher is entered by two threads at once. That is the shape
+        // the managed protector has: one cipher per direction.
+        using var clientSeal = new AesGcm(new byte[32], TagSize);
+        using var serverOpenKey = new AesGcm(new byte[32], TagSize);
+        using var serverSeal = new AesGcm(new byte[32], TagSize);
+        using var clientOpenKey = new AesGcm(new byte[32], TagSize);
         using var client = new UdpSocketTransport();
         using var server = new UdpSocketTransport();
         IPEndPoint serverEndPoint = server.LocalEndpoint;
@@ -165,7 +169,7 @@ internal static class QuicFloorProbe
             {
                 while (!stop.IsCancellationRequested)
                 {
-                    int taken = Drain(server, serverReceive, serverOpened, serverKey, plaintext, Window, block: true, stop.Token);
+                    int taken = Drain(server, serverReceive, serverOpened, serverOpenKey, plaintext, Window, block: true, stop.Token);
                     if (taken == 0)
                     {
                         continue;
@@ -173,7 +177,7 @@ internal static class QuicFloorProbe
 
                     for (int i = 0; i < taken; i++)
                     {
-                        Seal(clientKey, serverFlight.AsSpan(i * size, size), plaintext, Interlocked.Increment(ref echoSequence));
+                        Seal(serverSeal, serverFlight.AsSpan(i * size, size), plaintext, Interlocked.Increment(ref echoSequence));
                     }
 
                     server.SendBatchAsync(serverViews.AsMemory(0, taken), clientEndPoint, CancellationToken.None).AsTask().GetAwaiter().GetResult();
@@ -191,23 +195,23 @@ internal static class QuicFloorProbe
             int received = 0;
             for (int sent = 0; sent < datagrams; sent++)
             {
-                Seal(clientKey, clientFlight.AsSpan(sent * size, size), plaintext, ++sendSequence);
+                Seal(clientSeal, clientFlight.AsSpan(sent * size, size), plaintext, ++sendSequence);
                 clientViews[0] = clientFlight.AsMemory(sent * size, size);
                 client.SendBatchAsync(clientViews, serverEndPoint, CancellationToken.None).AsTask().GetAwaiter().GetResult();
                 if ((sent + 1) % (Window / 2) == 0)
                 {
-                    received += Drain(client, clientReceive, clientOpened, serverKey, plaintext, datagrams - received, block: false, budget.Token);
+                    received += Drain(client, clientReceive, clientOpened, clientOpenKey, plaintext, datagrams - received, block: false, budget.Token);
                 }
 
                 if (sent - received >= Window)
                 {
-                    received += Drain(client, clientReceive, clientOpened, serverKey, plaintext, datagrams - received, block: true, budget.Token);
+                    received += Drain(client, clientReceive, clientOpened, clientOpenKey, plaintext, datagrams - received, block: true, budget.Token);
                 }
             }
 
             while (received < datagrams)
             {
-                int got = Drain(client, clientReceive, clientOpened, serverKey, plaintext, datagrams - received, block: true, budget.Token);
+                int got = Drain(client, clientReceive, clientOpened, clientOpenKey, plaintext, datagrams - received, block: true, budget.Token);
                 if (got == 0)
                 {
                     throw new TimeoutException($"The floor probe received {received} of {datagrams} datagrams of {size} bytes within {TransferBudget.TotalSeconds:F0} seconds.");
