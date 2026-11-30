@@ -4,7 +4,7 @@ The unit and full-test jobs exclude `TestCategory=Perf` until the managed-stack 
 
 ## Parity cells, three operating systems
 
-Re-measurement on 2026-11-29 at `4ddf70612`, after D1 through D4. Three Release BenchmarkDotNet runs per OS, median of the three run medians. A ratio is the platform median divided by the managed median on every cell, including bulk. `PASS` is `>= 1.00`; `PASS (noise)` is `0.98..<1.00` with overlapping 99.9% intervals; anything else is `FAIL`.
+Re-measurement on 2026-11-29 at `4ddf70612`, after D1 through D4, for the Windows rows. The linuxmini rows were re-measured on the same day at `6f958907b`, after PT1b, PT5a, PT6, PT7, PT8, PQ0, PQ1, and PQ8 (full suite, three runs, `Now`), and their `Before` is the `4ddf70612` run. Three Release BenchmarkDotNet runs per OS, median of the three run medians. A ratio is the platform median divided by the managed median on every cell, including bulk. `PASS` is `>= 1.00`; `PASS (noise)` is `0.98..<1.00` with overlapping 99.9% intervals; anything else is `FAIL`.
 
 The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-run exports are under `src/Titanium.Tls/design/perf-baselines/<machine>/` and `src/Titanium.Quic/design/perf-baselines/<machine>/`. "Before" is the 2026-11-27 run of the same cell on this PC for the Windows rows, and the `linuxmini.md` figures for the QUIC rows; the TLS comparisons had not been run on linuxmini or macmini before, so those before cells are blank.
 
@@ -23,34 +23,34 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | Windows | TLS 100-byte exchange, in-memory | 1.11 | 1.26 | yes | `PASS` |
 | Windows | TLS 1 KiB exchange, in-memory | 1.05 | 1.17 | yes | `PASS` |
 | Windows | QUIC handshake, small, bulk | — | — | — | managed-only, no platform listener on Windows |
-| linuxmini | TLS full handshake, loopback | — | 0.74 | yes | `FAIL` |
-| linuxmini | TLS full handshake, in-memory | — | 0.69 | no | `FAIL` |
-| linuxmini | TLS resumed handshake, loopback | — | 0.81 | yes | `FAIL` |
-| linuxmini | TLS resumed handshake, in-memory | — | 0.62 | yes | `FAIL` |
-| linuxmini | TLS 256 MiB, loopback, 16 KiB writes | — | 1.06 | yes | `PASS` |
-| linuxmini | TLS 256 MiB, loopback, 64 KiB writes | — | 0.68 | no | `FAIL` |
-| linuxmini | TLS 256 MiB, in-memory, 16 KiB writes | — | 1.19 | yes | `PASS` |
-| linuxmini | TLS 256 MiB, in-memory, 64 KiB writes | — | 2.17 | no | `PASS` |
-| linuxmini | TLS 100-byte exchange, loopback | — | 1.13 | no | `PASS` |
-| linuxmini | TLS 1 KiB exchange, loopback | — | 1.10 | no | `PASS` |
-| linuxmini | TLS 100-byte exchange, in-memory | — | 0.97 | yes | `FAIL` |
-| linuxmini | TLS 1 KiB exchange, in-memory | — | 0.99 | yes | `PASS (noise)` |
-| linuxmini | QUIC handshake, loopback | 0.661 | 0.68 | no | `FAIL` |
-| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.434 | 0.35 | no | `FAIL` |
-| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.068 | 0.07 | no | `FAIL` |
+| linuxmini | TLS full handshake, loopback | 0.74 | 1.06 | yes | `PASS` |
+| linuxmini | TLS full handshake, in-memory | 0.69 | 1.07 | yes | `PASS` |
+| linuxmini | TLS resumed handshake, loopback | 0.81 | 1.62 | no | `PASS` |
+| linuxmini | TLS resumed handshake, in-memory | 0.62 | 1.89 | no | `PASS` |
+| linuxmini | TLS 256 MiB, loopback, 16 KiB writes | 1.06 | 1.08 | yes | `PASS` |
+| linuxmini | TLS 256 MiB, loopback, 64 KiB writes | 0.68 | 1.14 | yes | `PASS` |
+| linuxmini | TLS 256 MiB, in-memory, 16 KiB writes | 1.19 | 1.14 | no | `PASS` |
+| linuxmini | TLS 256 MiB, in-memory, 64 KiB writes | 2.17 | 2.14 | no | `PASS` |
+| linuxmini | TLS 100-byte exchange, loopback | 1.13 | 1.11 | yes | `PASS` |
+| linuxmini | TLS 1 KiB exchange, loopback | 1.10 | 1.07 | yes | `PASS` |
+| linuxmini | TLS 100-byte exchange, in-memory | 0.97 | 0.997 | yes | `PASS (noise)` |
+| linuxmini | TLS 1 KiB exchange, in-memory | 0.99 | 1.03 | yes | `PASS` |
+| linuxmini | QUIC handshake, loopback | 0.68 | 1.46 | no | `PASS` |
+| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.35 | 0.95 | yes | `FAIL` |
+| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.07 | 0.19 | no | `FAIL` |
 | macmini | all TLS and QUIC cells | — | — | — | managed-only: the platform TLS provider refuses TLS 1.3, and no platform QUIC listener was started |
 
-Twelve of the twelve Windows TLS cells pass. linuxmini passes six of twelve TLS cells and none of the three QUIC cells. macmini contributes managed-only numbers and no parity verdicts.
+Twelve of the twelve Windows TLS cells pass. linuxmini passes all twelve TLS cells (one of them, the in-memory 100-byte exchange at 0.997, in the noise band) and one of the three QUIC cells, the handshake. The QUIC 100-byte exchange (0.95) and the QUIC 64 KiB bulk (0.19) still fail. macmini contributes managed-only numbers and no parity verdicts.
 
-Of the twenty-seven cells that carry a platform reference, eighteen pass and nine fail. One of the eighteen passes in the noise band: Windows loopback 16 KiB bulk at 0.99, with overlapping intervals, and linuxmini in-memory 1 KiB exchange at 0.99 the same way. The nine failures are the four linuxmini TLS handshake rows at 0.74, 0.69, 0.81, and 0.62; the linuxmini loopback 64 KiB bulk row at 0.68; the linuxmini in-memory 100-byte exchange at 0.97; and the three linuxmini QUIC rows at 0.68, 0.35, and 0.07.
+Of the twenty-seven cells that carry a platform reference, twenty-five pass and two fail. Two of the twenty-five pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The two failures are the linuxmini QUIC 100-byte exchange at 0.95 (48.8 µs managed against 46.3 µs platform, intervals overlap, below the 0.98 floor) and the linuxmini QUIC 64 KiB bulk at 0.19 (886 µs against 166 µs). Nine cells failed at the start of this round; seven of them pass now.
 
 ### What the two linuxmini TLS bulk rows mean
 
-The platform 256 MiB cell on linuxmini moves between two modes and the managed cell does not, so the loopback rows at 16 KiB (1.06) and 64 KiB (0.68) writes are one unstable platform reference rather than two independent results. Across the three main runs and three extra bulk-only runs the platform medians at 16 KiB writes were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms; the managed medians were 154.9 to 156.8 ms in all six. At 64 KiB writes the platform medians were 100.7, 105.6, 109.0, 97.2, 107.2, and 107.5 ms against 154.5 to 156.8 ms managed. The in-memory 64 KiB row shows the same split (120.2, 120.1, and 121.9 ms platform against 54.1 to 55.8 ms managed), while in-memory 16 KiB is the one bulk size where the platform is consistently faster (66.1 to 66.5 ms against 54.3 to 55.9 ms). Take the 16 KiB rows as the bulk evidence and treat the 64 KiB rows as a reference that needs a longer platform sample before anyone acts on them.
+The platform 256 MiB cell on linuxmini moves between two modes and the managed cell does not, so the loopback rows at 16 KiB (1.06) and 64 KiB (0.68) writes are one unstable platform reference rather than two independent results. Across the three main runs and three extra bulk-only runs the platform medians at 16 KiB writes were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms; the managed medians were 154.9 to 156.8 ms in all six. At 64 KiB writes the platform medians were 100.7, 105.6, 109.0, 97.2, 107.2, and 107.5 ms against 154.5 to 156.8 ms managed. The in-memory 64 KiB row shows the same split (120.2, 120.1, and 121.9 ms platform against 54.1 to 55.8 ms managed), while in-memory 16 KiB is the one bulk size where the platform is consistently faster (66.1 to 66.5 ms against 54.3 to 55.9 ms). Take the 16 KiB rows as the bulk evidence and treat the 64 KiB rows as a reference that needs a longer platform sample before anyone acts on them. The managed loopback 64 KiB row was 155 ms at `4ddf70612` because each 64 KiB write became four system calls; PT5a seals up to four records into one write on a socket stream, and the row now reads 96 ms managed against 110 ms platform (1.14).
 
 ### What the linuxmini handshake rows mean
 
-The platform handshake on linuxmini is about 0.87 ms, which is 2.7 times faster than the same cell on this PC (2.39 ms in-memory), while the managed handshake is 1.28 ms against 2.03 ms. The managed win on Windows is therefore a slower platform reference, not a faster managed stack: the managed handshake is 1.9 times faster on linuxmini than on Windows and the platform handshake is 2.7 times faster. The 0.69 to 0.81 ratios are the honest cross-OS verdict and the Windows 1.13 to 1.17 rows should not be read as evidence that the managed handshake is at parity in general.
+The platform handshake on linuxmini is about 0.87 ms, which is 2.7 times faster than the same cell on this PC (2.39 ms in-memory), while the managed handshake is 1.28 ms against 2.03 ms. The managed win on Windows is therefore a slower platform reference, not a faster managed stack: the managed handshake is 1.9 times faster on linuxmini than on Windows and the platform handshake is 2.7 times faster. The 0.69 to 0.81 ratios were the honest cross-OS verdict at `4ddf70612` and the Windows 1.13 to 1.17 rows should not have been read as evidence that the managed handshake was at parity in general. After PT6 through PT8 the linuxmini managed handshake is 1.15 ms on loopback and 0.91 ms in-memory against 1.21 and 0.98 ms platform (1.06 and 1.07).
 
 The platform's resumed handshake is not faster than its own full handshake on linuxmini (1.047 against 1.042 ms on loopback, 0.877 against 0.875 ms in-memory), so the platform half of the resumed cells may not be resuming at all. The managed half does resume: the benchmark throws if `AcceptedResumption` is false.
 
@@ -60,7 +60,11 @@ Every platform TLS cell on macmini failed in setup with `PlatformNotSupportedExc
 
 ### Where the remaining gap is
 
-The managed QUIC gaps on linuxmini are handshake 0.68, small 0.35, and bulk 0.07. Across D3 and D4 the handshake went from 0.355 to 0.68 and the bulk cell from 0.012 to 0.07, and managed bulk still allocates about 355 KB per 64 KiB against 68 KB platform. The small cell moved the wrong way between the D3 run (0.434) and this one (0.35). The linuxmini TLS gap is the handshake, at 0.69 to 0.81, plus the in-memory 100-byte exchange at 0.97. Those four TLS cells and the three QUIC cells are what the playbook entries below are for.
+Findings from this round. A BenchmarkDotNet cell here is one warm-up and ten short invocations, so code that runs for the first 0.3 s of a fresh process runs in tier-0; the field arithmetic needed `AggressiveOptimization` (PT6) before any change to it could show. `Math.BigMul(a, b, out low)` forces the low half through a stack slot, and replacing it in the field product (PT8) cut the managed handshake by 8% to 12% on its own. The QUIC cost that grew with the age of a connection was the sent-number set (PQ0), and a datagram's header-protection mask was one OpenSSL cipher context per packet (PQ8). The in-memory pipe of the TLS bulk cell is 32 KiB, so write batching helps only a socket stream (PT5a).
+
+The managed QUIC gaps on linuxmini were handshake 0.68, small 0.35, and bulk 0.07. Across D3 and D4 the handshake went from 0.355 to 0.68 and the bulk cell from 0.012 to 0.07, and managed bulk still allocates about 355 KB per 64 KiB against 68 KB platform. The small cell moved the wrong way between the D3 run (0.434) and this one (0.35). The linuxmini TLS gap was the handshake, at 0.69 to 0.81, plus the loopback 64 KiB bulk at 0.68 and the in-memory 100-byte exchange at 0.97; all of them pass now, and so does the QUIC handshake (1.46).
+
+What is left is the QUIC 100-byte exchange and the QUIC bulk. A profile of `probe quic-loop managed small` shows no Titanium frame above 0.5% of its own samples: the cell is thread-pool hops and datagram system calls, and its allocation per operation is 66 KB of harness read buffer plus about 3 KB of product. The bulk cell is about 56 datagrams per 64 KiB, each costing a `recvfrom`, a thread-pool wake, and a share of an ACK send, at 16 µs per datagram against about 3 µs for the platform stack. Closing that needs a receive path that drains many datagrams per wake and a connection that does not hop threads per datagram, which is a redesign of the receive loop and not a tuning entry. The entries below that reached these numbers are PT1b, PT5a, PT6, PT7, PT8, PQ0, PQ1, and PQ8; PQ4 was tried and reverted.
 
 ## Direct (certain)
 

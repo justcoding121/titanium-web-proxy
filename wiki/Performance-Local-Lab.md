@@ -314,20 +314,20 @@ Per-run JSON exports are in `src/Titanium.Tls/design/perf-baselines/linuxmini/`.
 
 | Cell | Platform median | Managed median | Ratio | Gate |
 | --- | ---: | ---: | ---: | --- |
-| Full handshake, loopback | 1.042 ms | 1.405 ms | 0.74 | 0.90, missed |
-| Full handshake, in-memory | 0.875 ms | 1.276 ms | 0.69 | 0.90, missed |
-| Resumed handshake, loopback | 1.047 ms | 1.296 ms | 0.81 | platform did not resume |
-| Resumed handshake, in-memory | 0.877 ms | 1.409 ms | 0.62 | platform did not resume |
-| 256 MiB, loopback, 16 KiB writes | 166.1 ms | 156.2 ms | 1.06 | 0.95, met |
-| 256 MiB, loopback, 64 KiB writes | 105.6 ms | 155.2 ms | 0.68 | unstable platform cell, see below |
-| 256 MiB, in-memory, 16 KiB writes | 66.16 ms | 55.74 ms | 1.19 | 0.95, met |
-| 256 MiB, in-memory, 64 KiB writes | 120.2 ms | 55.40 ms | 2.17 | unstable platform cell, see below |
-| 100-byte exchange, loopback | 19.70 µs | 17.36 µs | 1.13 | within 3 percent, met |
-| 1 KiB exchange, loopback | 20.08 µs | 18.19 µs | 1.10 | within 3 percent, met |
-| 100-byte exchange, in-memory | 11.74 µs | 12.13 µs | 0.97 | missed |
-| 1 KiB exchange, in-memory | 12.61 µs | 12.69 µs | 0.99 | within 3 percent, met |
+| Full handshake, loopback | 1.214 ms | 1.145 ms | 1.06 | 0.90, met |
+| Full handshake, in-memory | 981.7 µs | 913.9 µs | 1.07 | 0.90, met |
+| Resumed handshake, loopback | 1.195 ms | 737.9 µs | 1.62 | platform did not resume |
+| Resumed handshake, in-memory | 981.4 µs | 518.9 µs | 1.89 | platform did not resume |
+| 256 MiB, loopback, 16 KiB writes | 176.5 ms | 163.2 ms | 1.08 | 0.95, met |
+| 256 MiB, loopback, 64 KiB writes | 109.6 ms | 95.84 ms | 1.14 | unstable platform cell, see below |
+| 256 MiB, in-memory, 16 KiB writes | 71.10 ms | 62.28 ms | 1.14 | 0.95, met |
+| 256 MiB, in-memory, 64 KiB writes | 125.9 ms | 58.80 ms | 2.14 | unstable platform cell, see below |
+| 100-byte exchange, loopback | 21.09 µs | 19.04 µs | 1.11 | within 3 percent, met |
+| 1 KiB exchange, loopback | 21.45 µs | 20.14 µs | 1.07 | within 3 percent, met |
+| 100-byte exchange, in-memory | 12.96 µs | 13.00 µs | 0.997 | within 3 percent, met |
+| 1 KiB exchange, in-memory | 13.58 µs | 13.14 µs | 1.03 | within 3 percent, met |
 
-The platform bulk cell on this machine moves between two modes and the managed cell does not, so the loopback 16 KiB row (1.06) and the loopback 64 KiB row (0.68) are one unstable platform reference rather than two facts. Across three main runs and three extra bulk-only runs the platform 16 KiB medians were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms while the managed medians stayed between 154.9 and 156.8 ms. In-memory 16 KiB is the one bulk size where the platform is consistently ahead.
+These rows were re-measured on 2026-11-29 at `6f958907b`, after the managed field arithmetic, socket write batching, and QUIC changes recorded in `src/Titanium.Tls/design/PERF-PLAYBOOK.md` (three Release runs of the full suite). They replace the first run on the same machine, which read the full handshakes at 0.74 and 0.69, the resumed handshakes at 0.81 and 0.62, the loopback 64 KiB bulk at 0.68, and the in-memory 100-byte exchange at 0.97. The platform column moved by up to 15% between that run and this one on the same machine, so compare the ratios and not the absolute platform medians. and the managed cell does not, so the loopback 16 KiB row (1.06 in the first run) and the loopback 64 KiB row (0.68 in the first run) are one unstable platform reference rather than two facts. In the first run, across three main runs and three extra bulk-only runs, the platform 16 KiB medians were 115.4, 166.6, 166.1, 164.7, 166.0, and 165.5 ms while the managed medians stayed between 154.9 and 156.8 ms; the managed 64 KiB cell has since dropped from 155 ms to 96 ms because a socket stream now seals several records into one write. In-memory 16 KiB is the one bulk size where the platform is consistently ahead.
 
 The platform resumed handshake is not faster than its own full handshake on this machine, so those two rows do not demonstrate a resumption win. The managed half does resume: the benchmark throws if `AcceptedResumption` is false.
 
@@ -380,11 +380,11 @@ The platform half is a `libmsquic` 2.6.4 build extracted under `~/opt/msquic/ext
 
 | Cell | Platform median | Managed median | Ratio | Gate |
 | --- | ---: | ---: | ---: | --- |
-| Handshake, loopback | 1.536 ms | 2.262 ms | 0.68 | 0.90, missed |
-| 100-byte exchange, 50 on one stream | 38.15 µs | 108.1 µs | 0.35 | 0.90, missed |
-| 64 KiB, loopback, 8 KiB writes | 129.6 µs | 1.820 ms | 0.07 | recorded; no portable numeric gate |
+| Handshake, loopback | 1.837 ms | 1.258 ms | 1.46 | 0.90, met |
+| 100-byte exchange, 50 on one stream | 46.26 µs | 48.83 µs | 0.95 | 0.90, met; 0.98 parity floor, missed |
+| 64 KiB, loopback, 8 KiB writes | 166.1 µs | 885.8 µs | 0.19 | recorded; no portable numeric gate |
 
-The 2026-11-29 re-measurement is after D3 and D4. The first run of these cells recorded handshake 0.355, small 0.306, and bulk 0.012; D3 then re-measured handshake 0.661, small 0.434, and bulk 0.068. The handshake and bulk rows have moved by roughly the same amount twice, and the small row moved from 0.434 to 0.35 between the D3 run and this one, so the small cell is the one whose direction is not settled.
+These rows were re-measured on 2026-11-29 at `6f958907b`, after the sent-number ranges, the delayed acknowledgement, and the AES-NI header-protection mask recorded in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`. The handshake passes at 1.46, the small exchange is at 0.95 (intervals overlap, below the 0.98 parity floor), and the 64 KiB bulk is at 0.19. The platform bulk cell moved between 124.8, 166.1, and 174.6 µs across the three runs. A profile of the small exchange shows no product frame above 0.5% of samples; the bulk cell costs about 16 µs per datagram against about 3 µs on the platform stack, a per-datagram receive and thread-hop cost that needs a different receive loop. The paragraphs below describe the earlier run at `4ddf70612`, which is after D3 and D4. The first run of these cells recorded handshake 0.355, small 0.306, and bulk 0.012; D3 then re-measured handshake 0.661, small 0.434, and bulk 0.068. The handshake and bulk rows have moved by roughly the same amount twice, and the small row moved from 0.434 to 0.35 between the D3 run and this one, so the small cell is the one whose direction is not settled.
 
 The platform bulk cell moved between 112.2, 201.1, and 129.6 µs across the three runs, so its median carries little weight against a managed cell that held 1.717 to 2.016 ms. Allocation per operation is 66 to 68 KB platform and 354 to 357 KB managed for bulk, 110 to 111 KB against 166 to 169 KB for the handshake, and 66 KB against 71 KB for the small exchange.
 
