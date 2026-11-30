@@ -22,9 +22,9 @@ namespace Titanium.Managed.Benchmarks;
 /// the managed protector keeps, means no cipher is used by two threads at once.
 /// </para>
 /// <para>
-/// Datagrams leave in flights of <see cref="FlightDatagrams"/>, which is the shape the real cell has: one
-/// <c>WriteAsync</c> of 8 KiB stages about seven datagrams and then flushes. A single 67 KB burst is not the shape the
-/// managed path sends, and on Windows the default receive buffer drops it. A transfer that does not complete inside
+/// Datagrams leave in flights of <c>flight</c>, which is the shape the real cell has: one <c>WriteAsync</c> of 8 KiB
+/// stages about seven datagrams and then flushes. A single 67 KB burst is not the shape the managed path sends, and on
+/// Windows the default receive buffer drops it. A transfer that does not complete inside
 /// <see cref="TransferBudget"/> fails loudly instead of hanging.
 /// </para>
 /// </summary>
@@ -36,7 +36,6 @@ internal static class QuicFloorProbe
 
     private const int ReceiveSlice = 65536;
 
-    private const int FlightDatagrams = 8;
 
     private static readonly TimeSpan TransferBudget = TimeSpan.FromSeconds(30);
 
@@ -45,11 +44,11 @@ internal static class QuicFloorProbe
     // largest datagram 1476), so 48 of 1472 is its measured shape.
     private static readonly (int Datagrams, int Size)[] Shapes = [(56, 1200), (48, 1472)];
 
-    internal static void Run(int seconds, int warmup)
+    internal static void Run(int seconds, int warmup, int flight)
     {
         foreach ((int datagrams, int size) in Shapes)
         {
-            RunOne(datagrams, size, seconds, warmup);
+            RunOne(datagrams, size, seconds, warmup, Math.Clamp(flight, 1, datagrams));
         }
     }
 
@@ -137,7 +136,7 @@ internal static class QuicFloorProbe
         return got;
     }
 
-    private static void RunOne(int datagrams, int size, int seconds, int warmup)
+    private static void RunOne(int datagrams, int size, int seconds, int warmup, int FlightDatagrams)
     {
         int plaintext = size - SequenceSize - TagSize;
         // One cipher per direction, as the managed protector keeps them, and each direction has its own key, so no
