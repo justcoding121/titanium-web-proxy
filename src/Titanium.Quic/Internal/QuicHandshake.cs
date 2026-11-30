@@ -322,12 +322,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _applicationRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
         _flow.Discard();
-        for (int i = 0; i < _staged.Count; i++)
-        {
-            ArrayPool<byte>.Shared.Return(_staged[i].Buffer);
-        }
-
-        _staged.Clear();
+        ReleaseStaged();
         for (int i = 0; i < _heldApplication.Count; i++)
         {
             CryptographicOperations.ZeroMemory(_heldApplication[i].Payload);
@@ -669,7 +664,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 ObservePathMtu();
                 foreach (QuicRetransmit item in _loss.Pending)
                 {
-                    Retransmit(item.Kind, item.Payload);
+                    Retransmit(item.Kind, item.Payload, item.Length);
                 }
 
                 StageReady();
@@ -1020,7 +1015,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    private void Retransmit(QuicPacketKind kind, byte[] payload, bool countCongestion = true)
+    private void Retransmit(QuicPacketKind kind, byte[] payload, int length, bool countCongestion = true)
     {
         if (kind == QuicPacketKind.Handshake && _loss.HandshakeConfirmed)
         {
@@ -1028,18 +1023,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         QuicPacketProtector? protector = Protector(kind, send: true);
-        if (protector is null || payload.Length == 0 || !_hasPath || IsClosed)
+        if (protector is null || length == 0 || !_hasPath || IsClosed)
         {
             return;
         }
 
-        SealAndStage(kind, protector, payload, kind == QuicPacketKind.Initial ? 1200 : 0, probe: true, countCongestion: countCongestion);
+        SealAndStage(kind, protector, payload.AsSpan(0, length), kind == QuicPacketKind.Initial ? 1200 : 0, probe: true, countCongestion: countCongestion);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true)
     {
-        byte[] packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payload.Length) + 128 + _initialToken.Length);
+        byte[]? packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payload.Length) + 128 + _initialToken.Length);
         try
         {
             ulong number = kind switch
@@ -1051,12 +1046,21 @@ internal sealed partial class QuicConnectionCore : IDisposable
             int written = kind == QuicPacketKind.OneRtt
                 ? QuicPackets.SealShort(packet, DestinationId(), number, payload, protector)
                 : QuicPackets.SealLong(packet, kind, DestinationId(), _localId, number, payload, protector, minimumDatagram, _initialToken);
-            byte[] copy = payload.ToArray();
-            if (written == 0 || !TryStageTransmit(path ?? _path, packet.AsSpan(0, written), track: true, kind, number, copy, probe, pmtu, exempt: !countCongestion))
+            if (written == 0)
             {
                 return 0;
             }
 
+            // Application packets keep their retransmission copy in a pooled buffer. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
+            byte[] copy = QuicPayloadCopies.Copy(payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
+            if (!TryStageSealed(path ?? _path, packet, written, kind, number, copy, payload.Length, copyPooled, probe, pmtu, exempt: !countCongestion))
+            {
+                QuicPayloadCopies.Release(copy, payload.Length, copyPooled);
+                return 0;
+            }
+
+            // The staged packet owns the sealed buffer from here.
+            packet = null;
             if (_client && kind == QuicPacketKind.Initial && _initialFlight is null)
             {
                 _initialFlight = copy;
@@ -1079,8 +1083,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            // The sealed packet is ciphertext. The plaintext stays with the caller.
-            ArrayPool<byte>.Shared.Return(packet);
+            // The sealed packet is ciphertext. The plaintext stays with the caller. A staged packet keeps its buffer.
+            if (packet is not null)
+            {
+                ArrayPool<byte>.Shared.Return(packet);
+            }
         }
     }
 
@@ -1981,11 +1988,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         // The peer repeats an Initial when the ServerHello is lost. Answer that repeat immediately.
         // Waiting for the doubled probe timeout lets a 5s idle timer win.
-        if (kind == QuicPacketKind.Initial && _loss.TryOldestPayload(0, out QuicPacketKind carried, out byte[] flight))
+        if (kind == QuicPacketKind.Initial && _loss.TryOldestPayload(0, out QuicPacketKind carried, out byte[] flight, out int flightLength))
         {
             // Another copy on every repeated Initial. It must not occupy the congestion window,
             // or the file stays queued behind copies the peer will never acknowledge.
-            Retransmit(carried, flight, countCongestion: false);
+            Retransmit(carried, flight, flightLength, countCongestion: false);
         }
     }
 
@@ -2088,12 +2095,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         IsClosed = true;
         ClosedByStatelessReset = true;
-        for (int i = 0; i < _staged.Count; i++)
-        {
-            ArrayPool<byte>.Shared.Return(_staged[i].Buffer);
-        }
-
-        _staged.Clear();
+        ReleaseStaged();
     }
 
     private void StageRetire(ulong sequence)

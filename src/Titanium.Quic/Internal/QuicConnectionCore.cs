@@ -307,7 +307,7 @@ internal sealed partial class QuicConnectionCore
             _loss.OnTimeout(now);
             foreach (QuicRetransmit probe in _loss.Pending)
             {
-                Retransmit(probe.Kind, probe.Payload);
+                Retransmit(probe.Kind, probe.Payload, probe.Length);
             }
 
             ObservePathMtu();
@@ -358,11 +358,66 @@ internal sealed partial class QuicConnectionCore
             Kind = kind,
             Number = number,
             Payload = payload,
+            PayloadLength = payload?.Length ?? 0,
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
         });
         return true;
+    }
+
+    /// <summary>
+    /// Stages a sealed packet without copying it: the rented buffer that the packet was sealed into becomes the staged buffer.
+    /// On true the core owns <paramref name="sealedBuffer"/> (and the payload copy when it is pooled) and returns them after the send or when the connection closes.
+    /// On false the caller still owns both.
+    /// </summary>
+    internal bool TryStageSealed(
+        in PathInfo path,
+        byte[] sealedBuffer,
+        int length,
+        QuicPacketKind kind,
+        ulong number,
+        byte[] payload,
+        int payloadLength,
+        bool payloadPooled,
+        bool probe,
+        bool pmtu,
+        bool exempt)
+    {
+        if (length <= 0 || length > 65535 || length > sealedBuffer.Length)
+        {
+            return false;
+        }
+
+        _staged.Add(new Staged
+        {
+            Buffer = sealedBuffer,
+            Length = length,
+            Path = path,
+            Track = true,
+            Kind = kind,
+            Number = number,
+            Payload = payload,
+            PayloadLength = payloadLength,
+            PayloadPooled = payloadPooled,
+            Probe = probe,
+            Pmtu = pmtu,
+            Exempt = exempt,
+        });
+        return true;
+    }
+
+    /// <summary>Returns every staged, unsent packet's buffers to the pool.</summary>
+    private void ReleaseStaged()
+    {
+        for (int i = 0; i < _staged.Count; i++)
+        {
+            Staged staged = _staged[i];
+            ArrayPool<byte>.Shared.Return(staged.Buffer);
+            QuicPayloadCopies.Release(staged.Payload, staged.PayloadLength, staged.PayloadPooled);
+        }
+
+        _staged.Clear();
     }
 
     internal void Migrate(in PathInfo path)
@@ -443,7 +498,7 @@ internal sealed partial class QuicConnectionCore
         if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, now, staged.Payload, staged.Pmtu);
+            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, now, staged.Payload, staged.Pmtu, staged.PayloadLength, staged.PayloadPooled);
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;
@@ -625,6 +680,10 @@ internal sealed partial class QuicConnectionCore
         internal ulong Number;
 
         internal byte[]? Payload;
+
+        internal int PayloadLength;
+
+        internal bool PayloadPooled;
 
         internal bool Pmtu;
 
