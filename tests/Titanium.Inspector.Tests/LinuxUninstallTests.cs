@@ -63,8 +63,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_RemovesLaunchersAndPayload_KeepsCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var apps = CreateLaunchers();
         var install = CreateInstallWithCache();
@@ -95,8 +93,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_PurgeData_RemovesCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var install = CreateInstallWithCache();
 
@@ -112,8 +108,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_IsIdempotent_OnACleanProfile()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
 #pragma warning disable CA1416
         var first = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
@@ -127,8 +121,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_ReportsActions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         CreateLaunchers();
         var lines = new List<string>();
@@ -146,8 +138,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_PurgeData_RemovesConfigAndCacheUnderTheOverriddenHome()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         // Under HomeOverride nothing outside the sandbox may be touched: the real profile's
         // settings and captured sessions must survive a test run.
@@ -172,8 +162,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_Sandboxed_SkipsTheSystemProxyAndFirefox()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var lines = new List<string>();
 
@@ -189,8 +177,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_System_AsRoot_RemovesMachineCaAndRefreshes()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var ca = Path.Combine(_root, "ca");
         Directory.CreateDirectory(ca);
@@ -220,8 +206,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_System_NotRoot_KeepsMachineCa()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var ca = Path.Combine(_root, "ca");
         Directory.CreateDirectory(ca);
