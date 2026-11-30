@@ -125,6 +125,8 @@ internal static class ProbeCommand
         }
 
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        long totalBefore = GC.GetTotalAllocatedBytes();
+        int gcBefore = GC.CollectionCount(0);
         var watch = Stopwatch.StartNew();
         int count = 0;
         var blocks = new System.Text.StringBuilder();
@@ -143,7 +145,7 @@ internal static class ProbeCommand
 
         watch.Stop();
         Console.WriteLine($"quic-loop blocks-of-200-us:{blocks}");
-        Console.WriteLine($"quic-loop stack={stack} cell={(bulk ? "bulk-64KiB" : "small-100")} count={count} us-per-op={watch.Elapsed.TotalMicroseconds / count:F1} caller-thread-bytes-per-op={(GC.GetAllocatedBytesForCurrentThread() - allocatedBefore) / count}");
+        Console.WriteLine($"quic-loop stack={stack} cell={(bulk ? "bulk-64KiB" : "small-100")} count={count} us-per-op={watch.Elapsed.TotalMicroseconds / count:F1} caller-thread-bytes-per-op={(GC.GetAllocatedBytesForCurrentThread() - allocatedBefore) / count} all-thread-bytes-per-op={(GC.GetTotalAllocatedBytes() - totalBefore) / count} gen0-collections={GC.CollectionCount(0) - gcBefore}");
         stop.Cancel();
         opened.DisposeAsync().AsTask().GetAwaiter().GetResult();
         echo?.GetAwaiter().GetResult();
