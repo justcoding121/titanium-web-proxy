@@ -19,6 +19,15 @@ public enum UpdateApplyKind
     Deb,
     Rpm,
     AppImage,
+
+    /// <summary>
+    ///     macOS <c>.app</c> updated from the signed, notarized DMG. The publish-output zip
+    ///     cannot be used here: it carries an ad-hoc apphost and no bundle seal, so copying it
+    ///     into a Developer ID bundle leaves <c>Contents/_CodeSignature</c> describing files that
+    ///     no longer match. The kernel then kills the app at launch with
+    ///     <c>CODESIGNING / Invalid Page</c>.
+    /// </summary>
+    MacDmg,
 }
 
 /// <summary>How an offered channel install should be described to the user.</summary>
@@ -575,9 +584,13 @@ public sealed class UpdateService
         var relaunchPath = Path.Combine(installDir, exeName);
         if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(installDir, out var appBundle))
         {
-            // Zip payload is publish output → Contents/MacOS; relaunch the .app.
+            // A .app update replaces the whole bundle from the DMG, so the install directory
+            // is the bundle's parent (the swap target is the bundle itself); the zip path
+            // writes into Contents/MacOS instead.
             relaunchPath = appBundle;
-            installDir = Path.Combine(appBundle, "Contents", "MacOS");
+            installDir = applyKind == UpdateApplyKind.MacDmg
+                ? Path.GetDirectoryName(appBundle) ?? installDir
+                : Path.Combine(appBundle, "Contents", "MacOS");
         }
         else if (TryUseLinuxLocalShare(installDir, out var localShare, out var localExe))
         {
@@ -753,6 +766,7 @@ public sealed class UpdateService
             UpdateApplyKind.Deb => ".deb",
             UpdateApplyKind.Rpm => ".rpm",
             UpdateApplyKind.AppImage => ".AppImage",
+            UpdateApplyKind.MacDmg => ".dmg",
             _ => ".zip",
         };
         return "TitaniumInspector-" + version + ext;
@@ -815,6 +829,34 @@ public sealed class UpdateService
         return arm ? "linux-arm64" : "linux-x64";
     }
 
+    /// <summary>
+    ///     Picks the macOS payload. Inside a <c>.app</c> bundle the signed DMG is the only asset
+    ///     that can be applied without breaking the bundle seal; a portable (non-bundle) install
+    ///     keeps the folder zip overlay. Falls back to the zip when a release published no DMG.
+    /// </summary>
+    internal static (UpdateApplyKind Kind, ManifestAsset? Asset) ResolveMacBundleAsset(
+        InspectorReleaseManifest manifest,
+        string rid,
+        bool isMacAppBundle)
+    {
+        var assets = manifest.Products?.Inspector?.Assets;
+        if (assets is null)
+        {
+            return (UpdateApplyKind.Zip, null);
+        }
+
+        if (isMacAppBundle
+            && assets.TryGetValue(rid + ".dmg", out var dmg)
+            && !string.IsNullOrEmpty(dmg.Url))
+        {
+            return (UpdateApplyKind.MacDmg, dmg);
+        }
+
+        return assets.TryGetValue(rid, out var zip) && !string.IsNullOrEmpty(zip.Url)
+            ? (UpdateApplyKind.Zip, zip)
+            : (UpdateApplyKind.Zip, null);
+    }
+
     public static (UpdateApplyKind Kind, ManifestAsset? Asset) ResolveAsset(InspectorReleaseManifest manifest)
     {
         var assets = manifest.Products?.Inspector?.Assets;
@@ -851,6 +893,15 @@ public sealed class UpdateService
             && !string.IsNullOrEmpty(appImage.Url))
         {
             return (UpdateApplyKind.AppImage, appImage);
+        }
+
+        // macOS .app installs must come from the signed, notarized DMG. The RID zip below is
+        // publish output: ad-hoc apphost, no bundle seal. Overlaying it into a Developer ID
+        // bundle breaks the page hashes and macOS kills the app on launch
+        // (CODESIGNING / Invalid Page). Only fall back to the zip when no DMG is published.
+        if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(AppContext.BaseDirectory, out _))
+        {
+            return ResolveMacBundleAsset(manifest, rid, isMacAppBundle: true);
         }
 
         if (assets.TryGetValue(rid, out var zip) && !string.IsNullOrEmpty(zip.Url))
@@ -1066,6 +1117,11 @@ public static class UpdateApplyHelper
         }
         else
         {
+            // A .app reached the zip branch: refuse instead of overlaying publish output into a
+            // signed bundle (see AppendMacDmgApplyScript). Windows installs never use MacDmg.
+            sb.AppendLine("if ($relaunch -like '*.app') {");
+            sb.AppendLine("  throw 'Refusing to overlay a zip into an app bundle.'");
+            sb.AppendLine("}");
             sb.AppendLine("$tmp = Join-Path $env:TEMP ('ti-unz-' + [guid]::NewGuid().ToString('n'))");
             // Same .NET Framework limit as the CLI apply script: Expand-Archive's
             // 3-argument ExtractToDirectory overload is missing on Windows PowerShell 5.1.
@@ -1136,53 +1192,133 @@ public static class UpdateApplyHelper
             return sb.ToString();
         }
 
+        if (kind == UpdateApplyKind.MacDmg)
+        {
+            AppendMacDmgApplyScript(sb, channel);
+            return sb.ToString();
+        }
+
         sb.AppendLine("if [[ ! -w \"$install_dir\" && \"$relaunch\" != *.app ]]; then");
         sb.AppendLine("  echo \"Cannot update $install_dir (not writable). Use the .deb or .rpm package.\" >&2");
         sb.AppendLine("  exit 1");
         sb.AppendLine("fi");
         sb.AppendLine("tmp=$(mktemp -d)");
         sb.AppendLine("unzip -qo \"$package\" -d \"$tmp\"");
-        sb.AppendLine("mkdir -p \"$install_dir\"");
-        // macOS .app: zip is publish output → replace Contents/MacOS, then open the bundle.
+        // macOS .app must be replaced from the signed DMG (see AppendMacDmgApplyScript).
+        // Reaching here means the release published no DMG asset; refuse rather than write
+        // an ad-hoc publish-output zip into a Developer ID bundle, which leaves the app
+        // unlaunchable (CODESIGNING / Invalid Page).
         sb.AppendLine("if [[ \"$relaunch\" == *.app ]]; then");
-        sb.AppendLine("  macos_dir=\"$relaunch/Contents/MacOS\"");
-        sb.AppendLine("  mkdir -p \"$macos_dir\"");
-        sb.AppendLine("  if command -v ditto >/dev/null 2>&1; then");
-        sb.AppendLine("    ditto \"$tmp\" \"$macos_dir\"");
-        sb.AppendLine("  else");
-        sb.AppendLine("    chmod -R u+w \"$macos_dir\" 2>/dev/null || true");
-        UnixOverlayScript.AppendUnixRemoveThenCopy(sb, "$tmp", "$macos_dir", stopOnError: false);
-        sb.AppendLine("  fi");
-        sb.AppendLine("  chmod +x \"$macos_dir/TitaniumInspector\" 2>/dev/null || true");
+        sb.AppendLine("  echo 'This release has no macOS disk image; refusing to overlay the zip into the app bundle.' >&2");
+        sb.AppendLine("  echo 'Download the DMG from the release page and drag Titanium Inspector to Applications.' >&2");
         sb.AppendLine("  rm -rf \"$tmp\"");
-        // Keep Finder / MacAppRelocation version in sync with the applied release
-        // (zip only replaces Contents/MacOS; Info.plist would otherwise lag).
-        sb.AppendLine("  plist=\"$relaunch/Contents/Info.plist\"");
-        sb.AppendLine("  if [[ -f \"$plist\" ]] && [[ -x /usr/libexec/PlistBuddy ]]; then");
-        sb.AppendLine("    /usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $plist_version\" \"$plist\" 2>/dev/null \\");
-        sb.AppendLine("      || /usr/libexec/PlistBuddy -c \"Add :CFBundleShortVersionString string $plist_version\" \"$plist\"");
-        sb.AppendLine("    /usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $plist_version\" \"$plist\" 2>/dev/null \\");
-        sb.AppendLine("      || /usr/libexec/PlistBuddy -c \"Add :CFBundleVersion string $plist_version\" \"$plist\"");
-        sb.AppendLine("  fi");
-        sb.AppendLine("  open \"$relaunch\" || true");
-        sb.AppendLine("else");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("fi");
+        sb.AppendLine("mkdir -p \"$install_dir\"");
         // Linux zip installs through 8.0.5 bundled libssl/libcrypto. Drop them before the
         // overlay so an in-place update picks up the host OpenSSL, but only when this
-        // directory is a Titanium layout (libmsquic is present). The .app branch above
-        // keeps macOS libssl.3.dylib / libcrypto.3.dylib.
-        sb.AppendLine("  if compgen -G \"$install_dir\"/libmsquic.so* >/dev/null; then");
-        sb.AppendLine("    rm -f \"$install_dir\"/libssl.so* \"$install_dir\"/libcrypto.so*");
-        sb.AppendLine("  fi");
-        sb.AppendLine("  chmod -R u+w \"$install_dir\" 2>/dev/null || true");
+        // directory is a Titanium layout (libmsquic is present). macOS reaches this point
+        // only for a non-bundle install; a .app was refused above and a .app update uses
+        // AppendMacDmgApplyScript.
+        sb.AppendLine("if compgen -G \"$install_dir\"/libmsquic.so* >/dev/null; then");
+        sb.AppendLine("  rm -f \"$install_dir\"/libssl.so* \"$install_dir\"/libcrypto.so*");
+        sb.AppendLine("fi");
+        sb.AppendLine("chmod -R u+w \"$install_dir\" 2>/dev/null || true");
         UnixOverlayScript.AppendUnixRemoveThenCopy(sb, "$tmp", "$install_dir", stopOnError: false);
-        sb.AppendLine("  rm -rf \"$tmp\"");
-        sb.AppendLine("  chmod +x \"$install_dir/TitaniumInspector\" 2>/dev/null || true");
-        sb.AppendLine("  if [[ -x \"$relaunch\" ]]; then");
-        sb.AppendLine("    (cd \"$install_dir\" && nohup \"$relaunch\" >/dev/null 2>&1 &)");
-        sb.AppendLine("  fi");
+        sb.AppendLine("rm -rf \"$tmp\"");
+        sb.AppendLine("chmod +x \"$install_dir/TitaniumInspector\" 2>/dev/null || true");
+        sb.AppendLine("if [[ -x \"$relaunch\" ]]; then");
+        sb.AppendLine("  (cd \"$install_dir\" && nohup \"$relaunch\" >/dev/null 2>&1 &)");
         sb.AppendLine("fi");
         sb.AppendLine($"echo 'Updated Inspector to '\"$version\"' ({channel}).'");
         return sb.ToString();
+    }
+
+    /// <summary>
+    ///     macOS <c>.app</c> apply step: mount the DMG, copy the sealed bundle over the installed
+    ///     one, verify the signature, then relaunch.
+    /// </summary>
+    /// <remarks>
+    ///     Why the DMG rather than the RID zip: the zip is publish output, so its apphost is
+    ///     ad-hoc signed and it has no <c>_CodeSignature</c>. Writing it into
+    ///     <c>Contents/MacOS</c> of a Developer ID bundle leaves the old seal describing files
+    ///     that no longer match, and macOS kills the process at launch with
+    ///     <c>CODESIGNING / Invalid Page</c>. Replacing the whole bundle from the signed,
+    ///     notarized DMG keeps <c>_CodeSignature</c>, <c>CodeResources</c>, the notarization
+    ///     ticket and <c>Info.plist</c> consistent, so the update cannot produce an unbootable app.
+    ///     There is deliberately no fallback to the zip: an unscaled bundle cannot be repaired
+    ///     in place without Apple credentials, and a half-applied update is worse than a refused one.
+    /// </remarks>
+    private static void AppendMacDmgApplyScript(StringBuilder sb, string channel)
+    {
+        sb.AppendLine("if [[ \"$relaunch\" != *.app ]]; then");
+        sb.AppendLine("  echo 'Update payload is a DMG but this install is not an app bundle.' >&2");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("fi");
+        // Detach any stale mount of the same volume before attaching.
+        sb.AppendLine("mount_root=''");
+        sb.AppendLine("stage=$(mktemp -d)");
+        sb.AppendLine("cleanup_mac() {");
+        sb.AppendLine("  if [[ -n \"$mount_root\" && -d \"$mount_root\" ]]; then");
+        sb.AppendLine("    hdiutil detach \"$mount_root\" -quiet >/dev/null 2>&1 \\");
+        sb.AppendLine("      || hdiutil detach \"$mount_root\" -force -quiet >/dev/null 2>&1 || true");
+        sb.AppendLine("  fi");
+        sb.AppendLine("  rm -rf \"$stage\"");
+        sb.AppendLine("}");
+        sb.AppendLine("trap cleanup_mac EXIT");
+        sb.AppendLine("attach_out=$(hdiutil attach \"$package\" -nobrowse -readonly 2>/dev/null) || {");
+        sb.AppendLine("  echo \"Could not mount the update disk image.\" >&2");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("}");
+        sb.AppendLine("mount_root=$(printf '%s\\n' \"$attach_out\" | awk -F'\\t' '/\\/Volumes\\//{print $NF; exit}')");
+        sb.AppendLine("if [[ -z \"$mount_root\" || ! -d \"$mount_root\" ]]; then");
+        sb.AppendLine("  mount_root=$(printf '%s\\n' \"$attach_out\" | grep -o '/Volumes/.*' | tail -1)");
+        sb.AppendLine("fi");
+        sb.AppendLine("src_app=''");
+        sb.AppendLine("if [[ -n \"$mount_root\" && -d \"$mount_root\" ]]; then");
+        sb.AppendLine("  for candidate in \"$mount_root\"/*.app; do");
+        sb.AppendLine("    if [[ -d \"$candidate\" ]]; then src_app=\"$candidate\"; break; fi");
+        sb.AppendLine("  done");
+        sb.AppendLine("fi");
+        sb.AppendLine("if [[ -z \"$src_app\" ]]; then");
+        sb.AppendLine("  echo 'No application bundle inside the update disk image.' >&2");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("fi");
+        // Stage beside the destination so the swap is a rename on the same volume.
+        sb.AppendLine("parent=$(dirname \"$relaunch\")");
+        sb.AppendLine("rm -rf \"$stage\"/app");
+        sb.AppendLine("ditto \"$src_app\" \"$stage/app\" || {");
+        sb.AppendLine("  echo 'Could not copy the update payload out of the disk image.' >&2");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("}");
+        // Never replace a good install with a payload whose seal does not validate.
+        sb.AppendLine("if command -v codesign >/dev/null 2>&1; then");
+        sb.AppendLine("  if ! codesign --verify --deep --strict \"$stage/app\" >/dev/null 2>&1; then");
+        sb.AppendLine("    echo 'Update payload failed code-signature verification; keeping the installed copy.' >&2");
+        sb.AppendLine("    exit 1");
+        sb.AppendLine("  fi");
+        sb.AppendLine("fi");
+        sb.AppendLine("chmod -R u+w \"$relaunch\" 2>/dev/null || true");
+        sb.AppendLine("backup=\"$parent/.TitaniumInspector.app.update-backup\"");
+        sb.AppendLine("rm -rf \"$backup\"");
+        sb.AppendLine("had_previous=0");
+        sb.AppendLine("if [[ -d \"$relaunch\" ]]; then");
+        sb.AppendLine("  had_previous=1");
+        sb.AppendLine("  mv \"$relaunch\" \"$backup\" || {");
+        sb.AppendLine("    echo 'Could not move the installed app aside for the update.' >&2");
+        sb.AppendLine("    exit 1");
+        sb.AppendLine("  }");
+        sb.AppendLine("fi");
+        sb.AppendLine("if ! mv \"$stage/app\" \"$relaunch\"; then");
+        sb.AppendLine("  echo 'Could not place the updated app.' >&2");
+        sb.AppendLine("  if [[ \"$had_previous\" == 1 ]]; then rm -rf \"$relaunch\"; mv \"$backup\" \"$relaunch\" || true; fi");
+        sb.AppendLine("  exit 1");
+        sb.AppendLine("fi");
+        sb.AppendLine("rm -rf \"$backup\"");
+        // Drop the quarantine flag the browser-facing download path may have set.
+        sb.AppendLine("xattr -dr com.apple.quarantine \"$relaunch\" 2>/dev/null || true");
+        sb.AppendLine("open \"$relaunch\" || true");
+        sb.AppendLine($"echo 'Updated Inspector to '\"$version\"' ({channel}).'");
     }
 
     /// <summary>
