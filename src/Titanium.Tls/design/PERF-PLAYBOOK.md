@@ -689,6 +689,35 @@ The first handshake block alone is over the 1% line. The same binary run against
 
 Gates: `Titanium.Quic.Tests` in Release with `TestCategory!=Slow&TestCategory!=Perf`, 221 of 221 on Windows and on linuxmini, with the offload on and with `TITANIUM_UDP_OFFLOAD=0`. That includes `QuicPathMtuTests`, the black-hole tests, the simulator MTU tests, and the new `QuicLinuxWireTests` (a coalesced read hands back every datagram of three runs in order with the source address, a coalescing read waits and cancels, the coalescing read starts on bulk traffic and not on a short exchange, and a live connection reaches 1476 on both ends with the offload on and stays at 1200 with it off or off Linux). No soak, no 10k sample, no Tier 2.
 
+#### Tier 2 after Linux wire
+
+The Tier 2 verdict for Phase C candidate 2, tree `51e522fea` (the candidate is `67b15aad9`, this record is the docs commit on top). **This is an intermediate verdict, not the finish:** candidates 3 through 8 of Phase C are still open, and the bulk cell does not pass.
+
+Method, unchanged from the two-tier rule above. linuxmini, governor `powersave` (confirmed before and after the runs, never changed), .NET 10.0.15 on 12 processors, kernel `7.0.0-44-generic`. Three separate process launches of the official cells, Release, `--filter "*Quic*"`, built with `$HOME/.dotnet/dotnet build benchmarks/Titanium.Managed.Benchmarks -c Release`. The launches are `$HOME/.dotnet/dotnet run --project benchmarks/Titanium.Managed.Benchmarks -c Release --no-build -- --filter "*Quic*"`, with `TITANIUM_QUIC_PLATFORM_LISTENER=1` exported for the platform arm. `$HOME/.dotnet` has to be on `PATH` as well as in `DOTNET_ROOT`, or the child process BenchmarkDotNet builds is skipped with "BenchmarkDotNet requires dotnet SDK to be installed". `TlsBenchmarkConfig` is unchanged (1 warm-up, 10 iterations, `InvocationCount=1`, `UnrollFactor=1`, `LaunchCount=1`), `QuicBenchmarks.cs` is unchanged, `WarmupCount` is unchanged, no `OperationsPerInvoke` was added, `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` and `TITANIUM_SOAK_SECONDS` were not set, and every socket is a loopback ephemeral port.
+
+**Run medians, µs, as BenchmarkDotNet reported them** (the `Median` column of each run's summary):
+
+| Launch | Bulk managed | Bulk platform | Handshake managed | Handshake platform | 100-byte managed | 100-byte platform |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 291.0 | 160.9 | 1150 | 1781 | 31.62 | 42.99 |
+| 2 | 322.9 | 138.4 | 1245 | 1758 | 39.82 | 38.68 |
+| 3 | 360.7 | 136.7 | 1319 | 1878 | 30.25 | 39.06 |
+| **median of the three** | **322.9** | **138.4** | **1245** | **1781** | **31.62** | **39.06** |
+
+**Ratios at the median of the run medians**, latency cells platform over managed and bulk managed over platform, per the README parity definition:
+
+| Cell | Managed (µs) | Platform (µs) | Ratio | Bar | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| Handshake | 1245 | 1781 | **1.431** | at least 1.00 | pass |
+| 100-byte | 31.62 | 39.06 | **1.235** | at least 1.00 | pass |
+| Bulk 64 KiB | 322.9 | 138.4 | **0.429** | at least 0.98 | **fail** |
+
+The bulk ratio per launch, managed over platform, is 0.553, 0.429, and 0.379. It is below 0.98 in every launch and well clear of the 0.98 to 1.00 noise band, so the overlapping-interval allowance does not apply: in launch 1 the managed 99.9% interval is 193.8 to 407.0 µs and the platform interval is 143.2 to 186.8 µs, which do not overlap. Allocated per 64 KiB transfer (MemoryDiagnoser, managed bytes on the benchmark thread) is 82.62 KB, 87.80 KB and 82.01 KB managed against 67.41 KB, 68.02 KB and 66.62 KB platform, so **allocation parity still does not hold** either; the guard stays deferred.
+
+Read against the earlier official run at `92611a08d` (bulk 315.8 managed against 141.3 platform, 0.447), the bulk cell did not improve: 322.9 against 138.4 µs, 0.429. That is worth stating plainly, because the Tier 1 warm probe recorded the same candidate as bulk 235.9 to 178.5 µs (-24.3%). The warm probe sees the candidate and the official cell does not. The two are different instruments on this path, not the same measurement twice: the probe runs 25,000 back-to-back transfers with no idle gap, while the official cell is 1 warm-up and 10 single invocations separated by BenchmarkDotNet's own gaps at a `powersave` clock, which Phase B2 already measured as costing +42% over the warm probe and as landing mostly on the first listener wake, the send syscall, the batch read and the ACK round trip. Neither the platform medians nor the managed medians are from the same session as `92611a08d`, so the cross-session comparison is indicative and not a controlled A/B; the within-session ratio above is the number that counts.
+
+No product code changed for this record. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, or `WarmupCount` change, no `OperationsPerInvoke`, no soak variable, no CI dispatch, no Inspector default flip, and candidate 3 (Windows USO) was not started.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
