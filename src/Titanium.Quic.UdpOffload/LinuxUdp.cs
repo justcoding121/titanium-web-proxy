@@ -93,8 +93,33 @@ internal static unsafe partial class LinuxUdp
             total += length;
         }
 
-        // One scratch buffer per thread holds the copy of the datagrams for the length of this call. The send does not wait, so
-        // nothing else uses it meanwhile, and a send allocates nothing after the buffer has grown to the size it needs.
+        // A flight from the session sits back to back in one buffer, so it is pinned and sent where it is. Only datagrams that do not
+        // sit together are copied, into one scratch buffer per thread that holds them for the length of this call. The send does not
+        // wait, so nothing else uses it meanwhile, and a send allocates nothing after the buffer has grown to the size it needs.
+        if (MemoryMarshal.TryGetArray(items[0], out ArraySegment<byte> first) && first.Array is { } array)
+        {
+            int end = first.Offset + first.Count;
+            bool adjacent = true;
+            for (int i = 1; i < count; i++)
+            {
+                if (!MemoryMarshal.TryGetArray(items[i], out ArraySegment<byte> part) || !ReferenceEquals(part.Array, array) || part.Offset != end)
+                {
+                    adjacent = false;
+                    break;
+                }
+
+                end += part.Count;
+            }
+
+            if (adjacent)
+            {
+                fixed (byte* inPlace = &array[first.Offset])
+                {
+                    return SendPinned(descriptor, inPlace, items, width, segmentable && segment, address, out datagramsSent, out bytes);
+                }
+            }
+        }
+
         byte[] storage = SendScratch;
         if (storage.Length < total)
         {
@@ -111,8 +136,19 @@ internal static unsafe partial class LinuxUdp
 
         fixed (byte* raw = storage)
         {
+            return SendPinned(descriptor, raw, items, width, segmentable && segment, address, out datagramsSent, out bytes);
+        }
+    }
+
+    // Sends the datagrams, which lie back to back from raw, as segmented sends when segmentable, and otherwise as one sendmmsg.
+    private static bool SendPinned(int descriptor, byte* raw, ReadOnlySpan<ReadOnlyMemory<byte>> items, int width, bool segmentable, SockAddrIn address, out int datagramsSent, out int bytes)
+    {
+        datagramsSent = 0;
+        bytes = 0;
+        int count = items.Length;
+        {
             SockAddrIn name = address;
-            if (segment && segmentable && count > 1)
+            if (segmentable && count > 1)
             {
                 // A segmented send carries at most 64 pieces and 65,507 bytes, so a long flight of full packets goes out as a few of them.
                 // A flight that the kernel refuses part way reports what it sent, and the caller sends the rest one at a time.
