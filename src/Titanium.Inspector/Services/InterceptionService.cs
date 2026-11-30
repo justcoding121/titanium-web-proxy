@@ -1935,10 +1935,9 @@ public sealed class InterceptionService : IDisposable
             return;
         }
 
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector");
-        Directory.CreateDirectory(dir);
+        // Use the resolved config directory: ApplicationData is empty on a fresh Linux
+        // account until ~/.config exists, which put the key in a relative path.
+        var dir = InspectorPaths.EnsureConfigDirectory();
         _rootPfxPath = Path.Combine(dir, "rootCert.pfx");
     }
 

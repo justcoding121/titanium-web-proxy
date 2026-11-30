@@ -253,10 +253,9 @@ public sealed class SettingsService
 
     public SettingsService(string? path = null)
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector");
-        Directory.CreateDirectory(dir);
+        // InspectorPaths handles the Linux case where ApplicationData is empty until
+        // ~/.config exists, which previously produced a relative path.
+        var dir = InspectorPaths.EnsureConfigDirectory();
         _path = path ?? Path.Combine(dir, "settings.json");
         Current = LoadFromDisk();
     }

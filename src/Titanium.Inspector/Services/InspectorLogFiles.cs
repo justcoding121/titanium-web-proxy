@@ -9,10 +9,7 @@ public static class InspectorLogFiles
     public const string LegacyFileName = "titanium-inspector.log";
 
     public static string DefaultFolder() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector",
-            "logs");
+        Path.Combine(InspectorPaths.ConfigDirectory(), "logs");
 
     /// <summary>Resolves the configured folder, falling back to <see cref="DefaultFolder"/>.</summary>
     public static string ResolveFolder(string? configured)

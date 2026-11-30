@@ -40,6 +40,12 @@ internal static class LinuxAppRelocation
     /// <summary>When set, install paths stay under this directory instead of the user profile.</summary>
     internal static string? HomeForTests { get; set; }
 
+    /// <summary>
+    ///     Overrides the deb/rpm executable path. Packaging smoke tests use it to exercise the
+    ///     AppImage install path on a machine that also has the package installed.
+    /// </summary>
+    internal const string PackageExecutableOverrideEnv = "TITANIUM_PACKAGE_EXE";
+
     private static string Home =>
         string.IsNullOrWhiteSpace(HomeForTests)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -68,7 +74,16 @@ internal static class LinuxAppRelocation
     ///     package manager does not know about.
     /// </summary>
     [SupportedOSPlatform("linux")]
-    public static bool IsPackageInstallPresent() => File.Exists(PackageExecutableForTests);
+    public static bool IsPackageInstallPresent()
+    {
+        // An explicit empty value means "pretend no package is installed", which lets the
+        // smoke test reach the launcher path on a host that also has the deb/rpm.
+        var overridePath = Environment.GetEnvironmentVariable(PackageExecutableOverrideEnv);
+        if (overridePath is not null)
+            return overridePath.Length > 0 && File.Exists(overridePath);
+
+        return File.Exists(PackageExecutableForTests);
+    }
 
     /// <summary>
     ///     Offer Install locally when running from AppImage (or re-offer when newer than install).

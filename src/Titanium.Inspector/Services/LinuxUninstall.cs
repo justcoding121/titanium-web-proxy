@@ -79,10 +79,7 @@ internal static class LinuxUninstall
         // is what actually clears the browser trust.
         var removed = UntrustByNickname(options.FriendlyName, log);
 
-        var pfx = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector",
-            "rootCert.pfx");
+        var pfx = InspectorPaths.RootCertificatePath();
         if (File.Exists(pfx))
         {
             try
@@ -210,10 +207,7 @@ internal static class LinuxUninstall
 
     private static void RemoveUserData(string home, Action<string> log)
     {
-        var config = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector");
-        TryDeleteDirectory(config, log);
+        TryDeleteDirectory(InspectorPaths.ConfigDirectory(), log);
         TryDeleteDirectory(SessionBodyDiskCache.GetDefaultDirectory(), log);
         TryDeleteDirectory(
             Path.Combine(home, ".local", "share", LinuxAppRelocation.AppDirName,
