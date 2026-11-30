@@ -46,7 +46,7 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
-    public void ResolveAsset_PrefersSignedDmg_ForMacAppBundle()
+    public void ResolveAsset_UsesZip_OutsideAMacAppBundle()
     {
         if (!OperatingSystem.IsMacOS())
         {
@@ -102,7 +102,7 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
-    public void ResolveMacBundleAsset_FallsBackToZip_WhenNoDmgPublished()
+    public void ResolveMacBundleAsset_OffersNoPackage_ForABundleWithoutADmg()
     {
         var manifest = new InspectorReleaseManifest
         {
@@ -119,9 +119,11 @@ public class UpdateServiceTests
             },
         };
 
+        // A bundle must never be updated by overlaying publish output; without a DMG the only
+        // correct answer is "no package", offered before the app quits.
         var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
-        Assert.AreEqual(UpdateApplyKind.Zip, kind);
-        Assert.AreEqual("https://example.test/zip", asset!.Url);
+        Assert.AreEqual(UpdateApplyKind.MacDmg, kind);
+        Assert.IsNull(asset);
     }
 
     [TestMethod]
@@ -338,6 +340,7 @@ public class UpdateServiceTests
 
         var previous = Environment.GetEnvironmentVariable("APPIMAGE");
         Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
         try
         {
             Assert.AreEqual(UpdateApplyKind.AppImage, UpdateService.DetectLinuxPackageKind(Path.GetTempPath()));
@@ -345,6 +348,32 @@ public class UpdateServiceTests
         finally
         {
             Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void DetectLinuxPackageKind_InheritedAppImageWithoutOurMount_IsNotAppImage()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/OtherApp.AppImage");
+        UpdateService.AppDirForTests = "/tmp/.mount_other";
+        try
+        {
+            // A deb or zip Inspector launched from an AppImage app's terminal inherits APPIMAGE.
+            // Treating that as ours would make an update replace the other app's image.
+            Assert.AreNotEqual(UpdateApplyKind.AppImage,
+                UpdateService.DetectLinuxPackageKind(Path.Combine(Path.GetTempPath(), "titanium-inspector")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
         }
     }
 
@@ -376,6 +405,9 @@ public class UpdateServiceTests
 
         var previous = Environment.GetEnvironmentVariable("APPIMAGE");
         Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        // Detection now also requires APPDIR to be the mount this process runs from; point it at
+        // the test host so the process looks AppImage-hosted.
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
         try
         {
             var rid = UpdateService.SuggestRid();
@@ -402,6 +434,74 @@ public class UpdateServiceTests
         finally
         {
             Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void ResolveAsset_AppImageWithoutAppImageAsset_OffersNoPackage()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
+        try
+        {
+            var rid = UpdateService.SuggestRid();
+            var manifest = new InspectorReleaseManifest
+            {
+                Version = "9.9.9",
+                Products = new InspectorProductsBlock
+                {
+                    Inspector = new InspectorProductAssets
+                    {
+                        Assets = new Dictionary<string, ManifestAsset>
+                        {
+                            // No AppImage asset: the RID zip would be written into the read-only
+                            // squashfs mount, so no package is the only safe answer.
+                            [rid] = new ManifestAsset { Url = "https://example.test/rid.zip", Sha256 = "aa" },
+                        },
+                    },
+                },
+            };
+
+            var (kind, asset) = UpdateService.ResolveAsset(manifest);
+            Assert.AreEqual(UpdateApplyKind.AppImage, kind);
+            Assert.IsNull(asset);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void ResolveAsset_IgnoresAnInheritedAppImage_FromAnotherAppsTerminal()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/OtherApp.AppImage");
+        // The mount belongs to a different app: this process does not run from it.
+        UpdateService.AppDirForTests = "/tmp/.mount_other";
+        try
+        {
+            Assert.IsNull(UpdateService.RunningAppImagePath());
+            Assert.IsFalse(UpdateService.IsRunningAppImage());
+            Assert.IsNull(UpdateService.RefuseApplyReason());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
         }
     }
 

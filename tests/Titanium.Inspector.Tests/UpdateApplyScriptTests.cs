@@ -23,6 +23,7 @@ public class UpdateApplyScriptTests
     public void Cleanup()
     {
         UpdateService.AppImagePathForTests = null;
+        UpdateService.AppDirForTests = null;
     }
 
     [TestMethod]
@@ -55,6 +56,8 @@ public class UpdateApplyScriptTests
 
         StringAssert.Contains(script, "/usr/bin/apt-get");
         StringAssert.Contains(script, "install -y");
+        // apt must accept an older build, otherwise a deliberate channel switch is refused.
+        StringAssert.Contains(script, "--allow-downgrades");
         // dpkg remains the fallback when apt is absent, but must not be the primary path.
         StringAssert.Contains(script, "/usr/bin/dpkg");
         Assert.IsFalse(script.Contains("sudo -n dpkg -i", StringComparison.Ordinal));
@@ -73,6 +76,80 @@ public class UpdateApplyScriptTests
         StringAssert.Contains(script, "/usr/bin/zypper");
         StringAssert.Contains(script, "--allow-unsigned-rpm");
         Assert.IsFalse(script.Contains("sudo -n rpm -Uvh", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void Rpm_UsesDnfDowngrade_WhenDowngrading()
+    {
+        var script = UpdateApplyHelper.BuildUnixScript(
+            pid: 4321,
+            packagePath: "/tmp/TitaniumInspector-7.0.0.rpm",
+            installDir: "/home/u/.local/share/TitaniumInspector",
+            relaunchPath: "/home/u/Applications/TitaniumInspector-7.0.0.AppImage",
+            version: "7.0.0",
+            channel: "Beta",
+            kind: UpdateApplyKind.Rpm,
+            downgrade: true);
+
+        StringAssert.Contains(script, "downgrade -y");
+        StringAssert.Contains(script, "--oldpackage");
+    }
+
+    [TestMethod]
+    public void Deb_RechecksTheHashBeforeElevating()
+    {
+        const string sha = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        var script = UpdateApplyHelper.BuildUnixScript(
+            pid: 4321,
+            packagePath: "/tmp/TitaniumInspector-7.1.0.deb",
+            installDir: "/opt/titanium-inspector",
+            relaunchPath: "/opt/titanium-inspector/TitaniumInspector",
+            version: "7.1.0",
+            channel: "Stable",
+            kind: UpdateApplyKind.Deb,
+            expectedSha256: sha);
+
+        // The file sat on disk between the download check and this elevated install, so it is
+        // verified again immediately before the package manager runs as root.
+        StringAssert.Contains(script, "expected_sha=");
+        StringAssert.Contains(script, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        StringAssert.Contains(script, "refusing to install it");
+        var hashCheck = script.IndexOf("expected_sha=", StringComparison.Ordinal);
+        var elevation = script.IndexOf("sudo -n \"$tool\"", StringComparison.Ordinal);
+        Assert.IsTrue(hashCheck >= 0 && elevation > hashCheck,
+            "The hash must be re-checked before the elevated install, not after.");
+    }
+
+    [TestMethod]
+    public void BuildUnixScript_MacDmg_ReopensTheOldAppOnFailure()
+    {
+        var script = Script(UpdateApplyKind.MacDmg);
+
+        // A failed update must not leave the user with no app open and no explanation.
+        StringAssert.Contains(script, "open \"$relaunch\"");
+        StringAssert.Contains(script, "trap 'rc=$?; cleanup_mac;");
+    }
+
+    [TestMethod]
+    public void BuildUnixScript_MacDmg_StagesBesideTheBundle()
+    {
+        var script = Script(UpdateApplyKind.MacDmg);
+
+        // Beside the destination: a same-volume rename, and an unwritable folder fails early.
+        StringAssert.Contains(script, "mktemp -d \"$(dirname \"$relaunch\")/.ti-update.");
+    }
+
+    [TestMethod]
+    public void BuildUnixScript_MacDmg_VerifiesSealBeforeMovingTheInstalledApp()
+    {
+        var script = Script(UpdateApplyKind.MacDmg);
+
+        var verify = script.IndexOf("codesign --verify", StringComparison.Ordinal);
+        var moveInstalled = script.IndexOf("mv \"$relaunch\" \"$backup\"", StringComparison.Ordinal);
+        Assert.IsTrue(verify > 0, "The DMG script must verify the payload signature.");
+        Assert.IsTrue(moveInstalled > verify,
+            "The signature must be checked before the installed bundle is moved aside.");
+        StringAssert.Contains(script, "mv \"$backup\" \"$relaunch\"");
     }
 
     [TestMethod]
@@ -156,6 +233,7 @@ public class UpdateApplyScriptTests
             foreach (var kind in new[]
                      {
                          UpdateApplyKind.AppImage, UpdateApplyKind.Deb, UpdateApplyKind.Rpm, UpdateApplyKind.Zip,
+                         UpdateApplyKind.MacDmg,
                      })
             {
                 var path = Path.Combine(dir, kind + ".sh");
