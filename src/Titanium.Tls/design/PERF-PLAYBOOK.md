@@ -780,6 +780,53 @@ Read against the earlier Windows official run at `92611a08d` (bulk 863 µs manag
 
 No product code changed for this record. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, or `WarmupCount` change, no `OperationsPerInvoke`, no soak variable, no CI dispatch, no Inspector default flip, and candidate 4 was not started. linuxmini was not re-measured; its Tier 2 bulk ratio stays 0.429 as recorded above.
 
+#### Phase C candidate 4: the per-datagram receive core (one commit kept, two attempts reverted)
+
+Parent `863efb239`. Tier 1 on linuxmini (governor `powersave`, unchanged, `perf_event_paranoid` untouched): `probe quic-loop managed bulk 5`, `probe quic-loop managed small 5` and `probe quic-handshake managed 5`, the parent and the candidate alternated, 5 runs of 5 seconds, each arm built from a clean archive of its commit. No Tier 2 run, no official BenchmarkDotNet run, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs` or `WarmupCount` change.
+
+**The sample.** `sudo -n perf record -F 5000 -g` attached to the warm managed bulk probe (`DOTNET_PerfMapEnabled=1`, `DOTNET_EnableWriteXorExecute=0`; the probe ran 16 s and perf attached after 8 s for 6 s, so tier-0 code and the start-up are out of it), tree `863efb239`, 186,516 samples, 168.2 µs per transfer. Samples whose stack holds `sched_yield` or `LowLevelLifoSemaphore.Wait` are removed (33.3%), which leaves 124,402 active samples. Leaf shares of the active samples: `libcoreclr` 35.4% (native pool spinning with no managed frame above it, so it stays in the denominator), kernel 33.2%, managed JIT code 14.2%, `libcrypto` 9.6%, `libc` 3.3%. All shares below are of active samples. One percent is about 7 µs of CPU per transfer (35.7k transfers in the window).
+
+The receiver's per-datagram path is `ManagedQuicListener.AcceptDatagramAsync` with everything it calls: 9.23% of active, about 64 µs of CPU per transfer, 1.3 µs for each of the 48 datagrams. Inside it:
+
+| Share of active | Method | Note |
+| ---: | --- | --- |
+| 4.79% | `AesGcm.DecryptCore` (OpenSSL) | not touched: a crypto rewrite is out of scope |
+| 1.21% | `ManagedQuicListener.AcceptDatagramAsync` self | lock, scan of the connection table, `Convert.ToHexString`, `PathOf`, `GetUtcNow` |
+| 0.65% | `ArrayPool.Rent` 0.31 and `Return` 0.34 | two pooled arrays for each packet in `QuicConnectionCore.AcceptDatagram` |
+| 0.23% | `Span.Clear` and `ZeroMemory` | zeroing 1.4 KB of plaintext after each packet |
+| 0.22% | `Memmove` | the copy of the whole packet into the rented array, and the ring fill |
+| 0.26% | `QuicConnectionCore.AcceptDatagram` self | |
+| 0.48% | `QuicFrameReader.TryNext` inclusive | self 0.26, `Take` 0.10, `ReadStream` 0.18 inclusive, `QuicVarInt.TryDecode` 0.08 |
+| 0.41% | `QuicFlow.AcceptStream` inclusive | `QuicReassembly.Push` 0.29, `QuicReceiveRing.Write` 0.24 |
+| 0.23% | `QuicPacketProtector.Open` self | |
+| 0.11% | `QuicHeaderProtection.Apply` inclusive | `Mask` 0.05 |
+| 0.34% | ACK range bookkeeping | `AcknowledgeEliciting` 0.08, `AddReceived` 0.11 (inclusive), `MarkAddressValidated` 0.07, `ArmIdle` 0.06, `QuicConnectionCore.IndexOf` 0.05 under the root; `QuicAckTracker` does not show |
+
+So the managed core that is not OpenSSL is about 4.2% of active CPU, about 30 µs per transfer or 0.6 µs a datagram, and half of it is the listener's routing and the two pooled arrays. Nothing else in the named core is above 0.5%. libcrypto as a whole is 9.6% of active here (`AesGcm.EncryptCore` 5.5% and `DecryptCore` 5.3% inclusive on the two ends), which is why managed AES-GCM stays out.
+
+**Kept: `7236e595d`, open a received packet from the datagram with a header-only copy and a core-owned plaintext buffer.** `QuicConnectionCore.AcceptDatagram` rented two arrays per packet, copied the whole packet into one so that header protection could be removed in place, and zeroed and returned the plaintext one. `QuicPacketProtector.OpenFrom` copies only the bytes up to the packet-number field (a stack buffer, a heap array only past 128 bytes, which is a long header with a big token), removes header protection on that copy, and decrypts straight from the caller's datagram into a plaintext buffer the core owns and grows when a longer packet comes. The datagram is never changed. The plaintext buffer is wiped when the core is disposed and no longer after every packet (nothing else can reach it, and the same bytes sit in the receive ring until they are read). That moves 2 KiB onto each core, which is why bytes per handshake rise by about 5 KB. A new test, `OpenFromReadsThePacketInPlaceAndMatchesOpen`, covers the equality with `Open`, the untouched input, the rejections, and a header past the stack copy.
+
+| Tier 1 on linuxmini | Parent `863efb239` | `7236e595d` | Change |
+| --- | ---: | ---: | ---: |
+| Bulk, 5 runs, median | 177.5 µs (180.1, 180.9, 175.8, 168.3, 177.5) | **169.5 µs** (164.3, 179.7, 164.5, 169.5, 171.4) | **-4.5%** |
+| Bulk, 5 more runs, order flipped each run | 183.7 µs | 173.3 µs | -5.7% |
+| 100-byte exchange, 5 runs | 27.2 µs | 27.0 µs | -0.7% |
+| Handshake, 5 runs | 1062.6 µs | 1053.4 µs | -0.9% |
+| All-thread bytes per bulk transfer | 85,929 | 86,192 | within the run spread (85,782 to 86,551) |
+| All-thread bytes per handshake | 121,522 | 126,366 | +4.0% |
+
+The head of the branch has the same source as `7236e595d` (the two later attempts are reverted), and `Titanium.Quic.Tests` Release with `TestCategory!=Slow&TestCategory!=Perf` passes 225 of 225 on Windows and on linuxmini, with the offload on and with `TITANIUM_UDP_OFFLOAD=0`. After the change the subtree is 8.42% of active (a second sample, same method): the rent and return are gone and `OpenFrom` self is 0.30%.
+
+**Windows, once, on this PC (build 26300), managed arm only** (the platform arm was not run, so `TITANIUM_QUIC_PLATFORM_LISTENER` stayed unset and no firewall prompt could appear; the UDP allow rules were not touched), parent against `7236e595d` in alternation, 5 runs of 5 seconds: bulk 678.1 to 682.7 µs (+0.7%, run spread 663 to 703), 100-byte 53.8 to 49.2 µs (-8.6%), handshake 2842.6 to 2806.9 µs (-1.3%). Bulk is under the 1% line, so the commit stays.
+
+**Reverted: `2ad3a3348`, route a short-header datagram to the last connection and build its path once** (reverted by `329f994f8`). A one-entry hint skipped the table scan, the hex key and the lock, and a per-connection memo skipped `PathOf`. Bulk read 178.2 to 172.8 µs (-3.0%) in the first block of five and 172.9 to 178.6 µs (+3.3%) in a flipped second block; the ten runs together read 174.3 to 176.1 µs (+1.0%). Bytes per transfer fell 86,420 to 83,992. The two blocks disagree in sign, so the gain is not there and the commit was reverted rather than kept on the first block. This is the third time a routing cut has not shown (`3e46e1186` and `af1ea9f39` before it): the routing self time is 1.2% of active, about 8 µs of CPU, and the probe's run-to-run spread is 3%.
+
+**Reverted: `c67fde79f` and `295787f5b`, decode a frame in place and update the path counters through a span** (reverted together by `bcc2a2a6c`). `c67fde79f` does not build: `QuicFrameReader.TryNext` writes spans into its `out` frame, and ref safety refuses `ref frame` on an `out` parameter, which is why the code decodes into a local and copies. `295787f5b` restored that copy and kept only the span access in `AddReceived`, `MarkAddressValidated` and `IndexOf`. Against `329f994f8`, bulk read 178.3 to 177.1 µs (-0.7%), under the 3% bar. The named frame-parse and bookkeeping methods are each at or under 0.5% of active, so there is nothing larger left in them to cut without touching the wire or the crypto.
+
+**Cold `probe quic-trace 2000 3000 - 2`** (the 2 ms idle before each transfer, built with `-p:QuicTrace=true`, three runs of each tree alternated; every figure includes the trace's own 15 to 25 µs). Transfer wall, mean and median: before (`863efb239`) 354.7 and 318.4, 369.8 and 325.1, 381.3 and 343.2 µs; after (head, `7236e595d` source) 369.6 and 332.4, 356.6 and 321.3, 365.9 and 333.7 µs. The means are 368.6 and 364.0 µs and the medians 325.1 and 332.4 µs, so the cold transfer did not move. Receiver listener passes: 226.5, 239.5 and 247.4 before, 233.1, 222.4 and 231.4 µs after (-3.7% on the mean of the three). The receiver's managed core is a small part of a cold transfer, where the first listener wake (about 67 µs against 15 warm), the send syscalls and the ACK round trip dominate, as Phase B2 found.
+
+**Verdict.** One commit is kept: the warm bulk probe fell about 4.5 to 5.7% and the short cells did not regress on either machine. It does not change the official cell's cold start and no claim is made for the official bulk ratio (0.429 on linuxmini, 0.408 on Windows at the last Tier 2). The rest of the named receive core is too small to see with this probe. Candidates 5 (reusable waits and the wake-before-ACK order), 6 (send copy), 7 (listener thread) and 8 (managed AES-GCM) are untouched.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
