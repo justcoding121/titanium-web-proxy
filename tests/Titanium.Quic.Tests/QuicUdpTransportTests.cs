@@ -74,6 +74,13 @@ public sealed class QuicUdpTransportTests
         Assert.AreEqual(0, await left.SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>>.Empty, right.LocalEndpoint, cancel.Token));
 
         await left.SendAsync(first, right.LocalEndpoint, cancel.Token);
+        // macOS loopback does not report the datagram on the same turn the send completes.
+        var pendingDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(1);
+        while (!right.DatagramPending && DateTime.UtcNow < pendingDeadline)
+        {
+            await Task.Delay(5);
+        }
+
         Assert.IsTrue(right.DatagramPending);
 
         using var left6 = new UdpSocketTransport(new IPEndPoint(IPAddress.IPv6Loopback, 0));
@@ -92,7 +99,18 @@ public sealed class QuicUdpTransportTests
         byte[] exact = new byte[left.MaximumDatagramSize];
         exact[0] = 1;
         exact[^1] = 2;
-        Assert.AreEqual(exact.Length, await left.SendAsync(exact, right.LocalEndpoint, cancel.Token));
+        try
+        {
+            Assert.AreEqual(exact.Length, await left.SendAsync(exact, right.LocalEndpoint, cancel.Token));
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.MessageSize)
+        {
+            // The property is the UDP protocol maximum. macOS loopback refuses a datagram
+            // that large (EMSGSIZE) even with fragmentation allowed; 9216 is the size it sends.
+            Assert.IsTrue(OperatingSystem.IsMacOS(), ex.SocketErrorCode + " " + ex.Message);
+            byte[] fits = new byte[9216];
+            Assert.AreEqual(fits.Length, await left.SendAsync(fits, right.LocalEndpoint, cancel.Token));
+        }
         Assert.IsTrue(left6.TrySetEcn(0));
         left.Dispose();
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(

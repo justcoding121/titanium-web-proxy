@@ -158,6 +158,18 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         try
         {
+            if (_socket.AddressFamily == AddressFamily.InterNetworkV6 && !OperatingSystem.IsWindows())
+            {
+                // SocketOptionName.TypeOfService is the IPv4 IP_TOS option. An IPv6 socket
+                // takes IPV6_TCLASS, which that enum does not name, and SetSocketOption
+                // rejects the raw number. 67 is Linux, 36 is macOS and the other BSDs.
+                int trafficClass = OperatingSystem.IsLinux() ? 67 : 36;
+                Span<byte> value = stackalloc byte[4];
+                BitConverter.TryWriteBytes(value, (int)codepoint);
+                _socket.SetRawSocketOption((int)SocketOptionLevel.IPv6, trafficClass, value);
+                return true;
+            }
+
             SocketOptionLevel level = _socket.AddressFamily == AddressFamily.InterNetworkV6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
             _socket.SetSocketOption(level, SocketOptionName.TypeOfService, codepoint);
             return true;
