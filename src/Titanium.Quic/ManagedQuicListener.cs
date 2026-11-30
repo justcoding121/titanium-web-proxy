@@ -267,6 +267,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         next = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
                     }
 
+                    // A receive that finished before it was awaited found a datagram already queued, so more are probably queued behind it.
+                    // That is the only case worth a batch read. A loop that was idle takes its one datagram and waits again without the extra call.
+                    bool backlog = next.IsCompleted;
                     UdpReceived received = await next.ConfigureAwait(false);
                     immediate = 0;
                     if (QuicPathCounters.Enabled)
@@ -281,7 +284,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     int taken = 1;
                     while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
                     {
-                        int queued = _transport.ReceiveQueued(MaxBatch - taken);
+                        int queued = backlog ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
                         if (queued > 0)
                         {
                             if (QuicPathCounters.Enabled)
@@ -305,6 +308,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             continue;
                         }
 
+                        backlog = false;
                         ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
                         if (!more.IsCompleted)
                         {
@@ -313,6 +317,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             break;
                         }
 
+                        backlog = true;
                         UdpReceived again = await more.ConfigureAwait(false);
                         if (QuicPathCounters.Enabled)
                         {
