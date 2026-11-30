@@ -234,28 +234,38 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
-                TimeSpan waitFor = NextDelay(now);
-                TimeSpan? armed = null;
-                if (waitFor <= TimeSpan.Zero)
+                DateTimeOffset? due = NextDue();
+                bool stuck = false;
+                if (due is DateTimeOffset deadline)
                 {
-                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                    if (deadline - now <= TimeSpan.Zero)
                     {
-                        // Each session moves its next deadline past now, so the next pass reads a future one.
-                        immediate++;
-                        await OnTimeoutAsync(now).ConfigureAwait(false);
-                        continue;
+                        if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                        {
+                            // Each session moves its next deadline past now, so the next pass reads a future one.
+                            immediate++;
+                            await OnTimeoutAsync(now).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        // A deadline that never advances would spin here. A datagram still wakes this wait.
+                        stuck = true;
                     }
-
-                    // A deadline that never advances would spin here. A datagram still wakes this wait.
-                    armed = QuicConnectionSession.StuckTimerRetry;
+                    else
+                    {
+                        immediate = 0;
+                    }
                 }
-                else if (waitFor < TimeSpan.MaxValue)
+
+                if (stuck)
                 {
-                    immediate = 0;
-                    armed = waitFor;
+                    wait.Arm(QuicConnectionSession.StuckTimerRetry);
                 }
-
-                wait.Arm(armed);
+                else
+                {
+                    // The timer is re-armed only when the earliest deadline is not the one it already waits for.
+                    wait.ArmAt(due, now);
+                }
                 try
                 {
                     ValueTask<UdpReceived> next;
@@ -600,9 +610,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private TimeSpan NextDelay(DateTimeOffset now)
+    private DateTimeOffset? NextDue()
     {
-        TimeSpan waitFor = TimeSpan.MaxValue;
+        DateTimeOffset? earliest = null;
         lock (_gate)
         {
             foreach (Tracked tracked in _connections.Values)
@@ -612,15 +622,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     continue;
                 }
 
-                TimeSpan delay = due - now;
-                if (delay < waitFor)
+                if (earliest is null || due < earliest.Value)
                 {
-                    waitFor = delay;
+                    earliest = due;
                 }
             }
         }
 
-        return waitFor;
+        return earliest;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
