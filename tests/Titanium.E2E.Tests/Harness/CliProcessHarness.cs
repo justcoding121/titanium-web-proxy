@@ -37,7 +37,9 @@ public sealed partial class CliProcessHarness : IDisposable
     /// <summary>
     /// Per-harness <c>XDG_DATA_HOME</c>. The CLI keeps Plus in
     /// <c>$XDG_DATA_HOME/TitaniumCli/plus</c> on Linux, so without this every test would share
-    /// (and pollute) the runner's real plugin directory.
+    /// (and pollute) the runner's real plugin directory. An isolated copy gets its own; two plain
+    /// harnesses share one, because a second CLI process must resolve the same per-user state the
+    /// first wrote (the <c>titanium reload</c> pid file lives there).
     /// </summary>
     public string DataHome { get; }
 
@@ -84,7 +86,7 @@ public sealed partial class CliProcessHarness : IDisposable
         }
 
         _ownsIsolatedDirectory = false;
-        DataHome = CreateDataHome();
+        DataHome = ProcessDataHome.Value;
     }
 
     private CliProcessHarness(string isolatedDir, SpawnMode mode)
@@ -115,6 +117,12 @@ public sealed partial class CliProcessHarness : IDisposable
         Directory.CreateDirectory(dir);
         return dir;
     }
+
+    /// <summary>
+    /// Data home for a plain harness. Shared per test process, because a test may start a second
+    /// CLI (for example <c>titanium reload</c>) that has to find the first one's pid file.
+    /// </summary>
+    private static readonly Lazy<string> ProcessDataHome = new(CreateDataHome);
 
     /// <summary>
     /// Copy the CLI build output into a temp directory so <c>update</c> apply scripts
@@ -766,8 +774,16 @@ public sealed partial class CliProcessHarness : IDisposable
         TryDeleteDataHome(DataHome);
     }
 
+    /// <summary>Deletes a data home, skipping the shared one that other harnesses still use.</summary>
     private static void TryDeleteDataHome(string directory)
     {
+        if (ProcessDataHome.IsValueCreated &&
+            string.Equals(directory, ProcessDataHome.Value, StringComparison.Ordinal))
+        {
+            // Shared for the whole test process: a later harness still needs it.
+            return;
+        }
+
         try
         {
             if (Directory.Exists(directory))
