@@ -123,6 +123,29 @@ public class PlusPathsTests
         Assert.IsNull(plusVersion);
     }
 
+    /// <summary>
+    /// Create the plugin folder with mode 0755 and a private DLL, so the "writable by other users"
+    /// guard does not short-circuit the assertion. The CI runner's umask is not 022 everywhere.
+    /// </summary>
+    private static void MakeSafePluginDirectory(string plugin)
+    {
+        Directory.CreateDirectory(plugin);
+#pragma warning disable CA1416 // Every caller returns early off Linux.
+        File.SetUnixFileMode(
+            plugin,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+#pragma warning restore CA1416
+    }
+
+    private static void MakePrivateFile(string path)
+    {
+#pragma warning disable CA1416
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+#pragma warning restore CA1416
+    }
+
     [TestMethod]
     public void TryLoad_SkipsAnIncompletePluginFolder()
     {
@@ -131,8 +154,10 @@ public class PlusPathsTests
 
         // A bundle whose file list names an assembly that is not there is a half-finished update.
         var plugin = PlusPaths.Directory();
-        Directory.CreateDirectory(plugin);
-        File.Copy(typeof(PlusPaths).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+        MakeSafePluginDirectory(plugin);
+        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
+        File.Copy(typeof(PlusPaths).Assembly.Location, dll, overwrite: true);
+        MakePrivateFile(dll);
         File.WriteAllLines(
             Path.Combine(plugin, "Titanium.Plus.files"),
             ["Titanium.Plus.dll", "Missing.Dependency.dll", "Titanium.Plus.files"]);
@@ -153,8 +178,10 @@ public class PlusPathsTests
 
         // A different product version must be reported, not silently abandoned with no reason.
         var plugin = PlusPaths.Directory();
-        Directory.CreateDirectory(plugin);
-        File.Copy(typeof(object).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+        MakeSafePluginDirectory(plugin);
+        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
+        File.Copy(typeof(object).Assembly.Location, dll, overwrite: true);
+        MakePrivateFile(dll);
 
         var module = PlusLoader.TryLoad(out var warning);
 
@@ -212,7 +239,9 @@ public class PlusPathsTests
 
         var plugin = PlusPaths.Directory();
         Directory.CreateDirectory(plugin);
-        File.Copy(typeof(PlusPaths).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
+        File.Copy(typeof(PlusPaths).Assembly.Location, dll, overwrite: true);
+        MakePrivateFile(dll);
 #pragma warning disable CA1416 // The test returns early off Linux.
         File.SetUnixFileMode(
             plugin,

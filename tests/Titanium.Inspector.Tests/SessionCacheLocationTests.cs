@@ -138,6 +138,8 @@ public class SessionCacheLocationTests
         File.WriteAllText(Path.Combine(legacy, "20260101-000000-000", "1.har"), "captured");
 
         var previous = SessionBodyDiskCache.CopyTreeForTests;
+        var previousForce = SessionBodyDiskCache.ForceCopyMigrationForTests;
+        SessionBodyDiskCache.ForceCopyMigrationForTests = true;
         SessionBodyDiskCache.CopyTreeForTests = (_, dest) =>
         {
             Directory.CreateDirectory(dest);
@@ -164,6 +166,7 @@ public class SessionCacheLocationTests
         finally
         {
             SessionBodyDiskCache.CopyTreeForTests = previous;
+            SessionBodyDiskCache.ForceCopyMigrationForTests = previousForce;
         }
     }
 

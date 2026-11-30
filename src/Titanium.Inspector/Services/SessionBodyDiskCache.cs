@@ -95,6 +95,12 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// <summary>Unit tests replace the tree copy so a partial copy can be simulated.</summary>
     internal static Action<string, string> CopyTreeForTests { get; set; } = CopyTree;
 
+    /// <summary>
+    ///     Unit tests force the cross-device path. On one filesystem <c>Directory.Move</c> succeeds,
+    ///     so the copy-then-rename branch that the partial-copy bug lived in would never run.
+    /// </summary>
+    internal static bool ForceCopyMigrationForTests { get; set; }
+
     private static string Home =>
         string.IsNullOrWhiteSpace(HomeForTests)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -165,6 +171,9 @@ public sealed class SessionBodyDiskCache : IDisposable
 
             try
             {
+                if (ForceCopyMigrationForTests)
+                    throw new IOException("cross-device move forced by a test");
+
                 Directory.Move(legacyRoot, newRoot);
             }
             catch (IOException)

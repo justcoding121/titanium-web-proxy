@@ -63,8 +63,12 @@ public class UpdateServiceFeedBehaviorTests
                 dir,
                 "The work folder must not be the old fixed path.");
 
+#pragma warning disable CA1416 // The test returns early off Linux.
             var mode = File.GetUnixFileMode(dir);
-            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode,
+#pragma warning restore CA1416
+            Assert.AreEqual(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                mode,
                 "The download folder must be 0700 so only this user can write into it.");
         }
         finally

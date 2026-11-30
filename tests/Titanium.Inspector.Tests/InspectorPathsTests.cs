@@ -22,7 +22,9 @@ public class InspectorPathsTests
         _root = Path.Combine(Path.GetTempPath(), "ti-paths-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
         InspectorPaths.HomeForTests = _root;
-        InspectorPaths.XdgConfigHomeForTests = null;
+        // Empty means "not set": the resolver then falls back to the home directory. Leaving it
+        // null would read the real XDG_CONFIG_HOME, which a CI runner may set.
+        InspectorPaths.XdgConfigHomeForTests = "";
     }
 
     [TestCleanup]

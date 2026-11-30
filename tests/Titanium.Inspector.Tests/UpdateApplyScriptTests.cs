@@ -321,10 +321,12 @@ public class UpdateApplyScriptTests
             // The new image records its pid so the test can stop it, then stays up so the
             // script's "is the new process still alive" check sees success.
             File.WriteAllText(replacement, $"#!/bin/sh\n# new\necho $$ > '{pidFile}'\nsleep 30\n");
+#pragma warning disable CA1416 // Both tests return early when bash is absent (Windows).
             File.SetUnixFileMode(installed,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             File.SetUnixFileMode(replacement,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
 
             var script = UpdateApplyHelper.BuildUnixScript(
                 pid: FinishedPid(),
@@ -377,10 +379,12 @@ public class UpdateApplyScriptTests
             var replacement = Path.Combine(dir, "new.AppImage");
             File.WriteAllText(installed, "#!/bin/sh\n# old\nexit 0\n");
             File.WriteAllText(replacement, "#!/bin/sh\n# new\nexit 3\n");
+#pragma warning disable CA1416 // Both tests return early when bash is absent (Windows).
             File.SetUnixFileMode(installed,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             File.SetUnixFileMode(replacement,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
 
             var script = UpdateApplyHelper.BuildUnixScript(
                 pid: FinishedPid(),
