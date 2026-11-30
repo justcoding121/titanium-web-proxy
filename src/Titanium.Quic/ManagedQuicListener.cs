@@ -305,7 +305,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     {
                         if (backlog)
                         {
+#if QUIC_TRACE
+                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
                             int queued = _transport.ReceiveQueued(MaxBatch - taken);
+#if QUIC_TRACE
+                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
                             if (queued > 0)
                             {
                                 if (QuicPathCounters.Enabled)

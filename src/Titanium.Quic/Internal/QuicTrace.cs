@@ -76,6 +76,8 @@ internal static class QuicTrace
         SendEnd,
         RecvWake,
         RecvPassEnd,
+        RecvBatchBegin,
+        RecvBatchEnd,
     }
 
     internal struct Event

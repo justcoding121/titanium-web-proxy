@@ -99,6 +99,8 @@ internal static class QuicTraceProbe
         var serverSends = new List<Span>();
         var clientPasses = new List<Span>();
         var serverPasses = new List<Span>();
+        var serverBatches = new List<Span>();
+        long batchBegin = -1;
         var readerActive = new List<Span>();
         var serverWakes = new List<long>();
         var clientWakes = new List<long>();
@@ -167,6 +169,17 @@ internal static class QuicTraceProbe
                     {
                         serverPassBegin = e.Timestamp;
                         serverWakes.Add(e.Timestamp);
+                    }
+
+                    break;
+                case Kind.RecvBatchBegin:
+                    batchBegin = e.Timestamp;
+                    break;
+                case Kind.RecvBatchEnd:
+                    if (batchBegin >= 0)
+                    {
+                        serverBatches.Add(new Span(batchBegin, e.Timestamp, e.Value));
+                        batchBegin = -1;
                     }
 
                     break;
@@ -285,6 +298,9 @@ internal static class QuicTraceProbe
             Add("  receiver listener passes", serverLoop);
             Add("  receiver ReadAsync active time", readerTotal);
             Add("  receiver send syscall time (ACKs, inside the passes)", Sum(ss));
+            List<Span> sb = Within(serverBatches, begin, end).FindAll(x => x.Value > 0);
+            Add("  receiver batch-read (recvmmsg) time inside the passes", Sum(sb));
+            Add("  receiver batch reads that returned datagrams", sb.Count);
             Add("  receiver listener wakes", sw.Count);
             Add("  receiver datagrams per listener wake", sp.Count == 0 ? 0 : (double)Datagrams(sp) / sp.Count);
 
