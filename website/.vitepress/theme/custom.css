@@ -124,7 +124,8 @@
   align-items: center;
   gap: 0.5rem 1rem;
   margin: 0.25rem 0 0.75rem;
-  /* Zero height when no platform is known keeps the neutral page unchanged. */
+  /* Holds the desktop CTA so detection does not shift the list.
+     DownloadPicks omits this row once there is no button (phones and tablets). */
   min-height: 2.75rem;
 }
 

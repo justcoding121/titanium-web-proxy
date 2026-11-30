@@ -67,6 +67,13 @@ const target = computed(() =>
 
 const isMobile = computed(() => platform.value?.os === 'mobile')
 
+/**
+ * Keep the button row through first paint so a desktop CTA does not shift the
+ * list. Phones, tablets, and any other visitor with no installer drop the row
+ * once detection finishes, instead of leaving an empty slot.
+ */
+const showActions = computed(() => platform.value == null || target.value != null)
+
 /** macOS without an arch hint is a suggestion, not a detection. */
 const archKnown = computed(() => {
   const p = platform.value
@@ -105,7 +112,7 @@ const bannerKind = computed(() => (archKnown.value ? 'Detected' : 'Suggested'))
       </template>
     </p>
 
-    <div class="download-picks__actions">
+    <div v-if="showActions" class="download-picks__actions">
       <template v-if="target">
         <a class="download-picks__cta" :href="target.inspector">
           Download Inspector for {{ target.label }}
