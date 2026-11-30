@@ -292,6 +292,17 @@ internal struct Curve25519Field
         Swap(ref left._z4, ref right._z4, mask);
     }
 
+    /// <summary>Copies <paramref name="source"/> into <paramref name="target"/> when <paramref name="mask"/> is all ones, and leaves it alone when the mask is zero. No branch and no index depends on the mask.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ConditionalMove(ref Curve25519Field target, in Curve25519Field source, ulong mask)
+    {
+        target._z0 ^= (target._z0 ^ source._z0) & mask;
+        target._z1 ^= (target._z1 ^ source._z1) & mask;
+        target._z2 ^= (target._z2 ^ source._z2) & mask;
+        target._z3 ^= (target._z3 ^ source._z3) & mask;
+        target._z4 ^= (target._z4 ^ source._z4) & mask;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Curve25519Field operator +(Curve25519Field left, Curve25519Field right)
     {

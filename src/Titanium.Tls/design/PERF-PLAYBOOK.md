@@ -131,6 +131,16 @@ Each entry, when it is tried, has:
 - Tests: 83 X25519, key-exchange, Wycheproof X25519, Ed25519, hybrid, and client/server handshake tests pass in Release on this PC (the `Slow` and `TimingSideChannel` categories excluded, as nothing in the arithmetic changed); `TestCategory=Perf` 3 of 3.
 - **Keep.** Four cells improved by 5.8% to 42% and none regressed.
 
+### PT1b. Fixed-base comb for X25519 keygen, on top of PT6
+
+- Cells: linuxmini TLS full handshake loopback 0.77 and in-memory 0.73 after PT6 (the resumed cells passed at 1.006 and 1.029 once PT6 landed; this entry takes them further).
+- Hypothesis: the same as PT1. PT1 was set aside only because the cell's tier-0 window hid it. With PT6 in, a cold in-memory handshake is a flat 1.2 ms, and the two keygen ladders are 25% of that.
+- Change: PT1's `X25519FixedBase` and `ConditionalMove`, `X25519.PublicKey` routed to it, the differential tests, and `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` on every method of the new class that runs per key (`PublicKey`, `Recode`, `Select`, `MixedAdd`, `Double`, `Add`, `BuildTable`, `Canonical`), so the comb does not repeat the tier-0 mistake. The table is built once, on the first key (a few milliseconds in the first warm-up handshake).
+- Tests on this PC in Release: 108 of 108 pass (X25519, differential against the ladder on 40 edge scalars and 2000 random scalars, `BigInteger` on 16, BouncyCastle `GeneratePublicKey` on 256, RFC 7748, key exchange, hybrid, Wycheproof X25519, client and server handshake, interop). The new timing test of `PublicKey` against a fixed and random scalar (100,000 samples) reports Welch t of -0.55 (fixed 76.7 µs, random 76.7 µs on this PC), against the bound of 10; the ladder test reports -0.71 (226.2 and 226.3 µs).
+- Cold probe (three processes, in-memory managed, blocks of 20 handshakes, µs): 4652, 1131, 1001, 1016, 1025, 1049 and a flat 1.0 to 1.06 ms afterwards, against 1.2 ms before. Steady-state loop 925 µs.
+- Re-measurement (linuxmini, 3 BenchmarkDotNet runs, median of the run medians, against the PT6 run): full loopback 1.368 ms to 1.191 ms (-12.9%), full in-memory 1.208 ms to 1.004 ms (-16.9%), resumed loopback 1.036 ms to 0.848 ms (-18.1%), resumed in-memory 0.852 ms to 0.665 ms (-22.0%). Platform over managed: 0.877, 0.876, 1.244, 1.313. The managed QUIC handshake went from 1.483 ms to 1.310 ms (ratio 1.024 to 1.191). Other cells in the same full 3-run suite: bulk loopback 16 KiB 156.6 ms, 64 KiB 156.0 ms, in-memory 16 KiB 55.8 ms, 64 KiB 55.6 ms; 100-byte exchange loopback 17.57 µs and in-memory 12.22 µs, 1 KiB exchange loopback 18.55 µs and in-memory 12.29 µs; QUIC small 101.6 µs and bulk 1.650 ms. None of those code paths calls the key generator, and the in-memory exchange cells read 11.68 and 12.22 µs in two sets of three runs on trees that differ only in code the record path never runs, so that cell flips between 11.7 and 12.2 µs on its own.
+- **Keep.** Four cells improved by 12.9% to 22.0% and none that the change can reach regressed. The two full-handshake cells still fail at 0.877 and 0.876.
+
 ### Constant-time evidence
 
 C2 (`ScalarMultTimingDoesNotSeparateFixedFromRandom`, 100,000 samples) passed on the D1 ladder. The absolute Welch t stayed at or below 10, which is the test's bound.

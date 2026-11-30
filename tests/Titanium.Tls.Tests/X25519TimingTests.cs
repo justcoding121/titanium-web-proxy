@@ -15,29 +15,47 @@ public sealed class X25519TimingTests
     [Timeout(900000)]
     public void ScalarMultTimingDoesNotSeparateFixedFromRandom()
     {
+        byte[] point = new byte[32];
+        point[0] = 9;
+        Span<byte> warm = stackalloc byte[32];
+        X25519.ScalarMult(point, point, warm);
+        AssertNoSeparation((scalar, result) => X25519.ScalarMult(scalar, point, result));
+    }
+
+    [TestMethod]
+    [TestCategory("TimingSideChannel")]
+    [Timeout(900000)]
+    public void FixedBasePublicKeyTimingDoesNotSeparateFixedFromRandom()
+    {
+        Span<byte> warm = stackalloc byte[32];
+        X25519.PublicKey(new byte[32], warm);
+        AssertNoSeparation((scalar, result) => X25519.PublicKey(scalar, result));
+    }
+
+    private delegate void Operation(byte[] scalar, Span<byte> result);
+
+    private void AssertNoSeparation(Operation operation)
+    {
         const int samples = 100_000;
         var fixedTicks = new long[samples];
         var randomTicks = new long[samples];
         byte[] fixedScalar = new byte[32];
         byte[] randomScalar = new byte[32];
-        byte[] point = new byte[32];
         fixedScalar[0] = 9;
-        point[0] = 9;
         var random = new Random(8446);
         Span<byte> result = stackalloc byte[32];
-        X25519.ScalarMult(fixedScalar, point, result);
         for (int i = 0; i < samples; i++)
         {
             random.NextBytes(randomScalar);
             if (random.Next(2) == 0)
             {
-                fixedTicks[i] = Time(fixedScalar, point, result);
-                randomTicks[i] = Time(randomScalar, point, result);
+                fixedTicks[i] = Time(operation, fixedScalar, result);
+                randomTicks[i] = Time(operation, randomScalar, result);
             }
             else
             {
-                randomTicks[i] = Time(randomScalar, point, result);
-                fixedTicks[i] = Time(fixedScalar, point, result);
+                randomTicks[i] = Time(operation, randomScalar, result);
+                fixedTicks[i] = Time(operation, fixedScalar, result);
             }
         }
 
@@ -50,13 +68,12 @@ public sealed class X25519TimingTests
         Assert.IsTrue(Math.Abs(statistic) <= 10, "Welch t is " + statistic.ToString("F2") + " (fixed " + fixedUs.ToString("F1") + " us, random " + randomUs.ToString("F1") + " us).");
     }
 
-    private static long Time(byte[] scalar, byte[] point, Span<byte> result)
+    private static long Time(Operation operation, byte[] scalar, Span<byte> result)
     {
         long start = Stopwatch.GetTimestamp();
-        X25519.ScalarMult(scalar, point, result);
+        operation(scalar, result);
         return Stopwatch.GetTimestamp() - start;
     }
-
     private static long[] CropTopFivePercent(long[] samples)
     {
         Array.Sort(samples);

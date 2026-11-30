@@ -9,11 +9,9 @@ namespace Titanium.Tls;
 internal static class X25519
 {
     private const ulong A24 = 121665;
-    private static ReadOnlySpan<byte> BasePoint => [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-
     internal static void PublicKey(ReadOnlySpan<byte> scalar, Span<byte> publicKey)
     {
-        ScalarMult(scalar, BasePoint, publicKey);
+        X25519FixedBase.PublicKey(scalar, publicKey);
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

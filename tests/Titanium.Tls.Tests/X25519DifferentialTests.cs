@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Security.Cryptography;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -36,6 +38,83 @@ public sealed class X25519DifferentialTests
             random.NextBytes(scalar);
             random.NextBytes(point);
             AssertBigInteger(scalar, point);
+        }
+    }
+
+    [TestMethod]
+    public void FixedBasePublicKeyMatchesTheLadderOnEdgeScalars()
+    {
+        var edges = new List<byte[]>
+        {
+            new byte[32],
+            Enumerable.Repeat((byte)0xFF, 32).ToArray(),
+            Enumerable.Repeat((byte)0x88, 32).ToArray(),
+            Enumerable.Repeat((byte)0x77, 32).ToArray(),
+            Enumerable.Repeat((byte)0x08, 32).ToArray(),
+            Enumerable.Repeat((byte)0xF8, 32).ToArray(),
+            Enumerable.Repeat((byte)0x80, 32).ToArray(),
+            Enumerable.Repeat((byte)0x0F, 32).ToArray(),
+            Enumerable.Repeat((byte)0xF0, 32).ToArray(),
+        };
+        for (int i = 0; i < 32; i++)
+        {
+            var single = new byte[32];
+            single[i] = 0x01;
+            edges.Add(single);
+            var high = new byte[32];
+            high[i] = 0x80;
+            edges.Add(high);
+            var filled = new byte[32];
+            Array.Fill(filled, (byte)0xFF, 0, i + 1);
+            edges.Add(filled);
+        }
+
+        foreach (byte[] scalar in edges)
+        {
+            AssertFixedBase(scalar);
+        }
+    }
+
+    [TestMethod]
+    public void FixedBasePublicKeyMatchesTheLadderOnRandomScalars()
+    {
+        byte[] scalar = new byte[32];
+        var random = new Random(255_19);
+        for (int i = 0; i < 2000; i++)
+        {
+            random.NextBytes(scalar);
+            AssertFixedBase(scalar);
+        }
+    }
+
+    [TestMethod]
+    public void FixedBasePublicKeyMatchesBigIntegerOnRandomScalars()
+    {
+        byte[] scalar = new byte[32];
+        byte[] basePoint = new byte[32];
+        basePoint[0] = 9;
+        var random = new Random(7748);
+        for (int i = 0; i < 16; i++)
+        {
+            random.NextBytes(scalar);
+            byte[] ours = new byte[32];
+            X25519.PublicKey(scalar, ours);
+            Assert.IsTrue(ours.AsSpan().SequenceEqual(ReferenceLadder(scalar, basePoint)), $"scalar {i}");
+        }
+    }
+
+    [TestMethod]
+    public void FixedBasePublicKeyMatchesBouncyCastle()
+    {
+        byte[] scalar = new byte[32];
+        byte[] ours = new byte[32];
+        byte[] theirs = new byte[32];
+        for (int i = 0; i < 256; i++)
+        {
+            RandomNumberGenerator.Fill(scalar);
+            X25519.PublicKey(scalar, ours);
+            Org.BouncyCastle.Math.EC.Rfc7748.X25519.GeneratePublicKey(scalar, 0, theirs, 0);
+            Assert.IsTrue(ours.AsSpan().SequenceEqual(theirs), $"scalar {i}");
         }
     }
 
@@ -90,6 +169,17 @@ public sealed class X25519DifferentialTests
             Org.BouncyCastle.Math.EC.Rfc7748.X25519.ScalarMult(scalar, 0, point, 0, theirs, 0);
             Assert.IsTrue(ours.AsSpan().SequenceEqual(theirs), $"pair {i}");
         }
+    }
+
+    private static void AssertFixedBase(byte[] scalar)
+    {
+        byte[] basePoint = new byte[32];
+        basePoint[0] = 9;
+        byte[] ladder = new byte[32];
+        X25519.ScalarMult(scalar, basePoint, ladder);
+        byte[] fixedBase = new byte[32];
+        X25519.PublicKey(scalar, fixedBase);
+        Assert.IsTrue(ladder.AsSpan().SequenceEqual(fixedBase), Convert.ToHexString(scalar));
     }
 
     private static void AssertBigInteger(byte[] scalar, byte[] point)
