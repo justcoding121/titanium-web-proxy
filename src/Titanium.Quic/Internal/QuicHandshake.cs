@@ -123,6 +123,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // the next STREAM packet this endpoint sends, or for the delay below, whichever comes first.
     private int _applicationUnacked;
 
+    // Set by a receive loop that hands the core several datagrams before it sends: the second packet then waits for the end of the
+    // batch instead of staging an acknowledgement of its own, so the batch is acknowledged once.
+    private bool _holdAcknowledgement;
+
     private DateTimeOffset? _applicationAckDeadline;
 
     private DateTimeOffset _applicationLargestAt;
@@ -1846,13 +1850,32 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         _applicationLargestAt = _now;
         _applicationUnacked++;
-        if (_applicationUnacked >= 2)
+        if (_applicationUnacked >= 2 && !_holdAcknowledgement)
         {
             StageAck(kind);
             return;
         }
 
-        _applicationAckDeadline = _now + QuicLossRecovery.MaxAckDelay;
+        // A held packet keeps the deadline the first one set, so a batch that is never released is still acknowledged on time.
+        _applicationAckDeadline = _applicationUnacked == 1 ? _now + QuicLossRecovery.MaxAckDelay : _applicationAckDeadline ?? _now + QuicLossRecovery.MaxAckDelay;
+    }
+
+    /// <summary>Makes in-order 1-RTT packets wait for <see cref="ReleaseAcknowledgement"/> instead of acknowledging every second one.</summary>
+    internal void HoldAcknowledgement() => _holdAcknowledgement = true;
+
+    /// <summary>Ends a hold. One acknowledgement covers the packets taken since the last one, if two or more are waiting.</summary>
+    internal void ReleaseAcknowledgement()
+    {
+        if (!_holdAcknowledgement)
+        {
+            return;
+        }
+
+        _holdAcknowledgement = false;
+        if (_applicationUnacked >= 2 && !IsClosed)
+        {
+            StageAck(QuicPacketKind.OneRtt);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

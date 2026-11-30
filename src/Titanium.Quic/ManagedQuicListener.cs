@@ -466,7 +466,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         PathInfo path = QuicConnectionSession.PathOf(LocalEndPoint, tracked.Session.RemoteEndPoint);
-        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow());
+        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
         if (tracked.Session.TakePendingHello(out string serverName))
         {
             await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
@@ -479,6 +479,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // handshake deadline.
     private async Task CompleteAsync(Tracked tracked)
     {
+        tracked.Session.ReleaseAcknowledgement();
         await tracked.Session.FlushAsync().ConfigureAwait(false);
         tracked.Session.NotifyStreams();
         if (Expire(tracked))

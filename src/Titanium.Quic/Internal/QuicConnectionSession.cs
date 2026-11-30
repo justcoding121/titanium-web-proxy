@@ -93,7 +93,7 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now)
+    internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
         lock (_gate)
         {
@@ -102,8 +102,25 @@ internal sealed class QuicConnectionSession : IDisposable
                 return;
             }
 
+            if (holdAcknowledgement)
+            {
+                _core.HoldAcknowledgement();
+            }
+
             _core.HandleDatagram(now, datagram, path);
             ObserveHandshake();
+        }
+    }
+
+    /// <summary>Ends the hold that <see cref="Handle"/> started. The packets taken since the last acknowledgement are acknowledged once.</summary>
+    internal void ReleaseAcknowledgement()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _core.ReleaseAcknowledgement();
+            }
         }
     }
 
