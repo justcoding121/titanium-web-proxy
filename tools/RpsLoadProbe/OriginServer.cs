@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.WebSockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
@@ -126,7 +127,11 @@ internal sealed class OriginServer : IAsyncDisposable
                         kestrel.Listen(IPAddress.Loopback, httpsPort, listenOptions =>
                         {
                             listenOptions.Protocols = protocols;
-                            listenOptions.UseHttps(cert);
+                            listenOptions.UseHttps(https =>
+                            {
+                                https.ServerCertificate = cert;
+                                https.SslProtocols = SslProtocols.Tls13;
+                            });
                         });
                     }
 
@@ -135,7 +140,11 @@ internal sealed class OriginServer : IAsyncDisposable
                         kestrel.Listen(IPAddress.Loopback, port, listenOptions =>
                         {
                             listenOptions.Protocols = protocols;
-                            listenOptions.UseHttps(cert!);
+                            listenOptions.UseHttps(https =>
+                            {
+                                https.ServerCertificate = cert!;
+                                https.SslProtocols = SslProtocols.Tls13;
+                            });
                         });
                     }
                 });
