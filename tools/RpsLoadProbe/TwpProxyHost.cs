@@ -852,6 +852,15 @@ internal sealed class TwpProxyHost : IDisposable
         // New-connection TLS: skip ConcurrentDictionary session-CTS tracking (Stop still disposes).
         proxy.TrackSessionCancellations = false;
 
+        // --managed-stack (TWP_RPS_MANAGED_STACK=1) is the A/B switch for the managed TLS and QUIC
+        // stacks. Both flags are set before Start; the platform arm leaves them off (the default).
+        if (TitaniumCliHost.ManagedStackRequested)
+        {
+            proxy.UseManagedTlsStack = true;
+            proxy.UseManagedQuicStack = true;
+            Console.Error.WriteLine("rps: UseManagedTlsStack=1 UseManagedQuicStack=1");
+        }
+
         return proxy;
     }
 

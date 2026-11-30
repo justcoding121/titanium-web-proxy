@@ -45,6 +45,7 @@ internal static class Cli
         var clientReadChunkBytes = 0;
         var clientReadSleepMs = 0;
         var stopOnSloFail = true;
+        var managedStack = false;
         int? armTimeoutMin = null;
         (int Index, int Count)? armShard = null;
         string? armNameContains = null;
@@ -227,6 +228,9 @@ internal static class Cli
                 case "--no-stop-on-slo-fail":
                     stopOnSloFail = false;
                     break;
+                case "--managed-stack":
+                    managedStack = true;
+                    break;
                 case "--print-arms":
                     printArms = true;
                     if (command == null)
@@ -242,6 +246,13 @@ internal static class Cli
                     PrintHelp();
                     return 2;
             }
+        }
+
+        // The managed-stack arm reaches the proxy children through the environment: both the library
+        // host and the CLI host read the same variable, and ChildProcessStack forwards it.
+        if (managedStack)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "1");
         }
 
         var workload = new WorkloadOptions
@@ -1035,6 +1046,11 @@ internal static class Cli
               --early-response-after N  Origin starts response after N request bytes (0 = drain-then-write)
               --websocket             Origin /ws echo; client uses ClientWebSocket
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary
+              --stop-on-slo-fail / --no-stop-on-slo-fail   Default: stop an arm after the first SLO fail
+              --managed-stack         Turn on both UseManagedTlsStack and UseManagedQuicStack on the proxy under
+                                      test. Library arms set the two properties before Start; CLI arms add the
+                                      product's own --managed-stack flag to `titanium run`. Off by default, so
+                                      the same probe build reports the platform stack.
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
             """);
