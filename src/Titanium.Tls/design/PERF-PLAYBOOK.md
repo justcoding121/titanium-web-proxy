@@ -615,6 +615,43 @@ Gates on the change: `Titanium.Quic.Tests` (216 tests, the `Slow` category exclu
 
 - **Reverted** (its own revert commit). The allocation target worked (67 KB less per transfer, 29%, and about 30% fewer gen0 collections), and the three-run block A and blocks B and C each cleared the 3% bulk bar, but block D read bulk 8.3% slower, and over all 36 runs bulk is 2.2% slower, so no gain of 3% is shown. The probe, which runs 25,000 transfers per run and is steadier, moved from 236.8 to 232.1 µs (-1.9%). As in stage 1, the allocation is not the serial cost of the transfer; the time per transfer sits in the kernel, the pool wake-ups and the cipher, not in the copies. Stage 3 (AEAD per packet) is measured against the tree before this stage.
 
+#### Phase C candidate 1: allocation (receive copy and staged-packet copy re-applied, then the per-datagram allocations)
+
+Each commit was screened by the Tier 1 rule on linuxmini (governor `powersave`, unchanged): `probe quic-loop managed bulk 5`, the two arms alternated, 5 runs of 5 seconds, each arm built from a clean copy of its commit, bulk time compared by median and all-thread bytes per transfer by mean. The 100-byte and handshake probes ran once per kept commit (`probe quic-loop managed small 5` and a new `probe quic-handshake managed 5`, which repeats the benchmark's QUIC handshake after a warm-up of 50). Gates on every product commit: `Titanium.Quic.Tests` in Release (217 tests, `TestCategory!=Slow&TestCategory!=Perf`) with the offload on and with `TITANIUM_UDP_OFFLOAD=0`, on Windows and on linuxmini.
+
+| Commit | Change | Bulk median, parent to commit | All-thread bytes per transfer | Verdict |
+| --- | --- | ---: | ---: | --- |
+| `dd877ed8d` | decrypt in the pooled receive buffer (new commit, ports `7d20c61d7`) | 246.5 to 240.9 µs (-2.3%) | 231,200 to 162,000 | kept |
+| `4b8b18d46` | stage the sealed packet without a copy, pool the retransmission payload (new commit, ports `958ce839e`) | 242.8 to 243.9 µs (+0.5%) | 162,100 to 94,600 | kept |
+| `2f4f4bc54` | reuse the endpoint of a recent source (single read and the Linux batch read) | 236.9 to 238.8 µs (+0.8%) | 94,600 to 89,700 | kept |
+| `af1ea9f39` | build a path from stack addresses (no `GetAddressBytes`) | 230.8 to 238.0 µs (+3.1%) | 89,288 to 89,531 (did not fall) | reverted |
+| `3e46e1186` | key the listener's connection table by ID bytes with a span lookup (no `Convert.ToHexString`) | 235.0 to 242.9 µs (+3.4%); a second block read 238.6 to 238.0 µs (-0.3%); the ten runs together +2.0% | 89,504 to 86,210 | reverted |
+| `fea14e24c` | copy the stream list into a kept array in `NotifyStreams` | 239.4 to 237.5 µs (-0.8%) | 89,679 to 89,086 | kept |
+| `72a0a53b9` | one destination `SocketAddress` reused under the send lock | 238.0 to 240.4 µs (+0.8%) | 89,161 to 88,990 | kept |
+
+Why the two reverts. `af1ea9f39`: the bytes per transfer did not fall, so the allocation it targeted does not show in the count (each call to `GetAddressBytes` is two short arrays), and bulk read 3.1% slower; the revert is a new commit. `3e46e1186`: the bytes fell by about 3,300 per transfer, but the first block read bulk 3.4% slower, and the second block of five, run to see whether the first was this cell's two-speed spread, read -0.3%. The ten runs together read +2.0%, over the 1% bar, so the commit was reverted rather than kept on the better block. The idea is sound and can be retried with a cheaper hash or a cached key per connection if a later change needs the 3 KB.
+
+Handshake and 100-byte probes, once per kept commit (the baseline is `20495a3d8`: small 27.7 µs, handshake 1057.7 µs, 123,000 to 124,000 bytes per handshake). A move above 1% does not revert an allocation commit under this rule; it is recorded here.
+
+| Commit | Small 100-byte (µs, two runs where taken) | Handshake (µs, two runs where taken) |
+| --- | ---: | ---: |
+| `dd877ed8d` | 27.2 (-1.8%) | 1085.7 (+2.6%) |
+| `4b8b18d46` | 28.3, 26.9 | 1051.3, 1054.6 (-0.6% to -0.3%) |
+| `2f4f4bc54` | 27.3, 27.8 | 1042.5, 1058.6 (-1.4% to +0.1%) |
+| `fea14e24c` | 27.2, 27.7 | 1073.6, 1077.2 (+1.5% to +1.8%) |
+| `72a0a53b9` | 26.5, 27.2 | 1062.7, 1087.3 (+0.5% to +2.8%) |
+
+The handshake moves are inside the 1,040 to 1,090 µs spread that identical code shows between runs, and the 100-byte cell stays between 26.5 and 28.3 µs. The first two rows are the receive-copy and staged-copy changes that were reverted earlier for a 3% time bar; under the allocation rule they are kept because bytes per transfer fell and bulk did not regress.
+
+Allocation parity on linuxmini at `72a0a53b9`, `probe quic-loop bulk 5`, five runs each, all-thread bytes per 64 KiB transfer (the platform arm uses `TITANIUM_QUIC_PLATFORM_LISTENER=1`):
+
+- Managed: 88,530; 88,651; 88,729; 88,765; 89,174 (median 88,729).
+- Platform: 66,814; 67,548; 67,613; 67,699; 67,746 (median 67,613).
+
+Managed is still about 21,100 bytes per transfer (31%) above the platform, down from about 231,200 at `20495a3d8` (the platform was 66 to 67 KB then as well). The guard `QuicParityGuardTests.Bulk_AllocatesNoMoreThanThePlatformStack` is **deferred**: it would be red on this machine, and the threshold is the measured platform number, not a constant, so it lands in the commit that brings managed to or below the platform. The per-transfer bulk time at `72a0a53b9` is about 238 µs managed against 118 to 141 µs platform, unchanged by this candidate (the bulk bar is 0.98 and this candidate was never expected to reach it).
+
+The bytes left are not attributed to a call site yet: the per-datagram objects named in the plan are gone or measured as free, so the next step is an allocation profile of the managed bulk loop rather than another guess. The reusable reader wait (candidate 5 in the plan, a new `TaskCompletionSource` per notify) is the named allocation that this candidate does not touch.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
