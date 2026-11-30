@@ -24,7 +24,7 @@ internal static class PlusLoader
 
     public static ITitaniumPlusModule? TryLoad(out string? warning)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!PlusPaths.IsLinux)
             return TryLoadFrom(AppContext.BaseDirectory, out warning);
 
         // Linux: the plugin directory first, then a legacy copy beside the binary.

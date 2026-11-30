@@ -313,15 +313,15 @@ public class PlusBundleApplyEdgeBehaviorTests
     [TestMethod]
     public async Task RemovePlus_Linux_DoesNotClaimNothingToRemove_WhenItRemovedPlus()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux plugin directory only.");
-
         var previousHome = PlusPaths.HomeForTests;
         var previousXdg = PlusPaths.XdgDataHomeForTests;
         var previousRoot = PlusPaths.IsRootForTests;
+        var previousLinux = PlusPaths.IsLinuxForTests;
         PlusPaths.HomeForTests = _root;
         PlusPaths.XdgDataHomeForTests = null;
         PlusPaths.IsRootForTests = false;
+        // Force the plugin-directory branch so it is covered on the Windows coverage host.
+        PlusPaths.IsLinuxForTests = true;
         try
         {
             var plugin = PlusPaths.Directory();
@@ -345,21 +345,22 @@ public class PlusBundleApplyEdgeBehaviorTests
             PlusPaths.HomeForTests = previousHome;
             PlusPaths.XdgDataHomeForTests = previousXdg;
             PlusPaths.IsRootForTests = previousRoot;
+            PlusPaths.IsLinuxForTests = previousLinux;
         }
     }
 
     [TestMethod]
     public async Task RemovePlus_Linux_SaysNothingToRemove_WhenPlusIsAbsent()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux plugin directory only.");
-
         var previousHome = PlusPaths.HomeForTests;
         var previousXdg = PlusPaths.XdgDataHomeForTests;
         var previousRoot = PlusPaths.IsRootForTests;
+        var previousLinux = PlusPaths.IsLinuxForTests;
         PlusPaths.HomeForTests = _root;
         PlusPaths.XdgDataHomeForTests = null;
         PlusPaths.IsRootForTests = false;
+        // Force the plugin-directory branch so it is covered on the Windows coverage host.
+        PlusPaths.IsLinuxForTests = true;
         try
         {
             var (code, output) = await CaptureAllAsync(() => UpdateCommand.RemovePlus());
@@ -373,6 +374,7 @@ public class PlusBundleApplyEdgeBehaviorTests
             PlusPaths.HomeForTests = previousHome;
             PlusPaths.XdgDataHomeForTests = previousXdg;
             PlusPaths.IsRootForTests = previousRoot;
+            PlusPaths.IsLinuxForTests = previousLinux;
         }
     }
 

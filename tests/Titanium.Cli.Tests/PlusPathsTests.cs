@@ -182,17 +182,17 @@ public class PlusPathsTests
             typeof(object).Assembly.Location, out _, out _));
     }
 
+    /// <summary>
+    /// The incomplete-bundle and mismatch branches do not need real Unix modes: only the
+    /// world-writable guard does. These two therefore run on every host.
+    /// </summary>
     [TestMethod]
     public void TryLoad_SkipsAnIncompletePluginFolder()
     {
-        RequireLinuxModes();
-
         // A bundle whose file list names an assembly that is not there is a half-finished update.
         var plugin = PlusPaths.Directory();
-        MakeSafePluginDirectory(plugin);
-        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
-        File.Copy(typeof(PlusPaths).Assembly.Location, dll, overwrite: true);
-        MakePrivateFile(dll);
+        Directory.CreateDirectory(plugin);
+        File.WriteAllText(Path.Combine(plugin, "Titanium.Plus.dll"), "placeholder");
         File.WriteAllLines(
             Path.Combine(plugin, "Titanium.Plus.files"),
             ["Titanium.Plus.dll", "Missing.Dependency.dll", "Titanium.Plus.files"]);
@@ -208,14 +208,10 @@ public class PlusPathsTests
     [TestMethod]
     public void TryLoad_SkipsAMismatchedPluginFolder()
     {
-        RequireLinuxModes();
-
         // A different product version must be reported, not silently abandoned with no reason.
         var plugin = PlusPaths.Directory();
-        MakeSafePluginDirectory(plugin);
-        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
-        File.Copy(typeof(object).Assembly.Location, dll, overwrite: true);
-        MakePrivateFile(dll);
+        Directory.CreateDirectory(plugin);
+        File.Copy(typeof(object).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
 
         var module = PlusLoader.TryLoad(out var warning);
 
