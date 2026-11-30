@@ -36,6 +36,9 @@ internal static class QuicPathCounters
         Interlocked.Add(ref _listenerDatagrams, datagrams);
     }
 
+    /// <summary>Counts datagrams the listener took in the same pass without waiting again.</summary>
+    internal static void ListenerDrained(int datagrams) => Interlocked.Add(ref _listenerDatagrams, datagrams);
+
     /// <summary>Counts datagrams a client connection handled in one pass of its receive loop.</summary>
     internal static void ClientPass(int datagrams)
     {
