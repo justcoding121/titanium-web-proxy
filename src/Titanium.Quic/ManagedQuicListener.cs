@@ -314,7 +314,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                                 {
                                     for (int i = 0; i < queued; i++)
                                     {
-                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
                                     }
                                 }
                                 finally
@@ -380,11 +380,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    // The datagram is read straight from the pooled receive buffer. The loop posts its next receive into that buffer only after this
-    // call has returned its synchronous part, and nothing below keeps the span: the cores copy what they retain.
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
-        return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
+        var copy = new byte[received.Count];
+        buffer.AsSpan(0, received.Count).CopyTo(copy);
+        return AcceptDatagramAsync(copy, received.Remote, cancellationToken);
     }
 
     private static void NoteTouched(List<Tracked> touched, Tracked? tracked)
@@ -426,19 +426,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     // Routes one datagram to its connection by the connection ID and hands it to that connection's core, with the source address the
     // socket reported for this datagram. Nothing is sent and no reader is woken here, so a batch of datagrams can share one flush.
-    // The datagram span is used only before this method returns. The one step that waits (the unknown-version reply, or the certificate
-    // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
-    private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    private async ValueTask<Tracked?> AcceptDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
         if (!TryDestination(datagram, out byte[] id, out bool initial))
         {
-            byte[] reply = new byte[64];
-            if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
-            {
-                return new ValueTask<Tracked?>((Tracked?)null);
-            }
-
-            return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
+            await ReplyToUnknownVersionAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
+            return null;
         }
 
         string key = Convert.ToHexString(id);
@@ -456,7 +449,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if (tracked is null)
         {
-            return new ValueTask<Tracked?>((Tracked?)null);
+            return null;
         }
 
         if (tracked.Session.IsDisposed)
@@ -464,7 +457,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
             Forget(key, tracked);
-            return new ValueTask<Tracked?>((Tracked?)null);
+            return null;
         }
 
         if (created)
@@ -476,15 +469,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
         if (tracked.Session.TakePendingHello(out string serverName))
         {
-            return AcceptHelloAsync(tracked, serverName, cancellationToken);
+            await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
         }
 
-        return new ValueTask<Tracked?>(tracked);
-    }
-
-    private async ValueTask<Tracked?> AcceptHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
-    {
-        await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
         return tracked;
     }
 
@@ -680,8 +667,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return concrete;
     }
 
-    private async ValueTask<Tracked?> ReplyToUnknownVersionAsync(byte[] reply, int written, IPEndPoint remote, CancellationToken cancellationToken)
+    private async Task ReplyToUnknownVersionAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
+        byte[] reply = new byte[64];
+        if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+        {
+            return;
+        }
+
         try
         {
             await _transport.SendAsync(reply.AsMemory(0, written), remote, cancellationToken).ConfigureAwait(false);
@@ -692,8 +685,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         catch (ObjectDisposedException)
         {
         }
-
-        return null;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
