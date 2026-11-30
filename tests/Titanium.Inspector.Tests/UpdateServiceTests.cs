@@ -506,6 +506,77 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
+    public void PackageFileName_UsesTheKindExtension()
+    {
+        Assert.AreEqual("TitaniumInspector-7.1.0.deb", UpdateService.PackageFileName(UpdateApplyKind.Deb, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.rpm", UpdateService.PackageFileName(UpdateApplyKind.Rpm, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.AppImage", UpdateService.PackageFileName(UpdateApplyKind.AppImage, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.dmg", UpdateService.PackageFileName(UpdateApplyKind.MacDmg, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.msi", UpdateService.PackageFileName(UpdateApplyKind.Msi, "7.1.0"));
+        // No version in the manifest must not produce a path with a hole in it.
+        Assert.AreEqual("TitaniumInspector-update.zip", UpdateService.PackageFileName(UpdateApplyKind.Zip, null));
+        Assert.AreEqual("TitaniumInspector-update.zip", UpdateService.PackageFileName(UpdateApplyKind.Zip, "  "));
+    }
+
+    [TestMethod]
+    public void FolderIsWritable_TrueForATempFolder_FalseForAMissingOne()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ti-writable-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Assert.IsTrue(UpdateService.FolderIsWritable(dir));
+
+            // A missing folder is not writable: creating it is the caller's job, and the
+            // macOS refusal depends on this returning false rather than throwing.
+            Assert.IsFalse(UpdateService.FolderIsWritable(Path.Combine(dir, "absent")));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_NoAssets_OffersNoPackage()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "9.9.9",
+            Products = new InspectorProductsBlock { Inspector = new InspectorProductAssets { Assets = null } },
+        };
+
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.Zip, kind);
+        Assert.IsNull(asset);
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_BlankDmgUrl_OffersNoPackage()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "9.9.9",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        // Present but unusable: still no package for a bundle.
+                        ["osx-arm64.dmg"] = new ManifestAsset { Url = "", Sha256 = "bb" },
+                        ["osx-arm64"] = new ManifestAsset { Url = "https://example.test/zip", Sha256 = "aa" },
+                    },
+                },
+            },
+        };
+
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.MacDmg, kind);
+        Assert.IsNull(asset);
+    }
+
+    [TestMethod]
     public void Sha256_MismatchDetection_MatchesHex()
     {
         var bytes = Encoding.UTF8.GetBytes("hello");

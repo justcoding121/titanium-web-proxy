@@ -271,4 +271,34 @@ public class PlusPathsTests
             PlusLoader.DescribeVersionMismatch("8.0.12.0", "8.0.11.0").Contains(
                 "newer", StringComparison.OrdinalIgnoreCase));
     }
+
+    [TestMethod]
+    public void DescribeVersionMismatch_AsRootSuggestsSudo()
+    {
+        // A system-service Plus lives in a root-owned folder, so the fix needs sudo there.
+        PlusPaths.IsRootForTests = true;
+        var text = PlusLoader.DescribeVersionMismatch("8.0.10.0", "8.0.11.0");
+        StringAssert.Contains(text, "sudo titanium update --plus");
+    }
+
+    [TestMethod]
+    public void IsWritableByOtherUsers_TrueForAWorldWritableDllEvenInASafeFolder()
+    {
+        RequireLinuxModes();
+
+        var plugin = PlusPaths.Directory();
+        MakeSafePluginDirectory(plugin);
+        var dll = Path.Combine(plugin, "Titanium.Plus.dll");
+        File.WriteAllText(dll, "placeholder");
+#pragma warning disable CA1416 // RequireLinuxModes returned above.
+        File.SetUnixFileMode(
+            dll,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite
+            | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+            | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+#pragma warning restore CA1416
+
+        // The folder is 0755; only the DLL is unsafe, and that is enough to refuse it.
+        Assert.IsTrue(PlusLoader.IsWritableByOtherUsers(plugin));
+    }
 }
