@@ -181,6 +181,30 @@
   min-width: 7rem;
 }
 
+.linux-quickstart {
+  margin: 0.75rem 0 1.25rem;
+  padding: 1rem;
+  border: 1px solid var(--vp-c-brand-1);
+  border-radius: 10px;
+  background: var(--vp-c-bg-soft);
+}
+
+.linux-quickstart p {
+  margin: 0 0 0.5rem;
+}
+
+.linux-quickstart pre {
+  margin: 0.5rem 0;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  background: var(--vp-c-bg-alt);
+  overflow-x: auto;
+}
+
+.linux-quickstart code {
+  font-size: 0.9em;
+}
+
 .release-item {
   border-bottom: 1px solid var(--vp-c-divider);
   padding: 1.25rem 0;

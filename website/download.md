@@ -85,7 +85,7 @@ const pickGroups = [
 ]
 
 const linuxNote =
-  'AppImage runs on any distro. Prefer a package manager? .deb, .rpm, and Alpine builds are below.'
+  'Fastest: run the installer command below. Or pick a package: .deb / .rpm for Debian, Ubuntu, Fedora or openSUSE; AppImage for any other glibc distro or a system where you cannot install packages; musl zip for Alpine.'
 
 const pickTargets = {
   windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
@@ -174,6 +174,15 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
   </p>
 
   <h3 :id="ch.id + '-inspector'">Inspector</h3>
+  <div v-if="detectedRow && detectedRow.startsWith('linux')" class="linux-quickstart">
+    <p><strong>Fastest on Linux.</strong> Verifies the release signature and adds Inspector to your application menu:</p>
+    <pre><code>curl -fsSL https://titaniumproxy.com/install.sh | sh</code></pre>
+    <p class="vp-muted">
+      For the CLI: <code>curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli</code>.
+      Needs 64-bit glibc. Prefer a system package? Use .deb or .rpm below.
+      <a href="/docs/install#which-linux-package">Linux install guide</a>.
+    </p>
+  </div>
   <p>
     Desktop HTTPS / HTTP debugger (decrypt on machines you control).
     <a href="/docs/inspector">Inspector guide</a>.
@@ -211,6 +220,7 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-x64']" :href="ch.data.inspector.appimage['linux-x64'].url">{{ ch.data.inspector.appimage['linux-x64'].name }}</a>
       <a v-else-if="ch.data.inspector['linux-x64']" :href="ch.data.inspector['linux-x64'].url">{{ ch.data.inspector['linux-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">chmod +x, then run</span>
       <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
@@ -281,6 +291,7 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <a v-if="ch.data.cli.appimage && ch.data.cli.appimage['linux-x64']" :href="ch.data.cli.appimage['linux-x64'].url">{{ ch.data.cli.appimage['linux-x64'].name }}</a>
       <a v-else-if="ch.data.cli['linux-x64']" :href="ch.data.cli['linux-x64'].url">{{ ch.data.cli['linux-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">terminal tool: chmod +x, run with no arguments for help</span>
       <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">

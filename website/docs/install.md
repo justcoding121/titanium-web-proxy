@@ -59,10 +59,57 @@ dotnet add package Titanium.Web.Proxy --prerelease
 
 ### Which Linux package?
 
-- Most Linux desktops and servers: **AppImage**, **`.deb`**, **`.rpm`**, or the regular Linux (64-bit) zip (`linux-x64`) or Linux (ARM) zip (`linux-arm64`).
-- **Alpine** and other musl containers: use the Alpine (64-bit) zip (`linux-musl-x64`) or Alpine (ARM) zip (`linux-musl-arm64`), not the regular Linux zip.
+**Requirements:** 64-bit x86 or ARM, a glibc-based distribution new enough for .NET 10, and X11 or XWayland for Inspector. Alpine and other musl systems use the musl zip.
+
+**Recommended: the installer.** It verifies the release signature, then installs into your home folder so the app appears in your application menu and updates work:
+
+```shell
+# Inspector
+curl -fsSL https://titaniumproxy.com/install.sh | sh
+
+# CLI
+curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli
+
+# Beta channel
+curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- inspector --channel beta
+```
+
+Pick a package instead when you need system-wide install, dependency resolution, or fleet management:
+
+- **`.deb` / `.rpm`:** Debian, Ubuntu, Fedora, RHEL, openSUSE. Integrates with the system and has a proper uninstall hook.
+- **AppImage:** any other glibc distribution, immutable systems such as Fedora Silverblue or SteamOS, machines where you cannot install software, or trying the app without installing.
+- **`linux-x64` / `linux-arm64` zip:** portable or scripted installs. This is also what `titanium update` uses.
+- **musl zip (`linux-musl-*`):** Alpine and containers. No AppImage is published for musl.
 - HTTP/3 support is bundled in the platform packages — see [HTTP/3](/docs/http3).
 - Lua / WASM scripting natives ship in the same CLI RID zip (and in the default glibc GHCR image). On musl, take the musl zip so both HTTP/3 and scripting natives match. Verify with `titanium scripting-deps status` — see [Scripting](/docs/scripting).
+
+### Running a downloaded AppImage
+
+A browser download does not keep the execute bit, so a double-click does nothing. Make it executable and run it once:
+
+```shell
+chmod +x TitaniumInspector-linux-x64.AppImage
+./TitaniumInspector-linux-x64.AppImage
+```
+
+Running an AppImage directly needs `fusermount` (package `fuse3` on Debian/Ubuntu). When Inspector starts, choose **Install** so it is added to your application menu; after that you can delete the downloaded file. The installer above does both steps for you and does not need FUSE.
+
+### Double-click did nothing, or "Disk Image Mounter" appeared
+
+Some desktops treat an AppImage as a disk image, and a downloaded file is not executable, so double-click silently does nothing. It is not a corrupt download. Run the two commands above, or use the installer.
+
+### Uninstall
+
+```shell
+titanium-inspector --uninstall              # remove the app, keep settings and captures
+titanium-inspector --uninstall --purge-data # also remove settings and captured sessions
+```
+
+This also clears the loopback system proxy and removes the Titanium root certificate from your browsers. Captured sessions live in `~/.cache/TitaniumInspector/session-cache` and survive reinstalling or updating. For a `.deb` / `.rpm` install, remove the package instead; the pre-remove script performs the same cleanup.
+
+### Updates
+
+Help → Check for updates works for every install kind. An AppImage replaces itself in place when its folder is writable, a deb/rpm install goes through your package manager and may ask for your password, and a zip install unpacks over itself. The CLI behaves the same way through `titanium update`.
 
 ### Trust / publisher
 
