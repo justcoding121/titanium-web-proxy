@@ -9,42 +9,6 @@ internal readonly struct QuicRetransmit
     internal QuicPacketKind Kind { get; init; }
 
     internal byte[] Payload { get; init; }
-
-    /// <summary>Bytes of <see cref="Payload"/> that belong to the packet. A pooled buffer is longer than its payload.</summary>
-    internal int Length { get; init; }
-}
-
-/// <summary>
-/// Retransmission copies of 1-RTT payloads. A copy is rented from the shared pool when the packet is staged and goes back
-/// (cleared over the used prefix, because it holds plaintext) when the packet is acknowledged or never sent.
-/// A copy that a lost packet or a probe hands to the retransmit list is not returned; the garbage collector takes it.
-/// </summary>
-internal static class QuicPayloadCopies
-{
-    internal static byte[] Copy(ReadOnlySpan<byte> payload, bool pool, out bool pooled)
-    {
-        if (!pool || payload.IsEmpty)
-        {
-            pooled = false;
-            return payload.ToArray();
-        }
-
-        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(payload.Length);
-        payload.CopyTo(rented);
-        pooled = true;
-        return rented;
-    }
-
-    internal static void Release(byte[]? copy, int length, bool pooled)
-    {
-        if (!pooled || copy is null)
-        {
-            return;
-        }
-
-        System.Security.Cryptography.CryptographicOperations.ZeroMemory(copy.AsSpan(0, length));
-        System.Buffers.ArrayPool<byte>.Shared.Return(copy);
-    }
 }
 
 /// <summary>
@@ -141,14 +105,12 @@ internal sealed class QuicLossRecovery
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false, int payloadLength = -1, bool pooled = false)
+    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false)
     {
         int space = Space(kind);
         _sent[space].Add(number);
-        int length = payloadLength < 0 ? payload.Length : payloadLength;
         if (bytes == 0)
         {
-            QuicPayloadCopies.Release(payload, length, pooled);
             return;
         }
 
@@ -159,8 +121,6 @@ internal sealed class QuicLossRecovery
             Bytes = bytes,
             Kind = kind,
             Payload = payload,
-            PayloadLength = length,
-            Pooled = pooled,
             Pmtu = pmtu,
         });
         if (!pmtu)
@@ -203,7 +163,6 @@ internal sealed class QuicLossRecovery
 
         foreach (Flight packet in newly)
         {
-            ReleasePayload(in packet);
             if (packet.Pmtu)
             {
                 AckedPmtu.Add(packet.Number);
@@ -218,28 +177,6 @@ internal sealed class QuicLossRecovery
         _ptoCount = 0;
         Arm(now);
         return true;
-    }
-
-    /// <summary>
-    /// Returns an acknowledged packet's payload copy to the pool. A copy that the retransmit list still names stays out of the pool:
-    /// a list from an earlier timeout or loss is replayed by the next acknowledgement that clears nothing.
-    /// </summary>
-    private void ReleasePayload(in Flight packet)
-    {
-        if (!packet.Pooled)
-        {
-            return;
-        }
-
-        for (int i = 0; i < Pending.Count; i++)
-        {
-            if (ReferenceEquals(Pending[i].Payload, packet.Payload))
-            {
-                return;
-            }
-        }
-
-        QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, pooled: true);
     }
 
     internal void OnTimeout(DateTimeOffset now)
@@ -272,7 +209,7 @@ internal sealed class QuicLossRecovery
                 continue;
             }
 
-            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload });
             AddFinalFrame(probe);
             _lastAckEliciting[probe] = now;
         }
@@ -371,7 +308,7 @@ internal sealed class QuicLossRecovery
             }
 
             congestion.Add(packet);
-            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload });
         }
 
         if (bytes > 0)
@@ -556,19 +493,17 @@ internal sealed class QuicLossRecovery
         return space;
     }
 
-    internal bool TryOldestPayload(int space, out QuicPacketKind kind, out byte[] payload, out int length)
+    internal bool TryOldestPayload(int space, out QuicPacketKind kind, out byte[] payload)
     {
-        if (Oldest(space) is not Flight packet || packet.PayloadLength == 0)
+        if (Oldest(space) is not Flight packet || packet.Payload.Length == 0)
         {
             kind = default;
             payload = [];
-            length = 0;
             return false;
         }
 
         kind = packet.Kind;
         payload = packet.Payload;
-        length = packet.PayloadLength;
         return true;
     }
 
@@ -579,18 +514,18 @@ internal sealed class QuicLossRecovery
         ulong? oldest = Oldest(space)?.Number;
         foreach (Flight packet in _flight[space])
         {
-            if (packet.Pmtu || packet.Number == oldest || !IsFinalStream(packet.Payload, packet.PayloadLength))
+            if (packet.Pmtu || packet.Number == oldest || !IsFinalStream(packet.Payload))
             {
                 continue;
             }
 
-            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload });
             return;
         }
     }
 
-    private static bool IsFinalStream(byte[] payload, int length) =>
-        length > 0 && (payload[0] & 0xF8) == 0x08 && (payload[0] & 0x01) != 0;
+    private static bool IsFinalStream(byte[] payload) =>
+        payload.Length > 0 && (payload[0] & 0xF8) == 0x08 && (payload[0] & 0x01) != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Flight? Oldest(int space)
@@ -782,10 +717,6 @@ internal sealed class QuicLossRecovery
         internal QuicPacketKind Kind;
 
         internal byte[] Payload;
-
-        internal int PayloadLength;
-
-        internal bool Pooled;
 
         internal bool Pmtu;
     }
