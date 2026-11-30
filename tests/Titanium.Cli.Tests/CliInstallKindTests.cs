@@ -197,6 +197,39 @@ public class CliInstallKindTests
     }
 
     [TestMethod]
+    public void DefaultPackageOwned_AsksWhetherThePackageOwnsTheBinary()
+    {
+        // 'dpkg-query -W <pkg>' also succeeds for a removed package that left config files
+        // behind, so ownership is asked of the binary path instead.
+        var calls = new List<(string File, string Args)>();
+
+        Assert.IsTrue(CliInstallKindDetector.QueryOwnershipForTests("deb", (file, args) =>
+        {
+            calls.Add((file, string.Join(' ', args)));
+            return true;
+        }));
+
+        Assert.IsFalse(CliInstallKindDetector.QueryOwnershipForTests("rpm", (file, args) =>
+        {
+            calls.Add((file, string.Join(' ', args)));
+            return false;
+        }));
+
+        Assert.IsFalse(CliInstallKindDetector.QueryOwnershipForTests("anything-else", (_, _) =>
+        {
+            Assert.Fail("an unknown kind must not run a package query");
+            return false;
+        }));
+
+        Assert.AreEqual("/usr/bin/dpkg-query", calls[0].File);
+        CollectionAssert.Contains(calls[0].Args.Split(' '), "-S");
+        CollectionAssert.Contains(calls[0].Args.Split(' '), "/opt/titanium-cli/titanium");
+
+        Assert.AreEqual("/usr/bin/rpm", calls[1].File);
+        CollectionAssert.Contains(calls[1].Args.Split(' '), "-qf");
+    }
+
+    [TestMethod]
     public void PackageInstall_Downgrade_UsesOldPackageFlags()
     {
         // A channel switch to an older build is a legit downgrade; without these flags

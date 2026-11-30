@@ -41,6 +41,21 @@ internal static class CliInstallKindDetector
     internal static Func<string, bool> PackageOwnedProbeForTests { get; set; } = DefaultPackageOwned;
 
     /// <summary>
+    /// The ownership decision with an injectable process probe. Production uses
+    /// <see cref="PackageQuerySucceeds"/>; tests assert the exact dpkg/rpm arguments without
+    /// running a package manager (the coverage host has neither).
+    /// </summary>
+    internal static bool QueryOwnershipForTests(string kind, Func<string, string[], bool> probe) =>
+        kind switch
+        {
+            // 'dpkg-query -W <pkg>' also succeeds for a removed package that left config files
+            // behind, so ownership is asked of the binary path instead.
+            "deb" => probe("/usr/bin/dpkg-query", ["-S", PackageRoot + "/titanium"]),
+            "rpm" => probe("/usr/bin/rpm", ["-qf", PackageRoot + "/titanium"]),
+            _ => false,
+        };
+
+    /// <summary>
     ///     Test hook: forces the Linux decision path. The install kinds only exist on Linux, and
     ///     the coverage host is Windows, so without this the whole decision is untestable there.
     /// </summary>
@@ -143,19 +158,10 @@ internal static class CliInstallKindDetector
         _ => "",
     };
 
-    private static bool DefaultPackageOwned(string kind)
-    {
-        // Ask the package manager whether the package owns the binary, not just whether the
-        // package has any state. `dpkg-query -W` also succeeds for a removed package that left
-        // config files behind, which would report a deb install for a stale copy.
-        if (kind == "deb")
-            return PackageQuerySucceeds("/usr/bin/dpkg-query", "-S", "/opt/titanium-cli/titanium");
+    /// <summary>Test hook: replaces the package-query probe.</summary>
+    internal static Func<string, string[], bool> PackageQueryForTests { get; set; } = PackageQuerySucceeds;
 
-        if (kind == "rpm")
-            return PackageQuerySucceeds("/usr/bin/rpm", "-qf", "/opt/titanium-cli/titanium");
-
-        return false;
-    }
+    private static bool DefaultPackageOwned(string kind) => QueryOwnershipForTests(kind, PackageQuerySucceeds);
 
     private static bool PackageQuerySucceeds(string fileName, params string[] args)
     {
