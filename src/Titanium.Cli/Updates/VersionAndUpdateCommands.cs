@@ -158,11 +158,9 @@ internal static class VersionCommand
 
     internal static Version? TryGetLocalPlusVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
-        {
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
             return null;
-        }
 
         try
         {
@@ -172,6 +170,22 @@ internal static class VersionCommand
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Plus assembly in use: the plugin directory on Linux, otherwise beside the CLI.
+    /// Returns null when Plus is not installed anywhere we look.
+    /// </summary>
+    internal static string? ResolveInstalledPlusDll()
+    {
+        foreach (var directory in PlusPaths.SearchDirectories())
+        {
+            var candidate = Path.Combine(directory, "Titanium.Plus.dll");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
     }
 
     internal static string? TryGetLocalPlusInformationalVersion()
@@ -658,8 +672,9 @@ internal static partial class UpdateCommand
         }
 
         var remoteLabel = ReleaseVersion.NormalizeTag(plus.Version ?? manifest.Version ?? "unknown");
-        var installDir = AppContext.BaseDirectory.TrimEnd(
-            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // On Linux, Plus lives in a plugin directory outside the install dir: an AppImage
+        // mount is read-only and /opt belongs to the package manager.
+        var installDir = PlusPaths.Directory();
         var plusLocal = VersionCommand.TryGetLocalPlusVersion();
         var plusInfo = VersionCommand.TryGetLocalPlusInformationalVersion();
         if (ShouldSkipPlusUpdate(useBundle, asset, installDir, plusLocal, remoteLabel, channelDisplay, plusInfo))

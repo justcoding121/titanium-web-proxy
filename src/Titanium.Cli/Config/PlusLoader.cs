@@ -21,8 +21,31 @@ internal static class PlusLoader
     private static HashSet<string>? _bundleNames;
     private static int _resolverRegistered;
 
-    public static ITitaniumPlusModule? TryLoad(out string? warning) =>
-        TryLoadFrom(AppContext.BaseDirectory, out warning);
+    public static ITitaniumPlusModule? TryLoad(out string? warning)
+    {
+        if (!OperatingSystem.IsLinux())
+            return TryLoadFrom(AppContext.BaseDirectory, out warning);
+
+        // Linux: the plugin directory first, then a legacy copy beside the binary.
+        warning = null;
+        foreach (var directory in PlusPaths.SearchDirectories())
+        {
+            var dll = Path.Combine(directory, "Titanium.Plus.dll");
+            if (!File.Exists(dll))
+                continue;
+
+            if (!PlusPaths.VersionMatches(dll, out var plusVersion, out var cliVersion))
+            {
+                warning = $"Plus {plusVersion} does not match CLI {cliVersion}. Run: titanium update --plus";
+                return null;
+            }
+
+            return TryLoadFrom(directory, out warning);
+        }
+
+        warning = "Plus features enabled but Titanium.Plus.dll was not found. Install it with: titanium update --plus";
+        return null;
+    }
 
     /// <summary>Load Plus from <paramref name="directory"/>. Tests stage a directory that is not the test host base.</summary>
     internal static ITitaniumPlusModule? TryLoadFrom(string directory, out string? warning)
