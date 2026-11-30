@@ -495,6 +495,36 @@ public sealed class UpdateService
     /// <summary>Test hook: overrides <c>APPDIR</c> when deciding whether this process runs from an AppImage.</summary>
     internal static string? AppDirForTests { get; set; }
 
+    /// <summary>
+    /// Test hook: forces the Linux/macOS decision. The AppImage and DMG paths only exist on those
+    /// hosts, and the coverage host is Windows, so without this they cannot be exercised there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    /// <summary>Test hook: overrides the macOS decision (DMG volume and bundle checks).</summary>
+    internal static bool? IsMacOsForTests { get; set; }
+
+    /// <summary>
+    /// The DMG-volume probe, injectable so the RefuseApplyReason branch is testable off macOS and
+    /// the platform-only call stays behind one guard.
+    /// </summary>
+    internal static Func<bool> IsRunningFromDmgProbe { get; set; } = DefaultIsRunningFromDmg;
+
+    private static bool DefaultIsRunningFromDmg() =>
+        OperatingSystem.IsMacOS() && MacAppRelocation.IsRunningFromDmgVolume();
+
+    private static bool IsRunningFromDmg() => IsRunningFromDmgProbe();
+
+    /// <summary>The local install root, injectable for the same reason.</summary>
+    internal static Func<string> LinuxDefaultInstallDirProbe { get; set; } = DefaultLinuxInstallDir;
+
+    private static string DefaultLinuxInstallDir() =>
+        OperatingSystem.IsLinux() ? LinuxAppRelocation.DefaultInstallDir() : string.Empty;
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    private static bool IsMacOs => IsMacOsForTests ?? OperatingSystem.IsMacOS();
+
     /// <summary>Test hook: replaces the private download folder so a test can inspect its mode.</summary>
     internal static Func<string> CreateUpdateWorkDirForTests { get; set; } = DefaultUpdateWorkDir;
 
@@ -544,7 +574,7 @@ public sealed class UpdateService
     /// </summary>
     public static string? RefuseApplyReason()
     {
-        if (OperatingSystem.IsMacOS() && MacAppRelocation.IsRunningFromDmgVolume())
+        if (IsMacOs && IsRunningFromDmg())
         {
             return "Move Titanium Inspector to Applications before installing updates. " +
                    "Updates cannot be applied while running from a disk image.";
@@ -552,8 +582,7 @@ public sealed class UpdateService
 
         // Refuse up front rather than quitting the app and failing in the detached helper:
         // the swap needs write access to the folder that holds the bundle.
-        if (OperatingSystem.IsMacOS()
-            && TryFindMacAppBundle(AppContext.BaseDirectory, out var bundle))
+        if (IsMacOs && TryFindMacAppBundle(AppContext.BaseDirectory, out var bundle))
         {
             var parent = Path.GetDirectoryName(bundle);
             if (!string.IsNullOrEmpty(parent) && !FolderIsWritable(parent))
@@ -566,7 +595,7 @@ public sealed class UpdateService
         // An AppImage can replace itself in place when the folder is writable, which is the
         // normal case for a file the user downloaded. Only a read-only folder blocks it.
         var appImage = RunningAppImagePath();
-        if (OperatingSystem.IsLinux() && appImage is not null && !AppImageFolderIsWritable(appImage))
+        if (IsLinux && appImage is not null && !AppImageFolderIsWritable(appImage))
         {
             return $"Cannot replace {appImage}: its folder is not writable. " +
                    "Move the AppImage to a folder you own, or choose Install to add it to your app menu.";
@@ -696,7 +725,7 @@ public sealed class UpdateService
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var exeName = OperatingSystem.IsWindows() ? "TitaniumInspector.exe" : "TitaniumInspector";
         var relaunchPath = Path.Combine(installDir, exeName);
-        if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(installDir, out var appBundle))
+        if (IsMacOs && TryFindMacAppBundle(installDir, out var appBundle))
         {
             // A .app update replaces the whole bundle from the DMG, so the install directory
             // is the bundle's parent (the swap target is the bundle itself); the zip path
@@ -722,10 +751,10 @@ public sealed class UpdateService
     {
         localShare = "";
         localExe = "";
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return false;
 
-        localShare = LinuxAppRelocation.DefaultInstallDir();
+        localShare = LinuxDefaultInstallDirProbe();
         if (!Directory.Exists(localShare) || !installDir.StartsWith(localShare, StringComparison.Ordinal))
             return false;
 
@@ -835,7 +864,7 @@ public sealed class UpdateService
     /// </summary>
     public static UpdateApplyKind DetectLinuxPackageKind(string baseDirectory)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
         {
             return UpdateApplyKind.Zip;
         }
@@ -928,7 +957,7 @@ public sealed class UpdateService
             return "win-x64";
         }
 
-        if (OperatingSystem.IsMacOS())
+        if (IsMacOs)
         {
             return arm ? "osx-arm64" : "osx-x64";
         }
@@ -994,7 +1023,7 @@ public sealed class UpdateService
         // publish output: ad-hoc apphost, no bundle seal. Overlaying it into a Developer ID
         // bundle breaks the page hashes and macOS kills the app on launch
         // (CODESIGNING / Invalid Page). Only fall back to the zip when no DMG is published.
-        if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(AppContext.BaseDirectory, out _))
+        if (IsMacOs && TryFindMacAppBundle(AppContext.BaseDirectory, out _))
         {
             return ResolveMacBundleAsset(manifest, rid, isMacAppBundle: true);
         }

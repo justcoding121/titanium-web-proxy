@@ -24,7 +24,17 @@ public class UpdateApplyScriptTests
     {
         UpdateService.AppImagePathForTests = null;
         UpdateService.AppDirForTests = null;
+        UpdateService.IsLinuxForTests = null;
+        UpdateService.IsMacOsForTests = null;
+        UpdateService.IsRunningFromDmgProbe = DefaultDmgProbe;
+        UpdateService.LinuxDefaultInstallDirProbe = DefaultInstallDirProbe;
     }
+
+    private static bool DefaultDmgProbe() =>
+        OperatingSystem.IsMacOS() && MacAppRelocation.IsRunningFromDmgVolume();
+
+    private static string DefaultInstallDirProbe() =>
+        OperatingSystem.IsLinux() ? LinuxAppRelocation.DefaultInstallDir() : string.Empty;
 
     [TestMethod]
     public void AppImage_ReplacesAtomically_WithBackupAndAliveCheck()
@@ -172,8 +182,8 @@ public class UpdateApplyScriptTests
     [TestMethod]
     public void RefuseApplyReason_IsNull_WhenTheAppImageFolderIsWritable()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux AppImage only.");
+        // Force the Linux decision so this runs on the Windows coverage host.
+        UpdateService.IsLinuxForTests = true;
 
         var dir = Path.Combine(Path.GetTempPath(), "ti-appimage-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -196,8 +206,7 @@ public class UpdateApplyScriptTests
     [TestMethod]
     public void RefuseApplyReason_Explains_WhenTheFolderIsNotWritable()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux AppImage only.");
+        UpdateService.IsLinuxForTests = true;
 
         var missing = Path.Combine(Path.GetTempPath(), "ti-absent-" + Guid.NewGuid().ToString("N"), "x.AppImage");
         UpdateService.AppImagePathForTests = missing;
@@ -211,8 +220,7 @@ public class UpdateApplyScriptTests
     [TestMethod]
     public void RefuseApplyReason_IsNull_ForANormalLinuxInstall()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux only.");
+        UpdateService.IsLinuxForTests = true;
 
         UpdateService.AppImagePathForTests = null;
         Assert.IsNull(UpdateService.RefuseApplyReason());
