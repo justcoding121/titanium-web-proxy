@@ -226,6 +226,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         int immediate = 0;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
+        var touched = new List<Tracked>(4);
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -277,38 +278,45 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         QuicPathCounters.ListenerPass(1);
                     }
 
-                    await HandleReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
-
-                    // Take what is already queued, up to MaxBatch datagrams for this wake, then go back to the timers. A receive that
-                    // does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a timer check.
+                    // The datagrams of one wake form a batch: each goes to its connection's core as it arrives, and each connection that took
+                    // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
+                    // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
+                    // timer check, and what the cores staged is sent before that receive is posted.
+                    touched.Clear();
+                    NoteTouched(touched, await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false));
                     int taken = 1;
                     while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
                     {
-                        int queued = backlog ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
-                        if (queued > 0)
+                        if (backlog)
                         {
-                            if (QuicPathCounters.Enabled)
+                            int queued = _transport.ReceiveQueued(MaxBatch - taken);
+                            if (queued > 0)
                             {
-                                QuicPathCounters.ListenerDrained(queued);
-                            }
-
-                            try
-                            {
-                                for (int i = 0; i < queued; i++)
+                                if (QuicPathCounters.Enabled)
                                 {
-                                    await OnDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false);
+                                    QuicPathCounters.ListenerDrained(queued);
                                 }
-                            }
-                            finally
-                            {
-                                _transport.ReleaseQueued();
+
+                                try
+                                {
+                                    for (int i = 0; i < queued; i++)
+                                    {
+                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i).ToArray(), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+                                    }
+                                }
+                                finally
+                                {
+                                    _transport.ReleaseQueued();
+                                }
+
+                                taken += queued;
+                                continue;
                             }
 
-                            taken += queued;
-                            continue;
+                            backlog = false;
                         }
 
-                        backlog = false;
+                        await CompleteBatchAsync(touched).ConfigureAwait(false);
                         ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
                         if (!more.IsCompleted)
                         {
@@ -324,9 +332,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             QuicPathCounters.ListenerDrained(1);
                         }
 
-                        await HandleReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false);
+                        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
                         taken++;
                     }
+
+                    await CompleteBatchAsync(touched).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -357,19 +367,58 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private Task HandleReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
+    private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
         var copy = new byte[received.Count];
         buffer.AsSpan(0, received.Count).CopyTo(copy);
-        return OnDatagramAsync(copy, received.Remote, cancellationToken);
+        return AcceptDatagramAsync(copy, received.Remote, cancellationToken);
+    }
+
+    private static void NoteTouched(List<Tracked> touched, Tracked? tracked)
+    {
+        if (tracked is not null && !touched.Contains(tracked))
+        {
+            touched.Add(tracked);
+        }
+    }
+
+    private Task CompleteBatchAsync(List<Tracked> touched)
+    {
+        if (touched.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        return CompleteBatchSlowAsync(touched);
+    }
+
+    private async Task CompleteBatchSlowAsync(List<Tracked> touched)
+    {
+        for (int i = 0; i < touched.Count; i++)
+        {
+            await CompleteAsync(touched[i]).ConfigureAwait(false);
+        }
+
+        touched.Clear();
     }
 
     private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
+        Tracked? tracked = await AcceptDatagramAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
+        if (tracked is not null)
+        {
+            await CompleteAsync(tracked).ConfigureAwait(false);
+        }
+    }
+
+    // Routes one datagram to its connection by the connection ID and hands it to that connection's core, with the source address the
+    // socket reported for this datagram. Nothing is sent and no reader is woken here, so a batch of datagrams can share one flush.
+    private async ValueTask<Tracked?> AcceptDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    {
         if (!TryDestination(datagram, out byte[] id, out bool initial))
         {
             await ReplyToUnknownVersionAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
-            return;
+            return null;
         }
 
         string key = Convert.ToHexString(id);
@@ -387,7 +436,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         if (tracked is null)
         {
-            return;
+            return null;
         }
 
         if (tracked.Session.IsDisposed)
@@ -395,7 +444,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
             Forget(key, tracked);
-            return;
+            return null;
         }
 
         if (created)
@@ -410,6 +459,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
         }
 
+        return tracked;
+    }
+
+    // The part of a datagram's work that waits for the end of a batch: send what the core staged, wake the readers once, and check the
+    // handshake deadline.
+    private async Task CompleteAsync(Tracked tracked)
+    {
         await tracked.Session.FlushAsync().ConfigureAwait(false);
         tracked.Session.NotifyStreams();
         if (Expire(tracked))
