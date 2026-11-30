@@ -114,37 +114,6 @@ public sealed class QuicListenerPathTests
     }
 
     [TestMethod]
-    public void AQueuedBatchKeepsEachSourceAddress()
-    {
-        using var receiver = new UdpSocketTransport();
-        using var first = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        using var second = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        first.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        second.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        for (int i = 0; i < 6; i++)
-        {
-            (i % 2 == 0 ? first : second).SendTo(new byte[] { (byte)i, 7, 7 }, receiver.LocalEndpoint);
-        }
-
-        int count = receiver.ReceiveQueued(32);
-        if (!OperatingSystem.IsLinux() || System.Environment.GetEnvironmentVariable("TITANIUM_UDP_OFFLOAD") == "0")
-        {
-            // The portable path has no batch read. The listener takes these one at a time.
-            Assert.AreEqual(0, count);
-            return;
-        }
-
-        Assert.AreEqual(6, count);
-        for (int i = 0; i < count; i++)
-        {
-            Assert.AreEqual(i, receiver.QueuedDatagram(i)[0]);
-            Assert.AreEqual((IPEndPoint)(i % 2 == 0 ? first : second).LocalEndPoint!, receiver.QueuedRemote(i));
-        }
-
-        Assert.AreEqual(0, receiver.ReceiveQueued(32));
-    }
-
-    [TestMethod]
     public async Task TheHandshakeTimerStillFiresWhileAnotherPeerKeepsTheSocketBusy()
     {
         using X509Certificate2 certificate = Certificate();
