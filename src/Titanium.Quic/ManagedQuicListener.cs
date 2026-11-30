@@ -283,7 +283,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
                     // timer check, and what the cores staged is sent before that receive is posted.
                     touched.Clear();
-                    NoteTouched(touched, await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false));
+                    Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+                    if (!backlog)
+                    {
+                        // Nothing was queued behind this datagram, so the batch is this one connection. Send before the next receive is posted.
+                        if (first is not null)
+                        {
+                            await CompleteAsync(first).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        NoteTouched(touched, first);
+                    }
+
                     int taken = 1;
                     while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
                     {
