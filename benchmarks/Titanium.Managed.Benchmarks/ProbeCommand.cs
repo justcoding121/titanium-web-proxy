@@ -107,6 +107,16 @@ internal static class ProbeCommand
         Task? echo = bulk ? null : QuicBenchHarness.Echo(opened, stop.Token);
         byte[] payload = new byte[QuicBenchHarness.SmallBytes];
         byte[] chunk = new byte[QuicBenchHarness.ChunkBytes];
+        // BenchmarkDotNet runs 50 exchanges inside one async method, so continuations stay on pool threads. One blocking wait per exchange would add a main-thread wake that the cell does not have.
+        int perCall = bulk ? 1 : 50;
+        async Task SmallBatch()
+        {
+            for (int i = 0; i < perCall; i++)
+            {
+                await QuicBenchHarness.Exchange(opened, payload).ConfigureAwait(false);
+            }
+        }
+
         void One()
         {
             if (bulk)
@@ -115,11 +125,11 @@ internal static class ProbeCommand
             }
             else
             {
-                QuicBenchHarness.Exchange(opened, payload).GetAwaiter().GetResult();
+                SmallBatch().GetAwaiter().GetResult();
             }
         }
 
-        for (int i = 0; i < warmup; i++)
+        for (int i = 0; i < warmup; i += perCall)
         {
             One();
         }
@@ -134,7 +144,7 @@ internal static class ProbeCommand
         while (watch.Elapsed.TotalSeconds < seconds && count < maxOperations)
         {
             One();
-            count++;
+            count += perCall;
             if (count % 200 == 0 && count <= 4000)
             {
                 double now = watch.Elapsed.TotalMicroseconds;
