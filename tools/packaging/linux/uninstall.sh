@@ -11,7 +11,8 @@ ICON_ID="titanium-inspector"
 
 echo "Removing Titanium Inspector from ${PREFIX} ..."
 if [[ -x "${APP_DIR}/TitaniumInspector" ]]; then
-  "${APP_DIR}/TitaniumInspector" --clear-system-proxy || true
+  # Also untrusts the root CA and drops the launchers, which the file list below covers too.
+  "${APP_DIR}/TitaniumInspector" --uninstall || true
 fi
 rm -f "${BIN_DIR}/titanium-inspector"
 rm -f "${APPS_DIR}/TitaniumInspector.desktop"

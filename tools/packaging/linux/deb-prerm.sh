@@ -93,14 +93,15 @@ clear_user_loopback_gnome() {
   # install-smoke driver (xvfb-run dbus-run-session). A stale /run/user/UID/bus
   # can leave the smoke-visible mode=manual untouched.
   if [[ -x "${EXE}" ]]; then
+    # --uninstall also untrusts the root CA and removes this user's launchers.
     if command -v dbus-run-session >/dev/null 2>&1; then
       sudo -u "${user}" -H \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
-        dbus-run-session -- "${EXE}" --clear-system-proxy >/dev/null 2>&1 || true
+        dbus-run-session -- "${EXE}" --uninstall >/dev/null 2>&1 || true
     else
       sudo -u "${user}" -H \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
-        "${EXE}" --clear-system-proxy >/dev/null 2>&1 || true
+        "${EXE}" --uninstall >/dev/null 2>&1 || true
     fi
   fi
   if command -v dbus-run-session >/dev/null 2>&1; then
@@ -119,6 +120,11 @@ while read -r USER_NAME; do
   [[ -n "${USER_NAME}" ]] || continue
   clear_user_loopback_gnome "${USER_NAME}"
 done < <(desktop_users)
+
+# Machine-wide trust entry. The per-user call above cannot touch it.
+if [[ -x "${EXE}" ]]; then
+  "${EXE}" --uninstall --system >/dev/null 2>&1 || true
+fi
 
 # Machine Chromium policies are root-owned. The user-level clear uses sudo -n
 # and cannot prompt during package removal.

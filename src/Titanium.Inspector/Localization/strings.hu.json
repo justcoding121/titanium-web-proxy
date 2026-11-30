@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabil",
   "menu.channelBeta": "Béta",
   "menu.about": "A Titanium Inspector névjegye…",
+  "menu.uninstall": "A Titanium Inspector eltávolítása…",
   "toolbar.searchWatermark": "URL, gazdagép, folyamat keresése… (vagy method:GET status:4xx)",
   "toolbar.searchTip": "Az egyszerű szöveg az URL-ben, a gazdagépben, a folyamat nevében, a pontos folyamatazonosítóban, a metódusban és az állapotban keres. Az előtagok egy mezőre szűkítenek: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. A body: a lemezre kiírt törzsekben is keres. A kizáráshoz tegyen - jelet a mező vagy a szó elé (pl. -host:cursor.sh vagy -cursor). A szűrők nagyobb ablakban szerkesztik a rejtett gazdagépeket és folyamatokat.",
   "toolbar.filters": "Advanced…",

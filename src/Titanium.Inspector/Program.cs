@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Titanium.Inspector.Services;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http3;
 
@@ -24,6 +25,11 @@ internal static class Program
             return;
         }
 
+        if (args.Any(static a => string.Equals(a, "--uninstall", StringComparison.Ordinal)))
+        {
+            RunLinuxUninstall(args);
+            return;
+        }
         // Framework-dependent macOS Debug: System.Net.Quic does not search BaseDirectory for
         // libmsquic; relaunch with DYLD_FALLBACK when natives were copied beside the apphost.
         // On Linux, leftover root-owned OpenSSL beside MsQuic must stop before MsQuic loads.
@@ -50,6 +56,29 @@ internal static class Program
                 "Start it from the desktop session so it can use the existing display.");
             Environment.ExitCode = 1;
         }
+    }
+
+    /// <summary>
+    ///     <c>--uninstall</c>: remove the proxy, root CA trust and launchers. Linux only; the
+    ///     deb/rpm pre-remove scripts and the shell uninstaller call this.
+    /// </summary>
+    private static void RunLinuxUninstall(string[] args)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Console.Error.WriteLine("--uninstall is only supported on Linux.");
+            Environment.ExitCode = 2;
+            return;
+        }
+
+        var options = new LinuxUninstallOptions
+        {
+            PurgeData = args.Any(static a => string.Equals(a, "--purge-data", StringComparison.Ordinal)),
+            System = args.Any(static a => string.Equals(a, "--system", StringComparison.Ordinal)),
+        };
+#pragma warning disable CA1416 // guarded by the OperatingSystem.IsLinux check above
+        Environment.ExitCode = LinuxUninstall.Run(options);
+#pragma warning restore CA1416
     }
 
     private static void ShowBlockedOpenSslAndExit(string[] args, IReadOnlyList<string> blockedPaths)

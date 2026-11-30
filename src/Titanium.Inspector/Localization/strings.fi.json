@@ -72,6 +72,7 @@
   "menu.channelStable": "Vakaa",
   "menu.channelBeta": "Beeta",
   "menu.about": "Tietoja: Titanium Inspector…",
+  "menu.uninstall": "Poista Titanium Inspector…",
   "toolbar.searchWatermark": "Hae URL-osoitetta, isäntää, prosessia… (tai method:GET status:4xx)",
   "toolbar.searchTip": "Pelkkä teksti hakee URL-osoitteesta, isännästä, prosessin nimestä, tarkasta prosessitunnuksesta, menetelmästä ja tilasta. Etuliitteet rajaavat yhteen kenttään: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: hakee myös levylle siirretyistä rungoista. Lisää kentän tai sanan eteen -, jos haluat sulkea sen pois (esim. -host:cursor.sh tai -cursor). Suodattimet muokkaavat piilotettuja isäntiä ja prosesseja isommassa ikkunassa.",
   "toolbar.filters": "Advanced…",

@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabilny",
   "menu.channelBeta": "Beta",
   "menu.about": "Titanium Inspector — informacje…",
+  "menu.uninstall": "Odinstaluj Titanium Inspector…",
   "toolbar.searchWatermark": "Szukaj URL, hosta, procesu… (lub method:GET status:4xx)",
   "toolbar.searchTip": "Sam tekst przeszukuje URL, hosta, nazwę procesu, dokładny identyfikator procesu, metodę i status. Prefiksy ograniczają wyszukiwanie do jednego pola: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: przeszukuje też treść zapisaną na dysku. Poprzedź pole lub słowo znakiem -, aby je wykluczyć (np. -host:cursor.sh lub -cursor). Filtry pozwalają edytować ukryte hosty i procesy w większym oknie.",
   "toolbar.filters": "Advanced…",

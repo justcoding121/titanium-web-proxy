@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabilní",
   "menu.channelBeta": "Beta",
   "menu.about": "O aplikaci Titanium Inspector…",
+  "menu.uninstall": "Odinstalovat Titanium Inspector…",
   "toolbar.searchWatermark": "Hledat URL, hostitele, proces… (nebo method:GET status:4xx)",
   "toolbar.searchTip": "Holý text prohledává URL, hostitele, název procesu, přesné ID procesu, metodu a stav. Předpony omezí hledání na jedno pole: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: prohledává i těla odložená na disk. Před polem nebo slovem uveďte -, chcete-li je vyloučit (např. -host:cursor.sh nebo -cursor). Filtry upravují skryté hostitele a procesy ve větším okně.",
   "toolbar.filters": "Advanced…",

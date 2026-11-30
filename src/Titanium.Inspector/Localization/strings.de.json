@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabil",
   "menu.channelBeta": "Beta",
   "menu.about": "Über Titanium Inspector…",
+  "menu.uninstall": "Titanium Inspector deinstallieren…",
   "toolbar.searchWatermark": "URL, Host, Prozess suchen… (oder method:GET status:4xx)",
   "toolbar.searchTip": "Freitext durchsucht URL, Host, Prozessname, genaue Prozess-ID, Methode und Status. Präfixe beschränken die Suche auf ein Feld: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: durchsucht auch Inhalte, die auf den Datenträger ausgelagert wurden. Setzen Sie - vor ein Feld oder ein Wort, um es auszuschließen (z. B. -host:cursor.sh oder -cursor). Unter Filter bearbeiten Sie ausgeblendete Hosts und Prozesse mit mehr Platz.",
   "toolbar.filters": "Advanced…",

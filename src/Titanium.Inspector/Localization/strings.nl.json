@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabiel",
   "menu.channelBeta": "Bèta",
   "menu.about": "Over Titanium Inspector…",
+  "menu.uninstall": "Titanium Inspector verwijderen…",
   "toolbar.searchWatermark": "Zoek URL, host, proces… (of method:GET status:4xx)",
   "toolbar.searchTip": "Losse tekst zoekt in URL, host, procesnaam, exacte proces-ID, methode en status. Voorvoegsels beperken tot één veld: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: zoekt ook inhoud die naar schijf is weggeschreven. Zet - voor een veld of woord om het uit te sluiten (bijv. -host:cursor.sh of -cursor). Geavanceerd bewerkt verborgen hosts en processen met meer ruimte.",
   "toolbar.filters": "Advanced…",

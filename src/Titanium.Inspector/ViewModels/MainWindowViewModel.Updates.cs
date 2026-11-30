@@ -28,6 +28,52 @@ public sealed partial class MainWindowViewModel
 
         await AboutWindow.ShowAsync(owner);
     }
+
+    /// <summary>
+    ///     Removes the app, its root CA trust and its launchers. Runs <c>--uninstall</c> in a
+    ///     child process because the running binary cannot delete itself.
+    /// </summary>
+    private async Task UninstallLinuxAsync()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var owner = TryGetMainWindow();
+        var confirmed = await SimpleConfirmDialog.ShowAsync(
+            owner,
+            "Uninstall Titanium Inspector",
+            "Removes the system proxy setting, the trusted root certificate and the app menu entry. Settings and captured sessions are kept.",
+            accept: "Uninstall",
+            cancel: "Cancel",
+            height: 240).ConfigureAwait(true);
+        if (!confirmed)
+            return;
+
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+            {
+                SetOutcomeStatus("Could not find the Titanium Inspector binary.", StatusSeverity.Error, toastImportant: true);
+                return;
+            }
+
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                ArgumentList = { "--uninstall" },
+                UseShellExecute = false,
+            });
+            SetOutcomeStatus(
+                "Uninstalled. Settings and captured sessions were kept.",
+                StatusSeverity.Success,
+                toastImportant: true);
+        }
+        catch (Exception ex)
+        {
+            SetOutcomeStatus("Could not uninstall: " + ex.Message, StatusSeverity.Error, toastImportant: true);
+        }
+    }
     private void ReportUpToDateOrWarning(string message)
     {
         var upToDate = message.Contains("up to date", StringComparison.OrdinalIgnoreCase)

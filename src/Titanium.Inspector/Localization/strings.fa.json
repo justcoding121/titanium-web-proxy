@@ -72,6 +72,7 @@
   "menu.channelStable": "پایدار",
   "menu.channelBeta": "بتا",
   "menu.about": "درباره Titanium Inspector…",
+  "menu.uninstall": "حذف Titanium Inspector…",
   "toolbar.searchWatermark": "جستجوی URL، میزبان، فرایند… (یا method:GET status:4xx)",
   "toolbar.searchTip": "متن ساده در URL، میزبان، نام فرایند، شناسه دقیق فرایند، روش و وضعیت جستجو می‌کند. پیشوندها جستجو را به یک فیلد محدود می‌کنند: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. ‏body: بدنه‌هایی را هم که روی دیسک ریخته شده‌اند جستجو می‌کند. برای کنار گذاشتن یک فیلد یا واژه، پیش از آن - بگذارید (مثلاً -host:cursor.sh یا -cursor). پالایه‌ها میزبان‌ها و فرایندهای پنهان را با جای بیشتر ویرایش می‌کنند.",
   "toolbar.filters": "Advanced…",

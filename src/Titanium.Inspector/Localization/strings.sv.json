@@ -72,6 +72,7 @@
   "menu.channelStable": "Stabil",
   "menu.channelBeta": "Beta",
   "menu.about": "Om Titanium Inspector…",
+  "menu.uninstall": "Avinstallera Titanium Inspector…",
   "toolbar.searchWatermark": "Sök URL, värd, process… (eller method:GET status:4xx)",
   "toolbar.searchTip": "Ren text söker i URL, värd, processnamn, exakt process-ID, metod och status. Prefix begränsar till ett fält: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: söker också i innehåll som spillts till disk. Sätt - före ett fält eller ett ord för att utesluta det (t.ex. -host:cursor.sh eller -cursor). Filter redigerar dolda värdar och processer med mer utrymme.",
   "toolbar.filters": "Advanced…",

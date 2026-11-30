@@ -72,6 +72,7 @@
   "menu.channelStable": "Kararlı",
   "menu.channelBeta": "Beta",
   "menu.about": "Titanium Inspector hakkında…",
+  "menu.uninstall": "Titanium Inspector'ı kaldır…",
   "toolbar.searchWatermark": "URL, ana bilgisayar, işlem ara… (veya method:GET status:4xx)",
   "toolbar.searchTip": "Düz metin URL, ana bilgisayar, işlem adı, tam işlem kimliği, yöntem ve durumu arar. Önekler aramayı tek alanla sınırlar: method: status: host: url: process: pid: protocol: content-type: body: is:ws|grpc|tunnel|error hide:tunnel|image. body: diske dökülen gövdeleri de arar. Bir alanı veya sözcüğü dışlamak için başına - koyun (ör. -host:cursor.sh veya -cursor). Filtreler, gizli ana bilgisayarları ve işlemleri daha geniş bir alanda düzenler.",
   "toolbar.filters": "Advanced…",

@@ -332,6 +332,9 @@
                   AutomationProperties.AutomationId="MenuKeyboardShortcuts" />
         <MenuItem Header="{loc:Loc menu.about}" Command="{Binding OpenAboutCommand}"
                   AutomationProperties.AutomationId="MenuAbout" />
+        <MenuItem Header="{loc:Loc menu.uninstall}" Command="{Binding UninstallLinuxCommand}"
+                  IsVisible="{Binding IsLinuxHost}"
+                  AutomationProperties.AutomationId="MenuUninstall" />
       </MenuItem>
     </Menu>
     <Grid RowDefinitions="Auto,*,Auto">

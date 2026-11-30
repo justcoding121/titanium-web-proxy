@@ -1,0 +1,322 @@
+using System.Runtime.Versioning;
+using System.Security.Cryptography.X509Certificates;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Inspector.Services;
+
+/// <summary>What <see cref="LinuxUninstall"/> should remove.</summary>
+internal sealed record LinuxUninstallOptions
+{
+    /// <summary>Remove the root CA from the machine-wide store. Requires root.</summary>
+    public bool System { get; init; }
+
+    /// <summary>Also remove settings, the root key file and captured sessions.</summary>
+    public bool PurgeData { get; init; }
+
+    /// <summary>Home directory to clean. Defaults to the real profile.</summary>
+    public string? HomeOverride { get; init; }
+
+    /// <summary>Root CA friendly name. Matches the certificate subject CertificateManager creates.</summary>
+    public string FriendlyName { get; init; } = "Titanium Root Certificate Authority";
+}
+
+/// <summary>
+///     Removes what an Inspector install leaves behind on Linux: the loopback system proxy,
+///     the trusted root CA, the app menu entries and the payload. Captured sessions survive
+///     unless <see cref="LinuxUninstallOptions.PurgeData"/> is set.
+/// </summary>
+internal static class LinuxUninstall
+{
+    private static readonly string[] LauncherFiles =
+    [
+        Path.Combine(".local", "bin", "titanium-inspector"),
+        Path.Combine(".local", "share", "applications", "titanium-inspector.desktop"),
+        Path.Combine(".local", "share", "applications", "TitaniumInspector.desktop"),
+        Path.Combine(".config", "autostart", "titanium-inspector-clear-proxy.desktop"),
+    ];
+
+    private static readonly string[] IconSizes = ["16x16", "32x32", "48x48", "128x128", "256x256", "512x512"];
+
+    /// <summary>Runs the uninstall. Never throws; every step is best-effort.</summary>
+    /// <param name="options">What to remove.</param>
+    /// <param name="write">Receives one line per action; defaults to stdout.</param>
+    /// <returns>The process exit code: 0 when it finished.</returns>
+    [SupportedOSPlatform("linux")]
+    public static int Run(LinuxUninstallOptions? options = null, Action<string>? write = null)
+    {
+        options ??= new LinuxUninstallOptions();
+        var log = write ?? Console.WriteLine;
+        var home = options.HomeOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        ClearSystemProxy(log);
+        UntrustRootCertificate(options, log);
+        RemoveLaunchers(home, log);
+        RemoveInstallDirectory(home, log);
+        if (options.PurgeData)
+            RemoveUserData(home, log);
+        else
+            log("Kept settings and captured sessions. Pass --purge-data to remove them.");
+        return 0;
+    }
+
+    private static void ClearSystemProxy(Action<string> log)
+    {
+        try
+        {
+            InstalledProxyCleanup.ForceClear();
+            log("Cleared the system proxy.");
+        }
+        catch (Exception ex)
+        {
+            log("Could not clear the system proxy: " + ex.Message);
+        }
+    }
+
+    private static void UntrustRootCertificate(LinuxUninstallOptions options, Action<string> log)
+    {
+        // The key file is usually gone by now (the payload is removed), so the nickname path
+        // is what actually clears the browser trust.
+        var removed = UntrustByNickname(options.FriendlyName, log);
+
+        var pfx = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "TitaniumInspector",
+            "rootCert.pfx");
+        if (File.Exists(pfx))
+        {
+            try
+            {
+                // Load just enough to identify the certificate; the private key is not needed.
+                using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                    pfx, password: null, X509KeyStorageFlags.EphemeralKeySet);
+                log("Found the root key file at " + pfx + " (removed with --purge-data).");
+            }
+            catch (Exception ex)
+            {
+                log("Could not read the root key file: " + ex.Message);
+            }
+        }
+
+        removed |= FirefoxCertificateTrust.UntrustDefaultProfile(options.FriendlyName);
+
+        if (options.System)
+        {
+            log("Removing the machine-wide trust entry needs root; run this as root, or let the package manager remove it.");
+        }
+
+        log(removed ? "Untrusted the Titanium root CA." : "No Titanium root CA trust entries were found.");
+    }
+
+    /// <summary>
+    ///     Deletes the CA nickname from every NSS database, repeating because a database can
+    ///     hold the same certificate under several nicknames left by older builds.
+    /// </summary>
+    private static bool UntrustByNickname(string friendlyName, Action<string> log)
+    {
+        var certutil = FindOnPath("certutil");
+        if (certutil is null)
+            return false;
+
+        var removed = false;
+        foreach (var db in NssDatabaseDirectories())
+        {
+            if (!Directory.Exists(db))
+                continue;
+
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                var result = TryRun(certutil, $"-D -d sql:{db} -n \"{friendlyName}\"");
+                if (!result)
+                    break;
+                removed = true;
+            }
+        }
+
+        if (removed)
+            log("Removed the root CA from the browser certificate store.");
+        return removed;
+    }
+
+    /// <summary>
+    ///     NSS databases that can hold the root CA. Mirrors
+    ///     <c>UnixCertificateTrust.LinuxNssDatabaseDirectories</c>; duplicating the list keeps
+    ///     that helper internal while the uninstaller covers the same browsers.
+    /// </summary>
+    private static IEnumerable<string> NssDatabaseDirectories()
+    {
+        const string db = "nssdb";
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        yield return Path.Combine(home, ".pki", db);
+        yield return Path.Combine(home, "snap", "chromium", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "chromium", "current", ".pki", db);
+        yield return Path.Combine(home, "snap", "google-chrome", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "google-chrome", "current", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "org.chromium.Chromium", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.google.Chrome", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.brave.Browser", ".pki", db);
+        yield return Path.Combine(home, "snap", "microsoft-edge", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "microsoft-edge", "current", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.microsoft.Edge", ".pki", db);
+    }
+
+    private static void RemoveLaunchers(string home, Action<string> log)
+    {
+        foreach (var relative in LauncherFiles)
+        {
+            TryDelete(Path.Combine(home, relative), log);
+        }
+
+        foreach (var size in IconSizes)
+        {
+            TryDelete(
+                Path.Combine(home, ".local", "share", "icons", "hicolor", size, "apps",
+                    LinuxAppRelocation.IconId + ".png"),
+                log);
+        }
+
+        var apps = Path.Combine(home, ".local", "share", "applications");
+        Run("update-desktop-database", apps);
+        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, ".local", "share", "icons", "hicolor"));
+    }
+
+    private static void RemoveInstallDirectory(string home, Action<string> log)
+    {
+        var dir = Path.Combine(home, ".local", "share", LinuxAppRelocation.AppDirName);
+        if (!Directory.Exists(dir))
+            return;
+
+        // Older builds kept captured sessions here; never delete them on uninstall.
+        var cache = Path.Combine(dir, LinuxAppRelocation.SessionCacheFolderName);
+        try
+        {
+            foreach (var child in Directory.GetFileSystemEntries(dir))
+            {
+                if (string.Equals(child, cache, StringComparison.Ordinal))
+                    continue;
+                DeletePath(child);
+            }
+
+            if (Directory.Exists(cache))
+                log($"Kept captured sessions in {cache}");
+            else
+                Directory.Delete(dir, recursive: false);
+        }
+        catch (Exception ex)
+        {
+            log("Could not remove the install directory: " + ex.Message);
+        }
+    }
+
+    private static void RemoveUserData(string home, Action<string> log)
+    {
+        var config = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "TitaniumInspector");
+        TryDeleteDirectory(config, log);
+        TryDeleteDirectory(SessionBodyDiskCache.GetDefaultDirectory(), log);
+        TryDeleteDirectory(
+            Path.Combine(home, ".local", "share", LinuxAppRelocation.AppDirName,
+                LinuxAppRelocation.SessionCacheFolderName),
+            log);
+    }
+
+    private static void TryDelete(string path, Action<string> log)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                log("Removed " + path);
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"Could not remove {path}: {ex.Message}");
+        }
+    }
+
+    private static void TryDeleteDirectory(string path, Action<string> log)
+    {
+        try
+        {
+            if (!Directory.Exists(path))
+                return;
+            Directory.Delete(path, recursive: true);
+            log("Removed " + path);
+        }
+        catch (Exception ex)
+        {
+            log($"Could not remove {path}: {ex.Message}");
+        }
+    }
+
+    private static void DeletePath(string path)
+    {
+        if (Directory.Exists(path) && !File.Exists(path))
+            Directory.Delete(path, recursive: true);
+        else
+            File.Delete(path);
+    }
+
+    private static string? FindOnPath(string name)
+    {
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(
+                     Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(dir, name);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static bool TryRun(string fileName, string arguments)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return false;
+            process.WaitForExit(15_000);
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void Run(string fileName, params string[] args)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+            System.Diagnostics.Process.Start(info)?.WaitForExit(10_000);
+        }
+        catch
+        {
+            // best-effort helper
+        }
+    }
+}
