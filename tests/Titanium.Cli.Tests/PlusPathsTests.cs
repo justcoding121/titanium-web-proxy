@@ -183,7 +183,7 @@ public class PlusPathsTests
     }
 
     /// <summary>
-    /// The incomplete-bundle and mismatch branches do not need real Unix modes: only the
+    /// The incomplete-bundle and mismatch branches do not need real Unix modes; only the
     /// world-writable guard does. These two therefore run on every host.
     /// </summary>
     [TestMethod]
@@ -201,6 +201,14 @@ public class PlusPathsTests
 
         Assert.IsNull(module);
         Assert.IsNotNull(warning);
+        if (OperatingSystem.IsLinux() && PlusLoader.IsWritableByOtherUsers(plugin))
+        {
+            // The runner's umask made the folder unsafe, so the safety guard legitimately answers
+            // first. That is the documented precedence; prove it rather than the other message.
+            StringAssert.Contains(warning, "writable by other users");
+            return;
+        }
+
         StringAssert.Contains(warning, plugin);
         StringAssert.Contains(warning, "incomplete");
     }
@@ -217,6 +225,12 @@ public class PlusPathsTests
 
         Assert.IsNull(module);
         Assert.IsNotNull(warning);
+        if (OperatingSystem.IsLinux() && PlusLoader.IsWritableByOtherUsers(plugin))
+        {
+            StringAssert.Contains(warning, "writable by other users");
+            return;
+        }
+
         // Any version mismatch must be reported with a reason and a next step, not dropped.
         Assert.IsTrue(
             warning.Contains("older than CLI", StringComparison.Ordinal)
