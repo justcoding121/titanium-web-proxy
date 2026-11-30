@@ -195,11 +195,12 @@ jobs:
           fi
           if [ -n "${AB_BASELINE_PROBE_ARGS:-}" ]; then
             # shellcheck disable=SC2206
-            for a in $AB_BASELINE_PROBE_ARGS; do extra+=(--baseline-probe-arg "$a"); done
+            # The `=` form, so a value that starts with `--` (a probe flag) is not read as an option.
+            for a in $AB_BASELINE_PROBE_ARGS; do extra+=("--baseline-probe-arg=$a"); done
           fi
           if [ -n "${AB_CANDIDATE_PROBE_ARGS:-}" ]; then
             # shellcheck disable=SC2206
-            for a in $AB_CANDIDATE_PROBE_ARGS; do extra+=(--candidate-probe-arg "$a"); done
+            for a in $AB_CANDIDATE_PROBE_ARGS; do extra+=("--candidate-probe-arg=$a"); done
           fi
           python3 tools/RpsLoadProbe/rps-ab-run.py \
             --baseline-probe "$RUNNER_TEMP/ab-bin/baseline/run-probe.sh" \
