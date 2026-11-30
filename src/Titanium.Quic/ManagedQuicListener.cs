@@ -273,6 +273,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     bool backlog = next.IsCompleted;
                     UdpReceived received = await next.ConfigureAwait(false);
                     immediate = 0;
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
+#endif
                     if (QuicPathCounters.Enabled)
                     {
                         QuicPathCounters.ListenerPass(1);
@@ -350,6 +353,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     }
 
                     await CompleteBatchAsync(touched).ConfigureAwait(false);
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
+#endif
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {

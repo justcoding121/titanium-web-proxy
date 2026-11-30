@@ -6,6 +6,10 @@
     <PackageId>Titanium.Quic</PackageId>
     <PackageTags>quic;http3;managed</PackageTags>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(QuicTrace)' == 'true'">
+    <!-- The quic-trace benchmark probe. A normal build never defines this, so the trace ring and every call site are absent. -->
+    <DefineConstants>$(DefineConstants);QUIC_TRACE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Titanium.Tls\Titanium.Tls.csproj" />
     <ProjectReference Include="..\Titanium.Quic.UdpOffload\Titanium.Quic.UdpOffload.csproj" />

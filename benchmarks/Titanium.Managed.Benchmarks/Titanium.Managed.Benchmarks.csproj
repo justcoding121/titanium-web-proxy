@@ -9,6 +9,10 @@
     <AssemblyOriginatorKeyFile>StrongNameKey.snk</AssemblyOriginatorKeyFile>
     <RootNamespace>Titanium.Managed.Benchmarks</RootNamespace>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(QuicTrace)' == 'true'">
+    <!-- Build with -p:QuicTrace=true to compile probe quic-trace and the matching trace ring in Titanium.Quic. -->
+    <DefineConstants>$(DefineConstants);QUIC_TRACE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.14.0" />
   </ItemGroup>

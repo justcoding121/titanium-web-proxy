@@ -47,6 +47,15 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-trace")
+        {
+            int transfers = args.Length > 1 && int.TryParse(args[1], out int parsedTransfers) ? parsedTransfers : 2000;
+            int warmup = args.Length > 2 && int.TryParse(args[2], out int parsedTraceWarmup) ? parsedTraceWarmup : 3000;
+            bool timeline = args.Length > 3 && string.Equals(args[3], "timeline", StringComparison.OrdinalIgnoreCase);
+            QuicTraceProbe.Run(transfers, warmup, timeline);
+            return;
+        }
+
         if (kind is "bulk")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;

@@ -346,6 +346,9 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             while (true)
             {
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
+#endif
                 if (count == 1)
                 {
                     await _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token).ConfigureAwait(false);
@@ -354,6 +357,10 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     await _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token).ConfigureAwait(false);
                 }
+
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, count);
+#endif
 
                 if (!more)
                 {
@@ -571,6 +578,9 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
                     immediate = 0;
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
+#endif
                     if (QuicPathCounters.Enabled)
                     {
                         QuicPathCounters.ClientPass(1);
@@ -580,6 +590,9 @@ internal sealed class QuicConnectionSession : IDisposable
                     Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
                     NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, 1);
+#endif
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {

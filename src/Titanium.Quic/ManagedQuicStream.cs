@@ -79,6 +79,9 @@ public sealed class ManagedQuicStream : Stream
     /// <returns>The number of bytes copied, or zero when the connection is closed and nothing remains.</returns>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.ReadEnter, _session.LocalEndPoint.Port, 0);
+#endif
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -97,6 +100,9 @@ public sealed class ManagedQuicStream : Stream
                     await _session.FlushAsync().ConfigureAwait(false);
                 }
 
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, _session.LocalEndPoint.Port, count);
+#endif
                 return count;
             }
 
@@ -105,7 +111,13 @@ public sealed class ManagedQuicStream : Stream
                 return 0;
             }
 
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadWait, _session.LocalEndPoint.Port, 0);
+#endif
             await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _session.LocalEndPoint.Port, 0);
+#endif
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.ReaderResume();
@@ -125,9 +137,18 @@ public sealed class ManagedQuicStream : Stream
             return;
         }
 
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.WriteBegin, _session.LocalEndPoint.Port, buffer.Length);
+#endif
         _session.Send((ulong)Id, buffer.Span);
         _written += (ulong)buffer.Length;
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
+#endif
         await _session.FlushAsync().ConfigureAwait(false);
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
+#endif
     }
 
     /// <summary>Sends the end of the stream.</summary>
@@ -182,6 +203,9 @@ public sealed class ManagedQuicStream : Stream
             _signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.Notify, _session.LocalEndPoint.Port, 0);
+#endif
         current.TrySetResult(true);
         if (QuicPathCounters.Enabled)
         {
