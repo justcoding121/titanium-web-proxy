@@ -438,9 +438,6 @@ internal sealed class QuicConnectionSession : IDisposable
     // Timers that are all due at once are handled in one pass. More back-to-back passes than this mean a stuck deadline.
     internal const int MaxImmediateTimeouts = 16;
 
-    // Datagrams read back to back, while the socket already holds the next one, before readers are woken and the flush runs.
-    internal const int MaxReceiveBurst = 16;
-
     internal static readonly TimeSpan StuckTimerRetry = TimeSpan.FromMilliseconds(1);
 
     private const int DrainBufferBytes = 65536;
@@ -543,21 +540,11 @@ internal sealed class QuicConnectionSession : IDisposable
                     immediate = 0;
                     PathInfo path = PathOf(LocalEndPoint, RemoteEndPoint);
                     Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
-
-                    // Datagrams that are already queued run through Handle alone, and the reader wake-ups and the flush happen once per burst.
-                    for (int burst = 0; burst < MaxReceiveBurst && _transport.DatagramPending; burst++)
-                    {
-                        received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
-                        path = PathOf(LocalEndPoint, RemoteEndPoint);
-                        Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
-                    }
-
                     NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    NotifyStreams();
                     Timeout(TimeProvider.System.GetUtcNow());
                     await FlushAsync().ConfigureAwait(false);
                 }
