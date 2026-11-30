@@ -140,18 +140,20 @@ internal ref struct QuicFrameReader
         }
 
         _rest = _rest[used..];
-        if (!ReadBody(type, ranges, ref frame))
+        QuicFrame decoded = default;
+        if (!ReadBody(type, ranges, ref decoded))
         {
             frame = default;
             return Error == 0 ? Fail(FrameEncodingError) : false;
         }
 
-        if (!Allowed(frame, _packet))
+        if (!Allowed(decoded, _packet))
         {
             frame = default;
             return Fail(ProtocolViolation);
         }
 
+        frame = decoded;
         _sawFrame = true;
         return true;
     }
