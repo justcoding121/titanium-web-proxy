@@ -232,9 +232,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool TryAllocateRemote(bool unidirectional, out ulong id) => _flow.TryAllocateRemote(unidirectional, out id);
 
-    internal int CopyDelivered(ulong streamId, int offset, Span<byte> destination) => _flow.CopyDelivered(streamId, offset, destination);
+    internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination) => _flow.CopyDelivered(streamId, offset, destination);
 
-    internal bool IsStreamReadClosed(ulong streamId, int offset) => _flow.IsStreamReadClosed(streamId, offset);
+    internal bool IsStreamReadClosed(ulong streamId, long offset) => _flow.IsStreamReadClosed(streamId, offset);
+
+    internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead) => _flow.FastForwardReceiveForTest(streamId, offset, ahead);
+
+    internal void FastForwardSendForTest(ulong streamId, long offset, ulong ahead) => _flow.FastForwardSendForTest(streamId, offset, ahead);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void FinishStream(ulong streamId)
@@ -285,7 +289,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    internal bool TryExtendReadWindow(ulong streamId, int consumed, out ulong streamLimit, out ulong connectionLimit) =>
+    internal bool TryExtendReadWindow(ulong streamId, long consumed, out ulong streamLimit, out ulong connectionLimit) =>
         _flow.TryExtendReadWindow(streamId, consumed, out streamLimit, out connectionLimit);
 
     internal void InjectApplicationPayload(ReadOnlySpan<byte> payload) => TakePayload(QuicPacketKind.OneRtt, payload);

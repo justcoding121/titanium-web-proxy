@@ -172,7 +172,7 @@ internal sealed class QuicFlow
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool TryExtendReadWindow(ulong streamId, int consumed, out ulong streamLimit, out ulong connectionLimit)
+    internal bool TryExtendReadWindow(ulong streamId, long consumed, out ulong streamLimit, out ulong connectionLimit)
     {
         streamLimit = 0;
         connectionLimit = 0;
@@ -344,8 +344,40 @@ internal sealed class QuicFlow
     internal bool TryAllocateRemote(bool unidirectional, out ulong id) =>
         TryAllocate(unidirectional, local: false, out id);
 
+    /// <summary>
+    /// Test hook. Moves a stream's receive side to <paramref name="offset"/>, as if the application had read that many bytes,
+    /// so a test crosses a 2 GiB offset without moving 2 GiB. The window ahead of the offset is <paramref name="ahead"/> bytes.
+    /// </summary>
+    internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead)
+    {
+        StreamFlow stream = Open(streamId);
+        stream.Incoming.FastForward((ulong)offset);
+        stream.Receive.FastForward(offset);
+        _dataReceived = _dataReceived - stream.ReceivedEnd + (ulong)offset;
+        stream.ReceivedEnd = (ulong)offset;
+        stream.AppConsumed = (ulong)offset;
+        stream.RaiseReceiveLimit((ulong)offset + ahead);
+        if (_localMaxData < _dataReceived + ahead)
+        {
+            _localMaxData = _dataReceived + ahead;
+        }
+    }
+
+    /// <summary>Test hook. Moves a stream's send side to <paramref name="offset"/> with <paramref name="ahead"/> bytes of credit.</summary>
+    internal void FastForwardSendForTest(ulong streamId, long offset, ulong ahead)
+    {
+        StreamFlow stream = Open(streamId);
+        long before = stream.Send.Credited;
+        stream.Send.FastForward(offset);
+        stream.SendLimit = (ulong)offset + ahead;
+        _dataSent += (ulong)(offset - before);
+        if (_peerMaxData < _dataSent + ahead)
+        {
+            _peerMaxData = _dataSent + ahead;
+        }
+    }
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal int CopyDelivered(ulong streamId, int offset, Span<byte> destination)
+    internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination)
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < 0 || destination.IsEmpty)
         {
@@ -355,7 +387,7 @@ internal sealed class QuicFlow
         return stream.Receive.CopyTo(offset, destination);
     }
 
-    internal bool IsStreamReadClosed(ulong streamId, int offset)
+    internal bool IsStreamReadClosed(ulong streamId, long offset)
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < stream.Receive.End)
         {
@@ -799,6 +831,15 @@ internal sealed class QuicSendBuffer
         _end = at;
     }
 
+    /// <summary>Test hook. Drops every held block and restarts the offsets at <paramref name="offset"/>.</summary>
+    internal void FastForward(long offset)
+    {
+        Discard();
+        _framed = offset;
+        _credited = offset;
+        _end = offset;
+    }
+
     /// <summary>Marks bytes up to the end of the pending region as counted against flow control.</summary>
     internal void Credit(int count) => _credited += count;
 
@@ -962,6 +1003,14 @@ internal sealed class QuicReceiveRing : IReceiveSink
         return count;
     }
 
+    /// <summary>Test hook. Drops every held block and restarts the offsets at <paramref name="offset"/>.</summary>
+    internal void FastForward(long offset)
+    {
+        Discard();
+        _base = offset;
+        _end = offset;
+    }
+
     /// <summary>The first byte the stream ever delivered, kept after the ring releases it.</summary>
     internal byte First() => _first;
 
@@ -1105,6 +1154,13 @@ internal sealed class QuicReassembly
         {
             _cap = cap;
         }
+    }
+
+    /// <summary>Test hook. Drops held pieces and moves the in-order cursor to <paramref name="offset"/>.</summary>
+    internal void FastForward(ulong offset)
+    {
+        Discard();
+        _cursor = offset;
     }
 
     internal void Discard()

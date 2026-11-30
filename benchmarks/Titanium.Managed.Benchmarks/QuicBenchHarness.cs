@@ -266,17 +266,29 @@ internal static class QuicBenchHarness
     {
         var buffer = new byte[64 * 1024];
         int read = 0;
-        while (read < total)
-        {
-            int count = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, total - read))).ConfigureAwait(false);
-            if (count == 0)
-            {
-                throw new EndOfStreamException("The transfer ended early.");
-            }
 
-            read += count;
+        // A stalled transfer must fail the run. The budget covers one whole transfer, and a healthy one takes microseconds.
+        using var budget = new CancellationTokenSource(ReadBudget);
+        try
+        {
+            while (read < total)
+            {
+                int count = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, total - read)), budget.Token).ConfigureAwait(false);
+                if (count == 0)
+                {
+                    throw new EndOfStreamException("The transfer ended early.");
+                }
+
+                read += count;
+            }
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The transfer stalled after {read} of {total} bytes within {ReadBudget.TotalSeconds:F0} seconds.");
         }
     }
+
+    private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(30);
 
     private static void RequireEphemeral(int port)
     {

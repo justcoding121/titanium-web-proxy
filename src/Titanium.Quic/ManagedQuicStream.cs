@@ -16,7 +16,7 @@ public sealed class ManagedQuicStream : Stream
 
     private TaskCompletionSource<bool> _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private int _offset;
+    private long _offset;
 
     private ulong _written;
 
@@ -157,6 +157,20 @@ public sealed class ManagedQuicStream : Stream
     }
 
     internal string CloseDiagnostics() => _session.CloseDiagnostics();
+
+    /// <summary>Test hook. Moves this stream's receive offset to <paramref name="offset"/> without moving that many bytes on the wire.</summary>
+    internal void FastForwardReceiveForTest(long offset, ulong ahead)
+    {
+        _session.FastForwardReceiveForTest((ulong)Id, offset, ahead);
+        _offset = offset;
+    }
+
+    /// <summary>Test hook. Moves this stream's send offset to <paramref name="offset"/> without moving that many bytes on the wire.</summary>
+    internal void FastForwardSendForTest(long offset, ulong ahead)
+    {
+        _session.FastForwardSendForTest((ulong)Id, offset, ahead);
+        _written = (ulong)offset;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Notify()

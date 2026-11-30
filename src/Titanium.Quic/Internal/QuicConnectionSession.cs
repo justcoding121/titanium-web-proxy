@@ -126,7 +126,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
     /// <summary>Raises the flow-control window after the application read. Returns true when credit was staged and needs a flush.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool ExtendReadWindow(ulong streamId, int consumed)
+    internal bool ExtendReadWindow(ulong streamId, long consumed)
     {
         lock (_gate)
         {
@@ -241,7 +241,7 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal int CopyDelivered(ulong streamId, int offset, Span<byte> destination)
+    internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination)
     {
         lock (_gate)
         {
@@ -250,11 +250,27 @@ internal sealed class QuicConnectionSession : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool IsStreamReadClosed(ulong streamId, int offset)
+    internal bool IsStreamReadClosed(ulong streamId, long offset)
     {
         lock (_gate)
         {
             return _core.IsStreamReadClosed(streamId, offset);
+        }
+    }
+
+    internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead)
+    {
+        lock (_gate)
+        {
+            _core.FastForwardReceiveForTest(streamId, offset, ahead);
+        }
+    }
+
+    internal void FastForwardSendForTest(ulong streamId, long offset, ulong ahead)
+    {
+        lock (_gate)
+        {
+            _core.FastForwardSendForTest(streamId, offset, ahead);
         }
     }
 
