@@ -389,6 +389,52 @@ Remaining cost, for an accepted-shortfall decision: the managed bulk cell is 316
 
 - **BLOCKED.** The linuxmini QUIC 64 KiB bulk cell is 0.45 (0.39 in a second set), below the 0.98 floor. The handshake (1.47) and 100-byte (1.19) cells pass. The shortfall is recorded here as a candidate for an accepted-shortfall decision; the Inspector default is not flipped.
 
+### QUIC per-packet cost
+
+Not a playbook entry and not a PQ id. This is sub-plan 06c: the per-packet cost that is left after the datagram path redesign (the bulk cell was 0.45 at `92611a08d`). One stage per commit, each re-measured on linuxmini (governor `powersave`) and kept only if bulk improves by at least 3% and the handshake and 100-byte cells do not regress by more than 1%; otherwise the commit is reverted with its own revert commit and the numbers stay here.
+
+#### Stage 1: decrypt a received datagram in the pooled receive buffer (reverted)
+
+Profile before the edit, linuxmini, tree `5577d4a1a`:
+
+- `probe quic-loop managed bulk 6`, three runs: 263.2, 268.7, 264.4 µs per 64 KiB transfer (two more runs in the alternation read 257.7 and 256.5); platform 144.3, 124.9, 128.8 µs. Allocation per transfer on all threads 229,349 to 229,638 bytes, 137.3 KB of it on the caller thread (platform 66.3 to 66.9 KB), about 660 gen0 collections in 6 s. Counters per transfer: 64.2 listener datagrams in 2.5 wakes (25.2 per wake), 4.5 client wakes, 4.3 ACK-only datagrams, 14.8 reader notifications, 5.8 reader wake-ups, 12.4 send calls, 68.6 datagrams sent, 34.5 thread-pool items. `probe alloc` prints only the TLS record cells (all zero); it does not cover QUIC.
+- `sudo -n perf record -F 5000 -g -p <pid>` with `DOTNET_PerfMapEnabled=1` (4 s, 118,493 samples): `ManagedQuicListener.RunAsync` 14.1% inclusive; `UdpSocketTransport.ReceiveAsync` with the continuations it runs inline 19.0%; `FlushAsync` 11.3%; `AcceptDatagramAsync` 7.2% inclusive (0.41% self), of which `QuicConnectionCore.AcceptDatagram` is 7.25%, `QuicPacketProtector.Open` 4.6%, `Seal` 4.3%. Self time: kernel `entry_SYSRETQ_unsafe_stack` 9.6%, `ERR_clear_error` 2.4%, `LowLevelLifoSemaphore.Wait` 1.25%, `cfree` 1.1%, `__memset_avx512` 0.95%, `Memmove` 0.72%. No managed frame above 1% is the copy; the copy shows up as allocation and gen0 work, not as a hot frame.
+- `dotnet-trace collect --profile cpu-sampling` is rejected in this tool version ("does not apply to `dotnet-trace collect`"), so the trace is `sudo -n dotnet-trace collect-linux --profile cpu-sampling -p <pid> --duration 00:00:05` (system-wide events, 1.7 MB): 36.6% of samples under a system call, `sched_yield` 30.8%, `LowLevelLifoSemaphore.Wait` 32.4% (idle pool threads), `ThreadPoolWorkQueue.Dispatch` 18.5%, `UdpSocketTransport.ReceiveAsync` 16.1% inclusive.
+
+Hypothesis: the listener copies every datagram it receives into a new `byte[received.Count]` (about 1200 bytes, 64 per transfer, 77 KB of the 229 KB) and a datagram that arrives in a `recvmmsg` batch is copied again with `.ToArray()`. The cores take a `ReadOnlySpan<byte>`, so the copy buys nothing, and removing it should cut about 70 KB per transfer and the gen0 collections that go with it.
+
+Change (`ManagedQuicListener`): `AcceptDatagramAsync` takes a `ReadOnlySpan<byte>` and is no longer an `async` method, so the receive path and the batch path both pass a slice of the pooled receive buffer (or of the batch storage) straight to `QuicConnectionSession.Handle`. The two steps that wait (the unknown-version reply and the certificate callback) moved into helpers that never see the span; the version-negotiation reply is built into its own 64-byte array before anything waits. Where the span could be retained past the call, checked one by one: `QuicConnectionCore.HandleDatagram` and `AcceptDatagram` take the span, copy the packet into a pooled buffer to open it (so nothing aliases the receive buffer) and copy what they keep (`_peerSourceId`, the Retry and Initial tokens, held 1-RTT payloads, path-challenge data); `TryDestination` returns either a tracked connection's own ID or a `ToArray()` of the destination ID, so a new connection never points into the buffer; the certificate callback runs after `Handle` returned and gets no datagram; the loop posts its next receive into the buffer only after the synchronous part of the accept returned (every receive is awaited in sequence, and a kept receive is posted after the batch is completed); the queued datagrams are spans over pinned batch storage that is released after the loop, and each is consumed before its accept returns. The injected path (`HandleDatagramAsync`) still copies, because its `ReadOnlyMemory` belongs to the caller until its task completes and it is not the pooled receive buffer. The client loop already decrypted in place from its pooled buffer. Staged packets are not pooled in this stage, and AEAD lifetime, framing, wakes, and the receive thread are untouched.
+
+Result, linuxmini, base tree `5577d4a1a` against the change, built from a clean copy of each, same session:
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| `probe quic-loop managed bulk 6`, µs per transfer | 263.2, 268.7, 264.4, 257.7, 256.5 | 267.8, 242.7, 245.1 |
+| Allocated per transfer, all threads (probe) | 229,349 to 229,638 B | 160,000 to 160,379 B (-30%) |
+| Allocated per transfer (BenchmarkDotNet) | 225,392 B | 158,776 B |
+| gen0 collections per 6 s probe run | 648 to 685 | 433 to 475 |
+| Counters per transfer | 25.2 datagrams per wake, 12.4 sends, 34.5 pool items | 24.5 datagrams per wake, 12.8 sends, 35.4 pool items |
+
+BenchmarkDotNet, Release, three runs per arm, median of the run medians (block 1 is the measurement the rule is applied to; block 2 repeated it with the new tree first):
+
+| Block | Cell | Before | After | Change |
+| --- | --- | ---: | ---: | ---: |
+| 1, base first | Bulk 64 KiB | 334.70 µs | 344.19 µs | +2.8% (slower) |
+| 1 | Handshake | 1224.14 µs | 1224.18 µs | 0.0% |
+| 1 | Small 100-byte | 34.46 µs | 36.11 µs | +4.8% |
+| 2, new first | Bulk 64 KiB | 405.76 µs | 350.95 µs | -13.5% |
+| 2 | Handshake | 1240.08 µs | 1281.24 µs | +3.3% |
+| 2 | Small 100-byte | 34.23 µs | 32.34 µs | -5.5% |
+| pooled, 6 runs | Bulk 64 KiB | 358.26 µs | 347.57 µs | -3.0% (2.98%) |
+| pooled | Handshake | 1230.97 µs | 1244.40 µs | +1.1% |
+| pooled | Small 100-byte | 34.35 µs | 34.24 µs | -0.3% |
+
+Platform medians in block 1 (after tree): bulk 138.04 µs, handshake 1972.68 µs, small 48.25 µs, which gives ratios of bulk 0.401, handshake 1.611, small 1.336. The managed bulk run medians of the base tree alone span 333 to 429 µs, so one block cannot resolve 3%.
+
+Gates on the change: `Titanium.Quic.Tests` (216 tests, the `Slow` category excluded) passed in Release on Windows and on linuxmini, each with the offload on and with `TITANIUM_UDP_OFFLOAD=0`, so the two-peer batch, timer-under-load, starvation, and rebinding tests stayed green; the `Perf` guards (Quic 1 of 1, Tls 3 of 3) and the 41 H3 and MASQUE proxy integration tests passed.
+
+- **Reverted** (its own revert commit). Block 1 has bulk slower by 2.8% and the 100-byte cell slower by 4.8%; block 2 has bulk 13.5% faster but the handshake 3.3% slower; the pooled six-run medians have bulk 2.98% faster (just under the 3% bar) and the handshake 1.1% slower (over the 1% bar). No view clears both bars. The allocation target worked as designed (69 KB less per transfer and a third fewer gen0 collections), but the copy was not the serial cost of the transfer: the time per transfer in the probe moved by at most 5%, inside the spread. Stage 2 (pool the staged-packet buffers) is measured against the tree before this stage.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
