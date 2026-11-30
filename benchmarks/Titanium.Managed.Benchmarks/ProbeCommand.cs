@@ -27,6 +27,24 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "handshake-cold")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            TransportKind transport = args.Length > 2 && string.Equals(args[2], "loopback", StringComparison.OrdinalIgnoreCase) ? TransportKind.Loopback : TransportKind.Memory;
+            int blocks = args.Length > 3 && int.TryParse(args[3], out int parsedBlocks) ? parsedBlocks : 12;
+            PrintHandshakeCold(stack, transport, blocks);
+            return;
+        }
+
+        if (kind is "handshake-loop")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            TransportKind transport = args.Length > 2 && string.Equals(args[2], "loopback", StringComparison.OrdinalIgnoreCase) ? TransportKind.Loopback : TransportKind.Memory;
+            int seconds = args.Length > 3 && int.TryParse(args[3], out int parsedSeconds) ? parsedSeconds : 10;
+            PrintHandshakeLoop(stack, transport, seconds);
+            return;
+        }
+
         if (kind is "machine" or "all")
         {
             PrintMachine();
@@ -60,6 +78,46 @@ internal static class ProbeCommand
         }
     }
 
+    private static void PrintHandshakeCold(StackKind stack, TransportKind transport, int blocks)
+    {
+        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        var line = new System.Text.StringBuilder();
+        for (int block = 0; block < blocks; block++)
+        {
+            var watch = Stopwatch.StartNew();
+            for (int i = 0; i < 20; i++)
+            {
+                using OpenedConnection connection = TlsBenchHarness.Open(stack, transport, certificate, gear: null);
+            }
+
+            watch.Stop();
+            line.Append($" {watch.Elapsed.TotalMicroseconds / 20:F0}");
+        }
+
+        Console.WriteLine($"handshake-cold stack={stack} transport={transport} us-per-handshake-by-block-of-20:{line}");
+    }
+
+    private static void PrintHandshakeLoop(StackKind stack, TransportKind transport, int seconds)
+    {
+        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        for (int i = 0; i < 200; i++)
+        {
+            using OpenedConnection warm = TlsBenchHarness.Open(stack, transport, certificate, gear: null);
+        }
+
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        var watch = Stopwatch.StartNew();
+        int count = 0;
+        while (watch.Elapsed.TotalSeconds < seconds)
+        {
+            using OpenedConnection connection = TlsBenchHarness.Open(stack, transport, certificate, gear: null);
+            count++;
+        }
+
+        watch.Stop();
+        Console.WriteLine($"handshake-loop stack={stack} transport={transport} count={count} us-per-handshake={watch.Elapsed.TotalMicroseconds / count:F1} client-thread-bytes-per-handshake={(GC.GetAllocatedBytesForCurrentThread() - allocatedBefore) / count}");
+    }
+
     private static void PrintLadder()
     {
         Span<byte> scalar = stackalloc byte[32];
@@ -68,8 +126,14 @@ internal static class ProbeCommand
         RandomNumberGenerator.Fill(scalar);
         point[0] = 9;
         X25519.ScalarMult(scalar, point, output);
+        var warmup = Stopwatch.StartNew();
+        while (warmup.ElapsedMilliseconds < 1500)
+        {
+            X25519.ScalarMult(scalar, point, output);
+        }
+
         var watch = Stopwatch.StartNew();
-        const int count = 200;
+        const int count = 2000;
         for (int i = 0; i < count; i++)
         {
             X25519.ScalarMult(scalar, point, output);
