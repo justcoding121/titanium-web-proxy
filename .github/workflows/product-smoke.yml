@@ -111,6 +111,7 @@ jobs:
           chmod +x tools/packaging/smoke/cli-update-ignores-proxy.sh tools/packaging/smoke/cli-upgrade-from-published.sh \
             tools/packaging/smoke/cli-package-lifecycle.sh tools/packaging/smoke/cli-update-package-managed.sh \
             tools/packaging/smoke/cli-prerm-units.sh tools/packaging/smoke/inspector-prerm-actions.sh \
+            tools/packaging/smoke/installer-network.sh \
             tools/packaging/smoke/enforce.sh
           bash tools/packaging/smoke/cli-update-ignores-proxy.sh --self-test
           bash tools/packaging/smoke/cli-upgrade-from-published.sh --self-test
@@ -120,6 +121,7 @@ jobs:
           bash tools/packaging/smoke/plus-lifecycle.sh --self-test
           bash tools/packaging/smoke/cli-prerm-units.sh --self-test
           bash tools/packaging/smoke/inspector-prerm-actions.sh --self-test
+          bash tools/packaging/smoke/installer-network.sh --self-test
           pwsh -NoProfile -File tools/packaging/smoke/cli-service-lifecycle.ps1 -SelfTest
           pwsh -NoProfile -File tools/packaging/smoke/plus-lifecycle.ps1 -SelfTest
           bash -n tools/packaging/smoke/kind-chart-common.sh
@@ -464,6 +466,13 @@ jobs:
           path: dist/plus
           run-id: ${{ inputs.artifact_run_id != '' && inputs.artifact_run_id || github.run_id }}
           github-token: ${{ github.token }}
+      - name: FUSE, xvfb and desktop tools for the AppImage and installer smokes
+        run: |
+          # appimage-mount-run.sh refuses to pass unless a real FUSE mount happens, and
+          # libfuse2 is what a type-2 AppImage needs. desktop-file-validate checks the entry.
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse2t64 xvfb desktop-file-utils || \
+            sudo apt-get install -y fuse3 libfuse2 xvfb desktop-file-utils
       - name: Published assets
         if: github.event_name == 'schedule' || inputs.source == 'release-tag'
         env:
@@ -501,6 +510,9 @@ jobs:
           fi
           bash tools/packaging/smoke/enforce.sh linux-packages-x64 -- \
             bash tools/packaging/smoke/linux-package-matrix.sh dist linux-x64
+          # Real download, signature and checksum through the published install.sh.
+          bash tools/packaging/smoke/enforce.sh installer-network -- \
+            bash tools/packaging/smoke/installer-network.sh
           bash tools/packaging/smoke/enforce.sh linux-packages-musl-x64 -- \
             bash tools/packaging/smoke/linux-package-matrix.sh dist linux-musl-x64
           deb="$(find dist -name 'Titanium.Cli-linux-x64.deb' | head -1)"
@@ -574,6 +586,13 @@ jobs:
           path: dist/cli
           run-id: ${{ inputs.artifact_run_id != '' && inputs.artifact_run_id || github.run_id }}
           github-token: ${{ github.token }}
+      - name: FUSE, xvfb and desktop tools for the AppImage and installer smokes
+        run: |
+          # appimage-mount-run.sh refuses to pass unless a real FUSE mount happens, and
+          # libfuse2 is what a type-2 AppImage needs. desktop-file-validate checks the entry.
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse2t64 xvfb desktop-file-utils || \
+            sudo apt-get install -y fuse3 libfuse2 xvfb desktop-file-utils
       - name: Published assets
         if: github.event_name == 'schedule' || inputs.source == 'release-tag'
         env:
