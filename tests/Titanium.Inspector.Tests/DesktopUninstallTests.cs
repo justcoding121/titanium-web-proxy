@@ -18,6 +18,9 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public class DesktopUninstallTests
 {
+    private static readonly string[] AllSteps = ["proxy", "root", "files"];
+    private static readonly string[] OnlyFiles = ["files"];
+
     private string _root = "";
     private string _home = "";
 
@@ -80,7 +83,7 @@ public class DesktopUninstallTests
 
             var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
 
-            CollectionAssert.AreEqual(new[] { "proxy", "root", "files" }, calls, family.ToString());
+            CollectionAssert.AreEqual(AllSteps, calls, family.ToString());
             Assert.AreEqual(0, code, family + " should report success when everything was removed");
             StringAssert.Contains(string.Join(" | ", lines), "finish-hint");
         }
@@ -99,7 +102,7 @@ public class DesktopUninstallTests
         _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
         // Only the file hand-off runs; proxy and trust are refused.
-        CollectionAssert.AreEqual(new[] { "files" }, calls);
+        CollectionAssert.AreEqual(OnlyFiles, calls);
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Skipped the system proxy (sandboxed home)");
         StringAssert.Contains(text, "Skipped the root CA (sandboxed home)");
@@ -132,7 +135,7 @@ public class DesktopUninstallTests
         var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
 
         // The root and file steps still ran after the proxy threw, and both faults are reported.
-        CollectionAssert.AreEqual(new[] { "proxy", "root", "files" }, calls);
+        CollectionAssert.AreEqual(AllSteps, calls);
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Could not clear the system proxy");
         StringAssert.Contains(text, "Could not finish removing the app files");

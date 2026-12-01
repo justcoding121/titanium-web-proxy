@@ -81,11 +81,18 @@ internal static class DesktopUninstall
         options ??= new DesktopUninstallOptions();
         var log = write ?? Console.WriteLine;
 
-        var family = FamilyForTests ?? (OperatingSystem.IsWindows()
-            ? Family.Windows
-            : OperatingSystem.IsMacOS() ? Family.Mac : (Family?)null);
+        var family = FamilyForTests ?? DetectFamily();
         var steps = StepsForTests ?? (family == Family.Windows ? CreateWindowsSteps() : CreateMacSteps());
         return RunWithFamily(family, options, steps, log);
+    }
+
+    /// <summary>Which flow this process belongs to, or null on Linux (which has its own uninstaller).</summary>
+    private static Family? DetectFamily()
+    {
+        if (OperatingSystem.IsWindows())
+            return Family.Windows;
+
+        return OperatingSystem.IsMacOS() ? Family.Mac : null;
     }
 
     /// <summary>
