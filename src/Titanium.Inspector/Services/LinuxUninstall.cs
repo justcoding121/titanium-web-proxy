@@ -198,7 +198,7 @@ internal static class LinuxUninstall
     /// </remarks>
     private static bool UntrustByNickname(string friendlyName, string home, Action<string> log)
     {
-        var certutil = FindOnPath("certutil");
+        var certutil = CertutilPath ?? FindOnPath("certutil");
         if (certutil is null)
             return false;
 
@@ -222,6 +222,9 @@ internal static class LinuxUninstall
             log("Removed the root CA from the browser certificate store.");
         return removed;
     }
+
+    /// <summary>Unit tests point this at a stub certutil so the NSS path runs without NSS.</summary>
+    internal static string? CertutilPath { get; set; }
 
     /// <summary>
     /// Delete one nickname, repeating because a database can hold the same certificate under
@@ -423,10 +426,32 @@ internal static class LinuxUninstall
         return null;
     }
 
-    private static bool TryRun(string fileName, params string[] args) => TryRunCapture(fileName, args).Ok;
+    private static bool TryRun(string fileName, params string[] args)
+    {
+        // A test that injects only the exit code still needs the capturing hook to stay wired,
+        // so an injected run is used for the delete path and capture is left untouched.
+        var injected = CertutilRunForTests;
+        return injected is not null && !IsCaptureCall(args)
+            ? injected(fileName, args) == 0
+            : TryRunCapture(fileName, args).Ok;
+    }
+
+    /// <summary>True for a <c>certutil -L -a</c> read, which must go through the capture hook.</summary>
+    private static bool IsCaptureCall(string[] args) =>
+        args.Contains("-L") || args.Contains("-a");
+
+    /// <summary>Unit tests replace the process call so the NSS path runs without certutil or NSS.</summary>
+    internal static Func<string, string[], int>? CertutilRunForTests { get; set; }
+
+    /// <summary>Unit tests replace the capturing variant (a <c>-L -a</c> read).</summary>
+    internal static Func<string, string[], (bool Ok, string StdOut)>? CertutilCaptureForTests { get; set; }
 
     private static (bool Ok, string StdOut) TryRunCapture(string fileName, params string[] args)
     {
+        var injected = CertutilCaptureForTests;
+        if (injected is not null)
+            return injected(fileName, args);
+
         try
         {
             var info = new System.Diagnostics.ProcessStartInfo

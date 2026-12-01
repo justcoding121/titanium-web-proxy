@@ -28,6 +28,9 @@ public class LinuxUninstallTests
         LinuxUninstall.RefreshSystemCaStore = RefreshCa;
         LinuxUninstall.IsRootForTests = null;
         LinuxUninstall.UntrustRootCertificatePem = null;
+        LinuxUninstall.CertutilPath = null;
+        LinuxUninstall.CertutilRunForTests = null;
+        LinuxUninstall.CertutilCaptureForTests = null;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -266,5 +269,123 @@ public class LinuxUninstallTests
         CollectionAssert.Contains(
             LinuxUninstall.LegacyNicknames.ToList(),
             "Titanium Inspector Root Certificate");
+    }
+
+    /// <summary>
+    /// Install an injected certutil for one test. The hooks are reset in cleanup and the paths are
+    /// captured per fixture, so each test gets its own log.
+    /// </summary>
+    private static string WriteStubCertutil(string dir, string listOutput, int deleteExit = 0)
+    {
+        var list = Path.Combine(dir, "list.pem");
+        File.WriteAllText(list, listOutput);
+        var log = Path.Combine(dir, "calls.log");
+        File.WriteAllText(log, "");
+
+        // Drive the real NSS logic through injected calls, which avoids spawning a process:
+        // the argument shapes, the nickname order and the retry loop are all still exercised.
+        LinuxUninstall.CertutilCaptureForTests = (_, _) =>
+        {
+            return (true, File.Exists(list) ? File.ReadAllText(list) : "");
+        };
+        LinuxUninstall.CertutilRunForTests = (_, args) =>
+        {
+            File.AppendAllText(log, string.Join(' ', args) + Environment.NewLine);
+            return args.Contains("-D") ? deleteExit : 0;
+        };
+        LinuxUninstall.CertutilPath = "stub";
+        return "stub";
+    }
+
+    private static string CallLog(string dir) => Path.Combine(dir, "calls.log");
+
+    [TestMethod]
+    public void Run_UntrustsTheCurrentAndLegacyNicknameInEveryNssDatabase()
+    {
+        var certutil = WriteStubCertutil(_root, "pem-not-compared-without-a-key-file");
+
+        // Two databases exist (the real ~/.pki/nssdb and one Snap path), so both are walked.
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+        Directory.CreateDirectory(Path.Combine(_home, "snap", "chromium", "common", ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        var lines = new List<string>();
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        var calls = File.ReadAllText(CallLog(_root));
+        StringAssert.Contains(calls, "Titanium Root Certificate Authority");
+        StringAssert.Contains(calls, "Titanium Inspector Root Certificate");
+        // Both databases were visited.
+        StringAssert.Contains(calls, $".pki{Path.DirectorySeparatorChar}nssdb");
+        StringAssert.Contains(calls, "snap");
+        Assert.IsTrue(
+            lines.Any(l => l.Contains("Removed the root CA from the browser certificate store", StringComparison.Ordinal)),
+            string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_KeepsANicknameHoldingAnotherCertificate()
+    {
+        // The database has a certificate under our nickname, but it is not our root CA.
+        const string otherPem = "-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, otherPem);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        // The bytes do not match, so nothing is deleted: an unrelated certificate survives.
+        var calls = File.ReadAllText(CallLog(_root));
+        Assert.IsFalse(calls.Contains("-D", StringComparison.Ordinal), calls);
+    }
+
+    [TestMethod]
+    public void Run_DeletesANicknameHoldingOurCertificate()
+    {
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, ourPem);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        var calls = File.ReadAllText(CallLog(_root));
+        StringAssert.Contains(calls, "-D");
+    }
+
+    [TestMethod]
+    public void Run_StopsDeletingANicknameAfterCertutilRejectsIt()
+    {
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, ourPem, deleteExit: 1);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+        var lines = new List<string>();
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        // A delete certutil keeps refusing is retried a bounded number of times and never
+        // reported as a success.
+        var deletes = File.ReadAllLines(CallLog(_root)).Count(l => l.Contains("-D", StringComparison.Ordinal));
+        Assert.IsTrue(deletes is > 0 and <= 8, "deletes are attempted, and bounded: " + deletes);
+        Assert.IsFalse(
+            lines.Any(l => l.Contains("Removed the root CA", StringComparison.Ordinal)),
+            "nothing was removed, so it must not claim success");
     }
 }
