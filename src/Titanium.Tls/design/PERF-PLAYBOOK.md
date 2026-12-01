@@ -1331,6 +1331,92 @@ The wire shape is the same on both arms on Linux (sends are batched, datagram si
 - Not done: F4. No pull request, no merge, no Inspector default change, no change to `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke`.
 - Limits: no ETW on Windows, so native `msquic` threads and the kernel are invisible to the sampler; the platform datagram size is inferred; Windows machine state drifts, so only paired alternating runs are claimed; the Linux probe-against-cell gap is described and not explained.
 
+### Phase F4: connection churn
+
+Benchmark only. No product code, no `TlsBenchmarkConfig`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` change, and the bulk cell is untouched. Question: the shape a proxy runs is one new connection after another, and many at once, against a listener that already exists. No cell covered it. How does managed connection setup compare with the platform stack there, in connections per second and in setup latency p50 and p99?
+
+**Answer in one paragraph.** Sequential churn is a managed win: 1.73x the platform's connections per second on linuxmini and 2.84x on Windows, with the setup p99 at or below the platform's (1.09x and 1.40x). **Concurrent churn at 64 in flight is a managed failure, not a slow result: 6 to 10 percent of the connection attempts never complete, each one costs the 10-second handshake limit, the setup p99 is about 10 seconds (the platform's is 22 ms on linuxmini and 69 ms on Windows), and the managed arm completes 9 connections per second on linuxmini against the platform's 711 and 23 against 1,566 on Windows.** By the plan's decision rule, managed connection setup is worse under churn, and **connection churn at 64 in flight now outranks bulk as the top QUIC gap**. The failure begins between 32 and 48 in flight on both operating systems; at 32 and below it does not occur.
+
+**The cell.** `QuicChurnBenchmarks` in `QuicChurnBenchmarks.cs`, `[Config(typeof(TlsBenchmarkConfig))]` like every other QUIC cell, two benchmark methods, each run for `Stack` managed and, with `TITANIUM_QUIC_PLATFORM_LISTENER=1`, platform:
+
+- `Sequential200`: 200 connections opened and closed back to back, one at a time, `OperationsPerInvoke = 200`.
+- `Concurrent64`: 64 workers, each opening and closing 4 connections in turn, so 256 connections per invocation with 64 in flight until the last round drains, `OperationsPerInvoke = 256`.
+- One listener per stack, created in `GlobalSetup` and reused for the whole cell, with an accept loop that runs for the life of the cell. The server accepts each connection and its first stream, reads one byte, echoes it, then holds the connection open until the client closes.
+
+**What is inside and outside the timing.** Setup latency, per connection: `ConnectAsync` (a real handshake against the existing listener), opening a bidirectional stream, writing one byte, the server accepting the connection and the stream and reading the byte, and the echo arriving back at the client. It is a real handshake plus a stream open, and it is measured per connection with a `Stopwatch`. Outside the setup latency: building the client options (done before the timer starts, a fresh options object per connection), the client `CloseAsync` and `DisposeAsync`, and the server teardown. Connections per second is wall time per invocation, so it additionally includes the client close and waiting until the server has finished with every connection of the invocation; that is why the platform's sequential connections per second on Windows (140) is far below what its setup latency alone implies (3.3 ms p50 would be about 300): its close and teardown cost roughly 4 ms per connection and is inside the rate and outside the latency. Outside both, in `GlobalSetup`: creating the certificate, binding the listener and one smoke connection, whose latency is discarded. So the cell measures connection setup and not listener startup. Both stacks close the same way: the client sends `CLOSE` with error code 0 before disposing. That was not optional: on the managed stack `DisposeAsync` alone sends no `CONNECTION_CLOSE`, so the first version of the cell, which only disposed, left every server-side connection waiting for its own 30-second budget.
+
+**What was added for the percentiles, and where.** BenchmarkDotNet's `StatisticColumn.P95` and `StatisticColumn.Percentile` are percentiles of the iteration measurements, and here one iteration is one invocation, reported as the mean over 200 or 256 connections. With `IterationCount=10` they would be percentiles of ten batch means, which cannot answer a p99 question about connections. So the per-connection latencies are recorded by the cell and printed by columns added to this cell only:
+
+- `ChurnColumnsAttribute` (in `QuicChurnBenchmarks.cs`), an attribute implementing BenchmarkDotNet's `IConfigSource`, placed on `QuicChurnBenchmarks` only. BenchmarkDotNet merges it with the class's `[Config(typeof(TlsBenchmarkConfig))]`; `TlsBenchmarkConfig` is unchanged and no other cell shows the columns.
+- Six columns, one `ChurnColumn : IColumn` each: `Setup p50 (us)`, `Setup p99 (us)` (nearest rank over every measured connection attempt), `Conn/s` (completed connections divided by the summed wall time of the measured invocations), `Failed`, `Attempts`, and `Server errors` (failures the server side counted over the whole process, warm-up included; it undercounts, because the listener only hands a failed handshake to an accept call that is waiting).
+- The benchmark process writes one text file per stack and sub-case (`TITANIUM_CHURN_DIR`, default the temp directory under `titanium-churn`) and the columns read it in the BenchmarkDotNet host. The columns keep only the invocations BenchmarkDotNet itself marks `Actual`, and refuse to print a number if a recorded wall time differs from BenchmarkDotNet's own measurement of that invocation by more than 2 percent plus 3 ms. BenchmarkDotNet does not list the jitting call among its measurements, so the match is taken at the best start offset, and the benchmark's last, extra allocation-measurement call is never matched.
+- A connection that does not complete stays in the sample set at the time it took to fail, so it lands in the tail, and is counted in `Failed`. `Conn/s` counts completed connections only. Nothing is dropped.
+- The stock `Mean`, `Median` and `P95` columns are unchanged; they are per connection, from the per-invocation time, so `Mean` for the sequential case is the wall time per connection including close.
+
+Also in the benchmark project only: four `private` to `internal` changes in `QuicBenchHarness.cs` (`Protocol`, `ServerOptions`, `ClientOptions`, `RequireEphemeral`, no behaviour change), and a new probe, `probe quic-churn [managed|platform] [in-flight] [rounds] [repeats]`, that runs the same connection loop without BenchmarkDotNet so the in-flight count can be varied.
+
+**Method.** Tree: the cell is commit `e2cc5112d`. linuxmini (Ubuntu 26.04.1 LTS, kernel `7.0.0-44-generic`, Ryzen 5 7640HS, .NET 10.0.15 on SDK 10.0.404) ran in a separate clean detached worktree at `e2cc5112d`, built with `$HOME/.dotnet/dotnet` and measured with `$HOME/.dotnet` on `PATH` and in `DOTNET_ROOT`, `libmsquic` 2.6.4 on `LD_LIBRARY_PATH`, governor `powersave` before and after every launch, `perf_event_paranoid` -1 and unchanged; the worktree was removed afterwards and the shared checkout was not touched. Windows (this PC, Windows 11 build `26300.10075`, same CPU model) ran the apphost `benchmarks\Titanium.Managed.Benchmarks\bin\Release\net10.0\Titanium.Managed.Benchmarks.exe` built from the branch head `c67cd86ab`, which carries the cell and, from another unit, the 1-RTT acknowledgement experiment that is off by default; no firewall rule was touched and no prompt was clicked. Three separate BenchmarkDotNet launches per OS of `--filter "*QuicChurn*"`, Release, linuxmini first and then Windows. `TITANIUM_QUIC_PLATFORM_LISTENER=1` for the platform arm on both; `TITANIUM_MANAGED_AESGCM`, `TITANIUM_UDP_OFFLOAD` and `TITANIUM_SOAK_SECONDS` unset, so the managed arm carries the shipped defaults. `TlsBenchmarkConfig` is unchanged: 1 warm-up, 10 iterations, `InvocationCount=1`, `UnrollFactor=1`, `LaunchCount=1`. Every socket is a loopback ephemeral port. Each launch is 10 measured invocations, so 2,000 attempts per sequential cell and 2,560 per concurrent cell per launch. Every figure below is the median of the three launch values. Ratios are platform over managed for the two latency metrics and managed over platform for connections per second, so a ratio above 1.00 always means managed is better.
+
+**linuxmini, three launches** (connections per second; setup p50 and p99 in µs; failed attempts out of 2,560 on the concurrent cell, none out of 2,000 on the sequential cell on either arm):
+
+| Cell | Arm | Launch 1 | Launch 2 | Launch 3 | **Median** |
+| --- | --- | --- | --- | --- | ---: |
+| Sequential, conn/s | Platform | 508 | 476 | 545 | **508** |
+| Sequential, conn/s | Managed | 822 | 879 | 879 | **879** |
+| Sequential, setup p50 | Platform | 1,012.0 | 881.6 | 891.3 | **891.3** |
+| Sequential, setup p50 | Managed | 1,136.4 | 1,062.5 | 1,063.7 | **1,063.7** |
+| Sequential, setup p99 | Platform | 3,662.6 | 1,844.4 | 1,792.3 | **1,844.4** |
+| Sequential, setup p99 | Managed | 1,780.5 | 1,683.2 | 1,698.3 | **1,698.3** |
+| Concurrent 64, conn/s | Platform | 711 | 559 | 964 | **711** |
+| Concurrent 64, conn/s | Managed | 11 | 9 | 9 | **9** |
+| Concurrent 64, setup p50 | Platform | 8,330.6 | 7,463.2 | 8,143.5 | **8,143.5** |
+| Concurrent 64, setup p50 | Managed | 15,864.6 | 15,669.9 | 15,540.1 | **15,669.9** |
+| Concurrent 64, setup p99 | Platform | 21,881.7 | 1,000,889.1 | 20,302.5 | **21,881.7** |
+| Concurrent 64, setup p99 | Managed | 10,176,104.4 | 10,681,283.5 | 13,510,212.1 | **10,681,283.5** |
+| Concurrent 64, failed | Platform | 0 | 0 | 0 | **0** |
+| Concurrent 64, failed | Managed | 167 | 151 | 144 | **151 (5.9%)** |
+
+**Windows, three launches** (same units; no failures on the platform arm or on the managed sequential cell):
+
+| Cell | Arm | Launch 1 | Launch 2 | Launch 3 | **Median** |
+| --- | --- | --- | --- | --- | ---: |
+| Sequential, conn/s | Platform | 139 | 140 | 145 | **140** |
+| Sequential, conn/s | Managed | 396 | 398 | 404 | **398** |
+| Sequential, setup p50 | Platform | 3,261.3 | 3,306.0 | 3,357.2 | **3,306.0** |
+| Sequential, setup p50 | Managed | 2,264.6 | 2,323.0 | 2,249.2 | **2,264.6** |
+| Sequential, setup p99 | Platform | 5,239.4 | 5,209.4 | 5,131.1 | **5,209.4** |
+| Sequential, setup p99 | Managed | 3,755.8 | 3,710.9 | 3,368.3 | **3,710.9** |
+| Concurrent 64, conn/s | Platform | 1,566 | 1,511 | 1,576 | **1,566** |
+| Concurrent 64, conn/s | Managed | 22 | 23 | 23 | **23** |
+| Concurrent 64, setup p50 | Platform | 20,242.4 | 18,837.8 | 18,974.5 | **18,974.5** |
+| Concurrent 64, setup p50 | Managed | 28,041.6 | 21,731.4 | 19,241.1 | **21,731.4** |
+| Concurrent 64, setup p99 | Platform | 61,856.2 | 68,929.0 | 73,299.4 | **68,929.0** |
+| Concurrent 64, setup p99 | Managed | 10,078,436.8 | 10,197,720.1 | 10,176,183.8 | **10,176,183.8** |
+| Concurrent 64, failed | Platform | 0 | 0 | 0 | **0** |
+| Concurrent 64, failed | Managed | 347 | 208 | 247 | **247 (9.6%)** |
+
+**The ratios, and both p99s** (median of three launches; both arms' setup p99 in the two right columns):
+
+| OS | Sub-case | Conn/s ratio (managed / platform) | p50 ratio (platform / managed) | p99 ratio (platform / managed) | Platform p99 | Managed p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| linuxmini | Sequential 200 | **1.73** | 0.84 | 1.09 | 1.84 ms | 1.70 ms |
+| linuxmini | Concurrent 64 | **0.013** | 0.52 | **0.002** | 21.9 ms | **10.68 s** |
+| Windows | Sequential 200 | **2.84** | 1.46 | 1.40 | 5.21 ms | 3.71 ms |
+| Windows | Concurrent 64 | **0.015** | 0.87 | **0.007** | 68.9 ms | **10.18 s** |
+
+**What each row says.**
+
+- **Sequential, managed is ahead.** Connections per second 1.73x (linuxmini) and 2.84x (Windows). The p99 is at or below the platform's on both. The one number that goes the other way is the linuxmini p50: managed 1,063.7 µs against 891.3 µs, the platform's setup is 16 percent faster at the median there (ratio 0.84), and managed wins the rate and the tail anyway because the platform's close and teardown are much more expensive (inside the rate, outside the latency). The platform's linuxmini sequential p99 in launch 1 (3,662.6) is a single noisy launch; launches 2 and 3 are 1,844.4 and 1,792.3.
+- **Concurrent, managed does not survive 64 in flight.** The managed arm completed 2,409 of 2,560 attempts on linuxmini (median launch) and 2,313 of 2,560 on Windows; the rest ended after about 10 seconds. The first failure recorded in every launch has the same shape, and the failure counts and the roughly 10-second failure time match it: the client's `ConnectAsync` returned, and then the echo read returned end-of-stream when the server gave up on the handshake at its 10-second limit and closed the connection (`QuicException: The handshake timed out` from the listener's accept). Only the first failure message per launch is kept, so the claim is for that one and for the failure times, not for each of the several hundred. The platform arm had zero failures in all 6 launches. The managed p50 over all attempts on Windows (21.7 ms) is close to the platform's (19.0 ms) and on linuxmini 15.7 against 8.1 ms (0.52); the problem is the tail and the failures, not the median. `Conn/s` is low because each invocation cannot finish before the failed attempts time out, so a launch is 10 to 30 seconds per invocation. Platform outliers exist as well and are recorded: its linuxmini concurrent p99 in launch 2 is 1,000,889 µs (about one second), against 21,882 and 20,303 in the other two launches, and its linuxmini concurrent rate ranges 559 to 964.
+- **Where it starts.** `probe quic-churn managed <n> 4 3`, three repeats of n x 4 connections, one listener, same loop as the cell. linuxmini: 16 in flight, 0 failed of 64, 2,084 to 2,536 conn/s, p99 8.8 to 11.8 ms; 32: 0 failed of 128, 2,111 to 2,612 conn/s, p99 13.9 to 21.0 ms; 48: failures in 2 of 3 repeats (8 and 5 of 192, p99 17.6 and 10.3 s); 56 and 64: failures in every repeat. Windows: 16, 32 and 40 in flight: 0 failed in all repeats (about 1,000 conn/s, p99 19 to 49 ms); 48: 2 to 4 failed of 192 in every repeat (p99 about 10.3 s); 64: 21, 25 and 40 failed of 256. The platform arm at 64 in flight with the same probe: 0 failed, 1,250 to 2,851 conn/s on linuxmini (p99 18 to 69 ms) and 1,413 to 1,716 conn/s on Windows (p99 50 to 84 ms). So the managed stack is clean up to roughly 32 to 40 simultaneous handshakes against one listener socket, and not at 48 and above. Below the threshold on Windows the managed stack is not faster either: at 32 in flight it reads about 1,000 conn/s with a p50 of 29 ms against the platform's 1,050 to 1,310 conn/s with a p50 of 9 to 12 ms (probe, one sitting, not the cell).
+- **What is not claimed.** The cause is not diagnosed here, because this unit is benchmark-only. What the evidence shows is that the server side never completed a handshake the client believed complete, only when many handshakes arrive at the listener together. That is consistent with a datagram lost in the burst that the client does not recover (the client's last handshake flight), but nothing here proves it, and no packet capture was taken. `netstat -s -p udp` receive errors read 0 before and after a failing run on Windows, which neither supports nor rules out a socket-buffer overflow. The managed stack sets no socket buffer sizes in `src/Titanium.Quic`, a fact and not a finding. The failed-attempt counts are per attempt and per launch and vary (144 to 167 of 2,560 on linuxmini, 208 to 347 on Windows).
+
+**Bulk, for context.** Not re-measured: an official bulk run is expensive and nothing here changes it. The fixed-cell bulk ratios stay as recorded above: Windows 0.408 in F1, before the path-MTU fix `6298e5280` that F3 measured as taking 22.9 percent off the managed time per transfer (the brief for this unit expects about 0.49 now; it was not measured here), and linuxmini 0.770. Both are slower than the platform but complete every transfer.
+
+**Ranking.** The plan's rule: if managed connection setup is worse under churn, that becomes the top QUIC gap and outranks bulk. It is worse under concurrent churn, and by far: 6 to 10 percent of connection attempts fail at 64 in flight, the setup p99 is about 10 seconds against 22 to 69 milliseconds, and the connection rate is 1.3 to 1.5 percent of the platform's. A bulk ratio of 0.41 to 0.77 is a slow transfer; a failed connection is no transfer. **Concurrent connection churn now outranks bulk as the top QUIC gap.** Sequential churn does not: there the managed stack is already above the platform on rate and at or below on p99 on both operating systems, with only the linuxmini p50 (0.84) behind. F5 was not started and this record names no fix.
+
+**Gates.** `Titanium.Quic.Tests` Release with `TestCategory!=Slow&TestCategory!=Perf`: 244 passed, 0 failed, with `TITANIUM_UDP_OFFLOAD` unset and again with it at `0` (the test project builds alongside the benchmark project). `tools/ci/preflight.ps1 -Mode build` passed before the push of `e2cc5112d`. No pull request, no merge, no Inspector default change, no soak variable.
+
 ### Phase F5a: the 1-RTT acknowledgement threshold
 
 **Label: measured, fingerprint-visible, not on by default.** This is an experiment that is in the tree and measured. It is not the shipping policy, nothing in the product turns it on, and every managed connection acknowledges every second ack-eliciting 1-RTT packet exactly as before.
