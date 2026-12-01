@@ -1,5 +1,5 @@
 {
-   "Title":"Titanium.Managed.Benchmarks.QuicSmallFlowBenchmarks-20261129-171657",
+   "Title":"Titanium.Managed.Benchmarks.QuicSmallFlowBenchmarks-20261201-073752",
    "HostEnvironmentInfo":{
       "BenchmarkDotNetCaption":"BenchmarkDotNet",
       "BenchmarkDotNetVersion":"0.14.0",
@@ -21,28 +21,28 @@
    },
    "Benchmarks":[
       {
-         "DisplayInfo":"QuicSmallFlowBenchmarks.Small100: local(InvocationCount=1, IterationCount=10, LaunchCount=1, UnrollFactor=1, WarmupCount=1) [Stack=Managed]",
+         "DisplayInfo":"QuicSmallFlowBenchmarks.Small100: local(InvocationCount=1, IterationCount=10, LaunchCount=1, UnrollFactor=1, WarmupCount=1) [Stack=Platform]",
          "Namespace":"Titanium.Managed.Benchmarks",
          "Type":"QuicSmallFlowBenchmarks",
          "Method":"Small100",
          "MethodTitle":"Small100",
-         "Parameters":"Stack=Managed",
-         "FullName":"Titanium.Managed.Benchmarks.QuicSmallFlowBenchmarks.Small100(Stack: Managed)",
+         "Parameters":"Stack=Platform",
+         "FullName":"Titanium.Managed.Benchmarks.QuicSmallFlowBenchmarks.Small100(Stack: Platform)",
          "HardwareIntrinsics":"AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT VectorSize=256",
          "Statistics":{
             "OriginalValues":[
-               124486,142722,134664,144912,172218,157106,157136,167700,205686,177730
+               79750,70496,66240,64028,64438,63296,75828,71854,58896,58766
             ],
             "N":10,
-            "Min":124486,
-            "LowerFence":101541,
-            "Q1":143269.5,
-            "Median":157121,
-            "Mean":158436,
-            "Q3":171088.5,
-            "UpperFence":212817,
-            "Max":205686,
-            "InterquartileRange":27819,
+            "Min":58766,
+            "LowerFence":51425.75,
+            "Q1":63479,
+            "Median":65339,
+            "Mean":67359.2,
+            "Q3":71514.5,
+            "UpperFence":83567.75,
+            "Max":79750,
+            "InterquartileRange":8035.5,
             "LowerOutliers":[
                
             ],
@@ -52,30 +52,30 @@
             "AllOutliers":[
                
             ],
-            "StandardError":7477.064123779541,
-            "Variance":559064879.1111112,
-            "StandardDeviation":23644.5528422745,
-            "Skewness":0.4324196643479861,
-            "Kurtosis":2.210382048854507,
+            "StandardError":2206.446579155422,
+            "Variance":48684065.06666666,
+            "StandardDeviation":6977.396725618134,
+            "Skewness":0.3710273901741639,
+            "Kurtosis":1.6992268642548392,
             "ConfidenceInterval":{
                "N":10,
-               "Mean":158436,
-               "StandardError":7477.064123779541,
+               "Mean":67359.2,
+               "StandardError":2206.446579155422,
                "Level":12,
-               "Margin":35747.189965368714,
-               "Lower":122688.81003463129,
-               "Upper":194183.1899653687
+               "Margin":10548.82821757012,
+               "Lower":56810.37178242988,
+               "Upper":77908.02821757011
             },
             "Percentiles":{
-               "P0":124486,
-               "P25":143269.5,
-               "P50":157121,
-               "P67":167835.54,
-               "P80":173320.4,
-               "P85":175800.8,
-               "P90":180525.59999999998,
-               "P95":193105.8,
-               "P100":205686
+               "P0":58766,
+               "P25":63479,
+               "P50":65339,
+               "P67":70536.74,
+               "P80":72648.79999999999,
+               "P85":74437.1,
+               "P90":76220.2,
+               "P95":77985.09999999999,
+               "P100":79750
             }
          },
          "Memory":{
@@ -83,7 +83,7 @@
             "Gen1Collections":0,
             "Gen2Collections":0,
             "TotalOperations":50,
-            "BytesAllocatedPerOperation":72461
+            "BytesAllocatedPerOperation":66608
          },
          "Measurements":[
             {
@@ -92,14 +92,14 @@
                "LaunchIndex":1,
                "IterationIndex":1,
                "Operations":50,
-               "Nanoseconds":171900
+               "Nanoseconds":222200
             },{
                "IterationMode":"Workload",
                "IterationStage":"Jitting",
                "LaunchIndex":1,
                "IterationIndex":1,
                "Operations":50,
-               "Nanoseconds":15233100
+               "Nanoseconds":6523900
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Warmup",
@@ -113,7 +113,7 @@
                "LaunchIndex":1,
                "IterationIndex":2,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":300
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Warmup",
@@ -127,28 +127,14 @@
                "LaunchIndex":1,
                "IterationIndex":4,
                "Operations":50,
-               "Nanoseconds":100
+               "Nanoseconds":200
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Warmup",
                "LaunchIndex":1,
                "IterationIndex":5,
                "Operations":50,
-               "Nanoseconds":100
-            },{
-               "IterationMode":"Overhead",
-               "IterationStage":"Warmup",
-               "LaunchIndex":1,
-               "IterationIndex":6,
-               "Operations":50,
-               "Nanoseconds":100
-            },{
-               "IterationMode":"Overhead",
-               "IterationStage":"Warmup",
-               "LaunchIndex":1,
-               "IterationIndex":7,
-               "Operations":50,
-               "Nanoseconds":100
+               "Nanoseconds":200
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
@@ -176,14 +162,14 @@
                "LaunchIndex":1,
                "IterationIndex":4,
                "Operations":50,
-               "Nanoseconds":100
+               "Nanoseconds":200
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":5,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":100
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
@@ -225,21 +211,21 @@
                "LaunchIndex":1,
                "IterationIndex":11,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":100
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":12,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":100
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":13,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":0
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
@@ -253,14 +239,14 @@
                "LaunchIndex":1,
                "IterationIndex":15,
                "Operations":50,
-               "Nanoseconds":100
+               "Nanoseconds":200
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":16,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":100
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
@@ -274,14 +260,14 @@
                "LaunchIndex":1,
                "IterationIndex":18,
                "Operations":50,
-               "Nanoseconds":100
+               "Nanoseconds":200
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":19,
                "Operations":50,
-               "Nanoseconds":200
+               "Nanoseconds":0
             },{
                "IterationMode":"Overhead",
                "IterationStage":"Actual",
@@ -295,147 +281,147 @@
                "LaunchIndex":1,
                "IterationIndex":1,
                "Operations":50,
-               "Nanoseconds":6308600
+               "Nanoseconds":3705800
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":1,
                "Operations":50,
-               "Nanoseconds":6224400
+               "Nanoseconds":3987600
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":2,
                "Operations":50,
-               "Nanoseconds":7136200
+               "Nanoseconds":3524900
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":3,
                "Operations":50,
-               "Nanoseconds":6733300
+               "Nanoseconds":3312100
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":4,
                "Operations":50,
-               "Nanoseconds":7245700
+               "Nanoseconds":3201500
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":5,
                "Operations":50,
-               "Nanoseconds":8611000
+               "Nanoseconds":3222000
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":6,
                "Operations":50,
-               "Nanoseconds":7855400
+               "Nanoseconds":3164900
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":7,
                "Operations":50,
-               "Nanoseconds":7856900
+               "Nanoseconds":3791500
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":8,
                "Operations":50,
-               "Nanoseconds":8385100
+               "Nanoseconds":3592800
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":9,
                "Operations":50,
-               "Nanoseconds":10284400
+               "Nanoseconds":2944900
             },{
                "IterationMode":"Workload",
                "IterationStage":"Actual",
                "LaunchIndex":1,
                "IterationIndex":10,
                "Operations":50,
-               "Nanoseconds":8886600
+               "Nanoseconds":2938400
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":1,
                "Operations":50,
-               "Nanoseconds":6224300
+               "Nanoseconds":3987500
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":2,
                "Operations":50,
-               "Nanoseconds":7136100
+               "Nanoseconds":3524800
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":3,
                "Operations":50,
-               "Nanoseconds":6733200
+               "Nanoseconds":3312000
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":4,
                "Operations":50,
-               "Nanoseconds":7245600
+               "Nanoseconds":3201400
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":5,
                "Operations":50,
-               "Nanoseconds":8610900
+               "Nanoseconds":3221900
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":6,
                "Operations":50,
-               "Nanoseconds":7855300
+               "Nanoseconds":3164800
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":7,
                "Operations":50,
-               "Nanoseconds":7856800
+               "Nanoseconds":3791400
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":8,
                "Operations":50,
-               "Nanoseconds":8385000
+               "Nanoseconds":3592700
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":9,
                "Operations":50,
-               "Nanoseconds":10284300
+               "Nanoseconds":2944800
             },{
                "IterationMode":"Workload",
                "IterationStage":"Result",
                "LaunchIndex":1,
                "IterationIndex":10,
                "Operations":50,
-               "Nanoseconds":8886500
+               "Nanoseconds":2938300
             }
          ],
          "Metrics":[
@@ -476,7 +462,462 @@
                   "PriorityInCategory":2
                }
             },{
-               "Value":72461,
+               "Value":66608,
+               "Descriptor":{
+                  "Id":"Allocated Memory",
+                  "DisplayName":"Allocated",
+                  "Legend":"Allocated memory per single operation (managed only, inclusive, 1KB = 1024B)",
+                  "NumberFormat":"0.##",
+                  "UnitType":2,
+                  "Unit":"B",
+                  "TheGreaterTheBetter":false,
+                  "PriorityInCategory":3
+               }
+            }
+         ]
+      },{
+         "DisplayInfo":"QuicSmallFlowBenchmarks.Small100: local(InvocationCount=1, IterationCount=10, LaunchCount=1, UnrollFactor=1, WarmupCount=1) [Stack=Managed]",
+         "Namespace":"Titanium.Managed.Benchmarks",
+         "Type":"QuicSmallFlowBenchmarks",
+         "Method":"Small100",
+         "MethodTitle":"Small100",
+         "Parameters":"Stack=Managed",
+         "FullName":"Titanium.Managed.Benchmarks.QuicSmallFlowBenchmarks.Small100(Stack: Managed)",
+         "HardwareIntrinsics":"AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT VectorSize=256",
+         "Statistics":{
+            "OriginalValues":[
+               55188,48616,50688,53922,46480,48234,52398,46360
+            ],
+            "N":8,
+            "Min":46360,
+            "LowerFence":40320.25,
+            "Q1":47795.5,
+            "Median":49652,
+            "Mean":50235.75,
+            "Q3":52779,
+            "UpperFence":60254.25,
+            "Max":55188,
+            "InterquartileRange":4983.5,
+            "LowerOutliers":[
+               
+            ],
+            "UpperOutliers":[
+               
+            ],
+            "AllOutliers":[
+               
+            ],
+            "StandardError":1185.859871118241,
+            "Variance":11250109.07142857,
+            "StandardDeviation":3354.118225618854,
+            "Skewness":0.19305335094197754,
+            "Kurtosis":1.240038670455627,
+            "ConfidenceInterval":{
+               "N":8,
+               "Mean":50235.75,
+               "StandardError":1185.859871118241,
+               "Level":12,
+               "Margin":6412.990865727583,
+               "Lower":43822.75913427242,
+               "Upper":56648.74086572758
+            },
+            "Percentiles":{
+               "P0":46360,
+               "P25":47795.5,
+               "P50":49652,
+               "P67":51867.899999999994,
+               "P80":53312.4,
+               "P85":53845.8,
+               "P90":54301.8,
+               "P95":54744.899999999994,
+               "P100":55188
+            }
+         },
+         "Memory":{
+            "Gen0Collections":0,
+            "Gen1Collections":0,
+            "Gen2Collections":0,
+            "TotalOperations":50,
+            "BytesAllocatedPerOperation":66157
+         },
+         "Measurements":[
+            {
+               "IterationMode":"Overhead",
+               "IterationStage":"Jitting",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":223300
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Jitting",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":12301200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":500
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":2,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":3,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":4,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":5,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":6,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":7,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":2,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":3,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":4,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":5,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":6,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":7,
+               "Operations":50,
+               "Nanoseconds":0
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":8,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":9,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":10,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":11,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":12,
+               "Operations":50,
+               "Nanoseconds":0
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":13,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":14,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":15,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":16,
+               "Operations":50,
+               "Nanoseconds":100
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":17,
+               "Operations":50,
+               "Nanoseconds":500
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":18,
+               "Operations":50,
+               "Nanoseconds":500
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":19,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Overhead",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":20,
+               "Operations":50,
+               "Nanoseconds":200
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Warmup",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":4251700
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":2759500
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":2,
+               "Operations":50,
+               "Nanoseconds":6492900
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":3,
+               "Operations":50,
+               "Nanoseconds":2430900
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":4,
+               "Operations":50,
+               "Nanoseconds":2534500
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":5,
+               "Operations":50,
+               "Nanoseconds":3635900
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":6,
+               "Operations":50,
+               "Nanoseconds":2696200
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":7,
+               "Operations":50,
+               "Nanoseconds":2324100
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":8,
+               "Operations":50,
+               "Nanoseconds":2411800
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":9,
+               "Operations":50,
+               "Nanoseconds":2620000
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Actual",
+               "LaunchIndex":1,
+               "IterationIndex":10,
+               "Operations":50,
+               "Nanoseconds":2318100
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":1,
+               "Operations":50,
+               "Nanoseconds":2759400
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":2,
+               "Operations":50,
+               "Nanoseconds":2430800
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":3,
+               "Operations":50,
+               "Nanoseconds":2534400
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":4,
+               "Operations":50,
+               "Nanoseconds":2696100
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":5,
+               "Operations":50,
+               "Nanoseconds":2324000
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":6,
+               "Operations":50,
+               "Nanoseconds":2411700
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":7,
+               "Operations":50,
+               "Nanoseconds":2619900
+            },{
+               "IterationMode":"Workload",
+               "IterationStage":"Result",
+               "LaunchIndex":1,
+               "IterationIndex":8,
+               "Operations":50,
+               "Nanoseconds":2318000
+            }
+         ],
+         "Metrics":[
+            {
+               "Value":0,
+               "Descriptor":{
+                  "Id":"Gen0Collects",
+                  "DisplayName":"Gen0",
+                  "Legend":"GC Generation 0 collects per 1000 operations",
+                  "NumberFormat":"#0.0000",
+                  "UnitType":0,
+                  "Unit":"Count",
+                  "TheGreaterTheBetter":false,
+                  "PriorityInCategory":0
+               }
+            },{
+               "Value":0,
+               "Descriptor":{
+                  "Id":"Gen1Collects",
+                  "DisplayName":"Gen1",
+                  "Legend":"GC Generation 1 collects per 1000 operations",
+                  "NumberFormat":"#0.0000",
+                  "UnitType":0,
+                  "Unit":"Count",
+                  "TheGreaterTheBetter":false,
+                  "PriorityInCategory":1
+               }
+            },{
+               "Value":0,
+               "Descriptor":{
+                  "Id":"Gen2Collects",
+                  "DisplayName":"Gen2",
+                  "Legend":"GC Generation 2 collects per 1000 operations",
+                  "NumberFormat":"#0.0000",
+                  "UnitType":0,
+                  "Unit":"Count",
+                  "TheGreaterTheBetter":false,
+                  "PriorityInCategory":2
+               }
+            },{
+               "Value":66157,
                "Descriptor":{
                   "Id":"Allocated Memory",
                   "DisplayName":"Allocated",

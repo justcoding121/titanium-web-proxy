@@ -1,3 +1,5 @@
+**Shape note, 2026-12-01. The bulk row below is the OLD shape (one cold 64 KiB transfer per invocation). From `dbf4ffcc1` the bulk cell is 16 back-to-back 64 KiB transfers reported per transfer. This folder was not re-measured at `dbf4ffcc1`; never compare a new bulk number with the row below.**
+
 linuxmini, 2026-11-27. Ubuntu 26.04.1, AMD Ryzen 5 7640HS (6 cores, 12 threads), 12.9 GiB RAM, .NET SDK 10.0.404, runtime 10.0.15. BenchmarkDotNet 0.14.0 switched the CPU governor to performance for the timed job and restored powersave afterwards. One warmup, 10 iterations, one invocation, one launch.
 
 The JSON files are the full exporter output. Medians are nanoseconds. A ratio is the platform median divided by the managed median. The Error column in the run is half the width of the 99.9% confidence interval of the mean.
