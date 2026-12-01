@@ -181,7 +181,6 @@ public partial class ProxyServer : IDisposable
             // abort the passthrough relays that were accepted through this listener.
             try
             {
-                Titanium.Net.Uring.UringEngine.StopListening(listener.Server);
                 listener.Stop();
                 listener.Server.Dispose();
             }

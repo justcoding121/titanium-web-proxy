@@ -1992,10 +1992,7 @@ public partial class ProxyServer : IDisposable
             Socket tcpClient;
             try
             {
-                // The io_uring engine is off unless TITANIUM_URING=1 and its startup probe passed. Off, this is the call it always was.
-                tcpClient = Titanium.Net.Uring.UringEngine.IsEnabled
-                    ? await Titanium.Net.Uring.UringEngine.AcceptAsync(listenSocket, cancellationToken).ConfigureAwait(false)
-                    : await listenSocket.AcceptAsync(cancellationToken).ConfigureAwait(false);
+                tcpClient = await listenSocket.AcceptAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (ObjectDisposedException)
             {
@@ -2118,9 +2115,7 @@ public partial class ProxyServer : IDisposable
         // before new SslStream (overlapping receives on the same socket are unsafe).
         try
         {
-            // A socket the ring engine accepted waits for readiness on its own ring. Any other socket waits as it always did.
-            clientHelloWait = Titanium.Net.Uring.UringEngine.TryWaitReadable(tcpClient, cancellationToken)
-                              ?? tcpClient.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, cancellationToken).AsTask();
+            clientHelloWait = tcpClient.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, cancellationToken).AsTask();
             return true;
         }
         catch (Exception ex)
@@ -2484,8 +2479,6 @@ public partial class ProxyServer : IDisposable
             return;
         }
 
-        // A multishot accept holds the listening socket open until it is ended, so end it before the close.
-        Titanium.Net.Uring.UringEngine.StopListening(listener.Server);
         listener.Stop();
         listener.Server.Dispose();
         endPoint.Listener = null;

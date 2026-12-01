@@ -1192,13 +1192,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         connectCts.CancelAfter(connectTimeoutMs);
                         try
                         {
-                            // With the ring engine on, the kernel finishes the connect and the socket that comes back is already
-                            // known to the engine. Off, this is the framework connect it always was.
-                            if (Titanium.Net.Uring.UringEngine.IsEnabled)
-                                attemptSocket = await Titanium.Net.Uring.UringEngine.ConnectAsync(attemptSocket, ipAddress, port,
-                                    connectCts.Token);
-                            else
-                                await attemptSocket.ConnectAsync(new IPEndPoint(ipAddress, port), connectCts.Token);
+                            await attemptSocket.ConnectAsync(new IPEndPoint(ipAddress, port), connectCts.Token);
                         }
                         catch (OperationCanceledException) when (!attemptToken.IsCancellationRequested)
                         {
@@ -1356,8 +1350,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
             await proxyServer.InvokeServerConnectionCreateEvent(tcpServerSocket);
 
-            var networkStream = Titanium.Net.Uring.UringEngine.TryCreateStream(tcpServerSocket, true)
-                                ?? new NetworkStream(tcpServerSocket, true);
+            var networkStream = new NetworkStream(tcpServerSocket, true);
 
             // Direct HTTPS (no HTTP CONNECT hop): SslStream must wrap NetworkStream, not an
             // intermediate HttpServerStream. Nesting HttpServerStream→SslStream→HttpServerStream
