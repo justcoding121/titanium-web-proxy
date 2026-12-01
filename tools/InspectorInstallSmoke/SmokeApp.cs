@@ -891,33 +891,52 @@ internal static class SmokeApp
     }
 
     /// <summary>
-    /// Where Inspector spills captured session HARs. Linux moved to the XDG cache directory
-    /// (0c0976029) so replacing the app cannot delete a user's captures; Windows and macOS keep
-    /// the original LocalApplicationData location. Mirrors SessionBodyDiskCache.GetDefaultDirectory.
+    /// Every place Inspector spills captured session HARs, newest location first.
     /// </summary>
-    private static string SessionCacheRoot()
+    /// <remarks>
+    /// Linux moved to the XDG cache directory (0c0976029) so replacing the app cannot delete a user's
+    /// captures; Windows and macOS keep the original LocalApplicationData location. Both Linux paths
+    /// are returned because this driver also exercises the <em>previous</em> release: 8.0.9 and older
+    /// still write to <c>~/.local/share/TitaniumInspector/session-cache</c>, so checking only the new
+    /// path made every seed step report "no decrypted GET".
+    /// </remarks>
+    private static IReadOnlyList<string> SessionCacheRoots()
     {
+        var roots = new List<string>();
+
         if (OperatingSystem.IsLinux())
         {
             var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
             var cacheHome = !string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg)
                 ? xdg
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
-            return Path.Combine(cacheHome, "TitaniumInspector", "session-cache");
+            roots.Add(Path.Combine(cacheHome, "TitaniumInspector", "session-cache"));
+
+            // Pre-0c0976029 location, still used by the published package this driver upgrades from.
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            roots.Add(Path.Combine(home, ".local", "share", "TitaniumInspector", "session-cache"));
+            return roots;
         }
 
-        return Path.Combine(
+        roots.Add(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "TitaniumInspector",
-            "session-cache");
+            "session-cache"));
+        return roots;
     }
+
+    /// <summary>The existing cache roots only.</summary>
+    private static IEnumerable<string> ExistingSessionCacheRoots() =>
+        SessionCacheRoots().Where(Directory.Exists);
+
+    /// <summary>Every HAR file under any existing cache root.</summary>
+    private static IEnumerable<string> EnumerateHarFiles() =>
+        ExistingSessionCacheRoots()
+            .SelectMany(root => Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories));
 
     private static void PrintRecentHarEntries(DateTime notBeforeUtc)
     {
-        var root = SessionCacheRoot();
-        if (!Directory.Exists(root))
-            return;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -1070,10 +1089,7 @@ internal static class SmokeApp
 
     private static bool HarHasDecryptedGet(DateTime notBeforeUtc, string host)
     {
-        var root = SessionCacheRoot();
-        if (!Directory.Exists(root))
-            return false;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -1896,10 +1912,7 @@ internal static class SmokeApp
 
     private static bool HarMentionsHost(DateTime notBeforeUtc, string hostToken)
     {
-        var root = SessionCacheRoot();
-        if (!Directory.Exists(root))
-            return false;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -2407,15 +2420,16 @@ internal static class SmokeApp
 
     private static void DumpDiagnostics(string? outDir)
     {
-        var root = SessionCacheRoot();
-        if (Directory.Exists(root))
+        var roots = SessionCacheRoots();
+        var existing = roots.Where(Directory.Exists).ToList();
+        if (existing.Count > 0)
         {
-            foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+            foreach (var file in EnumerateHarFiles())
                 Console.WriteLine("har " + file);
         }
         else
         {
-            Console.WriteLine("har directory missing " + root);
+            Console.WriteLine("har directory missing " + string.Join(" | ", roots));
         }
 
         var ux = Path.Combine(ProfileDir(), "logs", "ux-trace.log");
