@@ -1039,6 +1039,34 @@ Gate: managed all-thread bytes per 64 KiB bulk transfer at or below the platform
 
 **Flaky unit test, not from this work.** `ALiveConnectionRaisesItsDatagramSizeToTheCapOnLinuxAndOnlyThere` fails about 8 to 10% of runs on linuxmini (2 of 25 at `4fbc55dc2`, 3 of 30 at `b2cc00b69`). A re-run passes.
 
+### Cold re-judge of two reverted wake candidates (reopened phase item 4)
+
+Phase B2 showed that the official `Bulk64KiB` cell is a cold pass (first listener wake, send syscall, batch read and ACK round trip all cost more after an idle gap), so two candidates that were reverted on warm numbers alone were re-implemented from the current code as new commits and judged with the cold trace carrying the decision. Rule used for both: keep when `probe quic-trace 2000 3000 - 2` (three runs, parent and candidate alternated, built with `-p:QuicTrace=true`) improves the transfer wall or median by at least 3% with the same sign in every run, provided no warm cell regresses by more than 2% on bulk and the handshake change is explained; revert when cold and warm disagree the other way or when cold is inside the run-to-run spread. Machine: linuxmini, governor `powersave` and `perf_event_paranoid` untouched, each arm built from a clean archive of its commit, warm probes `probe quic-loop managed bulk|small 5` and `probe quic-handshake managed 5`, 5 runs of 5 seconds with the arm order flipped each run. No official BenchmarkDotNet, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount` or `OperationsPerInvoke` change. The cold trace itself costs 15 to 25 µs, so every cold figure is that much high, and at this HEAD the cold transfer reads about 335 µs (Phase B2 read 440 µs at an older tree), so the percentages below are against the figure the same build gives today.
+
+#### Cold re-judge, candidate A: wake the readers before the ACK flush (reverted)
+
+Parent `c9cca1001`, candidate `9b8863406`, reverted by `75339951c`. Change: `ManagedQuicListener.CompleteAsync`, which `CompleteBatchAsync` runs for every connection touched, calls `NotifyStreams` before `FlushAsync` instead of after it. What is staged, and when the acknowledgement is generated and held, is unchanged. All-thread bytes per transfer did not change (66,396 to 66,345).
+
+| Warm Tier 1 on linuxmini, 5 runs of 5 s, flipped order | Parent `c9cca1001` | `9b8863406` | Change |
+| --- | ---: | ---: | ---: |
+| Bulk, µs per 64 KiB, median (runs) | 147.8 (159.1, 147.8, 144.2, 141.7, 156.2) | 135.4 (135.4, 141.5, 132.6, 130.7, 143.0) | -8.4% |
+| Bulk, second block, candidate first, median (runs) | 141.8 (141.3, 143.7, 141.8, 146.8, 140.1) | 135.2 (132.9, 135.2, 135.2, 146.4, 139.4) | -4.7% |
+| Bulk, the ten runs together | 144.0 | 135.3 | -6.0% |
+| 100-byte exchange, median | 23.9 µs | 23.7 µs | -0.8% |
+| Handshake, median | 1020.5 µs | 1020.0 µs | 0.0% |
+
+| Cold `probe quic-trace 2000 3000 - 2`, three runs (µs, mean of 2,000 transfers unless a count) | Parent run 1 / 2 / 3 | `9b8863406` run 1 / 2 / 3 | Change |
+| --- | ---: | ---: | ---: |
+| Transfer wall, mean | 345.2 / 334.2 / 333.8 (mean 337.7) | 334.1 / 332.0 / 336.3 (mean 334.1) | -1.1% |
+| Transfer wall, median transfer | 313.6 / 299.6 / 303.1 (mean 305.4) | 299.6 / 298.8 / 301.9 (mean 300.1) | -1.7% |
+| Last write end to the reader having all the bytes | 125.3 / 115.8 / 112.9 (mean 118.0) | 105.1 / 98.3 / 119.3 (mean 107.6) | -8.8% |
+| Receiver busy | 229.1 / 222.3 / 223.6 | 224.0 / 225.0 / 226.2 | flat |
+| Listener wakes, datagrams per wake | 2.9 / 2.9 / 2.9, 18.6 | 2.9 / 3.0 / 2.9, 18.4 to 18.7 | same |
+| Signal-to-read gap | 7.6 / 7.6 / 8.4 | 7.4 / 6.7 / 7.3 | -8% |
+| ACK round trip | 47.7 / 42.4 / 43.1 | 44.4 / 40.4 / 48.2 | flat |
+
+Reverted. The cold trace reproduces what the first attempt saw: the reader has every byte about 10 µs sooner (118.0 to 107.6 µs, against 119.7 to 106.7 µs before). That gain does not reach the transfer. The wall moves 1.1% and the median 1.7%, the parent's own three runs span 11.4 µs (3.4%), and run 3 of the candidate is slower than run 3 of the parent, so the sign is not consistent either. Cold is inside the run-to-run spread, which the decision rule reverts on. The warm bulk probe read -6.0% over ten runs (the first attempt read -0.9%), which is larger than anything the one-line reorder can plausibly buy against a cold gain of 1 to 2%, and is not what the cold cell shows; a warm gain that the cold cell does not carry does not keep a candidate under this rule. Handshake and 100-byte did not move. The candidate is not to be retried another way; the ordering is already recorded as a 10 µs gain on the reader's side only.
+
 ### Tier 2 after the deep redesign and allocation parity
 
 The official Tier 2 verdict for `3fa337697`, the finish of the deep redesign plus the allocation parity work. **The official bulk cell moved and still does not pass.**
