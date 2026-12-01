@@ -1259,3 +1259,33 @@ Part B therefore has a target of about 2.0 reads per request from a present ~4.0
 **.NET 11.** Not installed, and not needed for this Part. `MachineInfo.EnsureWikiHostFramework` throws when `DOTNET_ROLL_FORWARD=LatestMajor` is set and the runtime is not a stable .NET 11, and `run-rps.ps1` sets exactly that variable, so every capture here ran on .NET 10.0.15. Recommendation: keep local work on .NET 10 through Part B, because the syscall count and the call-site attribution are runtime-version-insensitive and a same-box A/B is valid on either runtime; install .NET 11 on linuxmini only when a local capture has to be compared against a published row in `Performance.md`, as its own change with its own record, not inside a Part that also touches the data path.
 
 The raw captures are under `~/p11-A` on linuxmini (per arm: `profile/` from `profile-arm.sh`, `counts/` with `perf-stat.csv` and the CSV row, `attr/` with the paired enter/exit record, the call-graph record, `snapshots.txt` and `tidmap.txt`, and `strace/` for method b), with `guards.txt`, `session.log` and `profile-summary.md` beside them. Driver and attribution tooling: `tools/managed-stack/session-a.sh`, `tools/managed-stack/attribute-recvfrom.py`.
+
+### Reverse data-path parity, Part B
+
+Sub-plan 11 Part B (one read per record). **No product change was made; the origin-side empty read is not Titanium arming a read early, and it cannot be removed from Titanium code.** Machine linuxmini (`powersave`, `perf_event_paranoid` `-1`), HEAD `01b76041f`, managed arm (`--managed-stack`), `reverse-http1-tls`, tiny keep-alive GET, c=32, loopback only. Because nothing changed, the before and after numbers are Part A's and there is no paired RPS run to report.
+
+| | recvfrom per request | sendto per request | RPS | vs peer |
+| --- | ---: | ---: | ---: | ---: |
+| Before (Part A, managed) | 3.982 | 1.998 | 113,070 | 0.872 |
+| After (no change) | 3.982 | 1.998 | 113,070 | 0.872 |
+| Peer (Part A) | 1.000 | 0.000 | 129,737 | 1.000 |
+
+**What Part A inferred, and what the code does.** Part A read the origin-side `EAGAIN` as a read armed before the next request is forwarded. The three call sites say otherwise. `H1TerminateFastForward` calls `http.SendRequest(...)` and only then `http.ReceiveResponse(...)`; `HttpWebClient.ReceiveResponse` returns at once when `Response.StatusCode != 0` and otherwise calls `HttpServerStream.ReadResponseStatus`, which parses the buffer first and calls `ReadResponseStatusFillAsync` only when the buffer has no complete status line; that loop calls `HttpStream.FillBufferWithResultCoreAsync` once per response (and, with a 189-byte response fully buffered, never again). There is no fill after the response is framed and none before the request is written, so the "empty buffer and response not yet framed" condition is already the only condition under which a read is issued.
+
+**What the order trace shows.** `tools/managed-stack/order-origin.sh` records `sendto` and `recvfrom` enter and exit on the proxy tree for 1.5 s at c=32 and prints the next three syscalls on every origin socket after each productive 189-byte response read (153,552 responses):
+
+| Next three syscalls on that origin socket | Share | Median gap to the first |
+| --- | ---: | ---: |
+| `sendto` (the forwarded request), `recvfrom` → `EAGAIN`, `recvfrom` → 189 bytes | **98.0%** | 153 µs |
+| `sendto`, `recvfrom` → 189 bytes, `sendto` (the response beat the first attempt) | 1.9% | 146 µs |
+| anything else | 0.1% | |
+
+So the empty read is the first attempt of the one response read that Titanium issues after it has forwarded the request, and the 189 bytes arrive on the second `recvfrom` about 150 µs later, which is the origin's response time. Nothing is read between the response and the next `sendto`.
+
+**Why it cannot be removed here.** .NET's `Socket.ReceiveAsync` on Linux always tries a non-blocking `recv` first when the receive queue is in the ready state, and after a productive read the queue is ready, because the socket is edge-triggered and the runtime cannot know the socket is drained. The attempt returns `EAGAIN`, the operation is queued, and the epoll thread completes it with the productive `recvfrom`. Any one blocking read therefore costs two receives (one empty, one productive) when the peer has not yet answered, on both legs and both stacks. The native peer reads only when epoll says the socket is readable, so it spends one.
+
+A zero-byte read ahead of the real read is the only base-library way to wait for readiness, so it was tested in isolation (a loopback pair, a 150 µs peer delay, 20,100 request/response cycles, `strace -f -c`): plain read, 40,199 `recvfrom` of which 20,099 `EAGAIN`; zero-byte read then real read, 40,200 `recvfrom` of which 20,099 `EAGAIN`. The zero-byte read issues its own `recvfrom` of length 0 and that is the one that returns `EAGAIN`, so the count does not fall and the extra async operation only adds cost. Waiting with `Socket.Poll` swaps an empty `recvfrom` for a `poll`. Neither was put in the product.
+
+**Decision: no change, BLOCKED for the user.** The change the brief asked for (arm the next read only when the buffer is empty and the response is not framed, move the arm after the request is forwarded, or skip the fill when it would block) is already how the code behaves, and the only remaining way to skip a read that would block is to know the socket is empty without a system call, which the socket API does not offer. The syscall count therefore does not fall, which is the revert condition. The two ways forward are outside Part B's scope and need a decision: a socket engine that reads on readiness, which is Part E (the io_uring experiment) or a readiness-driven engine under the proxy's own read path, or accepting about 4 receives per request as the cost of the .NET socket model. The client-side empty read has the same cause on the managed stack (`Titanium.Tls.TlsStream.ReadAsyncSlow` is a blocking read that finds an empty socket) and the platform stack's one-byte `MSG_PEEK` is `SslStream`'s own. Part C and later were not started.
+
+Raw files: `~/p11-B/order` on linuxmini (`io.script.txt`, `ss.txt`, `probe.log`). Tool: `tools/managed-stack/order-origin.sh` (set `ANALYZE_ONLY=1` to re-read an existing record).

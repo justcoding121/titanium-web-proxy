@@ -102,6 +102,19 @@ The wire needs one receive per leg, so about 2.0 per request. Both stacks issue 
 
 **Raw files.** `~/p11-A` on linuxmini: `profile/<arm>/` (profile-arm.sh output including `perf.data.gz`, `sampled.nettrace`, `gcverbose.nettrace`, `counters.csv`, `perf-self.txt`), `counts/<arm>/` (`perf-stat.csv`, `window.txt`, `pids.txt`, CSV row), `attr/<arm>/` (`io.data`, `io.script.txt`, `stack.data`, `stack.script.txt`, `snapshots.txt`, `tidmap.txt`), `strace/<arm>/` (method b), `profile-summary.md`, `guards.txt`, `session.log`. Driver: [`tools/managed-stack/session-a.sh`](../managed-stack/session-a.sh); attribution: [`tools/managed-stack/attribute-recvfrom.py`](../managed-stack/attribute-recvfrom.py).
 
+## Reverse data-path parity, Part B (linuxmini, 2026-12-01)
+
+Sub-plan 11 Part B, HEAD `01b76041f`, managed arm, `reverse-http1-tls`, c=32, loopback only. **No product change; the origin-side empty `recvfrom` is not removable from Titanium code**, so the Part A numbers stand and no paired RPS run was needed.
+
+| | recvfrom per request | sendto per request | RPS | vs peer |
+|---|---:|---:|---:|---:|
+| Before (Part A, managed) | 3.982 | 1.998 | 113,070 | 0.872 |
+| After (no change) | 3.982 | 1.998 | 113,070 | 0.872 |
+| Peer (Part A) | 1.000 | 0.000 | 129,737 | 1.000 |
+
+The correction to Part A: the origin-side `EAGAIN` is not a read armed before the next request. `tools/managed-stack/order-origin.sh` (153,552 responses over 1.5 s) shows that after each 189-byte response read, the next three syscalls on that origin socket are `sendto`, `recvfrom` → `EAGAIN`, `recvfrom` → 189 bytes in **98.0%** of cases (median 153 µs to the first), and `sendto`, `recvfrom` → 189 bytes, `sendto` in 1.9%. The `EAGAIN` is the first attempt of the single response read issued after the request is forwarded; the .NET socket always tries `recv` first when the queue is ready, which it is after a productive read, so a read that has to wait costs two receives. The fill is already issued only when the buffer holds no complete status line.
+
+A zero-byte read before the real read, tested in isolation (20,100 cycles, `strace -f -c`): 40,199 `recvfrom` (20,099 `EAGAIN`) against 40,200 (20,099 `EAGAIN`). The zero-byte read issues its own empty `recvfrom`, so the count does not fall. `Socket.Poll` swaps the empty `recvfrom` for a `poll`. The revert condition (the syscall count does not fall) holds, so nothing shipped, and the remaining options (Part E io_uring or a readiness-driven read engine, or accepting about 4 receives per request) are left to the user. Raw files `~/p11-B/order` on linuxmini; tool [`tools/managed-stack/order-origin.sh`](../managed-stack/order-origin.sh). The full write-up is under "Reverse data-path parity, Part B" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`.
 ## Branch policy + CI gates (beta / stable)
 
 **PR-only merges into `beta` / `stable`** (no direct pushes). Required status checks before merge:
