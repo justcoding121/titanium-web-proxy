@@ -298,26 +298,32 @@ public class LinuxUninstallTests
     }
 
     [TestMethod]
-    public void ConfigAndCacheDirectories_UseTheRealProfile_WhenNotSandboxed()
+    public void ConfigAndCacheDirectories_UseTheProcessWidePaths_WhenNotSandboxed()
     {
-        // A production run (no HomeOverride) resolves the process-wide paths instead of the
-        // override, so this exercises the non-sandboxed arm of both helpers.
+        // A production run (no HomeOverride) must not derive the paths from the override; it uses
+        // the process-wide resolvers. HomeForTests redirects those, so nothing real is touched.
         var previousHome = InspectorPaths.HomeForTests;
+        var previousCacheHome = SessionBodyDiskCache.HomeForTests;
         InspectorPaths.HomeForTests = _home;
+        SessionBodyDiskCache.HomeForTests = _home;
+        var lines = new List<string>();
         try
         {
 #pragma warning disable CA1416
-            _ = LinuxUninstall.Run(new LinuxUninstallOptions { PurgeData = true }, _ => { });
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { PurgeData = true }, lines.Add);
 #pragma warning restore CA1416
         }
         finally
         {
             InspectorPaths.HomeForTests = previousHome;
+            SessionBodyDiskCache.HomeForTests = previousCacheHome;
         }
 
-        // Nothing outside the overridden profile is asserted here; the point is that the
-        // non-sandboxed branch runs without throwing.
-        Assert.IsTrue(true);
+        // The sandbox never reports a "Removed" line for a directory it did not have; what matters
+        // is that the non-sandboxed arm ran and finished without an error line.
+        Assert.IsFalse(
+            lines.Any(l => l.StartsWith("Could not remove", StringComparison.OrdinalIgnoreCase)),
+            string.Join(" | ", lines));
     }
 
     [TestMethod]

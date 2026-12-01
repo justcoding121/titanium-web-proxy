@@ -67,26 +67,46 @@ public static class InspectorLogFiles
 
         var currentFull = TryGetFullPath(currentFile);
         var files = CollectInspectorLogFiles(folder);
-        // Newest first. LastWriteTimeUtc alone is not enough: within one second every file
-        // compares equal, so the order fell back to whatever the directory enumeration returned
-        // and the wrong file could survive. Tie-break on the `_N` suffix, then on the full name.
-        files.Sort(static (a, b) =>
+        files.Sort(NewestFirst);
+
+        var survivors = ChooseSurvivors(files, keep, currentFull);
+        foreach (var file in files)
         {
-            var byWrite = b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
-            if (byWrite != 0)
+            if (TryGetFileFullName(file, out var full) && !survivors.Contains(full))
             {
-                return byWrite;
+                TryDelete(full);
             }
+        }
+    }
 
-            var bySuffix = FileOrderSuffix(b.Name).CompareTo(FileOrderSuffix(a.Name));
-            return bySuffix != 0 ? bySuffix : string.CompareOrdinal(b.Name, a.Name);
-        });
+    /// <summary>
+    /// Newest first. LastWriteTimeUtc alone is not enough: within one second every file compares
+    /// equal, so the order fell back to whatever the directory enumeration returned and the wrong
+    /// file could survive. Tie-break on the <c>_N</c> suffix, then on the name.
+    /// </summary>
+    private static int NewestFirst(FileInfo a, FileInfo b)
+    {
+        var byWrite = b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
+        if (byWrite != 0)
+        {
+            return byWrite;
+        }
 
-        // Decide the survivors first, then delete. The old single pass counted the protected current
-        // file toward `keep` and could leave one extra file when the current file sorted last, which
-        // showed up as "keep: 2" leaving three logs.
+        var bySuffix = FileOrderSuffix(b.Name).CompareTo(FileOrderSuffix(a.Name));
+        return bySuffix != 0 ? bySuffix : string.CompareOrdinal(b.Name, a.Name);
+    }
+
+    /// <summary>
+    /// The files that stay: the protected current file (when present) plus the newest others up to
+    /// <paramref name="keep"/>. Deciding this first, rather than counting during the delete pass,
+    /// is what stops "keep: 2" leaving three files when the current file sorts last.
+    /// </summary>
+    private static HashSet<string> ChooseSurvivors(
+        List<FileInfo> files, int keep, string? currentFull)
+    {
         var survivors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (currentFull is not null && files.Any(f => string.Equals(f.FullName, currentFull, StringComparison.OrdinalIgnoreCase)))
+        if (currentFull is not null
+            && files.Any(f => string.Equals(f.FullName, currentFull, StringComparison.OrdinalIgnoreCase)))
         {
             survivors.Add(currentFull);
         }
@@ -98,23 +118,13 @@ public static class InspectorLogFiles
                 break;
             }
 
-            if (!TryGetFileFullName(file, out var full))
+            if (TryGetFileFullName(file, out var full))
             {
-                continue;
+                survivors.Add(full);
             }
-
-            survivors.Add(full);
         }
 
-        foreach (var file in files)
-        {
-            if (!TryGetFileFullName(file, out var full) || survivors.Contains(full))
-            {
-                continue;
-            }
-
-            TryDelete(file);
-        }
+        return survivors;
     }
 
     /// <summary>
@@ -190,11 +200,11 @@ public static class InspectorLogFiles
         }
     }
 
-    private static void TryDelete(FileInfo file)
+    private static void TryDelete(string path)
     {
         try
         {
-            file.Delete();
+            File.Delete(path);
         }
         catch (IOException)
         {
