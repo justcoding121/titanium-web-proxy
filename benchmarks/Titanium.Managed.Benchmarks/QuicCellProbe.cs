@@ -10,7 +10,8 @@ using System.Threading;
 namespace Titanium.Managed.Benchmarks;
 
 /// <summary>
-///     <c>probe quic-cell [stack] [seconds] [warmup-operations] [pause-ms]</c>: the fixed bulk cell as a process that can be profiled. One operation is
+///     <c>probe quic-cell [stack] [seconds] [warmup-operations] [pause-ms] [gap-ms]</c>: the fixed bulk cell as a process that can be profiled. A gap sleeps
+///     between operations (untimed) the way a harness idles between invocations, so the cost of the first transfers after an idle shows. One operation is
 ///     <see cref="QuicBenchHarness.RepeatedTransfers"/> back-to-back 64 KiB transfers on the connection opened up front, the same call the
 ///     <c>Bulk64KiB</c> benchmark makes, awaited from the main thread the way BenchmarkDotNet awaits it. The probe reports time per transfer, the
 ///     process CPU per transfer split into user and kernel time, and each thread's CPU per transfer, so the share of the wall time that is CPU (and
@@ -18,7 +19,7 @@ namespace Titanium.Managed.Benchmarks;
 /// </summary>
 internal static class QuicCellProbe
 {
-    public static void Run(StackKind stack, int seconds, int warmupOperations, int pauseMilliseconds)
+    public static void Run(StackKind stack, int seconds, int warmupOperations, int pauseMilliseconds, int gapMilliseconds = 0)
     {
         Titanium.Quic.QuicPathCounters.Enabled = stack == StackKind.Managed;
         using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
@@ -55,14 +56,21 @@ internal static class QuicCellProbe
         var watch = Stopwatch.StartNew();
         int operations = 0;
         var perOperationMicroseconds = new List<double>();
-        double lastMark = 0;
+        double busyMicroseconds = 0;
+        var operationWatch = new Stopwatch();
         while (watch.Elapsed.TotalSeconds < seconds)
         {
+            // Only the operation is timed. A gap between operations (the idle a benchmark harness leaves between invocations) is not.
+            operationWatch.Restart();
             QuicBenchHarness.TransferRepeated(opened, chunk, QuicBenchHarness.RepeatedBulkBytes, perOperation).GetAwaiter().GetResult();
+            double elapsed = operationWatch.Elapsed.TotalMicroseconds;
             operations++;
-            double now = watch.Elapsed.TotalMicroseconds;
-            perOperationMicroseconds.Add((now - lastMark) / perOperation);
-            lastMark = now;
+            busyMicroseconds += elapsed;
+            perOperationMicroseconds.Add(elapsed / perOperation);
+            if (gapMilliseconds > 0)
+            {
+                Thread.Sleep(gapMilliseconds);
+            }
         }
 
         watch.Stop();
@@ -76,7 +84,7 @@ internal static class QuicCellProbe
         long poolItems = ThreadPool.CompletedWorkItemCount - poolBefore;
         Titanium.Quic.QuicPathCounters.Snapshot counters = Titanium.Quic.QuicPathCounters.Read().Since(countersBefore);
         long transfers = (long)operations * perOperation;
-        double wall = watch.Elapsed.TotalMicroseconds / transfers;
+        double wall = busyMicroseconds / transfers;
         double userPer = user.TotalMicroseconds / transfers;
         double kernelPer = kernel.TotalMicroseconds / transfers;
         perOperationMicroseconds.Sort();

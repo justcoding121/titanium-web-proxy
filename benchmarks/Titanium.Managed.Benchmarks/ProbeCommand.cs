@@ -44,7 +44,8 @@ internal static class ProbeCommand
             int seconds = args.Length > 2 && int.TryParse(args[2], out int parsedCellSeconds) ? parsedCellSeconds : 10;
             int warmup = args.Length > 3 && int.TryParse(args[3], out int parsedCellWarmup) ? parsedCellWarmup : 20;
             int pause = args.Length > 4 && int.TryParse(args[4], out int parsedCellPause) ? parsedCellPause : 0;
-            QuicCellProbe.Run(stack, seconds, warmup, pause);
+            int gap = args.Length > 5 && int.TryParse(args[5], out int parsedCellGap) ? parsedCellGap : 0;
+            QuicCellProbe.Run(stack, seconds, warmup, pause, gap);
             return;
         }
 
