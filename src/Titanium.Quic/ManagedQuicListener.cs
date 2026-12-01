@@ -323,26 +323,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                                 try
                                 {
-                                    // A run of short-header datagrams for one connection is taken as one batch. The datagram after a run, and any datagram
-                                    // the batch declined (another connection, a long header, one that does not open), goes the way it always went.
-                                    int at = 0;
-                                    bool single = false;
-                                    while (at < queued)
+                                    for (int i = 0; i < queued; i++)
                                     {
-                                        if (!single && at + 1 < queued)
-                                        {
-                                            int took = TryAcceptRun(at, queued, touched, out bool partial);
-                                            if (took > 0)
-                                            {
-                                                at += took;
-                                                single = partial;
-                                                continue;
-                                            }
-                                        }
-
-                                        single = false;
-                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(at), _transport.QueuedRemote(at), cancellationToken).ConfigureAwait(false));
-                                        at++;
+                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
                                     }
                                 }
                                 finally
@@ -416,86 +399,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
         return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
-    }
-
-    // The queued datagrams from the last batch read, by index, for the core's batch entry.
-    private readonly struct QueuedList : IQuicDatagramList
-    {
-        private readonly IUdpPacketTransport _transport;
-
-        internal QueuedList(IUdpPacketTransport transport) => _transport = transport;
-
-        public ReadOnlySpan<byte> this[int index] => _transport.QueuedDatagram(index);
-    }
-
-    // Finds the run of short-header datagrams that start at queued datagram <paramref name="from"/> and carry the same destination connection ID, and hands
-    // it to that connection as one batch. Returns how many datagrams the connection took (zero when it did not take the first). A path is taken from the
-    // session, not from a datagram's source address, and a short header never creates a connection, so no source address is read here.
-    // <paramref name="partial"/> is true when the batch stopped before the end of the run, at a datagram the per-datagram path must see.
-    private int TryAcceptRun(int from, int queued, List<Tracked> touched, out bool partial)
-    {
-        partial = false;
-        ReadOnlySpan<byte> head = _transport.QueuedDatagram(from);
-        if (head.IsEmpty || (head[0] & 0xC0) != 0x40)
-        {
-            return 0;
-        }
-
-        Tracked? tracked = RouteShort(head);
-        if (tracked is null || !tracked.Connection.HandshakeCompleted || tracked.Session.IsDisposed)
-        {
-            return 0;
-        }
-
-        byte[] id = tracked.LocalId;
-        int run = 1;
-        while (from + run < queued)
-        {
-            ReadOnlySpan<byte> next = _transport.QueuedDatagram(from + run);
-            if (next.Length <= id.Length || (next[0] & 0xC0) != 0x40 || !next.Slice(1, id.Length).SequenceEqual(id))
-            {
-                break;
-            }
-
-            run++;
-        }
-
-        if (run < 2)
-        {
-            return 0;
-        }
-
-        PathInfo path = QuicConnectionSession.PathOf(LocalEndPoint, tracked.Session.RemoteEndPoint);
-        int taken = tracked.Session.HandleBatch(new QueuedList(_transport), from, run, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-        if (taken == 0)
-        {
-            return 0;
-        }
-
-        NoteTouched(touched, tracked);
-        partial = taken < run;
-        return taken;
-    }
-
-    // The short-header branch of TryDestination: the connection whose ID is the longest prefix of the datagram's destination.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private Tracked? RouteShort(ReadOnlySpan<byte> datagram)
-    {
-        Tracked? match = null;
-        lock (_gate)
-        {
-            foreach (Tracked tracked in _connections.Values)
-            {
-                if (datagram.Length > 1 + tracked.LocalId.Length
-                    && datagram.Slice(1, tracked.LocalId.Length).SequenceEqual(tracked.LocalId)
-                    && (match is null || tracked.LocalId.Length > match.LocalId.Length))
-                {
-                    match = tracked;
-                }
-            }
-        }
-
-        return match;
     }
 
     private static void NoteTouched(List<Tracked> touched, Tracked? tracked)

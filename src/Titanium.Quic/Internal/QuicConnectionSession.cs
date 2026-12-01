@@ -130,48 +130,6 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    /// <summary>
-    /// Takes datagrams of this connection that the caller already read as a batch (see <see cref="QuicConnectionCore.HandleBatch"/>) and returns how many it took
-    /// from <paramref name="first"/>. It takes none before the handshake is done and stops at a datagram that is not a 1-RTT packet or does not open.
-    /// The caller hands the rest to <see cref="Handle"/>, one at a time.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal int HandleBatch<TList>(in TList list, int first, int count, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
-        where TList : struct, IQuicDatagramList
-    {
-        lock (_gate)
-        {
-            if (_disposed)
-            {
-                return 0;
-            }
-
-            if (holdAcknowledgement)
-            {
-                _core.HoldAcknowledgement();
-            }
-
-            int taken = _core.HandleBatch(now, list, first, count, path);
-            if (taken == 0)
-            {
-                return 0;
-            }
-
-            ObserveHandshake();
-            if (!_pathProbeDone)
-            {
-                for (int i = 0; i < taken; i++)
-                {
-                    _pathProbeBytes += list[first + i].Length;
-                }
-
-                AdvancePathMtu();
-            }
-
-            return taken;
-        }
-    }
-
     // The search for a larger datagram starts when the handshake is done and runs on the acknowledgements that come back, one probe at a time. The
     // transport names the largest size it may try (zero for none), so a path that cannot take more than the base size is never probed.
     private int _pathProbeLimit = -1;

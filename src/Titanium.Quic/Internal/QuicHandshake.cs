@@ -643,7 +643,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TakePayload(QuicPacketKind kind, ReadOnlySpan<byte> plaintext, bool batch = false, int plaintextStart = 0)
+    private bool TakePayload(QuicPacketKind kind, ReadOnlySpan<byte> plaintext)
     {
         bool eliciting = false;
         var reader = new QuicFrameReader(plaintext, kind);
@@ -658,13 +658,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
             if (frame.Kind is not (QuicFrameKind.Ack or QuicFrameKind.Padding or QuicFrameKind.ConnectionClose))
             {
                 eliciting = true;
-            }
-
-            // In a batch a run of STREAM bytes is held across packets. Every other frame except an acknowledgement or padding, which touch only
-            // the send side and the clock, ends the run first, so that frame sees the stream state it saw one frame at a time.
-            if (batch && frame.Kind is not (QuicFrameKind.Stream or QuicFrameKind.Ack or QuicFrameKind.Padding) && !FlushRun())
-            {
-                return false;
             }
 
             if (frame.Kind == QuicFrameKind.Ack)
@@ -697,16 +690,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             if (frame.Kind == QuicFrameKind.Stream)
             {
-                if (batch)
-                {
-                    if (!DeferStream(frame.StreamId, frame.Offset, frame.Data, frame.Fin, plaintext, plaintextStart))
-                    {
-                        return false;
-                    }
-
-                    continue;
-                }
-
                 if (!_flow.AcceptStream(frame.StreamId, frame.Offset, frame.Data, out ulong error, frame.Fin))
                 {
                     MarkClosed(error, send: true);
@@ -838,11 +821,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (reader.Error != 0)
         {
-            if (batch && !FlushRun())
-            {
-                return false;
-            }
-
             MarkClosed(reader.Error, send: true);
             return false;
         }
