@@ -32,7 +32,7 @@ internal static class QuicBenchHarness
 
     internal const int ChunkBytes = 8 * 1024;
 
-    private static readonly SslApplicationProtocol Protocol = new("test");
+    internal static readonly SslApplicationProtocol Protocol = new("test");
 
     internal static bool PlatformListenerAllowed =>
         string.Equals(Environment.GetEnvironmentVariable("TITANIUM_QUIC_PLATFORM_LISTENER"), "1", StringComparison.Ordinal);
@@ -264,7 +264,7 @@ internal static class QuicBenchHarness
         }
     }
 
-    private static SslServerAuthenticationOptions ServerOptions(X509Certificate2 certificate)
+    internal static SslServerAuthenticationOptions ServerOptions(X509Certificate2 certificate)
     {
         return new SslServerAuthenticationOptions
         {
@@ -273,7 +273,7 @@ internal static class QuicBenchHarness
         };
     }
 
-    private static SslClientAuthenticationOptions ClientOptions()
+    internal static SslClientAuthenticationOptions ClientOptions()
     {
         return new SslClientAuthenticationOptions
         {
@@ -311,7 +311,7 @@ internal static class QuicBenchHarness
 
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(30);
 
-    private static void RequireEphemeral(int port)
+    internal static void RequireEphemeral(int port)
     {
         if (port is 0 or 8000 or 8866 or 9080 or 9464)
         {

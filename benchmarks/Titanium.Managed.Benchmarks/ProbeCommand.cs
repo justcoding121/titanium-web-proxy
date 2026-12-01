@@ -49,6 +49,12 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-churn")
+        {
+            QuicChurnProbe.Run(args[1..]);
+            return;
+        }
+
         if (kind is "quic-handshake")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
