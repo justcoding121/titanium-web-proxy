@@ -93,6 +93,32 @@ internal sealed class QuicConnectionSession : IDisposable
 
     internal void SetRemote(IPEndPoint remote) => RemoteEndPoint = remote;
 
+    // The path of a datagram is this session's local and remote end points, which do not change between datagrams, so it is built once
+    // for a remote end point instead of once per datagram (two address arrays each). A new remote (SetRemote) is a new reference and
+    // builds a new path. The end points are not changed in place anywhere in the stack. A reader on another thread sees the old memo or
+    // the new one, each complete, because the memo is one immutable object behind one reference.
+    private PathMemo? _pathMemo;
+
+    internal PathInfo CurrentPath()
+    {
+        IPEndPoint remote = RemoteEndPoint;
+        PathMemo? memo = _pathMemo;
+        if (memo is null || !ReferenceEquals(memo.Remote, remote))
+        {
+            memo = new PathMemo(remote, PathOf(LocalEndPoint, remote));
+            _pathMemo = memo;
+        }
+
+        return memo.Path;
+    }
+
+    private sealed class PathMemo(IPEndPoint remote, PathInfo path)
+    {
+        internal IPEndPoint Remote { get; } = remote;
+
+        internal PathInfo Path { get; } = path;
+    }
+
     /// <summary>True once the owner disposed this session. A listener drops such a session instead of driving it.</summary>
     internal bool IsDisposed
     {
@@ -669,7 +695,7 @@ internal sealed class QuicConnectionSession : IDisposable
                         QuicPathCounters.ClientPass(1);
                     }
 
-                    PathInfo path = PathOf(LocalEndPoint, RemoteEndPoint);
+                    PathInfo path = CurrentPath();
                     Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
                     NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);

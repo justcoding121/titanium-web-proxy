@@ -492,7 +492,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             tracked.Session.SetRemote(remote);
         }
 
-        PathInfo path = QuicConnectionSession.PathOf(LocalEndPoint, tracked.Session.RemoteEndPoint);
+        PathInfo path = tracked.Session.CurrentPath();
         tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
         if (tracked.Session.TakePendingHello(out string serverName))
         {
