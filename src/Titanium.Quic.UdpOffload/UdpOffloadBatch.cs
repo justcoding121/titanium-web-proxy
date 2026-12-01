@@ -110,16 +110,34 @@ internal static class UdpOffloadBatch
     /// </summary>
     internal static LinuxUdp.ReceiveBatch RentReceiveBatch()
     {
-        return Pool.TryPop(out LinuxUdp.ReceiveBatch? batch) ? batch : new LinuxUdp.ReceiveBatch();
+        for (int i = 0; i < Pool.Length; i++)
+        {
+            LinuxUdp.ReceiveBatch? held = Volatile.Read(ref Pool[i]);
+            if (held is not null && Interlocked.CompareExchange(ref Pool[i], null, held) == held)
+            {
+                return held;
+            }
+        }
+
+        return new LinuxUdp.ReceiveBatch();
     }
 
     internal static void ReturnReceiveBatch(LinuxUdp.ReceiveBatch batch)
     {
         batch.Clear();
-        Pool.Push(batch);
+        for (int i = 0; i < Pool.Length; i++)
+        {
+            if (Volatile.Read(ref Pool[i]) is null && Interlocked.CompareExchange(ref Pool[i], batch, null) is null)
+            {
+                return;
+            }
+        }
+
+        // Every slot holds an idle batch already, which is more than a process has sockets reading at once; this one is left to the collector.
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentStack<LinuxUdp.ReceiveBatch> Pool = new();
+    // A fixed set of slots, not a ConcurrentStack, because a stack allocates a node for every push and a batch goes back after each read.
+    private static readonly LinuxUdp.ReceiveBatch?[] Pool = new LinuxUdp.ReceiveBatch?[32];
 
     /// <summary>Stores the datagrams the socket already holds, up to <paramref name="limit"/>. Each keeps its own source address. Returns 0 when none are queued.</summary>
     internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
