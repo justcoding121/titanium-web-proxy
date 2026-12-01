@@ -1347,3 +1347,28 @@ Audit of `HttpStream.Write.cs` and every writer that reaches it. The rule is: `W
 Per leg after item 2, `perf stat` `sendto` per request on the three measured rows (medians of 3 pairs): 1.994 headline, 1.995 POST with a 1 KiB body (was 3.990), 3.989 for a 128 KiB response (was 4.987; the client leg carries 3 writes of the 64 KiB copy grain behind the held headers, the forwarded request carries 1). No row has a leg with a second write that a flush or a header split causes. Three unit tests pin the audit (`FlushRule_*` in `HttpStreamDeferredHeadersTests`): a 64 KiB buffered body on a non-socket stream is one write and one flush, 64 KiB plus one byte is two writes, and a message followed by a header-only write on a socket stream is two writes in total.
 
 **Decision: no product change.** Nothing in the rule creates a second transport write on a socket stream, so the 2% bar cannot be met by touching it and there is no syscall or segment to remove (the numbers above are item 2's, unchanged). Changing the rule for non-socket streams would alter no measured row, so it was not made. The commit carries the audit and the three pinning tests only. The H2 to H1 bridge (`Http2ToHttp11BridgeHandler`) and the H3 origin bridge write the request header block and then stream the body from a channel; holding the headers there would wait on a channel that may be empty, and no row of the probe drives it, so it is left as an open item for Part D or a later pass rather than shipped without a measurement.
+
+#### Item 4: syscalls and packets after Part C, and the three arms
+
+Check that `sendto` per request did not rise and that packets fell, from the item 2 runs (baseline `de25c27ef` against the Part C build, medians of 3 `perf stat` pairs; the segment column comes from the 6 RPS pairs):
+
+| Row | `sendto` per request | `recvfrom` per request | OutSegs per request |
+| --- | ---: | ---: | ---: |
+| Headline (tiny GET) | 1.994 to 1.994 | 3.977 to 3.975 | 4.000 to 4.000 (at the floor) |
+| POST, 1 KiB body | 3.990 to 1.995 | 3.979 to 3.972 | 7.996 to 4.000 |
+| 128 KiB response | 4.987 to 3.989 | 5.979 to 5.977 | 12.099 to 11.023 |
+
+`sendto` did not rise on any row and packets fell on the two rows that had a split message; the headline row, which was already at four segments per request, is unchanged. `recvfrom` per request is untouched (Part B is blocked, nothing in Part C reads differently).
+
+Three arms on one build and one box, 5 paired alternated runs each, headline row (reverse H1 TLS terminate to H1 cleartext, c=32, TLS 1.3, loopback). Before is the build before item 2 (`de25c27ef`, which already carries the item 1 knob with its default unchanged), after is the Part C build:
+
+| Pair | RPS ratio managed to other arm, before | RPS ratio, after | Managed RPS before to after | Other arm RPS before to after |
+| --- | ---: | ---: | ---: | ---: |
+| Managed over native peer | 0.825, [0.815, 0.834] | 0.831, [0.811, 0.847] | 118,340 to 119,039 | 144,018 to 143,712 |
+| Managed over platform `SslStream` | 1.028, [1.008, 1.065] | 1.035, [1.023, 1.051] | 118,229 to 118,125 | 113,870 to 114,063 |
+
+CPU per request after: managed 40.2 us, peer 32.9 us, platform 42.8 us; p99 0.83, 0.96, 0.86 ms; RSS 123, 187, 110 MB; zero errors on every arm; OutSegs per request 4.000, 4.024, 3.999.
+
+**Part C result.** Item 1 shipped a per-role `NoDelay` knob with unchanged defaults (no role reached 2%). Item 2 is the only item that moved a number: POST with a 1 KiB body is +41% RPS with half the segments and half the `sendto`, a 128 KiB response loses one `sendto` and 8.9% of its segments, and the headline row is unchanged. Item 3 found nothing to change on a socket stream. The headline row cannot gain from Part C because it already sits at the floor of four segments and two `sendto` per request, so the managed to peer ratio stays at about 0.83 (before 0.825, after 0.831, intervals overlap) and the managed arm stays about 3.5% ahead of the platform arm. The gap to the native peer on this row is the 3.975 receives per request (Part B, blocked), the CPU per request (40.2 against 32.9 us) and the user-space TLS cost, not packets. Raw files: `~/p11-C/arms-before` and `~/p11-C/arms-after` on linuxmini (`managed-vs-peer`, `managed-vs-platform`). Tool: `tools/managed-stack/part-c-arms.sh` with `PEER_MODE` set to the native-peer probe mode for the same wire.
+
+One integration test failed in a full Release run of `Titanium.Web.Proxy.IntegrationTests` on Windows (`Http2CopyConnectUdpMasqueFatGapTests.ConnectUdp_AcceptConnectUdp_RelaysDatagram`: the raw H2 client's TLS handshake got "No common application protocol" before any proxy byte was written) and passes when its class runs alone (3 of 3). It fails at ALPN negotiation of the test's own client, ahead of every code path Part C touches; the rest of the run is 1,434 passed, 205 skipped.
