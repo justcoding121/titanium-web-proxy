@@ -1,5 +1,8 @@
 #pragma warning disable CA1416 // The test names the BCL stream type. It does not open a platform listener.
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -73,6 +76,230 @@ public sealed class QuicParityGuardTests
         Assert.IsTrue(ticks[3] <= Math.Max(ticks[0], 1) * 11 / 10, "last group took " + ticks[3] + " ticks, first group " + ticks[0]);
     }
 
+    /// <summary>
+    ///     The managed stack must not allocate more per 64 KiB bulk transfer than the platform stack on the same machine.
+    ///     The limit is what the platform stack measures in the same run, not a constant. It runs only where the platform listener is allowed:
+    ///     not on Windows, and only with <c>TITANIUM_QUIC_PLATFORM_LISTENER=1</c>. Anywhere else it reports itself inconclusive, with the reason.
+    ///     It also needs the AES-GCM policy at its default, because the opt-in managed cipher allocates differently.
+    /// </summary>
+    [TestMethod]
+    [TestCategory("Perf")]
+    [Timeout(240000)]
+    public async Task Bulk_AllocatesNoMoreThanThePlatformStack()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The platform QUIC listener opens a wildcard UDP socket, so it does not run on Windows.");
+            return;
+        }
+
+        if (!string.Equals(Environment.GetEnvironmentVariable("TITANIUM_QUIC_PLATFORM_LISTENER"), "1", StringComparison.Ordinal))
+        {
+            Assert.Inconclusive("TITANIUM_QUIC_PLATFORM_LISTENER is not 1, so the platform QUIC listener is not allowed to start.");
+            return;
+        }
+
+        if (!QuicListener.IsSupported)
+        {
+            Assert.Inconclusive("Platform QUIC is not supported on this machine.");
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM")))
+        {
+            Assert.Inconclusive("TITANIUM_MANAGED_AESGCM is set. The comparison is for the default cipher policy.");
+            return;
+        }
+
+        const int rounds = 3;
+        using X509Certificate2 certificate = Certificate();
+        var managed = new List<long>();
+        var platform = new List<long>();
+        for (int round = 0; round < rounds; round++)
+        {
+            managed.Add(await BytesPerTransfer(managed: true, certificate));
+            platform.Add(await BytesPerTransfer(managed: false, certificate));
+        }
+
+        long managedBytes = managed.OrderBy(static value => value).ElementAt(rounds / 2);
+        long platformBytes = platform.OrderBy(static value => value).ElementAt(rounds / 2);
+        Assert.IsTrue(
+            managedBytes <= platformBytes,
+            "managed allocated " + managedBytes + " bytes per 64 KiB transfer (" + string.Join(", ", managed) + "), platform " + platformBytes + " (" + string.Join(", ", platform) + ")");
+    }
+
+    private static async Task<long> BytesPerTransfer(bool managed, X509Certificate2 certificate)
+    {
+        const int bytes = 64 * 1024;
+        const int warmup = 30;
+        const int transfers = 300;
+        var payload = new byte[bytes];
+        var received = new byte[bytes];
+        var echoed = new byte[bytes];
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await using Pair pair = managed ? await OpenManaged(certificate, cancel.Token) : await OpenPlatform(certificate, cancel.Token);
+        Task echo = EchoStream(pair.Inbound, echoed, warmup + transfers, cancel.Token);
+        for (int i = 0; i < warmup; i++)
+        {
+            await ExchangeStream(pair.Outbound, payload, received, cancel.Token);
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long before = GC.GetTotalAllocatedBytes(precise: true);
+        for (int i = 0; i < transfers; i++)
+        {
+            await ExchangeStream(pair.Outbound, payload, received, cancel.Token);
+        }
+
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        await echo;
+        return allocated / transfers;
+    }
+
+    private static async Task EchoStream(Stream inbound, byte[] buffer, int rounds, CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < rounds; i++)
+        {
+            await ReadExactStream(inbound, buffer, buffer.Length, cancellationToken);
+            await inbound.WriteAsync(buffer.AsMemory(), cancellationToken);
+        }
+    }
+
+    private static async Task ExchangeStream(Stream stream, byte[] payload, byte[] received, CancellationToken cancellationToken)
+    {
+        await stream.WriteAsync(payload, cancellationToken);
+        await ReadExactStream(stream, received, payload.Length, cancellationToken);
+    }
+
+    private static async Task ReadExactStream(Stream stream, byte[] buffer, int count, CancellationToken cancellationToken)
+    {
+        int offset = 0;
+        while (offset < count)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, count - offset), cancellationToken);
+            if (read == 0)
+            {
+                throw new EndOfStreamException("The transfer ended at offset " + offset + " of " + count + ".");
+            }
+
+            offset += read;
+        }
+    }
+
+    private static async Task<Pair> OpenManaged(X509Certificate2 certificate, CancellationToken cancellationToken)
+    {
+        ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        try
+        {
+            AssertEphemeral(listener.LocalEndPoint.Port);
+            Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancellationToken).AsTask();
+            ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+            {
+                RemoteEndPoint = listener.LocalEndPoint,
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            }, cancellationToken);
+            ManagedQuicConnection server = await accepted;
+            ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+            ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancellationToken);
+            return new Pair(outbound, inbound, async () =>
+            {
+                await client.DisposeAsync();
+                await server.DisposeAsync();
+                await listener.DisposeAsync();
+            });
+        }
+        catch
+        {
+            await listener.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static async Task<Pair> OpenPlatform(X509Certificate2 certificate, CancellationToken cancellationToken)
+    {
+        var protocol = new SslApplicationProtocol("test");
+        QuicListener listener = await QuicListener.ListenAsync(new QuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ApplicationProtocols = new List<SslApplicationProtocol> { protocol },
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
+            {
+                DefaultCloseErrorCode = 0,
+                DefaultStreamErrorCode = 0,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                MaxInboundBidirectionalStreams = 4,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { protocol },
+                },
+            }),
+        });
+        try
+        {
+            AssertEphemeral(listener.LocalEndPoint.Port);
+            Task<QuicConnection> accepted = listener.AcceptConnectionAsync(cancellationToken).AsTask();
+            QuicConnection client = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+            {
+                RemoteEndPoint = listener.LocalEndPoint,
+                DefaultCloseErrorCode = 0,
+                DefaultStreamErrorCode = 0,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    ApplicationProtocols = new List<SslApplicationProtocol> { protocol },
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                },
+            }, cancellationToken);
+            QuicConnection server = await accepted;
+            Task<QuicStream> inboundTask = server.AcceptInboundStreamAsync(cancellationToken).AsTask();
+            QuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+
+            // The platform peer learns of a stream when its first byte arrives.
+            await outbound.WriteAsync(new byte[] { 1 }, cancellationToken);
+            QuicStream inbound = await inboundTask;
+            var one = new byte[1];
+            await ReadExactStream(inbound, one, 1, cancellationToken);
+            return new Pair(outbound, inbound, async () =>
+            {
+                await client.DisposeAsync();
+                await server.DisposeAsync();
+                await listener.DisposeAsync();
+            });
+        }
+        catch
+        {
+            await listener.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed class Pair : IAsyncDisposable
+    {
+        private readonly Func<Task> _close;
+
+        internal Pair(Stream outbound, Stream inbound, Func<Task> close)
+        {
+            Outbound = outbound;
+            Inbound = inbound;
+            _close = close;
+        }
+
+        internal Stream Outbound { get; }
+
+        internal Stream Inbound { get; }
+
+        public async ValueTask DisposeAsync() => await _close();
+    }
     private static async Task Echo(ManagedQuicStream inbound, byte[] buffer, int bytes, int rounds, CancellationToken cancellationToken)
     {
         for (int i = 0; i < rounds; i++)
