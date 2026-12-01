@@ -19,24 +19,220 @@ public sealed class QuicAckDelayTests
 
     private static readonly byte[] Body = new byte[100];
 
+    // F5a: the threshold for in-order 1-RTT packets went from two to four. This test replaced
+    // AFirstPacketIsHeldAndASecondIsAcknowledgedAtOnce, which asserted the old threshold of two.
     [TestMethod]
-    public void AFirstPacketIsHeldAndASecondIsAcknowledgedAtOnce()
+    public void ThreeInOrderPacketsAreHeldAndTheFourthIsAcknowledgedAtOnce()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
         using (client)
         using (server)
         using (certificate)
         {
-            Deliver(client, server, Now, Send(client));
-            Assert.AreEqual(0, Poll(server, Now).Count, "one packet waits for the delay");
-            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline);
+            for (int packet = 1; packet <= 3; packet++)
+            {
+                Deliver(client, server, Now, Send(client));
+                Assert.AreEqual(0, Poll(server, Now).Count, "packet " + packet + " waits");
+                Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline, "the deadline is the first packet's");
+            }
 
             Deliver(client, server, Now, Send(client));
             List<byte[]> acknowledgement = Poll(server, Now);
-            Assert.AreEqual(1, acknowledgement.Count, "the second packet is acknowledged at once");
+            Assert.AreEqual(1, acknowledgement.Count, "the fourth packet is acknowledged at once, by one datagram");
             Assert.IsNull(server.AckDeadline);
             Handle(client, Now, acknowledgement[0]);
+            Assert.AreEqual(0, client.BytesInFlight, "the one acknowledgement covers all four");
+        }
+    }
+
+    [TestMethod]
+    public void ThreeHeldPacketsAreAcknowledgedWhenTheDelayRunsOutFromTheFirstOne()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            byte[] first = Send(client);
+            byte[] second = Send(client);
+            byte[] third = Send(client);
+            Handle(server, Now, first);
+            Handle(server, Now + TimeSpan.FromMilliseconds(10), second);
+            Handle(server, Now + TimeSpan.FromMilliseconds(20), third);
+            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline, "later packets do not move the deadline");
+            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.NextTimeout());
+
+            DateTimeOffset early = Now + QuicLossRecovery.MaxAckDelay - TimeSpan.FromMilliseconds(1);
+            server.HandleTimeout(early);
+            Assert.AreEqual(0, Poll(server, early).Count, "nothing goes out before the delay");
+
+            DateTimeOffset due = Now + QuicLossRecovery.MaxAckDelay;
+            server.HandleTimeout(due);
+            List<byte[]> acknowledgement = Poll(server, due);
+            Assert.AreEqual(1, acknowledgement.Count, "one acknowledgement covers the three held packets");
+            Assert.IsNull(server.AckDeadline);
+            Handle(client, due, acknowledgement[0]);
+            Assert.AreEqual(0, client.BytesInFlight, "all three were acknowledged");
+        }
+    }
+
+    [TestMethod]
+    public void AHoldReleasesAtTheThresholdAndKeepsFewerPacketsUnderTheDeadline()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            // Three packets in one batch: the release is not at the threshold, so they stay under the first one's deadline.
+            for (int packet = 0; packet < 3; packet++)
+            {
+                server.HoldAcknowledgement();
+                Handle(server, Now, Send(client));
+            }
+
+            server.ReleaseAcknowledgement();
+            Assert.AreEqual(0, Poll(server, Now).Count, "three packets are below the threshold");
+            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline);
+
+            // A fourth in a later batch reaches it, and the release (not the packet) stages the acknowledgement.
+            server.HoldAcknowledgement();
+            Handle(server, Now, Send(client));
+            Assert.AreEqual(0, Poll(server, Now).Count, "a held packet stages nothing before the release");
+            server.ReleaseAcknowledgement();
+            List<byte[]> acknowledgement = Poll(server, Now);
+            Assert.AreEqual(1, acknowledgement.Count);
+            Handle(client, Now, acknowledgement[0]);
             Assert.AreEqual(0, client.BytesInFlight);
+
+            // A release with no hold open does nothing, and a hold that ended does not stay on.
+            server.ReleaseAcknowledgement();
+            Assert.AreEqual(0, Poll(server, Now).Count);
+            for (int packet = 0; packet < 3; packet++)
+            {
+                Handle(server, Now, Send(client));
+            }
+
+            Assert.AreEqual(0, Poll(server, Now).Count);
+            Handle(server, Now, Send(client));
+            Assert.AreEqual(1, Poll(server, Now).Count, "with no hold the fourth packet stages it itself");
+        }
+    }
+
+    [TestMethod]
+    public void AnOutOfOrderPacketAfterHeldPacketsIsAcknowledgedAtOnceWithADelayOfItsOwn()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            // All five packets are sent at Now. The third is held back at the receiver for 20 ms; a fourth is lost and a fifth arrives.
+            byte[][] sent = [Send(client), Send(client), Send(client), Send(client), Send(client)];
+            TimeSpan before = client.SmoothedRtt;
+            DateTimeOffset held = Now + TimeSpan.FromMilliseconds(10);
+            Handle(server, held, sent[0]);
+            Handle(server, held, sent[1]);
+            Handle(server, held, sent[2]);
+            Assert.AreEqual(0, Poll(server, held).Count);
+
+            DateTimeOffset gap = Now + TimeSpan.FromMilliseconds(30);
+            Handle(server, gap, sent[4]);
+            List<byte[]> acknowledgement = Poll(server, gap);
+            Assert.AreEqual(1, acknowledgement.Count, "a gap is acknowledged at once however many are held");
+
+            // The packet that raised the largest number arrived at 30 ms, so it waited 0 ms. The client's round trip sample is the
+            // whole 40 ms, and a stale delay of 20 ms (from the held packet) would have taken 20 ms off it.
+            DateTimeOffset received = Now + TimeSpan.FromMilliseconds(40);
+            Handle(client, received, acknowledgement[0]);
+            TimeSpan expected = TimeSpan.FromTicks((before.Ticks * 7 / 8) + (TimeSpan.FromMilliseconds(40).Ticks / 8));
+            Assert.AreEqual(expected.TotalMilliseconds, client.SmoothedRtt.TotalMilliseconds, 0.05, "the reported ack_delay is 0, not the age of the held batch");
+        }
+    }
+
+    [TestMethod]
+    public void TheAckDelayOfAHeldBatchIsTheWaitOfItsLargestPacketAndNeverMoreThanTheCap()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            byte[] first = Send(client);
+            byte[] second = Send(client);
+            byte[] third = Send(client);
+            TimeSpan before = client.SmoothedRtt;
+            DateTimeOffset start = Now + TimeSpan.FromMilliseconds(10);
+            Handle(server, start, first);
+            Handle(server, start + TimeSpan.FromMilliseconds(5), second);
+            Handle(server, start + TimeSpan.FromMilliseconds(10), third);
+
+            // The deadline from the first packet fires at 35 ms; the largest packet (the third, at 20 ms) waited 15 ms.
+            DateTimeOffset due = start + QuicLossRecovery.MaxAckDelay;
+            server.HandleTimeout(due);
+            List<byte[]> acknowledgement = Poll(server, due);
+            Assert.AreEqual(1, acknowledgement.Count);
+
+            // The packets were sent at 0 ms and the acknowledgement arrives at 45 ms, so the sample is 45 ms less a delay of 15 ms.
+            DateTimeOffset received = due + TimeSpan.FromMilliseconds(10);
+            Handle(client, received, acknowledgement[0]);
+            TimeSpan expected = TimeSpan.FromTicks((before.Ticks * 7 / 8) + (TimeSpan.FromMilliseconds(30).Ticks / 8));
+            Assert.AreEqual(expected.TotalMilliseconds, client.SmoothedRtt.TotalMilliseconds, 0.05, "the delay reported is the largest packet's wait of 15 ms");
+        }
+    }
+
+    [TestMethod]
+    public void TheThresholdFallsBackToTwoAfterAGapAndComesBackAfterAnInOrderRun()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            byte[] first = Send(client);
+            _ = Send(client);
+            byte[] third = Send(client);
+            Handle(server, Now, first);
+            Handle(server, Now, third);
+            Assert.AreEqual(1, Poll(server, Now).Count, "a gap is acknowledged at once");
+
+            // A sender that just lost packets may be down to a window of two packets, so two in-order packets are acknowledged again.
+            SendAndDeliver(client, server);
+            Assert.AreEqual(0, Poll(server, Now).Count);
+            SendAndDeliver(client, server);
+            Assert.AreEqual(1, Poll(server, Now).Count, "the second in-order packet after a gap is acknowledged at once");
+
+            // After a long enough in-order run the threshold is four again.
+            for (int packet = 0; packet < 70; packet++)
+            {
+                SendAndDeliver(client, server);
+                foreach (byte[] datagram in Poll(server, Now))
+                {
+                    Handle(client, Now, datagram);
+                }
+            }
+
+            // Settle whatever the run left pending: up to three packets wait, so the next acknowledgement comes within four packets.
+            bool settled = false;
+            for (int packet = 0; packet < 4 && !settled; packet++)
+            {
+                SendAndDeliver(client, server);
+                foreach (byte[] datagram in Poll(server, Now))
+                {
+                    Handle(client, Now, datagram);
+                    settled = true;
+                }
+            }
+
+            Assert.IsTrue(settled);
+            for (int packet = 0; packet < 3; packet++)
+            {
+                SendAndDeliver(client, server);
+                Assert.AreEqual(0, Poll(server, Now).Count, "packet " + (packet + 1) + " after the run waits");
+            }
+
+            SendAndDeliver(client, server);
+            Assert.AreEqual(1, Poll(server, Now).Count, "the fourth is acknowledged at once");
         }
     }
 
@@ -128,6 +324,16 @@ public sealed class QuicAckDelayTests
     {
         Assert.AreEqual(Body.Length, sender.SendStream(0, Body));
         return Poll(sender, Now)[0];
+    }
+
+    // Every datagram the sender has ready after one stream write, so a test that counts packets at the receiver does not lose one.
+    private static void SendAndDeliver(QuicConnectionCore sender, QuicConnectionCore receiver)
+    {
+        Assert.AreEqual(Body.Length, sender.SendStream(0, Body));
+        foreach (byte[] datagram in Poll(sender, Now))
+        {
+            Handle(receiver, Now, datagram);
+        }
     }
 
     private static List<byte[]> Poll(QuicConnectionCore core, DateTimeOffset at)

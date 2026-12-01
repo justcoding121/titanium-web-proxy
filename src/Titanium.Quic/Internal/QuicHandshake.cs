@@ -119,12 +119,25 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private QuicAckTracker _acksApplication = new();
 
-    // Application-space acknowledgements are held back: one packet waits for a second packet, for
+    // In-order 1-RTT packets are acknowledged every AckEveryPackets-th ack-eliciting packet (RFC 9002 section 6.2 and RFC 9000 section 13.2.2
+    // allow a receiver to wait for more than two). After a gap, or a packet that arrived late, the threshold drops back to
+    // AckEveryPacketsAfterGap until AckRunToRestore in-order packets have passed: a sender that has just lost packets can be down to
+    // the two-packet minimum window, and a window of two or three packets would otherwise stall for the whole MaxAckDelay each round.
+    private const int AckEveryPackets = 4;
+
+    private const int AckEveryPacketsAfterGap = 2;
+
+    private const int AckRunToRestore = 64;
+
+    // Application-space acknowledgements are held back: the first packets wait for the threshold above, for
     // the next STREAM packet this endpoint sends, or for the delay below, whichever comes first.
     private int _applicationUnacked;
 
-    // Set by a receive loop that hands the core several datagrams before it sends: the second packet then waits for the end of the
-    // batch instead of staging an acknowledgement of its own, so the batch is acknowledged once.
+    // In-order ack-eliciting 1-RTT packets since the last gap. A new connection starts at the restore count, so it starts at the full threshold.
+    private int _applicationInOrderRun = AckRunToRestore;
+
+    // Set by a receive loop that hands the core several datagrams before it sends: the packets then wait for the end of the
+    // batch instead of staging an acknowledgement of their own, so the batch is acknowledged once.
     private bool _holdAcknowledgement;
 
     private DateTimeOffset? _applicationAckDeadline;
@@ -449,6 +462,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 {
                     ulong? previousLargest = Acks(kind).Largest;
                     bool inOrder = previousLargest is null ? packetNumber == 0 : packetNumber == previousLargest.Value + 1;
+                    bool newLargest = previousLargest is null || packetNumber > previousLargest.Value;
                     Acks(kind).Accept(packetNumber);
                     if (hold)
                     {
@@ -461,7 +475,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         bool eliciting = TakePayload(kind, plain.AsSpan(0, plainLength));
                         if (eliciting && !IsClosed)
                         {
-                            AcknowledgeEliciting(kind, inOrder);
+                            AcknowledgeEliciting(kind, inOrder, newLargest);
                         }
                     }
 
@@ -1862,20 +1876,37 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     // Handshake packets and the Initial space are acknowledged at once, as is any 1-RTT packet that
-    // arrives out of order (RFC 9000 section 13.2.1). Otherwise the second unacknowledged packet is
-    // acknowledged at once and the first waits for the delay below or for a packet to ride in.
+    // arrives out of order (RFC 9000 section 13.2.1). Otherwise the AckEveryPackets-th unacknowledged packet is
+    // acknowledged at once and the ones before it wait for the delay below or for a packet to ride in.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void AcknowledgeEliciting(QuicPacketKind kind, bool inOrder)
+    private void AcknowledgeEliciting(QuicPacketKind kind, bool inOrder, bool newLargest)
     {
         if (kind != QuicPacketKind.OneRtt || !HandshakeComplete || !inOrder)
         {
+            if (kind == QuicPacketKind.OneRtt && HandshakeComplete)
+            {
+                // The acknowledgement still goes out at once. A packet that moves the largest number up (a gap) is the one the delay
+                // is measured from, so a held batch before it cannot make the reported delay stale. The threshold falls back for a while.
+                if (newLargest)
+                {
+                    _applicationLargestAt = _now;
+                }
+
+                _applicationInOrderRun = 0;
+            }
+
             StageAck(kind);
             return;
         }
 
         _applicationLargestAt = _now;
         _applicationUnacked++;
-        if (_applicationUnacked >= 2 && !_holdAcknowledgement)
+        if (_applicationInOrderRun < AckRunToRestore)
+        {
+            _applicationInOrderRun++;
+        }
+
+        if (_applicationUnacked >= AckThreshold() && !_holdAcknowledgement)
         {
             StageAck(kind);
             return;
@@ -1885,10 +1916,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _applicationAckDeadline = _applicationUnacked == 1 ? _now + QuicLossRecovery.MaxAckDelay : _applicationAckDeadline ?? _now + QuicLossRecovery.MaxAckDelay;
     }
 
-    /// <summary>Makes in-order 1-RTT packets wait for <see cref="ReleaseAcknowledgement"/> instead of acknowledging every second one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int AckThreshold() => _applicationInOrderRun >= AckRunToRestore ? AckEveryPackets : AckEveryPacketsAfterGap;
+
+    /// <summary>Makes in-order 1-RTT packets wait for <see cref="ReleaseAcknowledgement"/> instead of acknowledging each time the threshold is reached.</summary>
     internal void HoldAcknowledgement() => _holdAcknowledgement = true;
 
-    /// <summary>Ends a hold. One acknowledgement covers the packets taken since the last one, if two or more are waiting.</summary>
+    /// <summary>
+    /// Ends a hold. One acknowledgement covers the packets taken since the last one, once as many are waiting as the threshold asks.
+    /// Fewer than that stay pending under the deadline the first of them set.
+    /// </summary>
     internal void ReleaseAcknowledgement()
     {
         if (!_holdAcknowledgement)
@@ -1897,7 +1934,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _holdAcknowledgement = false;
-        if (_applicationUnacked >= 2 && !IsClosed)
+        if (_applicationUnacked >= AckThreshold() && !IsClosed)
         {
             StageAck(QuicPacketKind.OneRtt);
         }
