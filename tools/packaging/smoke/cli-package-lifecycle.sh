@@ -152,7 +152,10 @@ case "$kind" in
     fi
     printf '%s\n' "$pkg_prerm" | grep -q 'remove|purge|0' \
       || { echo "ASSERT: candidate prerm has no upgrade guard (deb remove/purge, rpm 0)" >&2; exit 1; }
-    printf '%s\n' "$pkg_prerm" | grep -q '^ExecStart=.*/opt/titanium-cli/' \
+    # The pattern lives inside `grep -qE '^ExecStart=...'`, so it is not at the start of a line:
+    # match the anchored regex as it appears in the script rather than requiring a line-initial
+    # '^ExecStart=', which would never be true and made this assert always fail.
+    printf '%s\n' "$pkg_prerm" | grep -qF '^ExecStart=.*/opt/titanium-cli/' \
       || { echo "ASSERT: candidate prerm ExecStart predicate is not anchored on the CLI path" >&2; exit 1; }
 
     sudo dpkg -r titanium-cli >&2
