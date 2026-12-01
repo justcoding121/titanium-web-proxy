@@ -444,7 +444,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
     private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
     {
-        if (!TryDestination(datagram, out byte[] id, out bool initial))
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
         {
             byte[] reply = new byte[64];
             if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
@@ -455,16 +455,22 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
         }
 
-        string key = Convert.ToHexString(id);
-        Tracked? tracked;
+        // A short-header datagram was matched to its connection by the scan in TryDestination, so it needs no key. A long-header
+        // datagram is looked up by its hex ID built in a stack buffer and used as a span key, so no string is allocated per datagram.
+        Tracked? tracked = known;
         bool created = false;
-        lock (_gate)
+        if (tracked is null)
         {
-            if (!_connections.TryGetValue(key, out tracked) && initial)
+            Span<char> hex = id.Length <= 128 ? stackalloc char[id.Length * 2] : new char[id.Length * 2];
+            Convert.TryToHexString(id, hex, out int hexLength);
+            lock (_gate)
             {
-                tracked = StartServer(id, remote);
-                _connections.Add(key, tracked);
-                created = true;
+                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                {
+                    tracked = StartServer(id.ToArray(), remote);
+                    _connections.Add(Convert.ToHexString(id), tracked);
+                    created = true;
+                }
             }
         }
 
@@ -477,7 +483,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The owner disposed this connection. A late datagram for it is dropped, and it must
             // not reach a core whose keys are gone, or the exception ends the receive loop.
-            Forget(key, tracked);
+            Forget(Convert.ToHexString(tracked.LocalId), tracked);
             return new ValueTask<Tracked?>((Tracked?)null);
         }
 
@@ -711,9 +717,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TryDestination(ReadOnlySpan<byte> datagram, out byte[] id, out bool initial)
+    private bool TryDestination(ReadOnlySpan<byte> datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial)
     {
-        id = [];
+        id = default;
+        known = null;
         initial = false;
         if (datagram.IsEmpty)
         {
@@ -742,6 +749,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
 
             id = match.LocalId;
+            known = match;
             return true;
         }
 
@@ -751,7 +759,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return false;
         }
 
-        id = packet.DestinationConnectionId.ToArray();
+        id = packet.DestinationConnectionId;
         initial = packet.Kind == QuicPacketKind.Initial;
         return true;
     }
