@@ -16,7 +16,7 @@ public class DialogTopmostSyncTests
     [TestMethod]
     public async Task Attach_RaisesADialogWhenItsOwnerIsTopmost()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var owner = new Window();
@@ -43,7 +43,7 @@ public class DialogTopmostSyncTests
     [TestMethod]
     public async Task Attach_LeavesADialogAloneWhenNoOwnerIsTopmost()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var owner = new Window();
@@ -66,7 +66,7 @@ public class DialogTopmostSyncTests
     [TestMethod]
     public async Task Attach_NeverLowersADialogThatAskedForTopmost()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var owner = new Window();
@@ -90,7 +90,7 @@ public class DialogTopmostSyncTests
     [TestMethod]
     public async Task SyncOwnedWindows_RaisesThenReleasesAnOpenDialog()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var owner = new Window();
@@ -122,7 +122,7 @@ public class DialogTopmostSyncTests
     [TestMethod]
     public async Task SyncOwnedWindows_DoesNotLowerADialogThatAskedForTopmost()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var owner = new Window();

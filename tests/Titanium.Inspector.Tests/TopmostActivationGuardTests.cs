@@ -27,7 +27,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task Yield_DropsTheFloat_AndComingBackRestoresTheUsersChoice()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
@@ -54,7 +54,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task Yield_RemembersTheIntent_EvenAfterDroppingTheFlag()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
@@ -75,7 +75,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task Yield_DoesNotRaiseAWindowTheUserLeftUnpinned()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = false };
@@ -96,7 +96,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task ManyYieldsAndReturns_DoNotForgetTheChoice()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
@@ -121,7 +121,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task TurningTheSettingOff_IsHonouredAfterAYield()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
@@ -152,7 +152,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task ComingBack_RestoresEveryWindow_NotJustTheOneThatTookFocus()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var main = new Window { Topmost = true };
@@ -193,7 +193,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task Yield_RestoresTheFloat_WhenNothingTakesFocus()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             Action? fire = null;
@@ -219,7 +219,7 @@ public class TopmostActivationGuardTests
     [TestMethod]
     public async Task Yield_DoesNotRestore_WhileAnotherWindowHasFocus()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             Action? fire = null;
