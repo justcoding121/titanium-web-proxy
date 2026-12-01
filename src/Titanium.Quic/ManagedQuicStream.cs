@@ -20,14 +20,14 @@ public sealed class ManagedQuicStream : Stream
     // generation is still the same, so a Notify that lands between the look and the park is never missed.
     private int _generation;
 
-    // The readers that are parked, completed and cleared by the next Notify. Nearly always one. A second reader at the same time is
+    // The reads that are parked, taken and cleared by the next Notify. Nearly always one. A second reader at the same time is
     // not a supported use, but it still gets woken, so the extra ones go to a list that is built only then.
-    private ReadWait? _parked;
+    private ReadOp? _parked;
 
-    private List<ReadWait>? _parkedMore;
+    private List<ReadOp>? _parkedMore;
 
-    // A wait object that is free. A reader takes it, and gives it back after it resumed, so a stream that is read for a while builds one.
-    private ReadWait? _spare;
+    // A read operation that is free. A read takes it, and gives it back when its result has been taken, so a stream that is read for a while builds one.
+    private ReadOp? _spare;
 
     private long _offset;
 
@@ -90,72 +90,20 @@ public sealed class ManagedQuicStream : Stream
     /// <param name="buffer">The destination.</param>
     /// <param name="cancellationToken">A token that cancels the read.</param>
     /// <returns>The number of bytes copied, or zero when the connection is closed and nothing remains.</returns>
-    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.ReadEnter, _session.LocalEndPoint.Port, 0);
 #endif
-        while (true)
+        if (cancellationToken.IsCancellationRequested)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            int generation = Volatile.Read(ref _generation);
-
-            int count = _session.CopyDelivered((ulong)Id, _offset, buffer.Span);
-            if (count > 0)
-            {
-                _offset += count;
-                if (_session.ExtendReadWindow((ulong)Id, _offset))
-                {
-                    await _session.FlushAsync().ConfigureAwait(false);
-                }
-
-#if QUIC_TRACE
-                QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, _session.LocalEndPoint.Port, count);
-#endif
-                return count;
-            }
-
-            if (_session.IsClosed || _session.IsStreamReadClosed((ulong)Id, _offset))
-            {
-                return 0;
-            }
-
-            ReadWait? parked = Park(generation, cancellationToken);
-            if (parked is null)
-            {
-                // A Notify came between the look at the buffer and the park. Look again.
-                continue;
-            }
-
-#if QUIC_TRACE
-            QuicTrace.Record(QuicTrace.TraceKind.ReadWait, _session.LocalEndPoint.Port, 0);
-#endif
-            CancellationTokenRegistration registration = default;
-            if (cancellationToken.CanBeCanceled)
-            {
-                registration = cancellationToken.UnsafeRegister(static state => ((ReadWait)state!).Cancel(), parked);
-            }
-
-            try
-            {
-                await new ValueTask<bool>(parked, parked.Version).ConfigureAwait(false);
-            }
-            finally
-            {
-                // The registration is disposed first, so a cancel that is still running ends before the wait object is reused.
-                registration.Dispose();
-                parked.Reset();
-                Interlocked.CompareExchange(ref _spare, parked, null);
-            }
-
-#if QUIC_TRACE
-            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _session.LocalEndPoint.Port, 0);
-#endif
-            if (QuicPathCounters.Enabled)
-            {
-                QuicPathCounters.ReaderResume();
-            }
+            return ValueTask.FromException<int>(new OperationCanceledException(cancellationToken));
         }
+
+        // Not an async method: a read that has to wait would box an async state machine each time (about 1 KB per 64 KiB transfer).
+        // The read is a reusable operation that parks itself on the stream and finishes its own loop when the stream is notified.
+        ReadOp operation = Interlocked.Exchange(ref _spare, null) ?? new ReadOp(this);
+        return operation.Start(buffer, cancellationToken);
     }
 
     /// <summary>Writes bytes on this stream.</summary>
@@ -229,8 +177,8 @@ public sealed class ManagedQuicStream : Stream
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Notify()
     {
-        ReadWait? first;
-        List<ReadWait>? more;
+        ReadOp? first;
+        List<ReadOp>? more;
         lock (_readGate)
         {
             _generation++;
@@ -243,7 +191,7 @@ public sealed class ManagedQuicStream : Stream
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.Notify, _session.LocalEndPoint.Port, 0);
 #endif
-        // Each wait completes with its continuation on the pool, so the reader's code never runs on the thread that called Notify.
+        // Each read resumes on the pool, so the reader's code never runs on the thread that called Notify.
         first?.Wake();
         if (more is not null)
         {
@@ -259,85 +207,259 @@ public sealed class ManagedQuicStream : Stream
         }
     }
 
-    // Parks a reader for the next Notify. Returns null, with nothing parked, when a Notify already came after the reader read the generation.
-    private ReadWait? Park(int generation, CancellationToken cancellationToken)
+    // Parks a read for the next Notify. Returns false, with nothing parked, when a Notify already came after the read took the generation
+    // or the read was cancelled; the read then looks again.
+    private bool Park(ReadOp operation, int generation)
     {
-        ReadWait wait = Interlocked.Exchange(ref _spare, null) ?? new ReadWait(this);
-        wait.Token = cancellationToken;
         lock (_readGate)
         {
-            if (generation != _generation)
+            if (generation != _generation || operation.Token.IsCancellationRequested)
             {
-                Interlocked.CompareExchange(ref _spare, wait, null);
-                return null;
+                return false;
             }
 
             if (_parked is null)
             {
-                _parked = wait;
+                _parked = operation;
             }
             else
             {
-                (_parkedMore ??= new List<ReadWait>(1)).Add(wait);
+                (_parkedMore ??= new List<ReadOp>(1)).Add(operation);
             }
         }
 
-        return wait;
+        return true;
     }
 
-    private void CancelWait(ReadWait wait)
+    // Takes a parked read back out. False when a Notify already took it, and that Notify finishes the read.
+    private bool Unpark(ReadOp operation)
     {
-        bool removed;
         lock (_readGate)
         {
-            if (ReferenceEquals(_parked, wait))
+            if (ReferenceEquals(_parked, operation))
             {
                 _parked = null;
-                removed = true;
+                return true;
             }
-            else
-            {
-                removed = _parkedMore is not null && _parkedMore.Remove(wait);
-            }
-        }
 
-        // A wait that a Notify already took is completed by that Notify, and the cancel finds nothing to remove.
-        if (removed)
-        {
-            wait.Fail(new OperationCanceledException(wait.Token));
+            return _parkedMore is not null && _parkedMore.Remove(operation);
         }
     }
 
-    // One reader's wait. The source is reset and reused for the next wait of this stream, so a reader that has to park builds no task
-    // source and no task. Continuations run on the pool, as the task source this replaces did.
-    private sealed class ReadWait : IValueTaskSource<bool>
+    private enum StepResult
+    {
+        Done,
+        Pending,
+    }
+
+    // One read call. The operation is reset and reused for the next read of this stream, so a read that has to wait builds no task, no task
+    // source and no state machine. It copies what has arrived; when nothing has, it parks on the stream, and the Notify that wakes it queues
+    // it to the pool, where it looks again (a Notify is for every stream of the connection, so the look can come up empty and park again).
+    // Its result is taken by the reader's await, on the pool thread that finished it, as the continuation of the task source it replaces was.
+    private sealed class ReadOp : IValueTaskSource<int>, IThreadPoolWorkItem
     {
         private readonly ManagedQuicStream _owner;
 
-        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
+        private readonly Action _onFlush;
 
-        internal ReadWait(ManagedQuicStream owner)
+        private ManualResetValueTaskSourceCore<int> _core;
+
+        private Memory<byte> _buffer;
+
+        private CancellationTokenRegistration _registration;
+
+        private bool _registered;
+
+        private int _count;
+
+        private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _flush;
+
+        internal ReadOp(ManagedQuicStream owner)
         {
             _owner = owner;
+            _onFlush = OnFlush;
         }
 
-        internal CancellationToken Token { get; set; }
+        internal CancellationToken Token { get; private set; }
 
-        internal short Version => _core.Version;
+        internal ValueTask<int> Start(Memory<byte> buffer, CancellationToken token)
+        {
+            _buffer = buffer;
+            Token = token;
+            short version = _core.Version;
+            if (Step(out int result, out Exception? error) == StepResult.Pending)
+            {
+                // Parked, or waiting for a window update to be sent. A completion may already be running on another thread, so nothing
+                // here touches this operation again.
+                return new ValueTask<int>(this, version);
+            }
 
-        internal void Wake() => _core.SetResult(true);
+            Unregister();
+            _owner.Release(this);
+            return error is null ? new ValueTask<int>(result) : ValueTask.FromException<int>(error);
+        }
 
-        internal void Fail(Exception exception) => _core.SetException(exception);
+        internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
 
-        internal void Cancel() => _owner.CancelWait(this);
+        void IThreadPoolWorkItem.Execute()
+        {
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadResume, _owner._session.LocalEndPoint.Port, 0);
+#endif
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderResume();
+            }
 
-        internal void Reset() => _core.Reset();
+            if (Step(out int result, out Exception? error) == StepResult.Done)
+            {
+                Finish(result, error, asynchronous: false);
+            }
+        }
 
-        bool IValueTaskSource<bool>.GetResult(short token) => _core.GetResult(token);
+        private void Cancel()
+        {
+            if (_owner.Unpark(this))
+            {
+                // Run on the pool: a cancel runs in the thread that cancelled, and the reader's code must not run there.
+                Finish(0, new OperationCanceledException(Token), asynchronous: true);
+            }
+        }
 
-        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _core.GetStatus(token);
+        // Copies what has arrived, or parks. Pending means the operation is parked, or a window update is being sent, and it will finish itself.
+        private StepResult Step(out int result, out Exception? error)
+        {
+            result = 0;
+            error = null;
+            try
+            {
+                ManagedQuicStream owner = _owner;
+                while (true)
+                {
+                    if (Token.IsCancellationRequested)
+                    {
+                        error = new OperationCanceledException(Token);
+                        return StepResult.Done;
+                    }
 
-        void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+                    int generation = owner.Generation();
+                    int count = owner._session.CopyDelivered((ulong)owner.Id, owner._offset, _buffer.Span);
+                    if (count > 0)
+                    {
+                        owner._offset += count;
+                        if (owner._session.ExtendReadWindow((ulong)owner.Id, owner._offset))
+                        {
+                            ValueTask flush = owner._session.FlushAsync();
+                            if (!flush.IsCompleted)
+                            {
+                                _count = count;
+                                _flush = flush.ConfigureAwait(false).GetAwaiter();
+                                _flush.UnsafeOnCompleted(_onFlush);
+                                return StepResult.Pending;
+                            }
+
+                            flush.GetAwaiter().GetResult();
+                        }
+
+#if QUIC_TRACE
+                        QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, count);
+#endif
+                        result = count;
+                        return StepResult.Done;
+                    }
+
+                    if (owner._session.IsClosed || owner._session.IsStreamReadClosed((ulong)owner.Id, owner._offset))
+                    {
+                        return StepResult.Done;
+                    }
+
+                    // The registration comes before the park, so a cancel that lands in between is seen by the park, which refuses a cancelled token.
+                    if (!_registered && Token.CanBeCanceled)
+                    {
+                        _registration = Token.UnsafeRegister(static state => ((ReadOp)state!).Cancel(), this);
+                        _registered = true;
+                    }
+
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.ReadWait, owner._session.LocalEndPoint.Port, 0);
+#endif
+                    if (owner.Park(this, generation))
+                    {
+                        return StepResult.Pending;
+                    }
+
+                    // A Notify came between the look at the buffer and the park. Look again.
+                }
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+                return StepResult.Done;
+            }
+        }
+
+        private void OnFlush()
+        {
+            try
+            {
+                _flush.GetResult();
+            }
+            catch (Exception exception)
+            {
+                Finish(0, exception, asynchronous: false);
+                return;
+            }
+
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, _owner._session.LocalEndPoint.Port, _count);
+#endif
+            Finish(_count, null, asynchronous: false);
+        }
+
+        private void Unregister()
+        {
+            if (_registered)
+            {
+                // Disposed first, so a cancel that is still running ends before the operation is reused.
+                _registration.Dispose();
+                _registered = false;
+            }
+        }
+
+        private void Finish(int result, Exception? error, bool asynchronous)
+        {
+            Unregister();
+            _core.RunContinuationsAsynchronously = asynchronous;
+            if (error is null)
+            {
+                _core.SetResult(result);
+            }
+            else
+            {
+                _core.SetException(error);
+            }
+        }
+
+        int IValueTaskSource<int>.GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                _core.Reset();
+                _owner.Release(this);
+            }
+        }
+
+        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<int>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _core.OnCompleted(continuation, state, token, flags);
     }
+
+    private int Generation() => Volatile.Read(ref _generation);
+
+    private void Release(ReadOp operation) => Interlocked.CompareExchange(ref _spare, operation, null);
 }
