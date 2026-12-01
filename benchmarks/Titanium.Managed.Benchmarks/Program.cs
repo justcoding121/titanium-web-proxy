@@ -9,7 +9,7 @@ public static class Program
     {
         if (args.Length == 0)
         {
-            Console.WriteLine("Pass BenchmarkDotNet arguments, or 'probe' with alloc, rsa, idle, storm, machine, quic, quic-loop, quic-handshake, quic-floor, or quic-trace (build with -p:QuicTrace=true).");
+            Console.WriteLine("Pass BenchmarkDotNet arguments, or 'probe' with alloc, rsa, idle, storm, machine, quic, quic-loop, quic-handshake, quic-floor, gcm-micro, or quic-trace (build with -p:QuicTrace=true).");
             return;
         }
 

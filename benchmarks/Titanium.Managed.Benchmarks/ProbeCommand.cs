@@ -46,6 +46,12 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "gcm-micro")
+        {
+            GcmMicroProbe.Run();
+            return;
+        }
+
         if (kind is "quic-floor")
         {
             int seconds = args.Length > 1 && int.TryParse(args[1], out int parsedFloorSeconds) ? parsedFloorSeconds : 5;
