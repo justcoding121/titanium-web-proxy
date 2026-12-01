@@ -44,6 +44,64 @@ Paired A/B for the `feat/production-parity` work items compares each checkpoint 
 
 Same default-off thresholds as the commercial-grade block above. Feature-on arms target at least 0.90× of their named baseline (floors in `validate-edition-gates.ps1` stay at 0.50 unless a stricter bar is named in the feature). Placeholder leftover arms land in F01 with the same config as their baseline so they already run; later features edit only their arm's config.
 
+## Reverse data-path parity, Part A (linuxmini, 2026-11-30)
+
+Same-box baseline for sub-plan 11 Part A, HEAD `636bd5610` on `feat/managed-tls-quic-stack`. No product code changed for this record; it is a measurement and an attribution.
+
+**Three arms, one session, one box.** linuxmini, `reverse-http1-tls` (reverse H1 TLS terminate → H1 cleartext), default tiny keep-alive GET (56 B), c=32, TLS 1.3 (`TLS_AES_256_GCM_SHA384`, `http/1.1`), loopback only, one 20 s measure step per arm with the counters, then a 40 s run per arm for the traces. Governor `powersave`, `perf_event_paranoid` `-1`, `TITANIUM_SOAK_SECONDS` unset.
+
+| Arm | Package / build | RPS | CPU per request | vs peer |
+|---|---|---:|---:|---:|
+| Native peer | `nginx` `1.28.3-2ubuntu1.14` (amd64), `/usr/sbin/nginx` | 129,737 | 37.7 µs | 1.000 |
+| Titanium, platform `SslStream` | `636bd5610`, Release | 107,589 | 51.7 µs | 0.829 |
+| Titanium, managed `TlsStream` | `636bd5610` + `--managed-stack` | 113,070 | 48.9 µs | 0.872 |
+
+CPU per request is `proxy_cpu_avg_pct × 12 / 100 / rps` in microseconds (12 logical CPUs on this box). The managed arm is 1.051× the platform arm on RPS, so the gap to the peer is shared code and not the managed TLS stack, as the earlier record said.
+
+**Syscalls per request** from `sudo -n perf stat` on the proxy tree, window armed on the probe's `measure c=32` line and run for exactly the 20 s step, divided by that step's own `ok` request count from the same run:
+
+| Arm | requests | raw_syscalls:sys_enter | recvfrom | sendto | read | write | epoll_wait | futex |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Native peer | 2,594,832 | 7.401 | 1.000 | 0.000 | 2.006 | 1.003 | 1.374 | 0.000 |
+| Platform `SslStream` | 2,151,845 | 10.280 | **3.986** | **1.997** | 0.000 | 0.000 | 0.634 | 0.063 |
+| Managed `TlsStream` | 2,261,462 | 10.017 | **3.982** | **1.998** | 0.000 | 0.000 | 0.617 | 0.056 |
+
+Arithmetic, platform arm: recvfrom 8,576,311 / 2,151,845 = 3.986; sendto 4,296,901 / 2,151,845 = 1.997; epoll_wait 1,363,671 / 2,151,845 = 0.634; raw total 22,120,366 / 2,151,845 = 10.280. Managed arm: recvfrom 9,004,762 / 2,261,462 = 3.982; sendto 4,517,459 / 2,261,462 = 1.998; epoll_wait 1,394,858 / 2,261,462 = 0.617; raw total 22,653,222 / 2,261,462 = 10.017.
+
+The earlier record said `recvfrom` 3.88 to 4.07, `sendto` 1.95 to 2.04, `epoll_wait` 0.62 and about 10.3 total. Every figure reproduces inside that range; `epoll_wait` reads 0.634 and 0.617 against the recorded 0.62, which is the same number at the precision it was recorded with. The peer's `read`/`write` counters are its own receive and send path (its read and vectored-write calls appear as `read`/`write`); the two Titanium arms show `read`/`write` at 0 because `NetworkStream` on Linux issues `recvfrom`/`sendto`.
+
+**Where the fourth `recvfrom` is.** Two independent methods, on the same box and the same load, agree.
+
+- **Method (a), tracepoints.** `perf record` on `syscalls:sys_enter_recvfrom` and `syscalls:sys_exit_recvfrom` in one pass with no call graph. Attaching a call graph overflows the ring at this event rate (683,687 enters recorded against 1,229,124 without it for the same event on the same arm, -44%), so the call-site record is used for labels only and never for proportions. Every enter pairs with the next exit on the same thread; at most 10 exit records of 1.23 M were left unpaired. Each sample's fd joins to a leg through `ss -tnpe` (socket inode → local port) and a `tid → tgid` map from `/proc/<pid>/task`, so a socket whose local port is the proxy's listen port is the client-side TLS leg and anything else is the origin leg. The record covers +0.4% (platform) and +1.3% (managed) of the receives implied by the same arm's recorded RPS, which is inside the run-to-run spread.
+- **Method (b), strace.** `strace -f -y -e trace=recvfrom` for 3 s, counted per fd and mapped to a leg from the same `ss` output.
+
+Per request, from method (a). Request denominator is the record's own 3 s of load: 307,085 requests on the platform arm and 313,047 on the managed arm.
+
+| Leg | Call shape | Platform: calls / per request | Managed: calls / per request |
+|---|---|---:|---:|
+| client-side | TLS record read that returns the 63-byte request | 307,963 / **1.003** | 317,198 / **1.013** |
+| client-side | 1-byte `MSG_PEEK` that returns `EAGAIN` (-11) | 306,248 / **0.997** | — |
+| client-side | 1-byte `MSG_PEEK` that returns 1 | 1,715 / 0.006 | — |
+| client-side | TLS record read that returns `EAGAIN` | 14 / 0.000 | 314,517 / **1.005** |
+| origin-side | 8 KiB read that returns the 189-byte response | 307,963 / **1.003** | 317,213 / **1.013** |
+| origin-side | 8 KiB read that returns `EAGAIN` | 305,221 / **0.994** | 313,646 / **1.002** |
+| client-side | **total** | 615,940 / **2.006** | 631,715 / **2.018** |
+| origin-side | **total** | 613,184 / **1.997** | 630,859 / **2.015** |
+| both | **total** | 1,229,124 / **4.003** | 1,262,574 / **4.033** |
+
+Method (b) gives the same leg split and the same shapes for the productive receives (123,143 platform calls at 33.3/33.3/33.2 and 106,966 managed at 49.9/49.9), and it cannot see the `EAGAIN` receives at all: strace stops the task inside every call, so a read that would have returned `EAGAIN` is not issued while the previous read has already drained the socket. That is the one place the two methods disagree, and it is a property of the instrument, not of the program. Method (a) is the one to trust for proportions because it does not perturb the running process.
+
+**Attribution.** Half of the receives per request — **1.991 platform, 2.007 managed** — return `EAGAIN` and carry no bytes. The productive receives are exactly the wire requirement: one TLS record read per leg per request (1.003 and 1.013 on each leg, i.e. one). The extra is one non-productive receive on each leg, so both legs contribute and the cause is not the managed stack.
+
+- **Origin-side `EAGAIN`, 0.994 to 1.002 per request, at `HttpStream.FillBufferWithResultCoreAsync` called from `HttpServerStream.ReadResponseStatusFillAsync` through `HttpWebClient.ReceiveResponse` on the lite forward path.** The successful 8 KiB read returns the 189-byte response; on the next keep-alive iteration the same call site issues another 8 KiB read before the next request has been forwarded, so the socket has nothing to give and the read returns `EAGAIN`. This is Titanium code and it is present in both stacks, which is why Part B should fix it first.
+- **Client-side `EAGAIN`, 0.997 per request on the platform arm and none on the managed arm.** On the platform stack it is a one-byte `MSG_PEEK` issued by `System.Net.Security.SslStream+<EnsureFullTlsFrameAsync>` before the next record arrives: `SslStream`'s own record-boundary probe, not Titanium code. The managed stack does not probe; `Titanium.Tls.TlsStream.ReadAsyncSlow` reads 16,645 bytes into its ciphertext buffer and takes the record boundary from the length field, and its `EAGAIN` (1.005 per request) is instead the next blocking read that finds an empty socket. The two stacks therefore differ in *how* they raise the empty read on that leg but not in the count, which is why their totals are the same ~3.98.
+
+The wire needs one receive per leg, so about 2.0 per request. Both stacks issue about 4.0, and about 2.0 of that is an empty non-blocking read per leg per request. Removing the origin-side arming is a defect fix in Titanium code and would take the count toward 2.98 on the platform stack and 3.0 on the managed stack; the remaining client-side empty read is `SslStream`'s for the platform stack and `TlsStream`'s for the managed one, which is a separate decision.
+
+**The .NET 11 question.** Do not install it yet. `MachineInfo.EnsureWikiHostFramework` throws when `DOTNET_ROLL_FORWARD=LatestMajor` is set and the runtime is not a stable .NET 11, and `run-rps.ps1` sets exactly that variable, so every capture in this record ran on .NET 10.0.15 and the local figures are not directly comparable with the published host rows in `wiki/Performance.md`, which run .NET 11 on the same `net10.0` IL. Recommendation: keep the local baseline on .NET 10 for Part A and Part B (the syscall count and the call-site attribution are runtime-version-insensitive, and a same-box A/B is valid on either runtime), and install .NET 11 on linuxmini only when a local capture has to be compared with a published row — that is a separate change with its own record, and it must not be done inside a Part that also changes the data path. `DOTNET_ROLL_FORWARD` stays unset for local runs, which is what the probe's own guard expects.
+
+**Raw files.** `~/p11-A` on linuxmini: `profile/<arm>/` (profile-arm.sh output including `perf.data.gz`, `sampled.nettrace`, `gcverbose.nettrace`, `counters.csv`, `perf-self.txt`), `counts/<arm>/` (`perf-stat.csv`, `window.txt`, `pids.txt`, CSV row), `attr/<arm>/` (`io.data`, `io.script.txt`, `stack.data`, `stack.script.txt`, `snapshots.txt`, `tidmap.txt`), `strace/<arm>/` (method b), `profile-summary.md`, `guards.txt`, `session.log`. Driver: [`tools/managed-stack/session-a.sh`](../managed-stack/session-a.sh); attribution: [`tools/managed-stack/attribute-recvfrom.py`](../managed-stack/attribute-recvfrom.py).
+
 ## Branch policy + CI gates (beta / stable)
 
 **PR-only merges into `beta` / `stable`** (no direct pushes). Required status checks before merge:

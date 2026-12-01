@@ -1192,3 +1192,70 @@ The analyzer keep gate is a different rule (a 2% confidence-interval gain, and R
 ### Constant-time evidence
 
 C2 (`ScalarMultTimingDoesNotSeparateFixedFromRandom`, 100,000 samples) passed on the D1 ladder. The absolute Welch t stayed at or below 10, which is the test's bound.
+
+### Reverse data-path parity, Part A
+
+Sub-plan 11 Part A. No product code changed: this is a same-box baseline for the reverse data path and an attribution of the syscall count, so Parts B through E have a floor to measure against. Machine linuxmini (12 logical CPUs, `powersave`, `perf_event_paranoid` `-1`), HEAD `636bd5610`, one session, three arms, `reverse-http1-tls` (reverse H1 TLS terminate → H1 cleartext), default tiny keep-alive GET (56 B), c=32, TLS 1.3 (`TLS_AES_256_GCM_SHA384`, `http/1.1`), loopback only. The native peer is the distro package recorded in `tools/RpsLoadProbe/PERF-GATES.md`; the exact package, version and binary path are recorded there and are not repeated here.
+
+| Arm | RPS | CPU per request | vs peer |
+| --- | ---: | ---: | ---: |
+| Native peer | 129,737 | 37.7 µs | 1.000 |
+| Titanium, platform `SslStream` | 107,589 | 51.7 µs | 0.829 |
+| Titanium, managed `TlsStream` (`--managed-stack`) | 113,070 | 48.9 µs | 0.872 |
+
+CPU per request is `proxy_cpu_avg_pct × 12 / 100 / rps`. The managed stack is 1.051× the platform stack on RPS at equal TLS version and cipher, so this row agrees with the earlier record that the gap to the peer is shared code and not the managed TLS stack. The absolute level is lower than the published linuxmini rows because this is a 12-CPU box with the load generator, origin and proxy all sharing it, and the figures are for the ratio, not for publication.
+
+The CPU split, from `profile-arm.sh` and `summarize-profile.py` over one 20 s window per arm (share of the proxy tree's samples; µs per request in brackets):
+
+| Bucket | Native peer | Platform `SslStream` | Managed `TlsStream` |
+| --- | ---: | ---: | ---: |
+| Titanium managed code | 0.0% | 11.2% (5.2) | 10.8% (4.8) |
+| .NET libraries | 0.0% | 10.1% (4.7) | 11.5% (5.1) |
+| `SslStream` + OpenSSL | 6.6% (2.3) | 5.4% (2.5) | 4.0% (1.8) |
+| Kernel (syscalls, net) | 71.1% (25.1) | 56.1% (26.0) | 56.6% (25.1) |
+| Runtime other (alloc, casts, stubs) | 0.0% | 9.5% (4.4) | 9.6% (4.3) |
+| Thread pool | 0.0% | 1.3% (0.6) | 1.3% (0.6) |
+| libc / other native | 9.3% (3.3) | 6.4% (2.9) | 6.1% (2.7) |
+| Native peer code | 13.0% (4.6) | 0.0% | 0.0% |
+| Total | 35.3 µs | 46.3 µs | 44.4 µs |
+
+Kernel time is the same on all three arms (25.1 to 26.0 µs), so the whole peer gap is userspace: about 5 µs of Titanium managed code, about 4.5 µs of .NET libraries and runtime, and 4.6 µs of peer code that the native arm does not pay for in this comparison. The managed stack is cheaper than the platform stack on three of the buckets (`SslStream`+OpenSSL 1.8 against 2.5 µs, Titanium managed 4.8 against 5.2, libc 2.7 against 2.9) and slightly more expensive on .NET libraries (5.1 against 4.7).
+
+**Syscalls per request.** `sudo -n perf stat` on the proxy tree, window opened on the probe's `measure c=32` line and run for exactly the 20 s step, divided by that step's own `ok` count:
+
+| Arm | requests | raw_syscalls:sys_enter | recvfrom | sendto | read | write | epoll_wait | futex |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native peer | 2,594,832 | 7.401 | 1.000 | 0.000 | 2.006 | 1.003 | 1.374 | 0.000 |
+| Platform `SslStream` | 2,151,845 | 10.280 | 3.986 | 1.997 | 0.000 | 0.000 | 0.634 | 0.063 |
+| Managed `TlsStream` | 2,261,462 | 10.017 | 3.982 | 1.998 | 0.000 | 0.000 | 0.617 | 0.056 |
+
+Arithmetic: platform `recvfrom` 8,576,311 / 2,151,845 = 3.986, `sendto` 4,296,901 / 2,151,845 = 1.997, `epoll_wait` 1,363,671 / 2,151,845 = 0.634, all syscalls 22,120,366 / 2,151,845 = 10.280; managed `recvfrom` 9,004,762 / 2,261,462 = 3.982, `sendto` 4,517,459 / 2,261,462 = 1.998, `epoll_wait` 1,394,858 / 2,261,462 = 0.617, all syscalls 22,653,222 / 2,261,462 = 10.017. The recorded range was `recvfrom` 3.88 to 4.07, `sendto` 1.95 to 2.04, `epoll_wait` 0.62 and about 10.3 in total, and every figure reproduces except `epoll_wait`, which lands on the same 0.62 at the precision it was recorded with. The two Titanium arms show `read`/`write` at zero because `NetworkStream` on Linux issues `recvfrom`/`sendto`; the peer's `read`/`write` are its own receive and send.
+
+**Attribution.** Two independent instruments, same box, same load, and they agree on the leg split. Method (a) records `syscalls:sys_enter_recvfrom` and `syscalls:sys_exit_recvfrom` together with no call graph, so every enter pairs with the next exit on the same thread and nothing is lost; each fd is joined to a leg through `ss -tnpe` (socket inode → local port) and a `tid → tgid` map from `/proc/<pid>/task`, so a socket whose local port is the proxy's listen port is the client-side TLS leg and anything else is the origin leg. Method (b) runs `strace -f -y -e trace=recvfrom` and counts per fd, mapped to a leg from the same `ss` output. A call graph cannot be attached to method (a) at this event rate: 683,687 enters were recorded with `-g` against 1,229,124 without it for the same event on the same arm, so the call-site picture comes from a separate `-g` record used for labels only.
+
+Per request, method (a), with the record's own 3 s of load as the denominator (307,085 platform requests, 313,047 managed):
+
+| Leg | Call shape | Platform | Managed |
+| --- | --- | ---: | ---: |
+| client-side | TLS record read → the 63-byte request | 1.003 | 1.013 |
+| client-side | 1-byte `MSG_PEEK` → `EAGAIN` | 0.997 | — |
+| client-side | 1-byte `MSG_PEEK` → 1 byte | 0.006 | — |
+| client-side | record read → `EAGAIN` | 0.000 | 1.005 |
+| origin-side | 8 KiB read → the 189-byte response | 1.003 | 1.013 |
+| origin-side | 8 KiB read → `EAGAIN` | 0.994 | 1.002 |
+| client-side | total | 2.006 | 2.018 |
+| origin-side | total | 1.997 | 2.015 |
+| both | total | **4.003** | **4.033** |
+
+Method (b) reproduces the productive receives and the 50/50 leg split (123,143 platform calls at 33.3/33.3/33.2 across the three shapes, 106,966 managed at 49.9/49.9) and cannot see the `EAGAIN` receives at all, because strace stops the task inside every call, so the read that would have returned `EAGAIN` is never issued once the previous read has drained the socket. The shape and the split survive; the empty-read share does not. Method (a) is the one to trust for proportions because it does not perturb the program.
+
+Both legs contribute one empty receive per request: **1.991 platform and 2.007 managed returns of `EAGAIN` per request**, against 2.012 productive receives on the platform arm and 2.026 on the managed arm, which is exactly the one receive per leg the wire needs. So the extra ~2 reads are not a TLS record-boundary cost and they are not one peek:
+
+- On the **origin-side** leg the empty read is Titanium code: the 8,192-byte read at `HttpStream.FillBufferWithResultCoreAsync`, called from `HttpServerStream.ReadResponseStatusFillAsync` through `HttpWebClient.ReceiveResponse` on the lite forward path, returns the 189-byte response once, and on the next keep-alive iteration the same call site issues another 8 KiB read before the next request has been forwarded. It is present in both stacks at 0.994 and 1.002 per request.
+- On the **client-side** leg the platform stack's empty read is `System.Net.Security.SslStream+<EnsureFullTlsFrameAsync>` probing the record boundary with a one-byte `MSG_PEEK` (0.997 per request), which is `SslStream`'s own behaviour and not Titanium code. The managed stack does not probe: `Titanium.Tls.TlsStream.ReadAsyncSlow` reads 16,645 bytes into its ciphertext buffer and takes the record boundary from the length field, so its empty read (1.005 per request) is the next blocking read that finds an empty socket, not a peek. That is why the two stacks reach the same total by different shapes.
+
+Part B therefore has a target of about 2.0 reads per request from a present ~4.0. The origin-side arming is the part that is Titanium code and present in both stacks, so it goes first; the client-side empty read is `SslStream`'s on one stack and `TlsStream`'s on the other, which is a separate decision.
+
+**.NET 11.** Not installed, and not needed for this Part. `MachineInfo.EnsureWikiHostFramework` throws when `DOTNET_ROLL_FORWARD=LatestMajor` is set and the runtime is not a stable .NET 11, and `run-rps.ps1` sets exactly that variable, so every capture here ran on .NET 10.0.15. Recommendation: keep local work on .NET 10 through Part B, because the syscall count and the call-site attribution are runtime-version-insensitive and a same-box A/B is valid on either runtime; install .NET 11 on linuxmini only when a local capture has to be compared against a published row in `Performance.md`, as its own change with its own record, not inside a Part that also touches the data path.
+
+The raw captures are under `~/p11-A` on linuxmini (per arm: `profile/` from `profile-arm.sh`, `counts/` with `perf-stat.csv` and the CSV row, `attr/` with the paired enter/exit record, the call-graph record, `snapshots.txt` and `tidmap.txt`, and `strace/` for method b), with `guards.txt`, `session.log` and `profile-summary.md` beside them. Driver and attribution tooling: `tools/managed-stack/session-a.sh`, `tools/managed-stack/attribute-recvfrom.py`.
