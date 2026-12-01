@@ -993,6 +993,50 @@ The managed cipher took `libcrypto` from 10.63% to 0.00% of active CPU and the a
 - Windows `probe quic-floor`: not measured. The process was killed after 318 s with no output, so there is no floor number for this PC. It was not re-run in this unit.
 - Two linuxmini log greps: not measured. The remote shell treated the search text as a command, so they returned an error, not a count. They were not re-run in this unit.
 
+### Managed-stack allocation parity (reopened phase item 5)
+
+Gate: managed all-thread bytes per 64 KiB bulk transfer at or below the platform arm, on the same machine, with `TITANIUM_MANAGED_AESGCM` unset. Machine: linuxmini, governor `powersave` (unchanged), `/proc/sys/kernel/perf_event_paranoid` reads -1 (unchanged). Probe: `probe quic-loop managed|platform bulk 5`, `all-thread-bytes-per-op`. Start was `4fbc55dc2`: 86,403 managed against 67,458 platform.
+
+**Where the gap was.** Both arms include one 64 KiB read buffer per transfer that the harness allocates (about 65.5 KB), so the gap is the stack's own bytes: about 20.9 KB managed against about 2.1 KB platform. The split came from the GC allocation tick event (byte-weighted, never count-weighted, which under-weights large arrays) with the harness buffer removed, read at the parent of each commit. Each percentage is of the managed bytes at that parent.
+
+| Contributor | Where | Share at its parent | Cut by |
+| --- | --- | --- | --- |
+| `Flight[]` growth and `List<Flight>` (three lists per ACK) | `QuicLossRecovery.OnAck`, `DeclareLost` | 25.6% + 1.6% (at `4fbc55dc2`) | `c868bf682` |
+| `List<Outgoing>` and `Outgoing[]` per drain | `QuicFlow.TakeReady` | 12.6% + 6.8% (at `4fbc55dc2`) | `03cc2f20c` |
+| 56-byte hex string per datagram | `ManagedQuicListener.AcceptDatagramAsync` | 13%, then 24% after the list cuts | `dbb5534b7` |
+| `_ackedSendTimes`, never shrunk (also unbounded memory on a long connection) | `QuicLossRecovery` | 21% (at `03cc2f20c`) | `0944c21f3` |
+| `Task<bool>` + `TaskCompletionSource<bool>` per notify, `CancellationPromise` per park | `ManagedQuicStream.Notify`, `ReadAsync` | 18.8% + 6.6% + 11.1%, about 2,150 of 5,880 bytes | `d57958375` |
+| `GetAddressBytes` twice per datagram (`PathOf`) | client loop, listener | most of the remaining `byte[]` | `4a9fa0a26` |
+| `Node<ReceiveBatch>` per `ConcurrentStack` push | `UdpOffloadBatch` | 11% (about 380 bytes) | `a4c05aabe` |
+| Async state machine box per waiting receive | `UdpSocketTransport` | 21.3% + 9.1% (610 + 260 bytes) | `b2cc00b69` |
+| Async state machine box per waiting read | `ManagedQuicStream.ReadAsync` | about 1 KB of 2,800 | `84726f037` |
+
+**Commits.** Keep rule: bytes per transfer fall and bulk time regresses by no more than 1%, probe `quic-loop managed bulk`, linuxmini, powersave, alternated parent against commit, 5 runs of 5 s; a block that read ambiguous was settled by ten runs (two blocks with the order flipped). Run-to-run spread is about 3%, so a single block of 5 can read a few percent either way on a commit that changes nothing in time.
+
+| Commit | Change | Bytes per transfer (parent to commit) | Bulk time |
+| --- | --- | --- | --- |
+| `c868bf682` | reuse the three per-ACK lists | 86,351 to 80,515 | -2.2% |
+| `03cc2f20c` | reuse the `TakeReady` list | 80,740 to 76,488 | -0.2% and -2.9% (two blocks) |
+| `dbb5534b7` | route a datagram without a hex string (stack hex, alternate lookup) | 76,418 to 73,729 | -3.8% |
+| `dcb888c43` | trim `_ackedSendTimes` from 32 entries, on every ACK | 73,963 to 71,535 | +1.2% and +2.0%, ten runs +1.7%: reverted by `48d897e0e` |
+| `0944c21f3` | the same trim, once the list passes 256 entries | 73,831 to 71,592 | ten runs -0.7% (single blocks +4.6% and +3.1%, the noise of that session) |
+| `d57958375` | reader parked on a reused `IValueTaskSource<bool>` (re-applies `19f275d85`) | 71,457 to 69,090 | -2.8%, -2.0% against the flipped block |
+| `4b20f9885` | pooled async method builder for `ReadAsync` | 69,062 to 68,065 | +5.5% and +2.9%, ten runs +3.9%: reverted by `2b07bee84` |
+| `4a9fa0a26` | session path built once per remote end point | 69,069 to 68,851 | -2.2% |
+| `a4c05aabe` | receive batches in 32 fixed slots, not a `ConcurrentStack` | 68,837 to 68,433 | ten runs +0.4% |
+| `b2cc00b69` | `ReceiveOp`, a reused `IValueTaskSource<UdpReceived>` per transport | 68,426 to 67,478 | ten runs +0.75% |
+| `84726f037` | `ReadOp`, a reused `IValueTaskSource<int>` per stream | 67,492 to 66,320 | -0.6% |
+
+**Why the two reverts.** `dcb888c43` walked every `_flight` list for the oldest send time on each ACK once the list passed 32 entries, which read +1.7% over ten runs; the same trim paid once per 256 entries (`0944c21f3`) kept. `4b20f9885` rents the box from a shared pool on the calling thread and returns it on the pool thread that resumes the read; it saved about 1,000 bytes and cost +3.9% over ten runs. The cause was not diagnosed, the cross-thread rent and return is the suspect. The `ReadOp` of `84726f037` rents nothing from a shared pool and does not have that cost. `PathOf` (`af1ea9f39`) and the ID-bytes connection key (`3e46e1186`) were read before starting and not re-landed in their reverted form: the path is memoised per remote reference instead, and the connection table keeps its string keys.
+
+**Result.** Five alternated runs at `84726f037`: managed 66,289 to 66,333 (spread 44 bytes), platform 66,776 to 67,777 (bimodal, the lower mode about 66.8 KB). The platform arm's own caller-thread floor is 66,392. Managed is below every platform reading, by 440 bytes at the closest. Bulk time, a direct alternated block of 5 against `4fbc55dc2`: 171.8 us against 174.2 us (-1.4%, inside the 3% spread), bytes 86,206 to 66,311 (-23.1%).
+
+**Guard.** `QuicParityGuardTests.Bulk_AllocatesNoMoreThanThePlatformStack` (`TestCategory=Perf`, not in the unit job). The limit is the platform median measured in the same run, three alternated rounds per arm, 3 s warmup then 300 transfers of 64 KiB (client writes 8 KiB chunks, the peer reads all of it, one way, one stream, the benchmark cell's shape). It reports itself inconclusive, with the reason, on Windows, when `TITANIUM_QUIC_PLATFORM_LISTENER` is not 1, when platform QUIC is unsupported, and when `TITANIUM_MANAGED_AESGCM` is set. Without the harness's shared read buffer the numbers are managed 288 to 296 against platform 760 to 2,268; at `4fbc55dc2` the guard fails (17,519 against 2,204). It passed 10 of 10 on linuxmini.
+
+**Open finding, not from this work.** Echoing each 64 KiB back on the same stream (write 64 KiB, read 64 KiB, the peer reads 64 KiB and writes it back) runs about six times slower on the managed stack than the one-way cell (about 1 ms against 170 us per transfer) and timed out at the 60 s budget after 900 to 2,300 transfers in most runs of the first version of the guard (the diagnostic reads closed=False on both ends, so the connection was alive and a transfer made no progress). It also times out at `4fbc55dc2` and at `b2cc00b69`, so the new read path did not cause it. The existing `BulkEcho_DoesNotGetMoreExpensiveAsTheConnectionLives` runs only 200 round trips and does not reach it. Not investigated here.
+
+**Flaky unit test, not from this work.** `ALiveConnectionRaisesItsDatagramSizeToTheCapOnLinuxAndOnlyThere` fails about 8 to 10% of runs on linuxmini (2 of 25 at `4fbc55dc2`, 3 of 30 at `b2cc00b69`). A re-run passes.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
