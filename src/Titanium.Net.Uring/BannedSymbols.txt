@@ -1,0 +1,7 @@
+T:System.Diagnostics.Process;The ring project is sockets only.
+T:System.Security.Cryptography.Aes;The ring project does not do cryptography.
+T:System.Security.Cryptography.RandomNumberGenerator;The ring project does not do cryptography.
+T:System.IO.Pipelines.Pipe;The ring project does not use a pipe.
+T:System.Threading.Channels.Channel;The ring project does not use a channel.
+M:System.Threading.Tasks.Task.Run(System.Action);The ring project does not start tasks on the pool.
+M:System.Threading.Tasks.Task.Run(System.Func{System.Threading.Tasks.Task});The ring project does not start tasks on the pool.

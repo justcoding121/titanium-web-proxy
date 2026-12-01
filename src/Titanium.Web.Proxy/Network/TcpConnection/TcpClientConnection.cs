@@ -148,6 +148,9 @@ internal class TcpClientConnection : IDisposable
     private void CloseClientSocket(int lingerSeconds)
     {
         if (tcpClientSocket == null) return;
+        // Writes the ring engine has queued for this socket reach the kernel before an abortive close discards them. A socket it does not hold is untouched.
+        Titanium.Net.Uring.UringEngine.Flush(tcpClientSocket, 2000);
+        Titanium.Net.Uring.UringEngine.Release(tcpClientSocket);
         try
         {
             // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
@@ -186,6 +189,9 @@ internal class TcpClientConnection : IDisposable
             ProxyServer.UpdateClientConnectionCount(false);
 
         if (tcpClientSocket == null) return;
+        // The FIN must follow the last queued write, so wait for the ring engine's queue first. A socket it does not hold is untouched.
+        Titanium.Net.Uring.UringEngine.Flush(tcpClientSocket, 2000);
+        Titanium.Net.Uring.UringEngine.Release(tcpClientSocket);
         try
         {
             tcpClientSocket.LingerState = new LingerOption(false, 0);
@@ -224,7 +230,9 @@ internal class TcpClientConnection : IDisposable
                 "GetStream() is not supported on non-TCP connections. Use the QUIC stream API directly.");
         // ownsSocket:true — HttpClientStream dispose closes the handle. Connection.Dispose then
         // may race; CloseClientSocket treats ObjectDisposedException as expected (no ReportBenign).
-        return new NetworkStream(tcpClientSocket, ownsSocket: true);
+        // Off unless TITANIUM_URING=1 and the startup probe passed: then reads and writes go through the ring engine.
+        return Titanium.Net.Uring.UringEngine.TryCreateStream(tcpClientSocket, ownsSocket: true)
+               ?? new NetworkStream(tcpClientSocket, ownsSocket: true);
     }
 
     public int GetProcessId(ProxyEndPoint endPoint)
