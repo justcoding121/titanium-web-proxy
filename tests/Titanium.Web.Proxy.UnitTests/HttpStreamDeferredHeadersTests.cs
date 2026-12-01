@@ -240,6 +240,60 @@ public class HttpStreamDeferredHeadersTests
         Assert.AreEqual(0, transport.Writes);
     }
 
+    private static async Task<(int writes, int flushes)> WriteBufferedBodyAsync(int bodyLength)
+    {
+        var proxy = new ProxyServer(false, false, false);
+        var transport = new CountingStream();
+        var connection = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        await using var client = new HttpClientStream(proxy, connection, transport, proxy.BufferPool,
+            CancellationToken.None, rentReadBuffer: false);
+        var response = new Response { HttpVersion = HttpHeader.Version11, StatusCode = 200, StatusDescription = "OK" };
+        response.Headers.AddHeader(KnownHeaders.ContentType, "text/plain");
+        response.Body = new byte[bodyLength];
+        await client.WriteResponseAsync(response);
+        return (transport.Writes, transport.Flushes);
+    }
+
+    [TestMethod]
+    public async Task FlushRule_BufferedBodyUpToTheCoalesceLimit_IsOneWriteAndOneFlush()
+    {
+        // A stream that is not a socket flushes the header block; the body rides in the same write, so the flush
+        // is the only extra call and nothing is transmitted twice.
+        var (writes, flushes) = await WriteBufferedBodyAsync(64 * 1024);
+
+        Assert.AreEqual(1, writes);
+        Assert.AreEqual(1, flushes);
+    }
+
+    [TestMethod]
+    public async Task FlushRule_BufferedBodyAboveTheCoalesceLimit_IsTheOnlyCaseWithTwoWrites()
+    {
+        // Pins the one remaining two-write case: a body above 64 KiB that is already in memory.
+        var (writes, _) = await WriteBufferedBodyAsync(64 * 1024 + 1);
+
+        Assert.AreEqual(2, writes);
+    }
+
+    [TestMethod]
+    public async Task FlushRule_OnASocketStream_AddsNoTransportWriteAfterTheHeaders()
+    {
+        var proxy = new ProxyServer(false, false, false);
+        var (peer, networkStream) = await ConnectedPairAsync();
+        using var _ = peer;
+        var connection = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        await using var client = new HttpClientStream(proxy, connection, networkStream, proxy.BufferPool,
+            CancellationToken.None);
+        var response = new Response { HttpVersion = HttpHeader.Version11, StatusCode = 200, StatusDescription = "OK" };
+        response.Body = new byte[2000];
+
+        await client.WriteResponseAsync(response);
+        await client.WriteHeadersAsync(Headers("no-body"));
+
+        Assert.AreEqual(2, networkStream.Writes, "one write per message; the header flush is not a write");
+    }
+
     private static async Task<(Socket peer, CountingNetworkStream stream)> ConnectedPairAsync()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
