@@ -38,6 +38,16 @@ internal static class ProbeCommand
             return;
         }
 
+        if (kind is "quic-cell")
+        {
+            StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
+            int seconds = args.Length > 2 && int.TryParse(args[2], out int parsedCellSeconds) ? parsedCellSeconds : 10;
+            int warmup = args.Length > 3 && int.TryParse(args[3], out int parsedCellWarmup) ? parsedCellWarmup : 20;
+            int pause = args.Length > 4 && int.TryParse(args[4], out int parsedCellPause) ? parsedCellPause : 0;
+            QuicCellProbe.Run(stack, seconds, warmup, pause);
+            return;
+        }
+
         if (kind is "quic-handshake")
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
