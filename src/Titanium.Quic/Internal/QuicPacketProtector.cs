@@ -9,14 +9,21 @@ namespace Titanium.Quic;
 /// <summary>AES-128-GCM packet protection for one direction. The nonce is the IV exclusive-or the packet number.</summary>
 internal sealed class QuicPacketProtector : IDisposable
 {
-    private readonly AesGcm _aead;
+    // Either the managed cipher or the platform one, never both. The platform cipher is the fallback when the CPU lacks the instructions, the switch is off, or FIPS mode is on.
+    private readonly QuicManagedAesGcm? _managed;
+    private readonly AesGcm? _aead;
     private readonly QuicHeaderProtection _header;
     private readonly byte[] _iv = new byte[12];
     private bool _disposed;
 
     private QuicPacketProtector(ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
     {
-        _aead = new AesGcm(key, 16);
+        _managed = QuicManagedAesGcm.TryCreate(key);
+        if (_managed is null)
+        {
+            _aead = new AesGcm(key, 16);
+        }
+
         iv.CopyTo(_iv);
         _header = new QuicHeaderProtection(QuicHeaderCipher.Aes128, headerProtection);
     }
@@ -66,7 +73,15 @@ internal sealed class QuicPacketProtector : IDisposable
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
         Span<byte> tag = destination.Slice(headerLength + plaintext.Length, 16);
-        _aead.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
+        if (_managed is not null)
+        {
+            _managed.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
+        }
+        else
+        {
+            _aead!.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
+        }
+
         int total = headerLength + plaintext.Length + 16;
         if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
         {
@@ -114,16 +129,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
-        try
-        {
-            _aead.Decrypt(
-                nonce,
-                packet.Slice(headerLength, cipherLength),
-                packet[^16..],
-                plaintext[..cipherLength],
-                packet[..headerLength]);
-        }
-        catch (AuthenticationTagMismatchException)
+        if (!Decrypt(nonce, packet.Slice(headerLength, cipherLength), packet[^16..], plaintext[..cipherLength], packet[..headerLength]))
         {
             return false;
         }
@@ -131,6 +137,29 @@ internal sealed class QuicPacketProtector : IDisposable
         plaintextLength = cipherLength;
         return true;
     }
+
+    /// <summary>True when the packet authenticates. A packet that does not leaves the plaintext buffer cleared.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext, ReadOnlySpan<byte> header)
+    {
+        if (_managed is not null)
+        {
+            return _managed.Decrypt(nonce, ciphertext, tag, plaintext, header);
+        }
+
+        try
+        {
+            _aead!.Decrypt(nonce, ciphertext, tag, plaintext, header);
+            return true;
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>
+    internal bool UsesManagedAead => _managed is not null;
 
     /// <summary>
     /// Opens a packet without changing it. Only the header bytes up to the packet-number field are copied, so header protection is removed
@@ -177,16 +206,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
-        try
-        {
-            _aead.Decrypt(
-                nonce,
-                packet.Slice(headerLength, cipherLength),
-                packet[^16..],
-                plaintext[..cipherLength],
-                header[..headerLength]);
-        }
-        catch (AuthenticationTagMismatchException)
+        if (!Decrypt(nonce, packet.Slice(headerLength, cipherLength), packet[^16..], plaintext[..cipherLength], header[..headerLength]))
         {
             return false;
         }
@@ -204,7 +224,8 @@ internal sealed class QuicPacketProtector : IDisposable
         }
 
         _disposed = true;
-        _aead.Dispose();
+        _aead?.Dispose();
+        _managed?.Dispose();
         _header.Dispose();
         CryptographicOperations.ZeroMemory(_iv);
     }
