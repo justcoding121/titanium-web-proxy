@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Abstractions.Caching;
@@ -188,8 +187,7 @@ public partial class ProxyServer
     ///     Forward one bodiless reverse GET/HEAD without a session bag. Returns whether the client
     ///     connection should stay open for another keep-alive request.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<bool> ForwardH1TerminateLiteAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private async Task<bool> ForwardH1TerminateLiteAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         TransparentBaseProxyEndPoint endPoint,
         HttpClientStream clientStream,
         Request request,

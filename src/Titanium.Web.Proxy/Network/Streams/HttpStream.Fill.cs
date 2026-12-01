@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.StreamExtended.Network;
@@ -85,7 +84,6 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return FillBufferAsyncSlow(fill, cancellationToken);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> FillBufferAsyncSlow(ValueTask<BufferFillResult> fill,
         CancellationToken cancellationToken)
     {
@@ -123,7 +121,6 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return await FillBufferWithResultAsync(cancellationToken);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<BufferFillResult> FillBufferWithResultCoreAsync(int bytesToRead,
         CancellationToken cancellationToken)
     {

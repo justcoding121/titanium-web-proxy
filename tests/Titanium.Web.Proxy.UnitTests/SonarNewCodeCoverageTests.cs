@@ -1311,7 +1311,7 @@ public class SonarNewCodeCoverageTests
             };
             var forward = typeof(ProxyServer).GetMethod("ForwardH1TerminateLiteAsync", PrivateInstance)!;
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            _ = await (ValueTask<bool>)forward.Invoke(proxy, [liveEp, liveStream, liveReq, cts.Token])!;
+            _ = await (Task<bool>)forward.Invoke(proxy, [liveEp, liveStream, liveReq, cts.Token])!;
             liveAccepted.Dispose();
             liveClient.Dispose();
         }
