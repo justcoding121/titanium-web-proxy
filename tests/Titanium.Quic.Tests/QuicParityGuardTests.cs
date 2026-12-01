@@ -123,55 +123,51 @@ public sealed class QuicParityGuardTests
 
         long managedBytes = managed.OrderBy(static value => value).ElementAt(rounds / 2);
         long platformBytes = platform.OrderBy(static value => value).ElementAt(rounds / 2);
+        Console.WriteLine("bytes per 64 KiB transfer: managed " + managedBytes + " (" + string.Join(", ", managed) + "), platform " + platformBytes + " (" + string.Join(", ", platform) + ")");
         Assert.IsTrue(
             managedBytes <= platformBytes,
             "managed allocated " + managedBytes + " bytes per 64 KiB transfer (" + string.Join(", ", managed) + "), platform " + platformBytes + " (" + string.Join(", ", platform) + ")");
     }
 
+    // The shape of the benchmark's repeated bulk cell: the client writes 64 KiB in 8 KiB chunks and the peer reads all of it, one way, one stream.
     private static async Task<long> BytesPerTransfer(bool managed, X509Certificate2 certificate)
     {
         const int bytes = 64 * 1024;
-        const int warmup = 30;
+        const int chunk = 8 * 1024;
         const int transfers = 300;
-        var payload = new byte[bytes];
+
+        // Long enough for the runtime to tier the hot paths up. Code that is still at its first tier allocates several times what it does at its last.
+        var warmupBudget = TimeSpan.FromSeconds(3);
+        var payload = new byte[chunk];
         var received = new byte[bytes];
-        var echoed = new byte[bytes];
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         await using Pair pair = managed ? await OpenManaged(certificate, cancel.Token) : await OpenPlatform(certificate, cancel.Token);
-        Task echo = EchoStream(pair.Inbound, echoed, warmup + transfers, cancel.Token);
-        for (int i = 0; i < warmup; i++)
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.Elapsed < warmupBudget)
         {
-            await ExchangeStream(pair.Outbound, payload, received, cancel.Token);
+            await Transfer(pair, payload, received, cancel.Token);
         }
 
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
         long before = GC.GetTotalAllocatedBytes(precise: true);
         for (int i = 0; i < transfers; i++)
         {
-            await ExchangeStream(pair.Outbound, payload, received, cancel.Token);
+            await Transfer(pair, payload, received, cancel.Token);
         }
 
         long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
-        await echo;
         return allocated / transfers;
     }
 
-    private static async Task EchoStream(Stream inbound, byte[] buffer, int rounds, CancellationToken cancellationToken)
+    private static async Task Transfer(Pair pair, byte[] chunk, byte[] received, CancellationToken cancellationToken)
     {
-        for (int i = 0; i < rounds; i++)
+        Task read = ReadExactStream(pair.Inbound, received, received.Length, cancellationToken);
+        for (int written = 0; written < received.Length; written += chunk.Length)
         {
-            await ReadExactStream(inbound, buffer, buffer.Length, cancellationToken);
-            await inbound.WriteAsync(buffer.AsMemory(), cancellationToken);
+            await pair.Outbound.WriteAsync(chunk, cancellationToken);
         }
-    }
 
-    private static async Task ExchangeStream(Stream stream, byte[] payload, byte[] received, CancellationToken cancellationToken)
-    {
-        await stream.WriteAsync(payload, cancellationToken);
-        await ReadExactStream(stream, received, payload.Length, cancellationToken);
+        await read;
     }
-
     private static async Task ReadExactStream(Stream stream, byte[] buffer, int count, CancellationToken cancellationToken)
     {
         int offset = 0;
