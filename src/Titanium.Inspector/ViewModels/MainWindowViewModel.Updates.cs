@@ -54,10 +54,10 @@ public sealed partial class MainWindowViewModel
 
         var confirmed = await SimpleConfirmDialog.ShowAsync(
             owner,
-            "Uninstall Titanium Inspector",
-            "Removes the system proxy setting, the trusted root certificate and the app menu entry. Settings and captured sessions are kept.",
-            accept: "Uninstall",
-            cancel: "Cancel",
+            LanguageService.Get("menu.uninstall"),
+            LanguageService.Get("uninstall.confirm"),
+            accept: LanguageService.Get("uninstall.accept"),
+            cancel: LanguageService.Get("common.cancel"),
             height: 240).ConfigureAwait(true);
         if (!confirmed)
             return;
@@ -95,14 +95,14 @@ public sealed partial class MainWindowViewModel
             if (process.ExitCode != 0)
             {
                 SetOutcomeStatus(
-                    $"Uninstall failed (exit code {process.ExitCode}). Settings and captured sessions were kept.",
+                    LanguageService.Format("uninstall.failed", process.ExitCode),
                     StatusSeverity.Error,
                     toastImportant: true);
                 return;
             }
 
             SetOutcomeStatus(
-                "Uninstalled. Settings and captured sessions were kept.",
+                LanguageService.Get("uninstall.ok"),
                 StatusSeverity.Success,
                 toastImportant: true);
             await ExitAsync().ConfigureAwait(true);
