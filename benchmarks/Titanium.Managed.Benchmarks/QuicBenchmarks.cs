@@ -113,6 +113,17 @@ public class QuicBulkBenchmarks
         _certificate.Dispose();
     }
 
-    [Benchmark]
-    public Task Bulk64KiB() => QuicBenchHarness.Transfer(_opened, _chunk, QuicBenchHarness.RepeatedBulkBytes);
+    /// <summary>
+    /// One bulk measurement: <see cref="QuicBenchHarness.RepeatedTransfers"/> back-to-back 64 KiB
+    /// transfers on the connection opened in setup. <c>OperationsPerInvoke</c> makes BenchmarkDotNet
+    /// report time per transfer, so the number means "time to move 64 KiB", not "time to wake a cold
+    /// connection and move 64 KiB".
+    /// </summary>
+    [Benchmark(OperationsPerInvoke = QuicBenchHarness.RepeatedTransfers)]
+    public Task Bulk64KiB() =>
+        QuicBenchHarness.TransferRepeated(
+            _opened,
+            _chunk,
+            QuicBenchHarness.RepeatedBulkBytes,
+            QuicBenchHarness.RepeatedTransfers);
 }

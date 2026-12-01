@@ -21,6 +21,15 @@ internal static class QuicBenchHarness
     // The managed stream window is 1 MiB and is not raised. One jitting call, one warmup, and ten iterations of this size stay inside it.
     internal const int RepeatedBulkBytes = 64 * 1024;
 
+    /// <summary>
+    /// Transfers one bulk invocation performs. The cell reports time per transfer (BenchmarkDotNet
+    /// divides by <c>OperationsPerInvoke</c>), so 16 back-to-back transfers on one warm connection
+    /// amortise the one-off first-wake cost the way the 256 MiB TLS bulk cell does, while every
+    /// measured transfer is still exactly <see cref="RepeatedBulkBytes"/>. Without this the cell was
+    /// one cold transfer per invocation and reported a fixed cost as if it were throughput.
+    /// </summary>
+    internal const int RepeatedTransfers = 16;
+
     internal const int ChunkBytes = 8 * 1024;
 
     private static readonly SslApplicationProtocol Protocol = new("test");
@@ -118,6 +127,18 @@ internal static class QuicBenchHarness
         }
 
         await read.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="times"/> back-to-back transfers over the same open connection and stream.
+    /// This is what a proxy sees: a warm connection moved again, not a fresh one per measurement. It
+    /// exists so the bulk cell can amortise the one-off first-wake and first-syscall cost the way the
+    /// TLS bulk cell does, without changing the benchmark config, the warm-up or the 64 KiB payload.
+    /// </summary>
+    internal static async Task TransferRepeated(Opened opened, byte[] chunk, int total, int times)
+    {
+        for (int i = 0; i < times; i++)
+            await Transfer(opened, chunk, total).ConfigureAwait(false);
     }
 
     internal static Task Echo(Opened opened, CancellationToken cancellationToken)
