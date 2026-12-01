@@ -1,4 +1,5 @@
 ﻿using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Http;
@@ -78,6 +79,7 @@ internal sealed class HttpServerStream : HttpStream
         return ReadResponseStatusFillAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ResponseStatusInfo?> ReadResponseStatusFillAsync(CancellationToken cancellationToken)
     {
         while (true)
