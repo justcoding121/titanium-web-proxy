@@ -67,16 +67,48 @@ public static class InspectorLogFiles
 
         var currentFull = TryGetFullPath(currentFile);
         var files = CollectInspectorLogFiles(folder);
-        files.Sort(static (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
-        var kept = 0;
+        // Newest first. LastWriteTimeUtc alone is not enough: within one second every file
+        // compares equal, so the order fell back to whatever the directory enumeration returned
+        // and the wrong file could survive. Tie-break on the `_N` suffix, then on the full name.
+        files.Sort(static (a, b) =>
+        {
+            var byWrite = b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
+            if (byWrite != 0)
+            {
+                return byWrite;
+            }
+
+            var bySuffix = FileOrderSuffix(b.Name).CompareTo(FileOrderSuffix(a.Name));
+            return bySuffix != 0 ? bySuffix : string.CompareOrdinal(b.Name, a.Name);
+        });
+
+        // Decide the survivors first, then delete. The old single pass counted the protected current
+        // file toward `keep` and could leave one extra file when the current file sorted last, which
+        // showed up as "keep: 2" leaving three logs.
+        var survivors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (currentFull is not null && files.Any(f => string.Equals(f.FullName, currentFull, StringComparison.OrdinalIgnoreCase)))
+        {
+            survivors.Add(currentFull);
+        }
+
         foreach (var file in files)
         {
+            if (survivors.Count >= keep)
+            {
+                break;
+            }
+
             if (!TryGetFileFullName(file, out var full))
             {
                 continue;
             }
 
-            if (IsProtectedOrWithinKeep(full, currentFull, keep, ref kept))
+            survivors.Add(full);
+        }
+
+        foreach (var file in files)
+        {
+            if (!TryGetFileFullName(file, out var full) || survivors.Contains(full))
             {
                 continue;
             }
@@ -85,9 +117,24 @@ public static class InspectorLogFiles
         }
     }
 
-    private static string? TryGetFullPath(string? path)
+    /// <summary>
+    /// The <c>_N</c> generation in a dated log name (<c>_2</c>, <c>_4</c>, …), or 1 for the first
+    /// file of that timestamp. Used only to break LastWriteTime ties within the same second.
+    /// </summary>
+    internal static int FileOrderSuffix(string fileName)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var underscore = stem.LastIndexOf('_');
+        if (underscore < 0)
+        {
+            return 1;
+        }
+
+        return int.TryParse(stem.AsSpan(underscore + 1), out var n) && n > 0 ? n : 1;
+    }
+
+    private static string? TryGetFullPath(string? path)
+    {        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
@@ -141,28 +188,6 @@ public static class InspectorLogFiles
             full = "";
             return false;
         }
-    }
-
-    private static bool IsProtectedOrWithinKeep(
-        string full,
-        string? currentFull,
-        int keep,
-        ref int kept)
-    {
-        if (currentFull is not null
-            && string.Equals(full, currentFull, StringComparison.OrdinalIgnoreCase))
-        {
-            kept++;
-            return true;
-        }
-
-        if (kept < keep)
-        {
-            kept++;
-            return true;
-        }
-
-        return false;
     }
 
     private static void TryDelete(FileInfo file)
