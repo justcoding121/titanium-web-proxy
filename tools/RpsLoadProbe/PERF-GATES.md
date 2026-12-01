@@ -126,6 +126,26 @@ Sub-plan 11 Part C, managed arm, `reverse-http1-tls`, tiny keep-alive GET, c=32,
 | 3 | Flush rule audited; no product change (tests pin the one-write and the remaining two-write cases) | unchanged from item 2 (no code to measure) | unchanged: 4.000 / 11.023 / 4.000 | `sendto` per leg 1 on headline and POST; 128 KiB client leg 3 writes (64 KiB copy grain) | No change: the rule adds no transport write on a socket stream |
 | 4 | Verification and the three arms after Part C | managed 119,039 vs peer 143,712 (ratio 0.831, [0.811, 0.847]; before 0.825, [0.815, 0.834]); managed vs platform ratio 1.035, [1.023, 1.051] (before 1.028) | 4.000 managed, 4.024 peer, 3.999 platform | `sendto` 1.994 and `recvfrom` 3.975 per request on the headline row, no row rose | Recorded; headline already at the segment floor, Part B (recvfrom) still blocks the peer gap |
 
+## Part C regression check and Part D (linuxmini, 2026-12-01)
+
+**H2 CONNECT-UDP test in the full integration run: pre-existing, not a Part C regression.** `Http2CopyConnectUdpMasqueFatGapTests.ConnectUdp_AcceptConnectUdp_RelaysDatagram` failed once in the Release full run at `e4d70f787` ("No common application protocol", raised by the raw H2 client's TLS handshake before any proxy byte) and passes alone. On a detached worktree at `ec75078c8` (no Part C product code), Release, same filter `TestCategory!=Slow&TestCategory!=Perf`, one run at a time:
+
+| Tree | Class alone | Full integration suite |
+| --- | --- | --- |
+| `ec75078c8`, before Part C | 3 of 3 passed | run 1 failed the same test with the same message (1 failed, 1,434 passed, 205 skipped, 1,640 total); runs 2 and 3 passed (1,435 passed, 205 skipped); each run 28 min |
+| `e4d70f787`, HEAD | 3 of 3 passed | 1 run, that test failed (1,434 passed, 205 skipped) |
+
+It fails inside the full suite on a tree without Part C, so nothing was reverted or fixed. It is flaky and order-dependent (1 failure in 3 full runs before Part C, 1 in 1 at HEAD; the cause was not isolated). Full write-up under "Part C regression check" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`.
+
+**Part D (per-request userspace cost): nothing kept, stopped by the stop rule.** HEAD `e4d70f787`, managed arm, `reverse-http1-tls`, tiny keep-alive GET, c=32, TLS 1.3, loopback only. Profile first (`tools/managed-stack/part-d-profile.sh`, `DOTNET_PerfMapEnabled=1`, `DOTNET_EnableWriteXorExecute=0`, 20 s `perf record`, `sched_yield` and `LowLevelLifoSemaphore::Wait` samples dropped, 95,433 active samples): kernel 51.8%, Titanium managed 14.2% (no frame above 0.64%), .NET libraries 11.0%, `libcoreclr` 10.8% (5.0% of it one instruction in the idle thread-pool worker loop), OpenSSL 5.2%; `CastHelpers.IsInstanceOfClass` 0.41% of active CPU, almost all of it in framework async builders; allocation 2,355 bytes per request, 66.9% of them in seven async state-machine boxes and 19.4% in `HttpHeader`. Each item is judged on 6 paired alternated runs (RPS, p99, RSS, errors) and 3 `perf stat` pairs (`sendto`, `recvfrom`):
+
+| Item | Change | RPS A to B (paired delta, 95% interval) | p99 ms A to B | RSS MB A to B | `sendto` / `recvfrom` per request A to B | Errors | Decision |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | Pool the async state boxes on the lite path (7 methods, `ForwardH1TerminateLiteAsync` to `ValueTask<bool>`) | 107,223 to 106,691 (-0.37%, [-1.51, +0.77]); allocation 2,355 to 1,205 bytes per request, CPU per request 44.0 to 43.6 us on the profile capture | 0.935 to 1.045 (+12.21%, [+6.43, +18.00]) | 122.5 to 124.4 | 1.994 to 1.995 / 3.975 to 3.977 | 0 | Reverted (`dc2959edc`, revert `3bcef6e9a`): no RPS gain, p99 worse |
+| 2 | Resolve the transparent endpoint once per connection (3 class-hierarchy checks per request) | 107,668 to 106,050 (-2.25%, [-4.81, +0.32]) | 0.910 to 0.930 (+2.96%, [-1.96, +7.88]) | 123.4 to 124.1 | 1.994 to 1.995 / 3.975 to 3.976 | 0 | Reverted (`c6af3b58d`, revert `fba059a5b`): the cast family is 0.41% of active CPU, below what the A/B can see |
+| 3 | The 4.6 us of Titanium managed code | not run | | | | | Part D stopped: items 1 and 2 are consecutive and moved neither RPS nor the syscall count |
+
+Gap to the native peer, unchanged product, 5 paired alternated runs in this session: managed 100,952 against peer 128,133 RPS, managed over peer 0.807 (95% interval [0.772, 0.842]; Part C measured 0.831, the intervals overlap), CPU per request 43.3 against 33.4 us, `recvfrom` 3.975 and `sendto` 1.994 per request on the managed arm. Raw files `~/p11-D` on linuxmini; tools [`part-d-profile.sh`](../managed-stack/part-d-profile.sh), [`part-d-active-cpu.py`](../managed-stack/part-d-active-cpu.py), [`part-d-parents.py`](../managed-stack/part-d-parents.py), and the Part C A/B scripts. Full write-up under "Reverse data-path parity, Part D" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`.
 ## Branch policy + CI gates (beta / stable)
 
 **PR-only merges into `beta` / `stable`** (no direct pushes). Required status checks before merge:

@@ -1372,3 +1372,100 @@ CPU per request after: managed 40.2 us, peer 32.9 us, platform 42.8 us; p99 0.83
 **Part C result.** Item 1 shipped a per-role `NoDelay` knob with unchanged defaults (no role reached 2%). Item 2 is the only item that moved a number: POST with a 1 KiB body is +41% RPS with half the segments and half the `sendto`, a 128 KiB response loses one `sendto` and 8.9% of its segments, and the headline row is unchanged. Item 3 found nothing to change on a socket stream. The headline row cannot gain from Part C because it already sits at the floor of four segments and two `sendto` per request, so the managed to peer ratio stays at about 0.83 (before 0.825, after 0.831, intervals overlap) and the managed arm stays about 3.5% ahead of the platform arm. The gap to the native peer on this row is the 3.975 receives per request (Part B, blocked), the CPU per request (40.2 against 32.9 us) and the user-space TLS cost, not packets. Raw files: `~/p11-C/arms-before` and `~/p11-C/arms-after` on linuxmini (`managed-vs-peer`, `managed-vs-platform`). Tool: `tools/managed-stack/part-c-arms.sh` with `PEER_MODE` set to the native-peer probe mode for the same wire.
 
 One integration test failed in a full Release run of `Titanium.Web.Proxy.IntegrationTests` on Windows (`Http2CopyConnectUdpMasqueFatGapTests.ConnectUdp_AcceptConnectUdp_RelaysDatagram`: the raw H2 client's TLS handshake got "No common application protocol" before any proxy byte was written) and passes when its class runs alone (3 of 3). It fails at ALPN negotiation of the test's own client, ahead of every code path Part C touches; the rest of the run is 1,434 passed, 205 skipped.
+
+### Part C regression check: the H2 CONNECT-UDP test in the full integration run
+
+The one failure in the Release integration run at `e4d70f787` was `Http2CopyConnectUdpMasqueFatGapTests.ConnectUdp_AcceptConnectUdp_RelaysDatagram`: the raw H2 client's TLS handshake reported "No common application protocol" before any proxy byte was written. It passed 3 of 3 with its class run alone, and it had not been run before Part C. The question was whether a Part C commit caused it.
+
+Method: a detached worktree at `ec75078c8` (the last commit with no Part C product change; `git worktree add`, removed afterwards), a Release build of `Titanium.Web.Proxy.IntegrationTests` there, then `dotnet test --no-build` on that tree, one run at a time, with the filter the HEAD run used (`TestCategory!=Slow&TestCategory!=Perf`). The test project is identical between the two trees.
+
+| Tree | Class alone | Full integration suite |
+| --- | --- | --- |
+| `ec75078c8`, before Part C | 3 of 3 passed | 3 runs: run 1 failed that one test (1 failed, 1,434 passed, 205 skipped, 1,640 total, 28 min 3 s); runs 2 and 3 passed (1,435 passed, 205 skipped, 28 min 2 s each) |
+| `e4d70f787`, HEAD | 3 of 3 passed | 1 run: that one test failed (1,434 passed, 205 skipped) |
+
+Run 1 on the pre-Part-C tree failed on the same test with the same message (`No common application protocol exists between the client and the server`, thrown from `Http2RawClient.ConnectAsync`) and the same totals as the HEAD run. **Verdict: pre-existing, not a Part C regression.** The test fails inside the full suite on a tree that has no Part C code in it, and it passes in a majority of full runs on both sides of the boundary that matter here, so nothing was reverted or fixed in this sub-plan. It is a flaky, order-dependent test (6 of 6 passes alone on the two trees, 1 failure in 3 full runs before Part C, 1 in 1 at HEAD); the cause was not isolated, the HEAD side has one full-suite sample only, and this result is not used to justify any other change.
+
+### Reverse data-path parity, Part D
+
+Sub-plan 11 Part D (per-request userspace cost). **Nothing was kept; both items that ran missed the keep bar and were reverted, and the stop rule ended Part D.** Machine linuxmini (12 logical CPUs, `powersave`, `perf_event_paranoid` `-1`), HEAD `e4d70f787`, managed arm (`--managed-stack`), `reverse-http1-tls`, tiny keep-alive GET, c=32, TLS 1.3, loopback only, .NET 10.0.15. The keep bar per item is the sub-plan's: at least 2% RPS with a 95% interval that excludes zero, p99 and RSS no worse, zero errors, with `sendto` and `recvfrom` per request recorded next to RPS.
+
+#### The profile the cuts were chosen from
+
+Same harness as Part A: `profile-arm.sh` on the managed arm (`tools/managed-stack/part-d-profile.sh`), `DOTNET_PerfMapEnabled=1`, `DOTNET_EnableWriteXorExecute=0`, one 20 s `perf record -F 997 -e cycles -g --call-graph fp` window over the proxy tree (that capture ran at 104,273 RPS, p99 0.96 ms, 0 errors, 44.0 us of CPU per request). `tools/managed-stack/part-d-active-cpu.py` drops every sample whose stack contains `sched_yield` or `LowLevelLifoSemaphore::Wait` before computing a share: 110,267 samples, 14,834 dropped (13.5%), **95,433 active**. Shares below are of those.
+
+| Leaf bucket | Share of active CPU |
+| --- | ---: |
+| Kernel (syscalls, TCP, netfilter) | 51.8% |
+| Titanium managed code | 14.2% |
+| .NET libraries and stubs | 11.0% |
+| `libcoreclr` | 10.8% |
+| OpenSSL (the AES-GCM calls under `TlsRecordProtector`) | 5.2% |
+| libc / other native | 3.4% |
+| unattributed | 3.7% |
+
+Top userspace leaf frames:
+
+| Share | Frame | What it is |
+| ---: | --- | --- |
+| 5.00% | `libcoreclr` `0x46df45` (stripped) | One instruction. Its stack ends in `PortableThreadPool.WorkerThread.WorkerThreadStart` (4.94% under that parent on a second capture with `DOTNET_ReadyToRun=0`, which names the precompiled CoreLib frames), so it is the idle thread-pool worker loop, not request work. It is not covered by the two exclusions the brief names, because the idle wait in precompiled CoreLib has no JIT symbol. |
+| 3.20% | `__syscall_cancel` (libc) | The syscall wrapper; the cost of the roughly 10 system calls per request, which Part B showed cannot be removed from Titanium code |
+| 2.01% / 0.70% | `ERR_clear_error`, `CRYPTO_free` (libcrypto) | Per AES-GCM call, from `Titanium.Tls.TlsRecordProtector` (one call per record, two legs, both directions) |
+| 0.92% / 0.64% | `SocketAsyncEngine.Execute`, `ThreadPoolWorkQueue.Dispatch` | .NET socket and thread-pool dispatch |
+| 0.64% | `RequestResponseBase.get_ContentLength` | A header lookup and a parse on every call (called from `HasBody`, `SetOriginalHeaders` and the framing code) |
+| 0.62% | `ForwardH1TerminateLiteAsync` state machine | The lite forward itself |
+| 0.59% | `HttpClientStream.WriteResponseWithWireBodyAsync` | |
+| 0.57% / 0.50% | `TlsRecordProtector.TryUnprotect`, `Protect` | |
+| 0.53% / 0.51% / 0.49% / 0.44% | `FillBufferWithResultCoreAsync`, `HeaderCollection.AddHeader`, `ReceiveResponseAfterStatus`, `KnownHeader.Equals` | |
+| **0.41%** | **`CastHelpers.IsInstanceOfClass`** | **the cast the plan names (0.28% on the `ReadyToRun=0` capture)** |
+
+The plan's "cast and interface dispatch under the async stream state machines" is real but small, and most of it is not Titanium code. By nearest named caller, `IsInstanceOfClass` is `AsyncTaskMethodBuilder<T>.AwaitUnsafeOnCompleted` under `FillBufferWithResultCoreAsync` (0.07%), `TlsStream.ReadAsyncSlow` (0.05%) and `ForwardH1TerminateLiteAsync` (0.03%), which are framework builder checks, and only `HandleHttpSessionRequest` (0.05%) and the lite state machine itself are Titanium-owned. The interface dispatch shows up as the virtual-stub resolver at 0.19%, called from `Task.RunContinuations` in the framework. Inside `ForwardH1TerminateLiteAsync` the `connection.Stream is HttpStream` tests are static upcasts of a sealed `HttpServerStream` and compile to a null check, so there is no cast there to cut. Together the Titanium-owned cast checks are well under 0.2% of active CPU, which is below the noise of the A/B (a single pair moves by 1 to 3%).
+
+Allocation, from the `gc-verbose` window of the same capture (AllocationTick, 5.13 GB sampled over 20.04 s; 2,355 bytes per request by the counters): `HttpHeader` 19.4%; async state-machine boxes for `ForwardH1TerminateLiteAsync` 14.5%, `FillBufferWithResultCoreAsync` 12.0%, `FillBufferAsyncSlow` 10.1%, `ReadRequestLineFillAsync` 7.9%, `ReceiveResponseSlowAsync` 7.8%, `ReadResponseStatusFillAsync` 7.6% and `TlsStream.ReadAsyncSlow` 7.0% (together 66.9%); `byte[]` 10.1%; `string` 3.6%. GC itself is 0.1% of the CPU samples, with gen0 collections at 35.1 per second and 19.6 ms of pause per second.
+
+The plan's order was cast first, allocation second, Titanium managed code last. The sample reorders the first two: allocation is two thirds of the bytes and the cast is 0.41%, so the allocation item ran first and the cast item second. The 14.2% of Titanium managed code is spread over about thirty frames none above 0.64%, which is why it stays last.
+
+#### Item 1: pool the per-request async state boxes (reverted)
+
+Change (`dc2959edc`): `[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]` on `FillBufferWithResultCoreAsync`, `FillBufferAsyncSlow`, `ReadRequestLineFillAsync`, `ReadResponseStatusFillAsync`, `Titanium.Tls.TlsStream.ReadAsyncSlow`, the non-generic builder on `ReceiveResponseSlowAsync`, and `ForwardH1TerminateLiteAsync` moved from `Task<bool>` to `ValueTask<bool>` with the generic builder (its one caller awaits it once; the one reflection test was updated). Each of these is awaited exactly once, so a pooled box cannot be consumed twice. Baseline build `e4d70f787` against the candidate, 6 paired and alternated RPS runs, then 3 pairs under `perf stat`:
+
+| Metric | A (baseline) | B (pooled) | Paired delta, 95% interval |
+| --- | ---: | ---: | --- |
+| RPS (median) | 107,223 | 106,691 | **-0.37%, [-1.51, +0.77]** |
+| CPU per request, us | 40.74 | 41.41 | +1.21%, [-0.05, +2.48] |
+| p99, ms | 0.935 | 1.045 | **+12.21%, [+6.43, +18.00]** (worse) |
+| RSS, MB | 122.5 | 124.4 | +1.47%, [-0.62, +3.55] |
+| OutSegs per request | 3.999 | 4.000 | |
+| `sendto` per request (`perf stat`) | 1.994 | 1.995 | |
+| `recvfrom` per request | 3.975 | 3.977 | |
+| `epoll_wait` per request | 0.658 | 0.652 | |
+| all syscalls per request | 9.859 | 9.882 | |
+| errors | 0 | 0 | |
+
+Pair RPS (A, B): (107,383, 108,138), (108,875, 107,733), (108,119, 105,828), (106,804, 106,354), (104,632, 105,351), (107,063, 107,027). The mechanism worked and the number did not move. On the profile capture the pooled build allocated **1,205 bytes per request against 2,355 (-48.8%)**, gen0 collections fell from 35.1 to 22.3 per second and GC pause from 19.6 to 16.9 ms per second, yet the capture's RPS was 104,101 against 104,273 and CPU per request 43.6 against 44.0 us. **Decision: reverted** (`3bcef6e9a`). It misses the 2% bar, p99 is worse by a significant 12%, the syscall counts are the same. Allocation is not what limits this row: with GC at 0.1% of samples, halving the bytes bought 0.9% of CPU per request in the capture and no RPS. The worse p99 is not explained by the data; one guess, not tested, is the pool's hand-off between the thread that completes a read and the worker that continues.
+
+#### Item 2: resolve the transparent endpoint once per connection (reverted)
+
+Change (`c6af3b58d`): `HandleHttpSessionRequest` took `endPoint is TransparentBaseProxyEndPoint {..}`, `CanUseH1TerminateLite` took `endPoint is not TransparentBaseProxyEndPoint {..}`, and the call took `(TransparentBaseProxyEndPoint)endPoint`, three class-hierarchy checks per request. The keep-alive loop now resolves `transparentEndPoint` once per connection and passes it to a typed overload of `CanUseH1TerminateLite` and to the forward (the `ProxyEndPoint` overload stays for its callers and tests); the four `connection.Stream is HttpStream x && x.DataAvailable` patterns were reduced to `connection.Stream.DataAvailable`. Same pairing as item 1:
+
+| Metric | A (baseline) | B (candidate) | Paired delta, 95% interval |
+| --- | ---: | ---: | --- |
+| RPS (median) | 107,668 | 106,050 | **-2.25%, [-4.81, +0.32]** |
+| CPU per request, us | 40.75 | 41.31 | +1.47%, [-0.17, +3.11] |
+| p99, ms | 0.910 | 0.930 | +2.96%, [-1.96, +7.88] |
+| RSS, MB | 123.4 | 124.1 | -0.23%, [-3.61, +3.15] |
+| OutSegs per request | 4.000 | 4.000 | |
+| `sendto` per request (`perf stat`) | 1.994 | 1.995 | |
+| `recvfrom` per request | 3.975 | 3.976 | |
+| all syscalls per request | 10.036 | 10.136 | |
+| errors | 0 | 0 | |
+
+Pair RPS (A, B): (107,779, 107,788), (107,113, 103,192), (109,373, 102,553), (105,999, 105,898), (109,138, 106,202), (107,557, 106,697). **Decision: reverted** (`fba059a5b`). The sample predicted this: the whole cast family is 0.41% of active CPU and the Titanium-owned part of it is under 0.2%, so the change cannot reach the 2% bar and the measured -2.25% is run-to-run noise on the wrong side of zero (the interval spans zero), not a cost of the change.
+
+#### Stop rule and what did not run
+
+Items 1 and 2 are consecutive and neither moved RPS or the syscall count (`sendto` 1.994 to 1.995 and `recvfrom` 3.975 to 3.977 and 3.976), so Part D stops here. The third item, the 4.6 us of Titanium managed code (`ContentLength` parsed on every call, the header dictionary lookups, `AddHeader`, `KnownHeader.Equals`, the per-message `Content-Length` string in the framing check, and the `HttpHeader` objects at 19.4% of the bytes), did not run: no frame in it is above 0.64% of active CPU, and item 1 has just shown that removing half of the allocation bytes does not move the row.
+
+**Where the gap to the peer stands.** Unchanged product at `e4d70f787`, five paired and alternated runs of the managed arm against the native peer on the same wire in this session: 100,952 against 128,133 RPS (medians), managed over peer **0.807** (mean of the pair ratios, 95% interval [0.772, 0.842], median 0.795), CPU per request 43.3 against 33.4 us, p99 1.00 against 1.14 ms, RSS 123 against 186 MB, OutSegs per request 4.000 against 4.024, zero errors. Part C measured 0.831 on a different state of the box; the two intervals overlap. The userspace cost that Part D could reach is a few percent of the 43.3 us; the rest of the gap is kernel time, which is the same on every arm (Part A), and the receive count Part B left to Part E.
+
+Raw files: `~/p11-D` on linuxmini (`base/` and `base-r2r0/` with the `profile-arm.sh` output, `perf.data.gz`, `active-cpu.txt`, `active-cpu2.txt`, `alloc-by-type.tsv`; `item1/headline`, `item2/headline` with `rps/` and `counters/`; `item1-prof/` with the pooled-build capture; `sum/summary.md`; `arms/managed-vs-peer`). Tools: `tools/managed-stack/part-d-profile.sh`, `part-d-active-cpu.py`, `part-d-parents.py`; the A/B reuses `part-c-ab.sh`, `part-c-item.sh` and `part-c-analyze.py`.
