@@ -1134,6 +1134,44 @@ The bulk ratio per launch, platform over managed, is 0.681, 0.437 and 0.653. All
 
 No product code changed for this record. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs` or `WarmupCount` change, no `OperationsPerInvoke`, no soak variable, no `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK`, no CI dispatch, no Inspector default flip, and no further candidate was started.
 
+### Tier 2 on Windows after the deep redesign
+
+The official Windows Tier 2 verdict at `35742a54b`, the finish of the deep redesign plus the allocation parity work, run on this Windows PC. **The official Windows bulk cell moved and still does not pass.**
+
+Method, unchanged from the two-tier rule above. This PC: AMD Ryzen 5 7640HS, 6 cores and 12 logical processors, Windows 11 build `26300.10075` (24H2/26H2, product name reports Windows 10 Pro), .NET 10.0.15 on SDK 10.0.404, `X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI`, concurrent workstation GC, BenchmarkDotNet 0.14.0. Three separate process launches of the official cells, Release, `--filter "*Quic*"`, each a fresh invocation of `benchmarks\Titanium.Managed.Benchmarks\bin\Release\net10.0\Titanium.Managed.Benchmarks.exe`, the apphost that carries the `Titanium.QuicPlatformListen.BenchmarkApphost` allow rule, so the listen is on that image and not on a `dotnet` proxy. `TITANIUM_QUIC_PLATFORM_LISTENER=1` was set for the platform arm in every launch. Both inbound UDP allow rules of group `Titanium managed stack` were confirmed present and enabled before the first launch and were unchanged after the last, with no block rule and no firewall prompt. `TITANIUM_MANAGED_AESGCM` was **unset**, because the shipped Windows default is now the platform `AesGcm` and that is what must be measured: `probe gcm-micro` on this tree and this PC reads `fresh-protector-cipher=System.Security.Cryptography.AesGcm policy-enabled=False` with the switch unset, so the managed cells below carry the platform AES-GCM on both arms. `TITANIUM_UDP_OFFLOAD` was unset (Windows offload on), `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` and `TITANIUM_SOAK_SECONDS` were not set, and every socket is a loopback ephemeral port. `TlsBenchmarkConfig` is unchanged (1 warm-up, 10 iterations, `InvocationCount=1`, `UnrollFactor=1`, `LaunchCount=1`), `QuicBenchmarks.cs` is unchanged, `WarmupCount` is unchanged, and no `OperationsPerInvoke` was added.
+
+**Run medians, µs, as BenchmarkDotNet reported them** (the `Median` column of each run's summary; the handshake cell is 5 handshakes per invocation and the 100-byte cell is 50 exchanges per invocation, as the cells are defined):
+
+| Launch | Bulk managed | Bulk platform | Handshake managed | Handshake platform | 100-byte managed | 100-byte platform |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 757.4 | 338.2 | 2322 | 4433 | 66.22 | 89.65 |
+| 2 | 747.9 | 333.5 | 2377 | 4541 | 64.18 | 91.87 |
+| 3 | 742.0 | 363.3 | 2336 | 4511 | 65.40 | 82.20 |
+| **median of the three** | **747.9** | **338.2** | **2336** | **4511** | **65.40** | **89.65** |
+
+**Ratios at the median of the run medians**, latency cells platform over managed and bulk managed over platform, per the README parity definition:
+
+| Cell | Managed (µs) | Platform (µs) | Ratio | Bar | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| Handshake | 2336 | 4511 | **1.931** | at least 1.00 | pass |
+| 100-byte | 65.40 | 89.65 | **1.371** | at least 1.00 | pass |
+| Bulk 64 KiB | 747.9 | 338.2 | **0.452** | at least 0.98 | **fail** |
+
+The bulk ratio per launch, managed over platform, is 0.447, 0.446 and 0.490. All three are below 0.98 and outside the 0.98 to 1.00 overlapping-interval band, so the allowance does not apply: in launch 1 the managed 99.9% interval is 692.1 to 822.1 µs against the platform's 296.0 to 381.8 µs, in launch 2 they are 611.7 to 957.3 µs against 306.7 to 354.0 µs, and in launch 3 678.7 to 788.6 µs against 342.1 to 386.0 µs, which do not overlap in any launch. The platform bulk median is tight across the three launches (338.2, 333.5, 363.3 µs); the managed bulk median spans 742.0 to 757.4 µs. The handshake per-launch ratios are 1.909, 1.910 and 1.931, and the 100-byte ones are 1.354, 1.431 and 1.257.
+
+**Allocated per 64 KiB transfer** (MemoryDiagnoser, the `Allocated` column of the bulk cell, managed bytes on the benchmark thread):
+
+| Launch | Managed | Platform |
+| ---: | ---: | ---: |
+| 1 | 75.60 KB | 67.46 KB |
+| 2 | 67.61 KB | 67.67 KB |
+| 3 | 66.64 KB | 67.18 KB |
+| **median of the three** | **67.61 KB** | **67.46 KB** |
+
+**What it says.** Read against the earlier Windows Tier 2 (bulk 0.408, managed 861.0 µs against platform 351.3 µs), the official Windows bulk cell moved a little but not usefully: the ratio is 0.452 against 0.408 (+10.8% of ratio), the managed median fell from 861.0 to 747.9 µs (-13.1%) and the platform median read 338.2 against 351.3 µs, on a session in which the handshake and 100-byte cells pass with more room than before (1.931 and 1.371 against 1.878 and 1.142). So the deep redesign and the allocation work bought about 11% of ratio on the failing cell, far less than the 52% they bought on linuxmini, and **the official Windows bulk cell still does not pass**, because 0.452 is well below the 0.98 floor and outside the noise band in every launch. Allocation parity nearly holds at the median on this cell but does not strictly meet the at-or-below bar: 67.61 KB managed against 67.46 KB platform, about 154 bytes above, which sits inside the run-to-run spread — managed is below the platform arm in launches 2 and 3 (67.61 against 67.67 KB, and 66.64 against 67.18 KB) and above only in launch 1 (75.60 against 67.46 KB, the one loose reading). About 64 KB of each figure is the harness's own 65,536-byte read buffer, so the stack's own share is roughly 3.6 KB managed against 3.5 KB platform, and the two arms are level to within 0.2%. The managed bulk median is also still about 2.2x the platform's and the ratio sits near the 0.41 to 0.51 range the earlier Windows records reported, which matches the recorded asymmetry: `Bulk64KiB` has no `OperationsPerInvoke` and pays the whole cold start on every invocation, where the handshake and 100-byte cells amortise 5 and 50 operations.
+
+No product code changed for this record. No `TlsBenchmarkConfig`, `QuicBenchmarks.cs` or `WarmupCount` change, no `OperationsPerInvoke`, no soak variable, no `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK`, no `TITANIUM_MANAGED_AESGCM`, no CI dispatch, no Inspector setting flipped, no candidate started, and the two `Titanium.QuicPlatformListen` allow rules were not touched.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
