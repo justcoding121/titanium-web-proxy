@@ -32,6 +32,8 @@ internal sealed class QuicFlow
 
     private readonly Dictionary<ulong, StreamFlow> _streams = [];
 
+    private readonly List<Outgoing> _readyScratch = [];
+
     private ulong _nextLocalBidi;
 
     private ulong _nextLocalUni;
@@ -503,7 +505,10 @@ internal sealed class QuicFlow
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal IReadOnlyList<Outgoing> TakeReady()
     {
-        var ready = new List<Outgoing>();
+        // One list per flow, cleared on each call: the result is valid until the next call, and the one caller
+        // (StageReady) finishes with it before then. A new list and its growing array per call was an allocation per datagram.
+        List<Outgoing> ready = _readyScratch;
+        ready.Clear();
         foreach (KeyValuePair<ulong, StreamFlow> pair in _streams)
         {
             StreamFlow stream = pair.Value;
