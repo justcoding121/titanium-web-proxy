@@ -76,6 +76,60 @@ public sealed class QuicParityGuardTests
         Assert.IsTrue(ticks[3] <= Math.Max(ticks[0], 1) * 11 / 10, "last group took " + ticks[3] + " ticks, first group " + ticks[0]);
     }
 
+    // The same echo as the test above, run long enough to meet a lost datagram that only a probe timeout can recover. A tail loss leaves the
+    // sender waiting for an acknowledgement that never comes, and the listener's loop must wake on its timer even though its receive was posted
+    // on the previous pass. On a Linux loopback the stall used to come after 500 to 2,300 round trips, so 8,000 is several times past it.
+    [TestMethod]
+    [TestCategory("Slow")]
+    [Timeout(150000)]
+    public async Task BulkEcho_DoesNotStallOverManyRoundTrips()
+    {
+        const int bytes = 64 * 1024;
+        const int rounds = 8000;
+        var payload = new byte[bytes];
+        var clientReceived = new byte[bytes];
+        var serverReceived = new byte[bytes];
+        using X509Certificate2 certificate = Certificate();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        AssertEphemeral(listener.LocalEndPoint.Port);
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        AssertEphemeral(client.LocalEndPoint.Port);
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        Task echo = Echo(inbound, serverReceived, bytes, rounds, cancel.Token);
+        int done = 0;
+        try
+        {
+            for (; done < rounds; done++)
+            {
+                // A round that makes no progress for 20 seconds is a stall. The whole run is far shorter than that on a healthy connection.
+                using var round = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+                round.CancelAfter(TimeSpan.FromSeconds(20));
+                await WriteAndRead(outbound, payload, clientReceived, round.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Assert.Fail("stalled after " + done + " of " + rounds + " round trips; " + outbound.CloseDiagnostics());
+        }
+
+        await echo;
+    }
+
     /// <summary>
     ///     The managed stack must not allocate more per 64 KiB bulk transfer than the platform stack on the same machine.
     ///     The limit is what the platform stack measures in the same run, not a constant. It runs only where the platform listener is allowed:

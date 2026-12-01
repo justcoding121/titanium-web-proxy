@@ -6,7 +6,7 @@ namespace Titanium.Quic;
 
 /// <summary>
 ///     The cancellation source a receive loop waits on. It follows the loop's outer token and fires after the next
-///     timer delay. One instance lives as long as the loop, and each iteration resets it instead of building a new
+///     timer delay. One instance lives as long as the loop, and each iteration moves its deadline instead of building a new
 ///     linked source.
 /// </summary>
 internal sealed class QuicReceiveWait : IDisposable
@@ -26,22 +26,26 @@ internal sealed class QuicReceiveWait : IDisposable
     /// <summary>Gets the token the receive waits on.</summary>
     internal CancellationToken Token => _source.Token;
 
-    /// <summary>Prepares the source for the next receive. A source that already fired is replaced.</summary>
+    /// <summary>Moves the deadline for the next receive. A source that already fired is replaced.</summary>
+    /// <remarks>
+    ///     A receive that is still pending from the last pass registered its cancellation on this source. The source is therefore never reset:
+    ///     <see cref="CancellationTokenSource.TryReset" /> returns true and quietly drops every registered callback, so a receive carried
+    ///     across a pass would never see the new deadline or the outer token, and a lost datagram would leave the loop asleep for good.
+    ///     <see cref="CancellationTokenSource.CancelAfter(TimeSpan)" /> re-schedules the one timer and keeps the registrations.
+    /// </remarks>
     /// <param name="delay">The time after which the receive is cancelled, or <see langword="null" /> to wait without a timer.</param>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Arm(TimeSpan? delay)
     {
-        if (!_source.TryReset())
+        if (_source.IsCancellationRequested)
         {
+            // Whatever was registered on it has been cancelled already.
             _registration.Dispose();
             _source.Dispose();
             _source = Create(_outer, out _registration);
         }
 
-        if (delay is TimeSpan after)
-        {
-            _source.CancelAfter(after);
-        }
+        _source.CancelAfter(delay ?? Timeout.InfiniteTimeSpan);
     }
 
     public void Dispose()
