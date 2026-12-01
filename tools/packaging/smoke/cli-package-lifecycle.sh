@@ -211,6 +211,9 @@ case "$kind" in
         /opt/titanium-cli/titanium version
         # No systemd in this container, so write the units by hand: the prerm matches on the
         # ExecStart content, which is exactly what a real 'titanium service install' writes.
+        # fedora:41 does not ship /etc/systemd/system, so the redirect would fail under set -e
+        # ("No such file or directory") before the prerm was ever exercised.
+        mkdir -p /etc/systemd/system
         printf '[Service]\nExecStart=/opt/titanium-cli/titanium run -c /etc/titanium/x.yaml --service\n' > /etc/systemd/system/titanium.service
         printf '[Service]\nExecStart=/usr/bin/other\n' > /etc/systemd/system/other.service
         dnf reinstall -y -q /pkg/candidate.rpm
