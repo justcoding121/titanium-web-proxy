@@ -347,11 +347,10 @@ jobs:
           }
           # True when the Titanium root CA is trusted in the runner's Chrome NSS database.
           # This is what the prerm upgrade guard protects: untrusting it turns Decrypt off.
-          # The nickname is the one the smoke driver imports under (TrustLinuxNss), not the product CN,
-          # and the driver falls back to the system bundle for Edge, so a trust check must accept either.
+          # The nickname is the product's own (SmokeApp.ProductRootNickname), because that is the name
+          # the package's prerm deletes and the one the driver imports under.
           ca_trusted() {
-            certutil -L -d "sql:$HOME/.pki/nssdb" -n "Titanium Smoke Root" >/dev/null 2>&1 \
-              || certutil -L -d "sql:$HOME/.pki/nssdb" -n "Titanium Root Certificate Authority" >/dev/null 2>&1
+            certutil -L -d "sql:$HOME/.pki/nssdb" -n "Titanium Root Certificate Authority" >/dev/null 2>&1
           }
           # Published packages before the host-OpenSSL change abort while the proxy
           # starts on Ubuntu 26.04. The fresh install later in this step is the

@@ -13,6 +13,12 @@ namespace Titanium.Inspector.InstallSmoke;
 
 internal static class SmokeApp
 {
+    /// <summary>
+    /// The root CA nickname the product itself uses and untrusts. The driver imports under this name so
+    /// "is the CA trusted" refers to the certificate the package's prerm will delete.
+    /// </summary>
+    internal const string ProductRootNickname = "Titanium Root Certificate Authority";
+
     private static readonly int[] ForbiddenPorts = [8000, 8866, 9080, 9464];
     private static readonly JsonSerializerOptions SettingsJson = new()
     {
@@ -1343,7 +1349,11 @@ internal static class SmokeApp
         var pem = Path.Combine(Path.GetTempPath(), "titanium-smoke-root.pem");
         File.WriteAllText(pem, ExportPem(pfx));
         Run("certutil", $"-N -d sql:{db} --empty-password", 15000);
-        Run("certutil", $"-d sql:{db} -A -t \"C,,\" -n \"Titanium Smoke Root\" -i \"{pem}\"", 15000);
+        // Import under the product's own nickname, not a smoke-only one: the package's prerm untrusts
+        // that name on removal, so a check for "is the CA trusted" has to refer to the same certificate
+        // the uninstaller will actually delete. A distinct smoke nickname made the removal check report
+        // "left the root CA trusted" for a certificate the package never owned.
+        Run("certutil", $"-d sql:{db} -A -t \"C,,\" -n \"{ProductRootNickname}\" -i \"{pem}\"", 15000);
         // Edge reads the system CA bundle. NSS alone is enough for Chrome.
         var crt = Path.Combine(Path.GetTempPath(), "titanium-smoke-root.crt");
         File.Copy(pem, crt, overwrite: true);
