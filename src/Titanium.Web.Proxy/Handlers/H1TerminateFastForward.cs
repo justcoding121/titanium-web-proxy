@@ -92,9 +92,21 @@ public partial class ProxyServer
     ///     or <see cref="AfterResponse"/> subscriber still forces the full session path via
     ///     <see cref="NeedsHttpInterception"/>.
     /// </summary>
-    internal bool CanUseH1TerminateLite(ProxyEndPoint endPoint, Request request, bool enable100Continue, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    internal bool CanUseH1TerminateLite(ProxyEndPoint endPoint, Request request, bool enable100Continue,
+        bool enableWinAuth, bool hasCustomUpstreamProxyFunc, UpstreamHttpProtocol? upstreamProtocol = null) =>
+        endPoint is TransparentBaseProxyEndPoint transparent
+        && CanUseH1TerminateLite(transparent, request, enable100Continue, enableWinAuth,
+            hasCustomUpstreamProxyFunc, upstreamProtocol);
+
+    /// <summary>
+    ///     Same decision as the <see cref="ProxyEndPoint"/> overload for a caller that already holds the
+    ///     <see cref="TransparentBaseProxyEndPoint"/> (the keep-alive loop resolves it once per connection,
+    ///     so the per-request type test and the cast that follows it are not repeated).
+    /// </summary>
+    internal bool CanUseH1TerminateLite(TransparentBaseProxyEndPoint transparent, Request request, bool enable100Continue, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         bool enableWinAuth, bool hasCustomUpstreamProxyFunc, UpstreamHttpProtocol? upstreamProtocol = null)
     {
+        ProxyEndPoint endPoint = transparent;
         // This path only speaks HTTP/1.1 TCP to the origin. H2/H3 must not take lite (historical 100% errors).
         if (upstreamProtocol is UpstreamHttpProtocol.Http2 or UpstreamHttpProtocol.Http3)
             return false;
@@ -106,7 +118,7 @@ public partial class ProxyServer
         if (CompressionPolicy is not null || RequestDecompressionPolicy is not null)
             return false;
 
-        if (endPoint is not TransparentBaseProxyEndPoint { ForwardHost.Length: > 0 } transparent)
+        if (transparent.ForwardHost is not { Length: > 0 })
             return false;
 
         // Route table present but not ForwardHost-equivalent → full session / LB path.
@@ -370,7 +382,7 @@ public partial class ProxyServer
                 {
                     // An unread origin body leaves the connection mid-message; only a bodiless 304 can be pooled.
                     if (response.HasBody || !response.KeepAlive
-                        || (connection.Stream is HttpStream pending && pending.DataAvailable))
+                        || connection.Stream.DataAvailable)
                         closeConnection = true;
 
                     await WriteTerminateLiteMiddlewareResponseAsync(clientStream, request,
@@ -481,7 +493,7 @@ public partial class ProxyServer
             }
 
             if (!response.KeepAlive
-                || (connection.Stream is HttpStream residual && residual.DataAvailable))
+                || connection.Stream.DataAvailable)
                 closeConnection = true;
 
             // Client Connection: close (NC) → stop accept-loop KA (origin may stay pooled).
@@ -683,7 +695,7 @@ public partial class ProxyServer
             {
                 // Answered from the cache. Only a bodiless, keep-alive 304 leaves the origin connection reusable.
                 if (originResponse.HasBody || !originResponse.KeepAlive
-                    || (connection.Stream is HttpStream pending && pending.DataAvailable))
+                    || connection.Stream.DataAvailable)
                     closeConnection = true;
 
                 var cached = args.HttpClient.Response;
@@ -778,7 +790,7 @@ public partial class ProxyServer
             }
 
             if (!response.KeepAlive
-                || (connection.Stream is HttpStream residual && residual.DataAvailable))
+                || connection.Stream.DataAvailable)
                 closeConnection = true;
 
             return response.KeepAlive && !clientRequestedClose && !truncatedByOrigin;

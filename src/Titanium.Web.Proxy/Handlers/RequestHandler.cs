@@ -56,6 +56,10 @@ public partial class ProxyServer
         {
             var cancellationToken = cancellationTokenSource.Token;
 
+            // The endpoint does not change for the life of the connection: resolve the transparent kind once
+            // instead of testing and casting it again on every keep-alive request.
+            var transparentEndPoint = endPoint as TransparentBaseProxyEndPoint;
+
             // One registry for every keep-alive request on this client socket. Reset() clears a
             // prior firing so we do not allocate a new registry per GET.
             var headerDeadlineRegistry = new DeadlineRegistry();
@@ -103,10 +107,7 @@ public partial class ProxyServer
                         // always opens HTTP/1.1 TCP (H1→H3/H2 bridges were 100% err after session-lite).
                         var connectionUpstream = upstreamHttpProtocol ?? connectArgs?.UpstreamHttpProtocol;
                         var tryH1TerminateLite = connectRequest == null
-                                                 && endPoint is TransparentBaseProxyEndPoint
-                                                 {
-                                                     ForwardHost.Length: > 0
-                                                 }
+                                                 && transparentEndPoint is { ForwardHost.Length: > 0 }
                                                  && connectionUpstream is not UpstreamHttpProtocol.Http2
                                                  && connectionUpstream is not UpstreamHttpProtocol.Http3
                                                  && !NeedsHttpInterception(endPoint)
@@ -141,7 +142,7 @@ public partial class ProxyServer
 
                             headersAlreadyRead = true;
 
-                            if (CanUseH1TerminateLite(endPoint, preparedRequest, Enable100ContinueBehaviour,
+                            if (CanUseH1TerminateLite(transparentEndPoint!, preparedRequest, Enable100ContinueBehaviour,
                                     EnableWinAuth, hasCustomUpstreamProxyFunc: false, connectionUpstream))
                             {
                                 try
@@ -169,7 +170,7 @@ public partial class ProxyServer
                                 try
                                 {
                                     var keepClient = await ForwardH1TerminateLiteAsync(
-                                        (TransparentBaseProxyEndPoint)endPoint, clientStream, preparedRequest,
+                                        transparentEndPoint!, clientStream, preparedRequest,
                                         cancellationToken);
                                     if (!keepClient)
                                         return;
