@@ -146,6 +146,24 @@ It fails inside the full suite on a tree without Part C, so nothing was reverted
 | 3 | The 4.6 us of Titanium managed code | not run | | | | | Part D stopped: items 1 and 2 are consecutive and moved neither RPS nor the syscall count |
 
 Gap to the native peer, unchanged product, 5 paired alternated runs in this session: managed 100,952 against peer 128,133 RPS, managed over peer 0.807 (95% interval [0.772, 0.842]; Part C measured 0.831, the intervals overlap), CPU per request 43.3 against 33.4 us, `recvfrom` 3.975 and `sendto` 1.994 per request on the managed arm. Raw files `~/p11-D` on linuxmini; tools [`part-d-profile.sh`](../managed-stack/part-d-profile.sh), [`part-d-active-cpu.py`](../managed-stack/part-d-active-cpu.py), [`part-d-parents.py`](../managed-stack/part-d-parents.py), and the Part C A/B scripts. Full write-up under "Reverse data-path parity, Part D" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`.
+## Reverse data-path parity, Part E (linuxmini, 2026-12-01)
+
+**Part E (io_uring socket engine): built, tested, missed the keep bar, reverted (spike `03048f8c7`, revert `64de4f7d1`); the sub-plan ends here and the peer gap is still open.** HEAD at the start `18d902df4`, managed arm, `reverse-http1-tls`, tiny keep-alive GET, c=32, TLS 1.3, loopback only. The engine (a new `Titanium.Net.Uring` project, off by default behind `TITANIUM_URING=1`, startup-probe gated, a shared ring per loop thread, multishot accept, provided-buffer receive, registered send slab, batched submits) was judged against the sub-plan's bar on 6 paired alternated runs, then 5 pairs under `perf stat`, with the same binary on both sides:
+
+| Metric | A (portable sockets) | B (`TITANIUM_URING=1`) | Paired delta, 95% interval | Bar |
+| --- | ---: | ---: | --- | --- |
+| RPS (median) | 118,180 | 121,736 | +2.16%, [+0.14, +4.19] | at least 2% with an interval that excludes zero: met, narrowly (first five pairs alone: [-0.48, +3.89]) |
+| p99, ms | 0.860 | 0.845 | -2.31%, [-4.04, -0.59] | no worse: met |
+| RSS, MB | 124.6 | 132.6 | +5.96%, [+5.39, +6.54] | no worse: **missed** |
+| CPU per request, us | 40.49 | 44.77 | +10.41%, [+8.96, +11.85] | cost to watch: **10% worse** |
+| `sendto` / `recvfrom` per request | 1.993 / 3.974 | 0 / 0 (moved into the ring) | | recorded |
+| all system calls per request | 10.139 | 8.296 | -18.80%, [-23.33, -14.26] | falling: met |
+| errors | 0 | 0 | | zero: met |
+
+The ring took `sendto`, `recvfrom` and `epoll_wait` (6.61 calls per request) and added 4.76 others, a net of 1.84 fewer. **The about-10% ceiling did not hold:** it assumed every call goes away; 18.8% did, which bounds the gain near 1.9% of CPU, the size of the +2.2% RPS that was measured, and the ring's own costs (loop threads, a thread-pool hop per completion, the copy into the send slab) outweighed it, so CPU per request and RSS both rose. The profile was not re-captured under the engine. The engine's stream is a `NetworkStream` subclass (a disclosed deviation from the "not a Stream" rule, because the proxy checks `is NetworkStream`); writes are queued, not submitted, so the batching stayed. The kernel did not accept a fixed-buffer flag on a plain send, so the registered slab is pinned but sends copy from it with ordinary `SEND`.
+
+Gap to the native peer, unchanged product, 5 paired alternated runs in this session: managed 118,737 against peer 143,516 RPS, managed over peer **0.825** (95% interval [0.809, 0.849]), CPU per request 40.5 against 33.0 us, p99 0.86 against 0.94 ms, RSS 125 against 187 MB. The engine would have moved the ratio to about 0.84. Tests: `Titanium.Net.Uring.Tests` 13 passed and 1 skipped (non-Linux case) on linuxmini; Titanium.Web.Proxy unit tests on Windows 3,386 passed, 0 failed (flag off); the integration suite on linuxmini flag off 1,619 passed and 10 failed, flag on 1,618 passed and 11 failed, the 10 being the same pre-existing failures that also fail on the pre-spike tree and the 11th an order-dependent counter test that passes alone in both states. Raw files `~/p11-E` on linuxmini. Full write-up under "Reverse data-path parity, Part E" in `src/Titanium.Tls/design/PERF-PLAYBOOK.md`.
+
 ## Branch policy + CI gates (beta / stable)
 
 **PR-only merges into `beta` / `stable`** (no direct pushes). Required status checks before merge:

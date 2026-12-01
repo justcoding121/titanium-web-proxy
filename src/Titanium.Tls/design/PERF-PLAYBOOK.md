@@ -1469,3 +1469,83 @@ Items 1 and 2 are consecutive and neither moved RPS or the syscall count (`sendt
 **Where the gap to the peer stands.** Unchanged product at `e4d70f787`, five paired and alternated runs of the managed arm against the native peer on the same wire in this session: 100,952 against 128,133 RPS (medians), managed over peer **0.807** (mean of the pair ratios, 95% interval [0.772, 0.842], median 0.795), CPU per request 43.3 against 33.4 us, p99 1.00 against 1.14 ms, RSS 123 against 186 MB, OutSegs per request 4.000 against 4.024, zero errors. Part C measured 0.831 on a different state of the box; the two intervals overlap. The userspace cost that Part D could reach is a few percent of the 43.3 us; the rest of the gap is kernel time, which is the same on every arm (Part A), and the receive count Part B left to Part E.
 
 Raw files: `~/p11-D` on linuxmini (`base/` and `base-r2r0/` with the `profile-arm.sh` output, `perf.data.gz`, `active-cpu.txt`, `active-cpu2.txt`, `alloc-by-type.tsv`; `item1/headline`, `item2/headline` with `rps/` and `counters/`; `item1-prof/` with the pooled-build capture; `sum/summary.md`; `arms/managed-vs-peer`). Tools: `tools/managed-stack/part-d-profile.sh`, `part-d-active-cpu.py`, `part-d-parents.py`; the A/B reuses `part-c-ab.sh`, `part-c-item.sh` and `part-c-analyze.py`.
+
+### Reverse data-path parity, Part E
+
+Sub-plan 11 Part E (an io_uring socket engine for the reverse H1 TLS data path). **The engine was built, passed its tests and ran the proxy's integration suite with the flag on, and then missed the keep bar: it was reverted (spike `03048f8c7`, revert `64de4f7d1`) and no second ring design was tried.** Machine linuxmini (12 logical CPUs, `powersave`, `perf_event_paranoid` `-1`, kernel 7.0.0-44, locked-memory limit 8 MiB), HEAD at the start `18d902df4`, managed arm (`--managed-stack`), `reverse-http1-tls`, tiny keep-alive GET, c=32, TLS 1.3, loopback only, .NET 10.0.15. Judged the way the sub-plan says: at least 2% RPS with a 95% interval that excludes zero, p99 and RSS no worse, zero errors, and the syscall count falling, with `sendto` and `recvfrom` per request next to RPS. The same RpsLoadProbe binary was used for both sides; the candidate side differs only by `TITANIUM_URING=1`.
+
+#### The ceiling, stated before building
+
+Part D found the removable path (`__syscall_cancel`, `do_syscall_64`, `entry_SYSCALL_64`, `arch_exit_to_user_mode_prepare`, `fdget`) at about 5.9% of all samples and about 10% of active CPU, and found that none of it reduces packet count, TCP work or netfilter, which are about two thirds of kernel time. So the expectation written down first was a few percent, and a much larger win would be suspicious until repeated. The row was already at its floor of 4.00 segments per request, so the only lever was the system-call count.
+
+#### What was built
+
+A new project `src/Titanium.Net.Uring` (all native calls live there, none in `Titanium.Web.Proxy`; Linux only; x64 and arm64), with its own tests in `tests/Titanium.Net.Uring.Tests`. Raw `io_uring_setup`, `io_uring_enter` and `io_uring_register` through libc `syscall()`, no library dependency.
+
+- **Gate.** Off by default. `TITANIUM_URING=1` asks for it, `TITANIUM_URING=0` or absence leaves it off, any other OS never asks. The first use starts the rings and runs a probe: each ring must be created, the registered send buffer must pin, and a loopback pair must accept, connect, send and receive through the engine itself. Any failure leaves the engine off for the life of the process and every caller keeps the portable socket path. Tests exercise each refusal (ring creation, registered-buffer pin, loopback probe) and a fall-back to the framework socket.
+- **Rings.** One shared ring per loop thread (1 to 3 rings, from the processor count, `TITANIUM_URING_RINGS` overrides), `SINGLE_ISSUER` and `DEFER_TASKRUN` where the kernel takes them, 1,024 submission and 4,096 completion entries. Each loop turn drains the work staged by callers, prepares it, makes one `io_uring_enter` that submits everything and waits for completions (a 250 ms timeout through `EXT_ARG`, an eventfd read as the wake-up), then reaps. Callers only stage work under a lock and wake the loop when it is parked.
+- **Accept.** One multishot accept per listening socket, so a burst of connections costs no submission per connection; cancelling it and waiting for the kernel to let go of the listening socket is part of stopping the listener.
+- **Receive.** A provided-buffer ring (128 buffers of 16 KiB per ring) with `IOSQE_BUFFER_SELECT`, so an idle connection holds no buffer and the kernel picks one when bytes arrive.
+- **Send.** Writes are copied into a registered, pinned slab (64 slots of 4 KiB and 16 of 32 KiB per ring; the memory counts against the 8 MiB locked-memory limit, which an earlier, twice-as-large slab exhausted across test runs) and sent with ordinary `SEND`. The probe found that the kernel does not take the fixed-buffer flag on a plain send (the completion did not return the byte count), so the registered slab is pinned and probed but the sends do not use the fixed-buffer path; zero-copy send was not tried, because it is a second design. A write that finds no slot is sent from a pinned array. A queue past 1 MiB makes the writer wait until it is under 512 KiB, so a peer that does not read slows the writer the way a full socket buffer does.
+- **Connect.** `IORING_OP_CONNECT` on the ring, then the connected descriptor is duplicated into a new `Socket` the framework sees as connected, which also keeps origin sockets out of the framework's epoll registration.
+- **Proxy integration.** The accept loop, the ClientHello readiness wait, the client stream, the origin connect and the origin stream call into the engine when it is on; the close paths flush the queued writes and release the socket first. No `Task.Run`, `Channel` or `Pipe` was added to the proxy path, and no native call outside the new project.
+
+**Disclosed deviation from "not a Stream handed to SslStream".** The proxy's existing code checks `is NetworkStream` in several places, so the engine's stream (`UringNetworkStream`) derives from `NetworkStream`. It is a thin adapter: reads and writes call the ring owner directly, and writes are queued, not submitted, so there is still one submit per loop turn and not one per record. SslStream sits on top of it as it sits on any stream. The batching the rule protects survived, but the adapter exists, and the cost of the adapter and the thread hand-offs below is part of the result.
+
+Things the build had to get right that the plan did not name: the fixed-buffer probe must not wait for a second completion that never comes; closing a `Socket` waits for every other hold on its descriptor, so the engine releases its hold before it closes and finds sockets their owner closed by asking the socket (a disposed socket does not report `IsClosed` while the engine holds it); disposing a stream that owns its socket must leave the socket closed when the dispose returns, because the proxy sets an abortive-close option right after and on a socket still open that turned orderly closes into resets (16 integration tests failed on the first flag-on run for this reason and for the missing write backpressure, and all passed after the two fixes).
+
+#### Gates
+
+| Gate | Result |
+| --- | --- |
+| `Titanium.Net.Uring.Tests` on linuxmini | 14 tests: 13 passed, 1 skipped (the non-Linux case); the Linux engine tests ran, they did not skip |
+| `Titanium.Web.Proxy.UnitTests`, Windows, Release, `TestCategory!=Slow&TestCategory!=Perf`, flag off | 3,386 passed, 0 failed, 29 skipped |
+| `Titanium.Web.Proxy.UnitTests`, linuxmini | 12 failures in both flag states, identical lists (system-proxy, sudo, mac-service and Firefox-profile tests that need a desktop); not run on the pre-spike tree |
+| `Titanium.Web.Proxy.IntegrationTests` (includes the H2 and H3 proxy tests), linuxmini, flag off | 1,619 passed, 10 failed, 11 skipped |
+| Same, flag on | 1,618 passed, 11 failed, 11 skipped: the same 10, plus `LiteRequest_IsCountedOnce_AndTheActiveGaugeReturns`, which passed 3 of 3 alone with the flag on and 3 of 3 with it off (order-dependent counter) |
+| The 10 shared failures on the pre-spike tree at `18d902df4` (`~/work/twp`) | all 10 fail there too: pre-existing on this box (CONNECT-UDP and UDP-associate tests, H2 bridge and preface tests that hit "no application protocol", the plain-HTTP upstream-proxy auth test, `StopAsync_DrainsActiveSessions_AndClearsServerConnectionCount`) |
+
+The first integration run on linuxmini failed 1,024 tests with "the configured user limit (128) on the number of inotify instances has been reached"; that is the box's inotify limit, not the engine. The reruns set `DOTNET_USE_POLLING_FILE_WATCHER=1` instead of changing a system setting.
+
+#### The paired A/B
+
+6 pairs, alternated (A then B, B then A), 20 s measure after 5 s warm-up, `COUNTERS=0` (RPS, p99, RSS, TCP segments) through `tools/managed-stack/part-c-ab.sh` and `part-c-analyze.py`. A is the unchanged product, B is the same binary with `TITANIUM_URING=1`.
+
+| Metric | A (portable sockets) | B (ring engine) | Paired delta, 95% interval |
+| --- | ---: | ---: | --- |
+| RPS (median) | 118,180 | 121,736 | **+2.16%, [+0.14, +4.19]** |
+| CPU per request, us | 40.49 | 44.77 | **+10.41%, [+8.96, +11.85]** (worse) |
+| p99, ms | 0.860 | 0.845 | -2.31%, [-4.04, -0.59] (better) |
+| RSS, MB | 124.6 | 132.6 | **+5.96%, [+5.39, +6.54]** (worse) |
+| OutSegs per request | 4.000 | 3.999 | -0.01%, [-0.02, +0.01] |
+| errors | 0 | 0 | |
+
+Pair RPS (A, B): (118,271, 122,634), (119,110, 119,221), (117,630, 117,411), (118,089, 121,882), (120,219, 122,297), (116,408, 121,590). Three pairs gained 3 to 4.5%, one 1.7%, one was flat and one lost 0.2%. On the first five pairs alone the interval was [-0.48, +3.89], so the RPS result only clears the bar with the sixth pair.
+
+5 more pairs under `perf stat` on the proxy tree (`COUNTERS=1`; the tracepoints cost time, so RPS comes from the table above):
+
+| Metric | A | B | Paired delta, 95% interval |
+| --- | ---: | ---: | --- |
+| `sendto` per request | 1.993 | 0.000 | -100% |
+| `recvfrom` per request | 3.974 | 0.000 | -100% |
+| `epoll_wait` per request | 0.639 | 0.000 | -100% |
+| all system calls per request | 10.139 | 8.296 | **-18.80%, [-23.33, -14.26]** |
+| RPS under the tracepoints | 111,752 | 110,865 | -0.33%, [-2.11, +1.45] |
+| CPU per request, us | 47.92 | 51.91 | +9.09%, [+5.76, +12.42] |
+| RSS, MB | 122.2 | 134.9 | +9.27%, [+6.09, +12.45] |
+
+The `sendto`, `recvfrom` and `epoll_wait` calls all move into the ring, and the rings add 4.76 other calls per request (`io_uring_enter` for submit and wait, and whatever else the loops and their wake-ups issue; the split past `io_uring_enter` was not captured), so the net is 1.84 fewer system calls per request, an 18.8% cut. The packet count, the TCP work and the kernel's handling of each receive are unchanged: the receives still happen (Part B), they are just made by the kernel from inside the ring.
+
+Against the native peer in the same session, 5 paired alternated runs of the unchanged managed arm: 118,737 against 143,516 RPS, managed over peer **0.825** (mean of the pair ratios 0.829, 95% interval [0.809, 0.849]), CPU per request 40.5 against 33.0 us, p99 0.86 against 0.94 ms, RSS 125 against 187 MB, OutSegs per request 3.998 against 4.022, zero errors. The engine's +2.2% would move that ratio to about 0.84, which is inside the part-to-part spread (Part C 0.831, Part D 0.807); the peer gap is still open.
+
+#### Did the ~10% ceiling hold
+
+No. The estimate counted every system call as removable, and about 10 per request is where the 10% came from. What the ring removed was 18.8% of them, so the share of CPU it could reach was about 1.9% (18.8% of the 10% syscall entry and exit slice), and the measured RPS gain, +2.2%, is the size of that bound. The "a few percent" half of the up-front expectation held; the "about 10%" half did not, because the work that replaces the calls (ring threads, staging under a lock, a thread-pool hop for each completion because continuations run asynchronously, the copy into the send slab) costs more than the 1.9% it saves: CPU per request rose 10.4% and RSS 6.0%. The profile was not re-captured under the engine; the conclusion rests on the call counts and the CPU-per-request delta.
+
+#### Decision: reverted
+
+The keep bar needs all of its conditions. RPS passed narrowly (+2.16%, interval [+0.14, +4.19]; the first five pairs alone did not clear zero), p99 passed, errors were zero, and the system-call count fell. **RSS failed (+6.0% with the interval nowhere near zero), and CPU per request, which the plan treats as the cost to watch, rose 10.4%.** A change that buys 2% of throughput with 10% more CPU per request and 8 MB more resident memory per process, plus an engine, a thread per ring and a locked-memory dependency, is not kept. The sub-plan allows one ring design and no second, so none was tried: smaller slabs, a completion path that does not hop to the pool, and zero-copy send are all variants of the same engine. The code is in history at `03048f8c7` with its tests.
+
+Part E ends the sub-plan. **The peer gap (about 0.825 of the peer's RPS, 40.5 against 33.0 us of CPU per request) is still open.** What remains is the kernel's per-request TCP and netfilter work, the same on every arm, plus roughly four receives per request that Part B showed cannot be removed from Titanium code.
+
+Raw files: `~/p11-E` on linuxmini (`ab1/` paired RPS run, `ab2/` the `perf stat` run, `ab3/` the managed-against-peer run, `gate-*.log` for the test runs, `gate-base.log` for the pre-spike tree). The scratch tree `~/p11-E/twp` was a copy of `~/work/twp` plus the spike and never committed or pushed from there.
