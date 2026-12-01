@@ -23,9 +23,30 @@ public static class TwpStoreLeakGuard
         _beforeTrust = CountTrustStoreCertificates();
     }
 
+    /// <summary>
+    /// Extra work an assembly wants run before the store check, typically releasing process-global
+    /// test infrastructure (the Avalonia headless session). Set from that assembly's own
+    /// <c>[AssemblyInitialize]</c>; MSTest permits only one <c>[AssemblyCleanup]</c>, which lives here
+    /// because it is the check that must not be skipped.
+    /// </summary>
+    public static Action? AssemblyCleanupHook { get; set; }
+
     [AssemblyCleanup]
     public static void StoreCountDidNotGrow()
     {
+        try
+        {
+            AssemblyCleanupHook?.Invoke();
+        }
+        catch
+        {
+            // Infrastructure teardown must not mask the certificate check below.
+        }
+        finally
+        {
+            AssemblyCleanupHook = null;
+        }
+
         ScrubLeakedCertificates();
         var afterTrust = CountTrustStoreCertificates();
         if (afterTrust <= _beforeTrust)
