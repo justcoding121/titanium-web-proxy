@@ -90,6 +90,78 @@ The managed QUIC gaps on linuxmini were handshake 0.68, small 0.35, and bulk 0.0
 
 What is left is the QUIC bulk. The small exchange was held back by tier-0 code (PQ9): a cell that runs for about 30 ms after setup measures the first few hundred calls, and `AggressiveOptimization` on the datagram path took it from 0.88 to 1.30 in a same-session pair. The bulk cell is about 56 datagrams per 64 KiB, each costing a `recvfrom`, a thread-pool wake, and a share of an ACK send, at about 10 µs per datagram in the listener's receive loop against about 3 µs for the platform stack. PQ10 (hold the ACKs for a burst) made it 34% slower and was reverted, and PQ11 (64 KiB of application data in flight instead of 16 KiB) moved it from about 739 to 714 µs in BenchmarkDotNet and from about 658 to 565 µs in the long-running probe, so the transfer is no longer ACK-clocked and what remains is the serial per-datagram cost of the receive loop. Closing a 4x gap needs a receive path that drains many datagrams per wake and a connection that does not hop threads per datagram, which is a redesign of the receive loop and not a tuning entry. The entries that reached these numbers are PT1b, PT5a, PT6, PT7, PT8, PQ0, PQ1, PQ8, PQ9, and PQ11; PQ4 and PQ10 were tried and reverted.
 
+## macOS QUIC platform arm
+
+Measurement only. No benchmark cell ran in this unit, no product code changed, and `TlsStream` was not touched.
+
+Machine: Apple M1 (8 cores), 16 GB, macOS 26.6.2 (25G83), Arm64. Two .NET installs are present side by side: Homebrew `dotnet@10` 10.0.404 with runtime 10.0.15 at `/opt/homebrew/opt/dotnet@10/libexec`, and `~/.dotnet` with SDKs 10.0.202 and 10.0.404 and runtimes 10.0.6 and 10.0.15. There is no `/usr/local/share/dotnet`, and `dotnet` is not on the non-interactive SSH `PATH`, so every command below names an absolute path.
+
+### libmsquic
+
+`/opt/homebrew/bin/brew info libmsquic` reports stable 2.6.4, bottled, MIT, requiring `openssl@4`. It was installed with `/opt/homebrew/bin/brew install libmsquic`; that was the only thing installed. The dylib is at `/opt/homebrew/opt/libmsquic/lib/libmsquic.2.6.4.dylib` (390512 bytes, `Mach-O 64-bit dynamically linked shared library arm64`), reachable as `/opt/homebrew/lib/libmsquic.dylib` through the Cellar symlink that Homebrew placed in its already-linked prefix. It links `/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib` and `libcrypto.4.dylib`, which is the OpenSSL that backs the TLS 1.3 record protection inside QUIC. `~/.zshrc` was not changed, and `DOTNET_ROOT` there still points at Homebrew `dotnet@10` for the dependent tooling.
+
+### The probe
+
+A Release console probe in `/tmp/macprobe` (never in the repo, deleted after the run), built with `/opt/homebrew/opt/dotnet@10/bin/dotnet build -c Release` and run on runtime 10.0.15.
+
+The first attempt is worth recording because it is the whole finding. With the dylib installed and nothing else set, `QuicListener.IsSupported` was still `False`:
+
+```
+runtime=10.0.15
+arch=Arm64
+os=macOS 26.6.2
+QuicListener.IsSupported=False
+QuicConnection.IsSupported=False
+MsQuicApi.Version=<null>
+MsQuicApi.MsQuicLibraryVersion=unknown
+MsQuicApi.NotSupportedReason=Unable to load MsQuic library version '2'.
+dlopen(libmsquic.dylib)=False
+dlopen(/opt/homebrew/lib/libmsquic.dylib)=True
+  MsQuicOpenVersion=0x1077ff298
+```
+
+So the library was fine and the name lookup was not. `System.Net.Quic` calls `dlopen("libmsquic.dylib")` by bare name, and dyld does not search Homebrew's prefix for a bare name: the same process loaded `/opt/homebrew/lib/libmsquic.dylib` successfully in the same run. Three things were ruled out. It is not a version problem: the runtime's own `s_minMsQuicVersion` is 2.2.2 and the installed library answers `MsQuicOpenVersion(2)` with status 0, and rejects only versions 1 and 3 with `QUIC_STATUS_BAD_VERSION` (102). It is not architecture: both are arm64. It is not app-local loading: copying the dylib next to the app and turning on `System.Net.Quic.AppLocalMsQuic` (via `runtimeconfig.json` or `DOTNET_SYSTEM_NET_QUIC_APPLOCALMSQUIC=1`) both left `IsSupported` false, and the switch was confirmed to be read (`appcontext_AppLocalMsQuic=True`). Nothing wrote a dyld search path, and no profile was edited.
+
+The path that works is a dyld search path for the process. With `DYLD_LIBRARY_PATH=/opt/homebrew/lib` set on a **native** host binary, everything resolves:
+
+```
+runtime=10.0.15
+arch=Arm64
+os=macOS 26.6.2
+QuicListener.IsSupported=True
+QuicConnection.IsSupported=True
+MsQuicApi.Version=2.6.4.0
+MsQuicApi.MsQuicLibraryVersion=libmsquic.dylib 2.6.4.0 (Unknown)
+MsQuicApi.NotSupportedReason=<null>
+MsQuicApi.UsesSChannelBackend=False
+dlopen(libmsquic.dylib)=True
+dlopen(/opt/homebrew/lib/libmsquic.dylib)=True
+listener_bound=127.0.0.1:65137
+```
+
+`DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` works identically (bound port 58071), and so does the real host at `/opt/homebrew/opt/dotnet@10/libexec/dotnet` (bound port 50390). One trap sits in the way: `/opt/homebrew/opt/dotnet@10/bin/dotnet` is a `/bin/bash` wrapper, and SIP strips `DYLD_*` when it launches a child, so that wrapper reports `env_DYLD_LIBRARY_PATH=<unset>` and `IsSupported` stays `False` even with the variable set. Any future QUIC run on macmini has to use the apphost or `libexec/dotnet` directly, not the Homebrew shim.
+
+`QuicListener.IsSupported` is true in a Release probe on runtime 10.0.15 with libmsquic 2.6.4 once a dyld search path reaches `/opt/homebrew/lib`, and only then.
+
+QUIC on macOS is TLS 1.3 underneath: RFC 9001 pins QUIC to TLS 1.3, and this libmsquic build does its key exchange and record protection through OpenSSL 4. The macOS QUIC platform arm is therefore a same-protocol TLS 1.3 against TLS 1.3 comparison, and it carries no cross-protocol label, exactly like the Windows and Linux arms. It needs `TITANIUM_QUIC_PLATFORM_LISTENER=1` like the other two.
+
+### The server-side TLS 1.3 probe
+
+Whether macOS TLS is a same-protocol 1.3 comparison or the labelled 1.2 fallback depends on the server, because the benchmark platform arm is server-side. A second `/tmp` probe (also deleted) listens on a loopback ephemeral port, serves with `AuthenticateAsServerAsync` and `SslServerAuthenticationOptions { EnabledSslProtocols = SslProtocols.Tls13 }` over a self-signed P-256 certificate, and pairs it with a client `SslStream` asking for the same. It was compiled once and run under both installed runtimes, with `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` unset and set to `1`. The flag exists only inside this probe; it is never a parity setting and was not set for any benchmark run.
+
+Controls first, so the result is known to be about TLS 1.3 and not about the harness. With both sides on `Tls12` the pair completes on both runtimes with the flag unset, on both ends, negotiating `Tls12 / TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`. With the server left on its platform default (`SslProtocols.None`) and the client offering both protocols, the server also completes, again at `Tls12 / TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, on both runtimes and in both flag states. The server side never reaches 1.3 in any configuration tried.
+
+| Runtime | Flag | Server result | Client result |
+| --- | --- | --- | --- |
+| 10.0.15 | unset | `IOException`: Received an unexpected EOF or 0 bytes from the transport stream | `AuthenticationException` wrapping `PlatformNotSupportedException`: The requested security protocol is not supported |
+| 10.0.15 | `1` | `AuthenticationException` wrapping `PlatformNotSupportedException`: The requested security protocol is not supported | `AuthenticationException` wrapping `Interop+NetworkFramework+NetworkFrameworkException`: Network Framework error -9836 in domain TLS |
+| 10.0.6 | unset | `IOException`: Received an unexpected EOF or 0 bytes from the transport stream | `AuthenticationException` wrapping `PlatformNotSupportedException`: The requested security protocol is not supported |
+| 10.0.6 | `1` | `AuthenticationException` wrapping `PlatformNotSupportedException`: The requested security protocol is not supported | `AuthenticationException` wrapping `Interop+NetworkFramework+NetworkFrameworkException`: Network Framework error -9836 in domain TLS |
+
+The two runtimes are identical to the exception type and the message, so this is not a runtime-patch regression or a fix. The stack says why the flag cannot help the server: the failure is raised in `System.Net.SslProtocolsValidation.ValidateContiguous`, called from `System.Net.SafeDeleteSslContext.SetProtocols` on the AppleCrypto `SslStreamPal` path. The flag only redirects the client, which moves to `SafeDeleteNwContext` on Network Framework. That is the asymmetry the earlier probe saw, and it is a platform-stack ceiling rather than a configuration miss. Two extra runs confirm the direction: a server on `Tls12 | Tls13` with a `Tls13`-only client fails on both sides (`Interop+AppleCrypto+SslException: Cipher Suite negotiation failure` at the server), and a `Tls13`-only client against a local OpenSSL 4.1.0 `s_server -tls1_3` completes with the flag set (`Tls13 / TLS_AES_256_GCM_SHA384`) and throws `PlatformNotSupportedException` with it unset.
+
+**Branch: the 1.2 fallback applies.** No server `SslStream` on macmini completes TLS 1.3, on either installed runtime, with or without the flag, so macOS TLS keeps the TLS 1.2 comparison as its documented fallback. Every macOS TLS row must be labelled "managed TLS 1.3 vs platform TLS 1.2", handshake wins must be called round-trip arithmetic rather than implementation wins (TLS 1.3 finishes a full handshake in one fewer round trip than 1.2, which is what the 1.30 loopback and 1.45 in-memory handshake ratios in the cross-protocol section are), and bulk and small-exchange losses must be recorded as `FAIL`. The 1.2 table is not redundant, and no row may claim a same-protocol macOS TLS comparison.
+
 ## Direct (certain)
 
 Before numbers are the measurements already on record. After is filled when the fix is re-measured (3 runs, median).
