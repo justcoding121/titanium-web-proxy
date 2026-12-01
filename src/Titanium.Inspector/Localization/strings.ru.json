@@ -74,7 +74,7 @@
   "menu.about": "О программе Titanium Inspector…",
   "menu.uninstall": "Удалить Titanium Inspector…",
   "uninstall.usePackageManager": "Titanium Inspector was installed as a system package. Remove it with: sudo apt remove titanium-inspector (or sudo dnf remove titanium-inspector).",
-  "uninstall.confirm": "Removes the system proxy setting, the trusted root certificate and the app menu entry. Settings and captured sessions are kept.",
+  "uninstall.confirm": "Removes the system proxy setting and the trusted root certificate. Settings and captured sessions are kept.",
   "uninstall.accept": "Uninstall",
   "uninstall.ok": "Uninstalled. Settings and captured sessions were kept.",
   "uninstall.failed": "Uninstall failed (exit code {0}). Settings and captured sessions were kept.",

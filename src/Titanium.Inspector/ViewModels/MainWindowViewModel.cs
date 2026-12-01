@@ -332,7 +332,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         OpenNetworkSettingsCommand = Cmd(OpenNetworkSettingsAsync);
         OpenAboutCommand = Cmd(OpenAboutAsync);
         OpenKeyboardShortcutsCommand = Cmd(OpenKeyboardShortcutsAsync);
-        UninstallLinuxCommand = Cmd(UninstallLinuxAsync);
+        UninstallCommand = Cmd(UninstallAsync);
         OpenDocumentationCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.Documentation));
         OpenReportIssueCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.ReportIssue));
         OpenHttpsDecryptHostsCommand = Cmd(OpenExcludedHostsAsync);
@@ -1863,7 +1863,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public ICommand OpenKeyboardShortcutsCommand { get; }
 
     /// <summary>Linux only: remove the app, its trust entry and its launchers.</summary>
-    public ICommand UninstallLinuxCommand { get; }
+    public ICommand UninstallCommand { get; }
 
     /// <summary>Drives menu items that only make sense on Linux.</summary>
     /// <remarks>

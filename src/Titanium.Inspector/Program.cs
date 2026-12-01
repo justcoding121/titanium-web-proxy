@@ -59,21 +59,23 @@ internal static class Program
     }
 
     /// <summary>
-    ///     <c>--uninstall</c>: remove the proxy, root CA trust and launchers. Linux only; the
-    ///     deb/rpm pre-remove scripts and the shell uninstaller call this.
+    ///     <c>--uninstall</c>: remove the proxy, root CA trust and launchers. The deb/rpm pre-remove
+    ///     scripts and the shell uninstaller call this on Linux; Windows and macOS use
+    ///     <see cref="DesktopUninstall"/> so Help -&gt; Uninstall works everywhere.
     /// </summary>
     private static void RunLinuxUninstall(string[] args)
     {
+        var purgeData = args.Any(static a => string.Equals(a, "--purge-data", StringComparison.Ordinal));
+
         if (!OperatingSystem.IsLinux())
         {
-            Console.Error.WriteLine("--uninstall is only supported on Linux.");
-            Environment.ExitCode = 2;
+            Environment.ExitCode = DesktopUninstall.Run(new DesktopUninstallOptions { PurgeData = purgeData });
             return;
         }
 
         var options = new LinuxUninstallOptions
         {
-            PurgeData = args.Any(static a => string.Equals(a, "--purge-data", StringComparison.Ordinal)),
+            PurgeData = purgeData,
             System = args.Any(static a => string.Equals(a, "--system", StringComparison.Ordinal)),
         };
 #pragma warning disable CA1416 // guarded by the OperatingSystem.IsLinux check above
