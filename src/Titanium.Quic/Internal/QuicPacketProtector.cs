@@ -9,7 +9,7 @@ namespace Titanium.Quic;
 /// <summary>AES-128-GCM packet protection for one direction. The nonce is the IV exclusive-or the packet number.</summary>
 internal sealed class QuicPacketProtector : IDisposable
 {
-    // Either the managed cipher or the platform one, never both. The platform cipher is the fallback when the CPU lacks the instructions, the switch is off, or FIPS mode is on.
+    // Either the managed cipher or the platform one, never both. The platform cipher is the default; the managed one is used only when TITANIUM_MANAGED_AESGCM is explicitly on, the CPU has the instructions, and FIPS mode is off.
     private readonly QuicManagedAesGcm? _managed;
     private readonly AesGcm? _aead;
     private readonly QuicHeaderProtection _header;

@@ -241,14 +241,27 @@ public sealed class QuicManagedAesGcmTests
     [TestMethod]
     public void ThePolicyFollowsTheSwitchTheCpuAndFips()
     {
-        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false));
+        // Opt-in: only an explicit 1, true, on or yes turns the managed cipher on.
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false), "unset uses the platform cipher");
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, string.Empty, fipsEnabled: false), "empty uses the platform cipher");
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "  ", fipsEnabled: false));
         Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "1", fipsEnabled: false));
-        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, string.Empty, fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, " 1 ", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "true", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "TRUE", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "on", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "On", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "yes", fipsEnabled: false));
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, "YES", fipsEnabled: false));
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "0", fipsEnabled: false));
-        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, " 0 ", fipsEnabled: false));
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "false", fipsEnabled: false));
-        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "OFF", fipsEnabled: false));
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "off", fipsEnabled: false));
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "no", fipsEnabled: false));
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "2", fipsEnabled: false), "any other value uses the platform cipher");
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "enabled", fipsEnabled: false));
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "y", fipsEnabled: false));
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: false, null, fipsEnabled: false));
+        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: false, "1", fipsEnabled: false), "the switch cannot turn it on without the instructions");
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: true), "FIPS mode always uses the platform cipher");
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, "1", fipsEnabled: true), "the switch cannot turn it on under FIPS");
     }
@@ -268,7 +281,23 @@ public sealed class QuicManagedAesGcmTests
         Assert.IsTrue(managed.UsesManagedAead);
         QuicManagedAesGcm.UseForTest(false);
         using QuicPacketProtector platform = QuicPacketProtector.FromSecret(secret);
-        Assert.IsFalse(platform.UsesManagedAead, "a policy that says no (a switch of 0, or FIPS) builds the platform cipher");
+        Assert.IsFalse(platform.UsesManagedAead, "a policy that says no (the switch not explicitly on, no instructions, or FIPS) builds the platform cipher");
+
+        // The real, unforced policy is opt-in: a protector uses the managed cipher only when TITANIUM_MANAGED_AESGCM is explicitly on
+        // (and the CPU has the instructions and FIPS is off). Unset, empty and every other value build the platform cipher. This holds in
+        // a run with the switch unset and in a run with TITANIUM_MANAGED_AESGCM=1.
+        QuicManagedAesGcm.UseForTest(null);
+        string? switchValue = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM");
+        bool switchOn = switchValue is not null && Array.Exists(["1", "true", "on", "yes"], v => string.Equals(v, switchValue.Trim(), StringComparison.OrdinalIgnoreCase));
+        bool expectManaged = switchOn && QuicManagedAesGcm.IsSupported && !Titanium.Tls.FipsEnvironment.IsEnabled();
+        using QuicPacketProtector real = QuicPacketProtector.FromSecret(secret);
+        Assert.AreEqual(expectManaged, real.UsesManagedAead, $"unforced policy with TITANIUM_MANAGED_AESGCM={(switchValue ?? "(unset)")}");
+        if (!switchOn)
+        {
+            Assert.IsFalse(real.UsesManagedAead, "unset or not explicitly on is the platform cipher");
+        }
+
+        Assert.AreEqual(expectManaged, QuicManagedAesGcm.Enabled);
 
         foreach (ulong number in new ulong[] { 0, 1, 77, 70000 })
         {

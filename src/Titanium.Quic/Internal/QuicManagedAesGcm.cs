@@ -36,7 +36,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
     private const int Rounds = 10;
 
-    private static readonly string[] OffValues = ["0", "false", "off", "no"];
+    private static readonly string[] OnValues = ["1", "true", "on", "yes"];
 
     // The policy is decided once. A test may force it with UseForTest.
     private static bool? _enabled;
@@ -66,8 +66,9 @@ internal sealed class QuicManagedAesGcm : IDisposable
         || (ArmAes.IsSupported && ArmAdvSimd.IsSupported);
 
     /// <summary>
-    /// True when a new protector may use this class. It needs the instructions, the switch <c>TITANIUM_MANAGED_AESGCM</c> must not be 0, false, off or no,
-    /// and the operating system must not be in FIPS mode, because the platform library is the validated one.
+    /// True when a new protector may use this class. It is opt-in: the switch <c>TITANIUM_MANAGED_AESGCM</c> must be 1, true, on or yes. Unset, empty and
+    /// every other value use the platform <see cref="AesGcm"/>. It also needs the instructions, and the operating system must not be in FIPS mode,
+    /// because the platform library is the validated one. The instructions and FIPS are hard gates the switch cannot override.
     /// </summary>
     internal static bool Enabled
     {
@@ -90,19 +91,21 @@ internal sealed class QuicManagedAesGcm : IDisposable
             return false;
         }
 
-        if (switchValue is not null)
+        if (switchValue is null)
         {
-            string trimmed = switchValue.Trim();
-            for (int i = 0; i < OffValues.Length; i++)
+            return false;
+        }
+
+        string trimmed = switchValue.Trim();
+        for (int i = 0; i < OnValues.Length; i++)
+        {
+            if (string.Equals(trimmed, OnValues[i], StringComparison.OrdinalIgnoreCase))
             {
-                if (string.Equals(trimmed, OffValues[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
+                return true;
             }
         }
 
-        return true;
+        return false;
     }
 
     /// <summary>Test hook. Forces the policy on or off, or back to the real decision with null. Protectors made afterwards follow it.</summary>
