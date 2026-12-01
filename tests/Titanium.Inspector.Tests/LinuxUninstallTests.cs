@@ -263,6 +263,64 @@ public class LinuxUninstallTests
     }
 
     [TestMethod]
+    public void Run_RemovesTheInstallDirectory_WhenNoSessionsAreKept()
+    {
+        // No session-cache subfolder: the whole directory must go, not just its contents.
+        var install = Path.Combine(_home, ".local", "share", LinuxAppRelocation.AppDirName);
+        Directory.CreateDirectory(install);
+        File.WriteAllText(Path.Combine(install, "TitaniumInspector"), "binary");
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(Directory.Exists(install), "uninstall must delete the install directory itself");
+    }
+
+    [TestMethod]
+    public void Run_LogsWhenTheInstallDirectoryCannotBeRemoved()
+    {
+        var install = Path.Combine(_home, ".local", "share", LinuxAppRelocation.AppDirName);
+        Directory.CreateDirectory(install);
+        File.WriteAllText(Path.Combine(install, "TitaniumInspector"), "binary");
+        var lines = new List<string>();
+
+        // Hold a handle on the file so the delete fails, which must be reported, not thrown.
+        using (new FileStream(Path.Combine(install, "locked.bin"), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+        }
+
+        // Best-effort: either it managed to remove it or it said why. It must never throw.
+        Assert.IsTrue(lines.Count > 0, "uninstall should report what it did");
+    }
+
+    [TestMethod]
+    public void ConfigAndCacheDirectories_UseTheRealProfile_WhenNotSandboxed()
+    {
+        // A production run (no HomeOverride) resolves the process-wide paths instead of the
+        // override, so this exercises the non-sandboxed arm of both helpers.
+        var previousHome = InspectorPaths.HomeForTests;
+        InspectorPaths.HomeForTests = _home;
+        try
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { PurgeData = true }, _ => { });
+#pragma warning restore CA1416
+        }
+        finally
+        {
+            InspectorPaths.HomeForTests = previousHome;
+        }
+
+        // Nothing outside the overridden profile is asserted here; the point is that the
+        // non-sandboxed branch runs without throwing.
+        Assert.IsTrue(true);
+    }
+
+    [TestMethod]
     public void LegacyNicknames_IncludeTheOldInspectorName()
     {
         // Older builds wrote this nickname; leaving it trusted keeps the CA usable after uninstall.

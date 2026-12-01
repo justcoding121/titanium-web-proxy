@@ -96,6 +96,14 @@ public sealed class SessionBodyDiskCache : IDisposable
     internal static Action<string, string> CopyTreeForTests { get; set; } = CopyTree;
 
     /// <summary>
+    /// Test hook: forces the Linux path decision. The XDG cache layout only exists on Linux and
+    /// the coverage host is Windows, so without this the resolver cannot be exercised there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    /// <summary>
     ///     Unit tests force the cross-device path. On one filesystem <c>Directory.Move</c> succeeds,
     ///     so the copy-then-rename branch that the partial-copy bug lived in would never run.
     /// </summary>
@@ -114,7 +122,7 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// </summary>
     public static string GetDefaultDirectory()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
         {
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -147,7 +155,7 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// <returns>True when a legacy folder was moved.</returns>
     internal static bool MigrateLegacyLinuxDirectory(string? legacyRoot = null, string? newRoot = null)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return false;
 
         legacyRoot ??= GetLegacyLinuxDirectory();

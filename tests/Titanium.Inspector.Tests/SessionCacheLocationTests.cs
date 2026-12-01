@@ -19,6 +19,8 @@ public class SessionCacheLocationTests
         Directory.CreateDirectory(_root);
         SessionBodyDiskCache.HomeForTests = _root;
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
+        // The XDG cache layout is Linux only; force it so the resolver is covered everywhere.
+        SessionBodyDiskCache.IsLinuxForTests = true;
     }
 
     [TestCleanup]
@@ -26,15 +28,13 @@ public class SessionCacheLocationTests
     {
         SessionBodyDiskCache.HomeForTests = null;
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
+        SessionBodyDiskCache.IsLinuxForTests = null;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
     [TestMethod]
     public void LinuxCache_UsesXdgCacheHome_WhenSet()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var xdg = Path.Combine(_root, "xdg-cache");
         SessionBodyDiskCache.XdgCacheHomeForTests = xdg;
 
@@ -46,9 +46,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void LinuxCache_FallsBackToDotCache_WhenXdgMissingOrRelative()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var expected = Path.Combine(_root, ".cache", "TitaniumInspector", "session-cache");
 
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
@@ -62,9 +59,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void LinuxCache_IsNotInsideTheInstallDirectory()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var cache = Path.GetFullPath(SessionBodyDiskCache.GetDefaultDirectory());
 #pragma warning disable CA1416
         var install = Path.GetFullPath(LinuxAppRelocation.DefaultInstallDir());
@@ -79,9 +73,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_MovesLegacyFolderContent()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var legacy = Path.Combine(_root, "legacy");
         var target = Path.Combine(_root, "new", "session-cache");
         var runDir = Path.Combine(legacy, "20260101-000000-000");
@@ -97,9 +88,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_IsNoOp_WhenDestinationExists()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var legacy = Path.Combine(_root, "legacy");
         var target = Path.Combine(_root, "new", "session-cache");
         Directory.CreateDirectory(legacy);
@@ -118,9 +106,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_IsNoOp_WhenLegacyFolderMissing()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         Assert.IsFalse(SessionBodyDiskCache.MigrateLegacyLinuxDirectory(
             Path.Combine(_root, "absent"),
             Path.Combine(_root, "new")));
@@ -129,9 +114,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_LeavesNoPartialDestination_WhenTheCopyFails()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var legacy = Path.Combine(_root, "legacy");
         var target = Path.Combine(_root, "new", "session-cache");
         Directory.CreateDirectory(Path.Combine(legacy, "20260101-000000-000"));
@@ -173,9 +155,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void InstallToLocalShare_KeepsCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var source = Path.Combine(_root, "payload");
         var dest = Path.Combine(_root, "install", LinuxAppRelocation.AppDirName);
         var stagingCache = Path.Combine(dest, LinuxAppRelocation.SessionCacheFolderName, "20260101-000000-000");

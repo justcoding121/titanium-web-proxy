@@ -168,6 +168,62 @@ public class CliInstallKindTests
     }
 
     [TestMethod]
+    public void RunningAppImage_IsNullWithoutAppImageOrAppDir()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+
+        // No APPIMAGE at all.
+        CliInstallKindDetector.AppImageEnvForTests = null;
+        CliInstallKindDetector.AppDirForTests = null;
+        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
+
+        // APPIMAGE but blank/whitespace.
+        CliInstallKindDetector.AppImageEnvForTests = "   ";
+        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
+
+        // APPIMAGE set but no APPDIR: an inherited value alone is not enough.
+        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Other.AppImage";
+        CliInstallKindDetector.AppDirForTests = "  ";
+        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
+    }
+
+    [TestMethod]
+    public void RunningAppImage_TrimsTrailingSeparatorsOnTheMount()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.AppImageExistsForTests = _ => true;
+        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli.AppImage";
+        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_x/usr/bin";
+        // A mount with a trailing slash must still match the base directory.
+        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x/";
+
+        Assert.AreEqual("/home/u/Apps/Titanium.Cli.AppImage", CliInstallKindDetector.RunningAppImage());
+    }
+
+    [TestMethod]
+    public void RunningAppImage_RejectsABaseDirectoryNotUnderTheMount()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.AppImageExistsForTests = _ => true;
+        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli.AppImage";
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x";
+
+        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
+    }
+
+    [TestMethod]
+    public void Detect_Zip_JustBelowThePackageRoot_ButNotInsideIt()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        // A sibling directory that merely shares a prefix must not be treated as the package root.
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli-old";
+        CliInstallKindDetector.PackageOwnedProbeForTests = _ => true;
+
+        Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
+    }
+
+    [TestMethod]
     public void PackageInstall_Command_IsNeverABareOverwrite()
     {
         // Even when the tool is missing in this container, the returned command must be a
