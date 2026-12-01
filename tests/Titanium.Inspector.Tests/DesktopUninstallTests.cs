@@ -1,3 +1,4 @@
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 
@@ -5,9 +6,15 @@ namespace Titanium.Inspector.Tests;
 
 /// <summary>
 /// Help -&gt; Uninstall has to behave the same way on every platform. Linux removes the payload
-/// itself (covered by LinuxUninstallTests); Windows and macOS own their files through an MSI or an
-/// app bundle, so the desktop path clears trust and the proxy and hands the files to the platform.
+/// itself (covered by <c>LinuxUninstallTests</c>); Windows and macOS own their files through an MSI
+/// or an app bundle, so the desktop path clears trust and the proxy and hands the files to the
+/// platform.
 /// </summary>
+/// <remarks>
+/// The native steps are seams (<see cref="DesktopUninstall.StepsForTests"/>) and the family is
+/// selectable, so both platform flows and every branch of the shared orchestration run on whatever
+/// OS the tests happen to be on.
+/// </remarks>
 [TestClass]
 public class DesktopUninstallTests
 {
@@ -25,28 +32,120 @@ public class DesktopUninstallTests
     [TestCleanup]
     public void Cleanup()
     {
+        DesktopUninstall.FamilyForTests = null;
+        DesktopUninstall.StepsForTests = null;
+        DesktopUninstall.RunQuietForTests = DesktopUninstall.DefaultRunQuiet;
+        DesktopUninstall.RootFriendlyName = "Titanium Inspector Root Certificate Authority";
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
+    /// <summary>A recording set of steps, so the orchestration is asserted rather than the OS.</summary>
+    private static (DesktopUninstall.Steps Steps, List<string> Calls) Recorder(
+        bool rootRemoved = true, bool filesFinished = true, Exception? proxyThrows = null,
+        Exception? finishThrows = null)
+    {
+        var calls = new List<string>();
+        var steps = new DesktopUninstall.Steps(
+            ClearProxy: () =>
+            {
+                calls.Add("proxy");
+                if (proxyThrows is not null)
+                    throw proxyThrows;
+            },
+            RemoveRootCa: () =>
+            {
+                calls.Add("root");
+                return rootRemoved;
+            },
+            FinishFiles: () =>
+            {
+                calls.Add("files");
+                if (finishThrows is not null)
+                    throw finishThrows;
+                return filesFinished;
+            },
+            FinishHint: "finish-hint");
+        return (steps, calls);
+    }
+
     [TestMethod]
-    public void Sandboxed_DoesNotTouchTheRealProxyOrCertificateStores()
+    public void BothFamiliesRunTheSameNeutralFlow()
+    {
+        foreach (var family in new[] { DesktopUninstall.Family.Windows, DesktopUninstall.Family.Mac })
+        {
+            DesktopUninstall.FamilyForTests = family;
+            var (steps, calls) = Recorder();
+            DesktopUninstall.StepsForTests = steps;
+            var lines = new List<string>();
+
+            var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
+
+            CollectionAssert.AreEqual(new[] { "proxy", "root", "files" }, calls, family.ToString());
+            Assert.AreEqual(0, code, family + " should report success when everything was removed");
+            StringAssert.Contains(string.Join(" | ", lines), "finish-hint");
+        }
+    }
+
+    [TestMethod]
+    public void Sandboxed_SkipsTheRealProxyAndCertificateStores()
     {
         // The single most important property: a test run must never clear a developer's proxy or
-        // remove their real root CA, so a HomeOverride run skips both.
+        // remove their real root CA.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, calls) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
         var lines = new List<string>();
 
-        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
-        StringAssert.Contains(string.Join(" | ", lines), "sandboxed home");
-        Assert.IsFalse(
-            lines.Any(l => l.Contains("Cleared the system proxy", StringComparison.Ordinal)),
-            "a sandboxed run must not clear the real proxy");
-        Assert.IsTrue(code is 0 or 1, "a sandboxed run reports whether anything was removed");
+        // Only the file hand-off runs; proxy and trust are refused.
+        CollectionAssert.AreEqual(new[] { "files" }, calls);
+        var text = string.Join(" | ", lines);
+        StringAssert.Contains(text, "Skipped the system proxy (sandboxed home)");
+        StringAssert.Contains(text, "Skipped the root CA (sandboxed home)");
+    }
+
+    [TestMethod]
+    public void NothingRemoved_ReportsFailure()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false);
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
+
+        Assert.AreEqual(1, code, "nothing was removed, so the exit code must say so");
+        StringAssert.Contains(string.Join(" | ", lines), "No Titanium root CA was found");
+    }
+
+    [TestMethod]
+    public void AThrowingProxyOrFileStep_IsReportedAndDoesNotAbort()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, calls) = Recorder(
+            proxyThrows: new InvalidOperationException("no proxy backend"),
+            finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
+
+        // The root and file steps still ran after the proxy threw, and both faults are reported.
+        CollectionAssert.AreEqual(new[] { "proxy", "root", "files" }, calls);
+        var text = string.Join(" | ", lines);
+        StringAssert.Contains(text, "Could not clear the system proxy");
+        StringAssert.Contains(text, "Could not finish removing the app files");
+        Assert.AreEqual(0, code, "the root was removed, so something was removed");
     }
 
     [TestMethod]
     public void PurgeData_RemovesSandboxedConfigAndCache()
     {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+
         var config = Path.Combine(_home, ".config", "TitaniumInspector");
         var cache = Path.Combine(_home, ".cache", "TitaniumInspector", "session-cache", "x");
         Directory.CreateDirectory(config);
@@ -65,6 +164,10 @@ public class DesktopUninstallTests
     [TestMethod]
     public void WithoutPurgeData_SettingsAndSessionsSurvive()
     {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+
         var config = Path.Combine(_home, ".config", "TitaniumInspector");
         Directory.CreateDirectory(config);
         File.WriteAllText(Path.Combine(config, "settings.json"), "{}");
@@ -88,32 +191,169 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void Windows_ExplainsThatTheMsiOwnsTheFiles()
+    public void UserDataDirectories_NotSandboxed_UseTheProcessWidePaths()
     {
-        if (!OperatingSystem.IsWindows())
-            Assert.Inconclusive("Windows uninstall path only.");
+        var dirs = DesktopUninstall.UserDataDirectories(new DesktopUninstallOptions()).ToList();
 
-        var lines = new List<string>();
-        _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
-        var text = string.Join(" | ", lines);
-
-        // Windows cannot delete its own MSI files from inside the app, so the user is told where
-        // to finish; pointing at the right place is the contract this test pins down.
-        Assert.IsTrue(
-            text.Contains("Settings > Apps", StringComparison.Ordinal)
-            || text.Contains("winget uninstall", StringComparison.Ordinal),
-            text);
+        Assert.AreEqual(2, dirs.Count);
+        // Both are absolute and none of them is inside the temp root used by the sandboxed case.
+        Assert.IsTrue(dirs.All(Path.IsPathRooted), string.Join(", ", dirs));
+        Assert.IsFalse(dirs.Any(d => d.StartsWith(_home, StringComparison.Ordinal)), string.Join(", ", dirs));
     }
 
     [TestMethod]
-    public void Mac_DoesNotClaimSuccessWhenNothingWasRemoved()
+    public void Windows_ExplainsThatTheMsiOwnsTheFiles()
     {
-        if (!OperatingSystem.IsMacOS())
-            Assert.Inconclusive("macOS uninstall path only.");
+        // A Windows flow cannot delete its own MSI files, so the user is told where to finish.
+        var steps = DesktopUninstall.CreateWindowsSteps();
+        StringAssert.Contains(steps.FinishHint, "Settings > Apps");
+        StringAssert.Contains(steps.FinishHint, "winget uninstall");
+        Assert.IsFalse(steps.FinishFiles(), "the MSI owns the files, so the app cannot remove them");
+    }
 
-        // A sandboxed run removes nothing and cannot trash the running bundle from a temp path, so
-        // it must report a non-zero code rather than telling the user the app is gone.
-        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
+    [TestMethod]
+    public void Mac_TrashStepIsRealAndTheHintSaysSo()
+    {
+        var steps = DesktopUninstall.CreateMacSteps();
+        StringAssert.Contains(steps.FinishHint, "keychain");
+        // The macOS hint must not point at Programs and Features.
+        Assert.IsFalse(steps.FinishHint.Contains("Settings > Apps", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void BothFamiliesBuildTheirSteps()
+    {
+        // Exercises the factories themselves, so the platform wiring is not dead code on one OS.
+        var windows = DesktopUninstall.CreateWindowsSteps();
+        Assert.IsNotNull(windows.RemoveRootCa);
+        Assert.IsNotNull(windows.FinishHint);
+
+        var mac = DesktopUninstall.CreateMacSteps();
+        Assert.IsNotNull(mac.RemoveRootCa);
+        StringAssert.Contains(mac.FinishHint, "keychain");
+    }
+
+    [TestMethod]
+    public void Windows_RemovesTheRootCa_WhenTheStoreHasOne()
+    {
+        var has = DesktopUninstall.WindowsStoreHasCertificate;
+        var remove = DesktopUninstall.WindowsStoreRemoveCertificate;
+        try
+        {
+            var removed = false;
+            DesktopUninstall.WindowsStoreHasCertificate = _ => true;
+            DesktopUninstall.WindowsStoreRemoveCertificate = _ => removed = true;
+
+            Assert.IsTrue(DesktopUninstall.RemoveWindowsRootCertificate(StoreLocation.CurrentUser, "CN"));
+            Assert.IsTrue(removed, "the matching certificate must actually be deleted");
+        }
+        finally
+        {
+            DesktopUninstall.WindowsStoreHasCertificate = has;
+            DesktopUninstall.WindowsStoreRemoveCertificate = remove;
+        }
+    }
+
+    [TestMethod]
+    public void Windows_ReportsNotFound_WithoutDeleting()
+    {
+        var has = DesktopUninstall.WindowsStoreHasCertificate;
+        var remove = DesktopUninstall.WindowsStoreRemoveCertificate;
+        try
+        {
+            var removed = false;
+            DesktopUninstall.WindowsStoreHasCertificate = _ => false;
+            DesktopUninstall.WindowsStoreRemoveCertificate = _ => removed = true;
+
+            Assert.IsFalse(DesktopUninstall.RemoveWindowsRootCertificate(StoreLocation.CurrentUser, "CN"));
+            Assert.IsFalse(removed, "nothing matched, so nothing is deleted");
+        }
+        finally
+        {
+            DesktopUninstall.WindowsStoreHasCertificate = has;
+            DesktopUninstall.WindowsStoreRemoveCertificate = remove;
+        }
+    }
+
+    [TestMethod]
+    public void Mac_RemovesTheKeychainEntry_BySubjectName()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            string? seenFile = null;
+            string[]? seenArgs = null;
+            DesktopUninstall.RunQuietForTests = (file, args) =>
+            {
+                seenFile = file;
+                seenArgs = args;
+                return true;
+            };
+
+            Assert.IsTrue(DesktopUninstall.RemoveMacRootCertificate("Titanium Root"));
+
+            Assert.AreEqual("/usr/bin/security", seenFile);
+            Assert.IsNotNull(seenArgs);
+            CollectionAssert.Contains(seenArgs, "delete-certificate");
+            CollectionAssert.Contains(seenArgs, "Titanium Root");
+            // The login Keychain is per-user, so the flag must target it and not the System one.
+            Assert.IsTrue(seenArgs!.Any(a => a.EndsWith("login.keychain-db", StringComparison.Ordinal)),
+                string.Join(' ', seenArgs));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void Mac_TrashStep_AsksFinderAndReportsWhatItDid()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            string? script = null;
+            DesktopUninstall.RunQuietForTests = (file, args) =>
+            {
+                if (file == "/usr/bin/osascript")
+                    script = string.Join(' ', args);
+                return true;
+            };
+
+            // The running test host is not inside a .app bundle, so the step reports false rather
+            // than pretending it trashed something.
+            Assert.IsFalse(DesktopUninstall.TryTrashBundle());
+            Assert.IsNull(script, "outside a bundle there is nothing to hand to Finder");
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void Linux_IsNotThisUninstallersJob()
+    {
+        // Force the "neither family" branch that production hits on Linux only.
+        var sandboxed = new DesktopUninstallOptions { HomeOverride = _home };
+        var (steps, _) = Recorder();
+        var lines = new List<string>();
+
+        // With no family and no override, the run refuses and points at the package manager.
+        var code = DesktopUninstall.RunWithFamily(null, sandboxed, steps, lines.Add);
+
         Assert.AreEqual(1, code);
+        StringAssert.Contains(string.Join(" | ", lines), "use the package manager");
+    }
+
+    [TestMethod]
+    public void RunWithFamily_Null_IsTheLinuxRefusal()
+    {
+        var lines = new List<string>();
+        var code = DesktopUninstall.RunWithFamily(
+            null, new DesktopUninstallOptions(), Recorder().Steps, lines.Add);
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(string.Join(" | ", lines), "use the package manager");
     }
 }

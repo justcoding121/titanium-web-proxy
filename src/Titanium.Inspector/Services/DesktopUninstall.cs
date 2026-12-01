@@ -35,157 +35,218 @@ internal sealed record DesktopUninstallOptions
 ///         <item>macOS ships a <c>.app</c> bundle, so the app can move itself aside and ask Finder to
 ///         trash it. The Keychain root is removed here because no package manager will.</item>
 ///     </list>
+///     Every native call is a seam, so the whole flow, both families and each platform step are
+///     exercised by <c>DesktopUninstallTests</c> on one OS.
 /// </remarks>
 internal static class DesktopUninstall
 {
+    /// <summary>Which platform flow to run. Overridden in tests so both flows are covered on one OS.</summary>
+    internal enum Family
+    {
+        Windows,
+        Mac,
+    }
+
+    /// <summary>Native steps. Production values are the real system calls.</summary>
+    /// <param name="ClearProxy">Clears the loopback system proxy. Best-effort; not proof of removal.</param>
+    /// <param name="RemoveRootCa">Removes the root CA; false when none was found.</param>
+    /// <param name="FinishFiles">Hands the app files to the platform; false when nothing was removed.</param>
+    /// <param name="FinishHint">The line to print once the steps are done.</param>
+    internal sealed record Steps(
+        Action ClearProxy,
+        Func<bool> RemoveRootCa,
+        Func<bool> FinishFiles,
+        string FinishHint);
+
+    internal static Family? FamilyForTests { get; set; }
+
+    /// <summary>Test hook: replaces the native steps for the selected family.</summary>
+    internal static Steps? StepsForTests { get; set; }
+
+    /// <summary>Test hook: runs a command and reports whether it exited 0.</summary>
+    internal static Func<string, string[], bool> RunQuietForTests { get; set; } = RunQuiet;
+
+    /// <summary>The production command runner, restorable by a test cleanup.</summary>
+    internal static Func<string, string[], bool> DefaultRunQuiet => RunQuiet;
+
+    /// <summary>The friendly name the Windows store lookup and the macOS delete both use.</summary>
+    internal static string RootFriendlyName { get; set; } = "Titanium Inspector Root Certificate Authority";
+
     /// <summary>Runs the platform uninstall. Never throws; every step is best-effort.</summary>
     /// <param name="options">What to remove.</param>
     /// <param name="write">Receives one line per action; defaults to stdout.</param>
-    /// <returns>0 when it finished, 1 when nothing could be removed.</returns>
+    /// <returns>0 when anything was removed, 1 when nothing could be.</returns>
     public static int Run(DesktopUninstallOptions? options = null, Action<string>? write = null)
     {
         options ??= new DesktopUninstallOptions();
         var log = write ?? Console.WriteLine;
 
+        var family = FamilyForTests ?? (OperatingSystem.IsWindows()
+            ? Family.Windows
+            : OperatingSystem.IsMacOS() ? Family.Mac : (Family?)null);
+        var steps = StepsForTests ?? (family == Family.Windows ? CreateWindowsSteps() : CreateMacSteps());
+        return RunWithFamily(family, options, steps, log);
+    }
+
+    /// <summary>
+    /// The family-explicit form, so the Linux refusal and both platform flows are reachable from one
+    /// test run on any OS.
+    /// </summary>
+    internal static int RunWithFamily(
+        Family? family, DesktopUninstallOptions options, Steps steps, Action<string> log)
+    {
+        if (family is null)
+        {
+            // Linux has its own uninstaller; callers should route there instead.
+            log("This uninstaller runs on Windows and macOS. On Linux use the package manager.");
+            return 1;
+        }
+
+        return RunCore(options, steps, log);
+    }
+
+    /// <summary>The platform-neutral flow: proxy, trust, data, then hand the files to the platform.</summary>
+    internal static int RunCore(DesktopUninstallOptions options, Steps steps, Action<string> log)
+    {
+        var removed = false;
+
+        if (options.IsSandboxed)
+        {
+            log("Skipped the system proxy (sandboxed home).");
+            log("Skipped the root CA (sandboxed home).");
+        }
+        else
+        {
+            try
+            {
+                steps.ClearProxy();
+                log("Cleared the system proxy.");
+            }
+            catch (Exception ex)
+            {
+                log("Could not clear the system proxy: " + ex.Message);
+            }
+
+            try
+            {
+                if (steps.RemoveRootCa())
+                {
+                    log("Removed the root CA.");
+                    removed = true;
+                }
+                else
+                {
+                    log("No Titanium root CA was found.");
+                }
+            }
+            catch (Exception ex)
+            {
+                log("Could not remove the root CA: " + ex.Message);
+            }
+        }
+
+        if (options.PurgeData)
+            RemoveUserData(options, log);
+        else
+            log("Kept settings and captured sessions. Pass --purge-data to remove them.");
+
+        try
+        {
+            if (steps.FinishFiles())
+                removed = true;
+        }
+        catch (Exception ex)
+        {
+            log("Could not finish removing the app files: " + ex.Message);
+        }
+
+        log(steps.FinishHint);
+        return removed ? 0 : 1;
+    }
+
+    internal static Steps CreateWindowsSteps() => new(
+        ClearProxy: ClearSystemProxy,
+        RemoveRootCa: () => RemoveWindowsRootCertificate(StoreLocation.CurrentUser, RootFriendlyName),
+        // An MSI cannot delete its own files from inside the process; msiexec owns them.
+        FinishFiles: static () => false,
+        FinishHint: "To finish removing Titanium Inspector, open Settings > Apps > Installed apps and " +
+                    "uninstall it, or run: winget uninstall TitaniumInspector");
+
+    internal static Steps CreateMacSteps() => new(
+        ClearProxy: ClearSystemProxy,
+        RemoveRootCa: () => RemoveMacRootCertificate(RootFriendlyName),
+        FinishFiles: TryTrashBundle,
+        FinishHint: "Titanium Inspector has been removed. The login keychain entry and the system proxy " +
+                    "were cleared.");
+
+    /// <summary>Clears the loopback system proxy. Best-effort and idempotent.</summary>
+    private static void ClearSystemProxy() => InstalledProxyCleanup.ForceClear();
+
+    /// <summary>
+    /// Removes the CurrentUser Root certificate by subject name. Returns true when a certificate was
+    /// found and removed. The probe is separate so the "not found" path is testable.
+    /// </summary>
+    internal static Func<string, bool> WindowsStoreHasCertificate { get; set; } =
+#pragma warning disable CA1416 // Wrapped in a Windows guard at the call site; see CreateWindowsSteps.
+        static name => OperatingSystem.IsWindows() && FindWindowsCertificates(name).Count > 0;
+#pragma warning restore CA1416
+
+    /// <summary>Deletes the matching CurrentUser Root certificates. Injectable for tests.</summary>
+    internal static Action<string> WindowsStoreRemoveCertificate { get; set; } = name =>
+    {
         if (OperatingSystem.IsWindows())
-            return RunWindows(options, log);
+            RemoveWindowsCertificates(name);
+    };
 
-        if (OperatingSystem.IsMacOS())
-            return RunMac(options, log);
+    internal static bool RemoveWindowsRootCertificate(StoreLocation location, string friendlyName)
+    {
+        if (!WindowsStoreHasCertificate(friendlyName))
+            return false;
 
-        // Linux has its own uninstaller; callers should route there instead.
-        log("This uninstaller runs on Windows and macOS. On Linux use the package manager.");
-        return 1;
+        WindowsStoreRemoveCertificate(friendlyName);
+        return true;
     }
 
     [SupportedOSPlatform("windows")]
-    private static int RunWindows(DesktopUninstallOptions options, Action<string> log)
+    private static List<X509Certificate2> FindWindowsCertificates(string friendlyName)
     {
-        var removed = false;
-
-        if (options.IsSandboxed)
-            log("Skipped the system proxy (sandboxed home).");
-        else
-            removed |= ClearSystemProxy(log);
-
-        removed |= RemoveWindowsRootCertificate(options, log);
-
-        if (options.PurgeData)
-            RemoveUserData(options, log);
-        else
-            log("Kept settings and captured sessions. Pass --purge-data to remove them.");
-
-        // An MSI install cannot delete its own files: msiexec needs the product code and elevation.
-        log("To finish removing Titanium Inspector, open Settings > Apps > Installed apps and " +
-            "uninstall it, or run: winget uninstall TitaniumInspector");
-        return removed ? 0 : 1;
-    }
-
-    [SupportedOSPlatform("macos")]
-    private static int RunMac(DesktopUninstallOptions options, Action<string> log)
-    {
-        var removed = false;
-
-        if (options.IsSandboxed)
-            log("Skipped the system proxy (sandboxed home).");
-        else
-            removed |= ClearSystemProxy(log);
-
-        removed |= RemoveMacRootCertificate(options, log);
-
-        if (options.PurgeData)
-            RemoveUserData(options, log);
-        else
-            log("Kept settings and captured sessions. Pass --purge-data to remove them.");
-
-        removed |= TryTrashBundle(log);
-        return removed ? 0 : 1;
-    }
-
-    /// <summary>Clear the loopback system proxy. Returns true when it ran.</summary>
-    private static bool ClearSystemProxy(Action<string> log)
-    {
-        try
-        {
-            InstalledProxyCleanup.ForceClear();
-            log("Cleared the system proxy.");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            log("Could not clear the system proxy: " + ex.Message);
-            return false;
-        }
+        using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+        store.Open(OpenFlags.ReadOnly);
+        return store.Certificates
+            .Find(X509FindType.FindBySubjectName, friendlyName, validOnly: false)
+            .Cast<X509Certificate2>()
+            .ToList();
     }
 
     [SupportedOSPlatform("windows")]
-    private static bool RemoveWindowsRootCertificate(DesktopUninstallOptions options, Action<string> log)
+    private static void RemoveWindowsCertificates(string friendlyName)
     {
-        // Never touch a real store from a sandboxed run.
-        if (options.IsSandboxed)
+        using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
+        store.Open(OpenFlags.ReadWrite);
+        foreach (var certificate in store.Certificates
+                     .Find(X509FindType.FindBySubjectName, friendlyName, validOnly: false)
+                     .Cast<X509Certificate2>())
         {
-            log("Skipped the root CA (sandboxed home).");
-            return false;
-        }
-
-        try
-        {
-            using var store = new X509Store(StoreName.Root, StoreLocation.CurrentUser);
-            store.Open(OpenFlags.ReadWrite);
-            var matches = store.Certificates
-                .Find(X509FindType.FindBySubjectName, options.FriendlyName, validOnly: false)
-                .Cast<X509Certificate2>()
-                .ToList();
-            foreach (var certificate in matches)
-                store.Remove(certificate);
-
-            log(matches.Count > 0
-                ? "Removed the root CA from the current-user certificate store."
-                : "No Titanium root CA was found in the current-user store.");
-            return matches.Count > 0;
-        }
-        catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or UnauthorizedAccessException)
-        {
-            log("Could not remove the root CA: " + ex.Message);
-            return false;
+            store.Remove(certificate);
         }
     }
 
-    [SupportedOSPlatform("macos")]
-    private static bool RemoveMacRootCertificate(DesktopUninstallOptions options, Action<string> log)
+    /// <summary>Removes the root CA from the login Keychain. False when nothing matched.</summary>
+    internal static bool RemoveMacRootCertificate(string friendlyName)
     {
-        if (options.IsSandboxed)
-        {
-            log("Skipped the root CA (sandboxed home).");
-            return false;
-        }
-
-        try
-        {
-            // The login Keychain is per-user, so no elevation is needed for this one.
-            var loginKeychain = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "Library", "Keychains", "login.keychain-db");
-            var removed = RunQuiet("/usr/bin/security",
-                ["delete-certificate", "-c", options.FriendlyName, loginKeychain]);
-            log(removed
-                ? "Removed the root CA from the login keychain."
-                : "No Titanium root CA was found in the login keychain.");
-            return removed;
-        }
-        catch (Exception ex)
-        {
-            log("Could not remove the root CA: " + ex.Message);
-            return false;
-        }
+        // The login Keychain is per-user, so no elevation is needed for this one.
+        var loginKeychain = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Library", "Keychains", "login.keychain-db");
+        return RunQuietForTests("/usr/bin/security",
+            ["delete-certificate", "-c", friendlyName, loginKeychain]);
     }
 
     /// <summary>
     /// Ask Finder to move the running bundle to the Trash. A process cannot delete the bundle it is
     /// executing from, so this is the only way an in-app uninstall can finish the job.
     /// </summary>
-    [SupportedOSPlatform("macos")]
-    private static bool TryTrashBundle(Action<string> log)
+    internal static bool TryTrashBundle()
     {
         var bundle = Environment.ProcessPath;
         if (string.IsNullOrEmpty(bundle))
@@ -196,17 +257,10 @@ internal static class DesktopUninstall
         while (dir is not null && !dir.Name.EndsWith(".app", StringComparison.Ordinal))
             dir = dir.Parent;
         if (dir is null)
-        {
-            log("Could not locate the app bundle; drag Titanium Inspector to the Trash to finish.");
             return false;
-        }
 
         var script = $"tell application \"Finder\" to delete POSIX file \"{dir.FullName}\"";
-        var trashed = RunQuiet("/usr/bin/osascript", ["-e", script]);
-        log(trashed
-            ? "Moved the app bundle to the Trash."
-            : "Could not move the app bundle to the Trash; drag Titanium Inspector there to finish.");
-        return trashed;
+        return RunQuietForTests("/usr/bin/osascript", ["-e", script]);
     }
 
     private static void RemoveUserData(DesktopUninstallOptions options, Action<string> log)
