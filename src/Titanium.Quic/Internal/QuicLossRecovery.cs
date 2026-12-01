@@ -66,6 +66,14 @@ internal sealed class QuicLossRecovery
 
     private readonly List<DateTimeOffset> _ackedSendTimes = [];
 
+    // Scratch lists for one acknowledgement. The loss detector is driven by one caller at a time, and none of these is
+    // held across a call, so each is cleared and reused instead of allocated (with a growing array) for every ACK.
+    private readonly List<Flight> _newlyAcked = [];
+
+    private readonly List<Flight> _lostScratch = [];
+
+    private readonly List<Flight> _congestionScratch = [];
+
     private readonly DateTimeOffset?[] _lossTime = new DateTimeOffset?[3];
 
     private readonly DateTimeOffset?[] _lastAckEliciting = new DateTimeOffset?[3];
@@ -186,7 +194,8 @@ internal sealed class QuicLossRecovery
             _largestAcked[space] = largest;
         }
 
-        var newly = new List<Flight>();
+        List<Flight> newly = _newlyAcked;
+        newly.Clear();
         RemoveAcked(space, largest, ranges, rangeCount, newly);
         if (newly.Count == 0)
         {
@@ -215,6 +224,7 @@ internal sealed class QuicLossRecovery
         }
 
         DeclareLost(space, now);
+        newly.Clear();
         _ptoCount = 0;
         Arm(now);
         return true;
@@ -320,7 +330,8 @@ internal sealed class QuicLossRecovery
         TimeSpan delay = LossDelay();
         DateTimeOffset lostBefore = now - delay;
         DateTimeOffset? next = null;
-        var lost = new List<Flight>();
+        List<Flight> lost = _lostScratch;
+        lost.Clear();
         for (int i = _flight[space].Count - 1; i >= 0; i--)
         {
             Flight packet = _flight[space][i];
@@ -353,7 +364,8 @@ internal sealed class QuicLossRecovery
         }
 
         DeclaredLost += lost.Count;
-        var congestion = new List<Flight>();
+        List<Flight> congestion = _congestionScratch;
+        congestion.Clear();
         DateTimeOffset newest = default;
         int bytes = 0;
         foreach (Flight packet in lost)
@@ -378,6 +390,9 @@ internal sealed class QuicLossRecovery
         {
             _controller.OnLost(bytes, newest, now, InPersistentCongestion(congestion));
         }
+
+        lost.Clear();
+        congestion.Clear();
     }
 
     private bool InPersistentCongestion(List<Flight> lost)
