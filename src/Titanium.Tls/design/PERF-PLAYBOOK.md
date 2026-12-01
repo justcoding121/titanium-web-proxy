@@ -1262,6 +1262,75 @@ So the offload does cut the send calls: 101.7 down to 40.4 per 64 KiB transfer (
 - The Windows fixed-cell number with the offload on (the shipped default) in this session is **764.7 µs median, 764.2 µs mean** per transfer, managed arm, allocating 66,584 B per transfer. The F1 ratio of 0.408 is unchanged because no platform arm was run here.
 - F3 was not started.
 
+### Phase F3: where the managed bulk time goes
+
+Question: on the fixed Bulk64KiB cell (16 back-to-back 64 KiB transfers, per transfer), which per-datagram cost does the platform stack not pay, how big is it, and does one cost clear twice the 3% keep bar (about 34 µs on Windows, about 12 µs on Linux)? The withdrawn cold-start conclusion is not reused: every figure below is a warm, repeated-transfer figure.
+
+**Method.**
+
+- **Instrument.** A new probe, `probe quic-cell <managed|platform> <seconds> <warmup> <pause-ms> [gap-ms]`, runs the same `QuicBenchHarness.TransferRepeated` shape as the cell (16 back-to-back 64 KiB transfers) and reports, per transfer: wall time, process CPU split into user and kernel, thread-pool items, allocation, the system-wide UDP datagram counters, and the managed `QuicPathCounters`. The optional gap sleeps between operations without timing it, to stand in for what BenchmarkDotNet does between invocations.
+- **Windows.** The CPU profile is `dotnet-trace` with `dotnet-sampled-thread-time`, read as Speedscope events. ETW and `wpr` need elevation and were not available, and this sampler cannot see native `msquic` threads or the kernel. Kernel time on Windows therefore comes from the process kernel-time counter and not from the profile. The sampler also labels some blocked waits as CPU time, so these are excluded by rule and counted: the thread-pool idle and spin loop, the IOCP poller blocked in `GetQueuedCompletionStatusEx`, the finalizer thread idle in `RunFinalizers`, other waits (wait handles, `Sleep`, task waits, the timer thread) and sampler suspension. What is left is called active. Idle is not in any share below.
+- **linuxmini.** `perf record -F 997 -e cycles -g` with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0`, and `perf stat` for syscall counts, per arm, on a clean worktree of this branch (the shared checkout was not touched). The governor stayed powersave. Samples whose stack contains `sched_yield` or `LowLevelLifoSemaphore::Wait` are excluded as idle and spin. The thread pool also spins inside `libcoreclr` in a loop whose stack is cut at `start_thread` (frame pointers end inside `libcoreclr`), which neither mandated exclusion catches; it is the main reason the managed arm's `libcoreclr` bucket is large, and it is removed in the excess figure below by name, not by guess.
+- **Pairing.** Windows machine state drifts by tens of percent across minutes, so only paired runs, alternated within one session, are compared. Loopback ephemeral ports only.
+
+**Windows, side by side** (µs per 64 KiB transfer; probe, three alternated runs each, no gap):
+
+| | Managed, shipped | Managed, with path-MTU search | Platform |
+| --- | ---: | ---: | ---: |
+| Wall per transfer, mean of 3 | 644.0 | 496.5 | 348.1 |
+| Process CPU per transfer (user plus kernel, spin included) | 2,466 | 1,924 | 956 |
+| Kernel CPU per transfer | 1,176 | 910 | 500 |
+| **Kernel share of process CPU** | **47.7%** | **47.3%** | **52.3%** |
+| Datagrams sent per transfer (system-wide counter) | 96.4 | 72.4 | 56.8 |
+| of which ACK-only datagrams (managed counter) | 32.1 | 24.1 | not counted |
+| Send calls per transfer | 41.0 | 33.4 | not counted |
+| Thread-pool items per transfer | 33.9 | 21.3 | 15.6 |
+| Wall per datagram | 6.7 | 6.9 | 6.1 |
+
+The datagram counts are from one run each and are stable to a few tenths; the CPU and thread-pool rows of that one run were taken in a noisy minute (managed read 1,139 µs wall) and are not used above. With a 10 ms gap between operations the gaps are the same size: managed shipped 707.1, managed with the search 569.3, platform 395.8 (mean of three), so the idle is shared by both arms and does not change the order or the size of the Windows difference.
+
+Managed profile, active samples only (13.8% of sampled thread time; the rest was 48.2% pool idle and spin, 24.2% other waits, 8.2% IOCP poller blocked, 3.5% finalizer idle, 2.1% sampler suspension). Leaf shares of active time: `UdpSocketTransport.SendAsync` 27.9%, `Monitor.Enter_Slowpath` 20.1% (reached from stream read steps, `AcceptDatagramAsync`, `NotifyStreams`, `RunClientAsync`, `FlushAsync` and `RentAddress`), `SendBatchWindowsAsync` 17.8%, the single-buffer `ReceiveFrom` 11.6%, `BCryptEncrypt` 5.3%, `QuicPacketProtector.Decrypt` 5.2%, `sendto` 3.5%. The send path and the receive call are about 57% of active time, and every one of those frames runs once per datagram or once per send call. Platform managed-thread profile, active samples only (9.1% of sampled thread time): `Monitor.Enter_Slowpath` 40.6%, `Buffer.MemmoveInternal` 35.3%, `QuicStream.HandleStreamEvent` 18.8%; the transport itself is native `msquic` and is not visible to the sampler, which is why the platform arm's kernel share comes from the counter and not from here.
+
+**Windows: the named cost.** The platform stack puts about 56.8 datagrams on the wire per 64 KiB transfer, data and acknowledgements together. The managed arm puts 96.4 on the wire: the path datagram size stays at the 1200-byte minimum, so about 54 packets carry the 64 KiB, and an acknowledgement-only datagram follows every second packet (32.1 per transfer) with no hold across datagrams, because the Windows listener has no batch read (`ReceiveQueued` returns 0) and `CompleteBatchAsync` runs per datagram. The cause of the first part is in the code: `UdpSocketTransport.PathProbeLimit` was Linux-only, so on Windows `QuicConnectionSession.AdvancePathMtu` never raised the datagram size above 1200, even with the send offload on. The per-datagram cost the platform stack does not pay is therefore **a 1200-byte datagram where the platform sends a larger one, with an acknowledgement-only datagram behind every second one of them**, about 39.6 extra datagrams per transfer (96.4 against 56.8).
+
+**Windows: measured share and µs.** Turning the search on for Windows (the change committed with this section) takes the managed arm from 96.4 to 72.4 datagrams per transfer, 24 fewer (-25%), 8 of them acknowledgement-only, and from 644.0 to 496.5 µs wall per transfer in three paired alternating runs (642.8 against 500.3, 650.1 against 497.6, 638.9 against 491.5): **-147.5 µs, -22.9%**. With a 10 ms gap the same pairing reads 707.1 against 569.3, **-137.8 µs, -19.5%**. Against the gap to the platform (644.0 against 348.1, 295.9 µs), the MTU part is **about 50% of the gap, 138 to 148 µs per transfer**. Cross-check on the datagram count: 24 fewer datagrams for 147.5 µs is 6.1 µs per datagram avoided, which is the measured wall per datagram on the platform arm (6.1 µs), as it should be if the cost is per datagram. The remaining 39.6 minus 24 = 15.6 extra datagrams (72.4 against 56.8) at the same 6.1 µs is about 95 µs, or the other 32% of the gap, and about 53 µs of the gap (18%) is neither.
+
+Kernel share, side by side: 47.7% managed against 52.3% platform, so the managed arm is not more kernel-bound; both spend about half their process CPU in the kernel. The cost is in the number of wake-and-send cycles, not in a more expensive cycle: managed wall per datagram (6.7 µs) is within 10% of the platform's (6.1 µs).
+
+**Windows: twice-the-bar statement.** The bar is 3% and twice the bar is 6%, about 34 µs against the 3%-bar figure of the brief on Windows. **One cost clears twice the bar: the 1200-byte datagram size.** Arithmetic: 147.5 µs / 644.0 µs = 22.9% against a bar of 6%, 3.8 times twice the bar; in µs, 147.5 / 34 = 4.3 times the 34 µs bar quoted in the brief (138 / 34 = 4.1 on the gapped pairing). The change is a one-line widening of `PathProbeLimit` to include the Windows send offload; it is kept under the normal rule (below).
+
+**Windows: what is not claimed.** The acknowledgement-per-two-packets part is larger still when probed: raising both ACK thresholds from 2 to 4 on top of the MTU change took a further 120 µs out of the transfer in the same pairing. It is not implemented here. Changing the acknowledgement policy is a protocol-timing change (loss recovery, RTT samples, the peer's ACK-clocked congestion window) and, on Windows, it is a consequence of a receive loop that cannot see more than one datagram at a time; both belong to the receive-path redesign (F5 input), not to a one-line change. The platform datagram size on Windows is inferred from its datagram count and cannot be read from this sampler. No claim is made about native `msquic` internals.
+
+**Keep rule on the MTU change.** Product commit `6298e5280`: `Titanium.Quic.Tests` Release with `TestCategory!=Slow&TestCategory!=Perf`, 239 passed, 0 failed, with `TITANIUM_UDP_OFFLOAD` unset and again with it at `0`; the Linux wire test that checks the datagram size reaches the cap now runs wherever the path search is on, which includes Windows. The Windows target is the fixed bulk cell, which dropped 22.9% (bar 3%). The Linux code path is unchanged by this commit (the expression is `(Linux with the offload on) or (Windows send offload on)`), so the linuxmini Tier-1 comparison is a noise check, not a gain claim: `probe quic-loop managed bulk 5`, `small 5` and `probe quic-handshake managed 5`, five alternating runs of 5 s, previous build against this commit. Bulk per run, µs: previous 155.4, 139.2, 147.6, 139.1, 139.1 (mean 144.1); this commit 137.7, 150.9, 149.0, 144.2, 152.4 (mean 146.8, +1.9%, with the two arms' ranges overlapping, as they must for identical Linux code). 100-byte: 23.5, 23.8, 23.7, 23.6, 23.6 against 23.7, 23.8, 23.7, 23.9, 23.5 (within 1%). Handshake mean 1,028 against 1,035 µs (+0.7%, within 1%). Nothing on Linux moved, which is the expected result, and the Linux bulk "+1.9%" is the run-to-run spread of that cell (the previous build alone ranges 139.1 to 155.4).
+
+**linuxmini, side by side** (µs per 64 KiB transfer; `perf record`, active samples only, idle and spin excluded):
+
+| | Managed | Platform |
+| --- | ---: | ---: |
+| Wall per transfer, probe, no gap, mean of 3 | 145.5 | 132.6 |
+| Wall per transfer, probe, 10 ms gap, mean of 3 | 212.8 | 188.9 |
+| Active CPU per transfer | 534.5 | 346.3 |
+| Kernel per transfer | 136.6 | 134.0 |
+| **Kernel share of active CPU** | **25.6%** | **38.7%** |
+| `libcoreclr` per transfer (spin included) | 231.9 | 66.3 |
+| Managed Titanium and .NET library code | 129.1 | 10.8 |
+| `libcrypto` | 0.1 | 27.9 |
+| `libmsquic` | not applicable | 29.9 |
+| libc and other native | 16.0 | 48.8 |
+
+The wire shape is the same on both arms on Linux (sends are batched, datagram size reaches the cap), and the kernel time is equal to within 2%, 136.6 against 134.0 µs: the kernel does the same work for both. By syscall the managed arm spends `sendmmsg` 46.3, `epoll_wait` 25.2, `sendmsg` 23.1, `recvmmsg` 11.4 and `recvmsg` 10.1 µs; the platform arm `sendmsg` 73.7, `epoll_wait` 23.8, `recvmmsg` 19.5 µs.
+
+**Linux: the named cost.** The cost the platform stack does not pay on Linux is the managed protocol work done in the managed process: about 129 µs per transfer of Titanium and .NET library code against about 11 µs on the platform arm, of which the managed AES-GCM is about 40 µs against 28 µs for the platform's `libcrypto`. It is spread over packet building, frame parsing, acknowledgement tracking, stream bookkeeping and dispatch, with no single frame large enough to be a candidate. After removing the `libcoreclr` thread-pool spin that the stack cut hides, the managed arm's active CPU is about 64 µs per transfer above the platform's, but it is the CPU of several threads and not wall time: the wall difference on the same cell is 13 µs without a gap (145.5 against 132.6, three runs each) and 24 µs with a 10 ms gap (212.8 against 188.9), against 31 µs in the BenchmarkDotNet cell (the cell's 76 µs managed and 45 µs platform excess over the hot-loop probe is not explained by this section: idle between invocations and the powersave frequency are suspected, and the gap experiment above reproduces most of it for both arms, 67 µs managed and 56 µs platform).
+
+**Linux: twice-the-bar statement.** The bar is about 12 µs and twice the bar about 24 µs of wall. **No single cost has been shown to clear twice the bar on Linux.** Arithmetic: the whole managed-over-platform wall difference is 13 µs (hot loop) to 24 µs (with the gap) to 31 µs (the cell), so at most one cost the size of that entire difference could reach 24 µs, and the measured parts are all smaller: the largest named part, the managed AES-GCM against `libcrypto`, is 40 - 28 = 12 µs of CPU spread across threads and not wall, exactly the 12 µs bar and half of twice the bar, and it is a cipher-implementation choice and not a per-datagram cost that the platform skips. No Linux candidate is proposed.
+
+**Decision.**
+
+- Windows: named cost is the 1200-byte datagram plus the acknowledgement-only datagram behind every second packet, 96.4 against 56.8 datagrams per transfer. The datagram-size part is 147.5 µs per transfer (22.9%), 4.3 times the 34 µs bar, and is implemented and kept as its own commit. The acknowledgement part, about 120 µs on top in a paired experiment, is recorded as an input to F5 and is not implemented.
+- Linux: no single cost clears twice the bar; nothing is proposed.
+- Not done: F4. No pull request, no merge, no Inspector default change, no change to `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke`.
+- Limits: no ETW on Windows, so native `msquic` threads and the kernel are invisible to the sampler; the platform datagram size is inferred; Windows machine state drifts, so only paired alternating runs are claimed; the Linux probe-against-cell gap is described and not explained.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
