@@ -722,8 +722,12 @@ public class H1TerminateLiteIntegrationTests
                 await Task.Delay(1);
             // NoteLiteReply runs after the response is flushed, so the client can
             // observe the status before the counter callback.
+            // ProxyMetrics.RecordRequest adds the request counter before it records the duration
+            // histogram, so waiting only on `requests` can reach Assert.AreEqual(1, duration) while
+            // the duration callback is still pending. Wait on the duration sample too: it is the
+            // later of the two and therefore the honest readiness signal for both assertions.
             var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while (requests < 1 && DateTime.UtcNow < metricDeadline)
+            while ((requests < 1 || duration < 1) && DateTime.UtcNow < metricDeadline)
                 await Task.Delay(15);
             Assert.AreEqual(1, requests);
             Assert.AreEqual("h1", protocol);

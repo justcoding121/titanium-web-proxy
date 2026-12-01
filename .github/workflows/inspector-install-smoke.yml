@@ -347,6 +347,8 @@ jobs:
           }
           # True when the Titanium root CA is trusted in the runner's Chrome NSS database.
           # This is what the prerm upgrade guard protects: untrusting it turns Decrypt off.
+          # The nickname is the product's own (SmokeApp.ProductRootNickname), because that is the name
+          # the package's prerm deletes and the one the driver imports under.
           ca_trusted() {
             certutil -L -d "sql:$HOME/.pki/nssdb" -n "Titanium Root Certificate Authority" >/dev/null 2>&1
           }
@@ -659,11 +661,16 @@ jobs:
             echo "update-under-decrypt=fail" | tee -a "$log/advisory.txt"
             exit 1
           fi
-          in_app_zip="artifacts/candidate/TitaniumInspector-${RID}-in-app.zip"
-          rm -f "$in_app_zip"
-          (cd "artifacts/inspector/${RID}" && zip -qr "../../candidate/TitaniumInspector-${RID}-in-app.zip" .)
-          if [[ -f "$in_app_zip" ]]; then
-            if run_driver in-app-apply --exe "$installed" --package "$in_app_zip" --out "$log"; then
+          # A sealed .app accepts only the signed DMG (UpdateService.ResolveMacBundleAsset), so
+          # feed the candidate DMG. Serving the publish-output zip makes the app refuse the
+          # payload before downloading it, which shows up as assetHits=0.
+          # Unmount the candidate image first so the app's own hdiutil attach does not land on a
+          # clashing /Volumes name; the bundle it contains is already in /Applications.
+          detach
+          trap - EXIT
+          in_app_pkg="artifacts/candidate/TitaniumInspector-${RID}.dmg"
+          if [[ -f "$in_app_pkg" ]]; then
+            if run_driver in-app-apply --exe "$installed" --package "$in_app_pkg" --out "$log"; then
               echo "in-app-apply=pass" | tee -a "$log/advisory.txt"
             else
               echo "in-app-apply=fail" | tee -a "$log/advisory.txt"
@@ -672,8 +679,6 @@ jobs:
           else
             echo "in-app-apply=skip" | tee -a "$log/advisory.txt"
           fi
-          detach
-          trap - EXIT
           # File/Quit must clear networksetup; kill -9 leaves it for the operator.
           mac_proxy_on() {
             local service web
