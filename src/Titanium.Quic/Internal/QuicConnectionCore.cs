@@ -250,14 +250,23 @@ internal sealed partial class QuicConnectionCore
         }
     }
 
+    /// <summary>
+    /// A server confirms the handshake when the TLS handshake completes, because completing it means the client's Finished arrived (RFC 9001, section 4.1.2).
+    /// A client does not: it completes the handshake one flight earlier than the server and confirms only when HANDSHAKE_DONE arrives. Until then its
+    /// Handshake packets stay in flight and are resent when lost, because the client's Finished is the one packet that lets the server finish.
+    /// </summary>
+    private void ConfirmServerHandshake()
+    {
+        if (HandshakeComplete && !_client)
+        {
+            _loss.HandshakeConfirmed = true;
+        }
+    }
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void HandleDatagram(DateTimeOffset now, ReadOnlySpan<byte> datagram, in PathInfo path)
     {
         _now = now;
-        if (HandshakeComplete)
-        {
-            _loss.HandshakeConfirmed = true;
-        }
+        ConfirmServerHandshake();
 
         AddReceived(path, datagram.Length);
         _path = path;
@@ -274,10 +283,7 @@ internal sealed partial class QuicConnectionCore
     internal bool HandleTimeout(DateTimeOffset now)
     {
         _now = now;
-        if (HandshakeComplete)
-        {
-            _loss.HandshakeConfirmed = true;
-        }
+        ConfirmServerHandshake();
 
         if (_idleDeadline is DateTimeOffset idle && now >= idle)
         {

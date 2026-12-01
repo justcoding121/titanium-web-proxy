@@ -35,6 +35,25 @@ public sealed class ManagedQuicListenerEdgeTests
     }
 
     [TestMethod]
+    public async Task TheListeningSocketHasRoomForABurstOfHandshakes()
+    {
+        // One socket takes the first datagram of every connection. 64 clients that start together put about 64 padded 1200 byte Initials
+        // on it at once, and the Windows default of 64 KiB held about 48 of them. The rest were dropped by the operating system. The
+        // listener's receive buffer has to hold a burst larger than that, within what the host allows.
+        const int Wanted = 1 << 20;
+        int allowed = Wanted;
+        if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/rmem_max").Trim(), out long rmemMax))
+        {
+            // Linux reports twice the size it keeps, and clamps a request to rmem_max.
+            allowed = (int)Math.Min(Wanted, rmemMax * 2);
+        }
+
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.Zero);
+        Assert.IsTrue(listener.ReceiveBufferBytes >= allowed, $"The listening socket holds {listener.ReceiveBufferBytes} bytes, the host allows {allowed}.");
+    }
+
+    [TestMethod]
     public async Task ACanceledWaiterIsDroppedAndTheNextAcceptReceives()
     {
         using X509Certificate2 certificate = Certificate();

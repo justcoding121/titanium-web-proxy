@@ -20,6 +20,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
 
+    // Every connection's first datagram, a padded 1200 byte Initial, arrives on this one socket. A burst of handshakes from many clients at once
+    // overflows the 64 KiB Windows default after about 48 of them, and the 208 KiB Linux default also overflows (UdpRcvbufErrors), and the operating
+    // system drops the rest without a trace. A dropped client Finished is resent and a dropped connection close is not, so the buffer is sized for a burst. The host clamps
+    // the request to its own limit (net.core.rmem_max on Linux), and the memory is used only while datagrams are queued.
+    private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
+
     private readonly object _gate = new();
 
     private readonly IUdpPacketTransport _transport;
@@ -53,6 +59,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>Gets the bound local endpoint.</summary>
     public IPEndPoint LocalEndPoint { get; }
 
+    /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
+    internal int ReceiveBufferBytes => (_transport as UdpSocketTransport)?.ReceiveBufferBytes ?? 0;
+
     /// <summary>Binds a UDP socket and starts accepting.</summary>
     /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels binding.</param>
@@ -64,7 +73,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
         cancellationToken.ThrowIfCancellationRequested();
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        var transport = new UdpSocketTransport(options.ListenEndPoint);
+        var transport = new UdpSocketTransport(options.ListenEndPoint, ListenerReceiveBufferBytes);
         try
         {
             // The listener loop is the only reader of this socket.

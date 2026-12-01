@@ -104,11 +104,24 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
-    internal UdpSocketTransport(IPEndPoint? local = null)
+    /// <param name="local">The endpoint to bind. Loopback on an ephemeral port when null.</param>
+    /// <param name="receiveBufferBytes">A receive buffer size to ask for, or zero to keep the operating system default. The host may grant less.</param>
+    internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0)
     {
         local ??= new IPEndPoint(IPAddress.Loopback, 0);
         _socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         TryReusePort(_socket);
+        if (receiveBufferBytes > 0)
+        {
+            try
+            {
+                _socket.ReceiveBufferSize = receiveBufferBytes;
+            }
+            catch (SocketException)
+            {
+                // The default buffer still works. A burst may lose datagrams that the peer then sends again.
+            }
+        }
         QuicDatagramSocket.TryEnableDontFragment(_socket);
         _socket.Bind(local);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
@@ -120,6 +133,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             _windowsSend = true;
         }
     }
+
+    /// <summary>The size of the receive buffer the operating system gave this socket, in bytes.</summary>
+    internal int ReceiveBufferBytes => _socket.ReceiveBufferSize;
 
     // Windows send offload: the socket is non-blocking, a send is synchronous, and a run of equal-sized datagrams goes out as one cut send (UDP_SEND_MSG_SIZE).
     private readonly bool _windowsSend;

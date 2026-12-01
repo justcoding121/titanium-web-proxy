@@ -1550,10 +1550,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal void AcknowledgeApplication(ulong number, DateTimeOffset now)
     {
         _now = now;
-        if (HandshakeComplete)
-        {
-            _loss.HandshakeConfirmed = true;
-        }
+        ConfirmServerHandshake();
 
         Span<byte> frame = stackalloc byte[16];
         var ranges = new QuicAckRange[1];

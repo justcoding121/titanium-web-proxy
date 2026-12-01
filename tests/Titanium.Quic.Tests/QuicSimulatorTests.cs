@@ -180,6 +180,71 @@ public sealed class QuicSimulatorTests
         Assert.AreEqual(Now, reorder.NextDelivery());
     }
 
+    [TestMethod]
+    public void ALostClientFinalFlightIsSentAgainUntilTheServerHasFinished()
+    {
+        // The client finishes its handshake when it has taken the server's flight, one packet before the server has the client's Finished.
+        // Under a burst of handshakes on one listener socket that last packet is the one that gets dropped. The client must keep it
+        // in flight and resend it until HANDSHAKE_DONE arrives, so a connection the client believes is open does not hang the server.
+        var sim = new QuicSimulator();
+        using var pair = Open(sim);
+        QuicConnectionCore client = pair.Client;
+        QuicConnectionCore server = pair.Server;
+        DateTimeOffset time = Now;
+        byte[] buffer = new byte[16384];
+
+        // The client's first flight reaches the server, and the server's whole answer reaches the client.
+        while (client.PollTransmit(time, buffer, out _) is int count && count > 0)
+        {
+            sim.Submit(toServer: true, buffer.AsSpan(0, count), time);
+        }
+
+        sim.Deliver(server, toServer: true, time, Path);
+        while (server.PollTransmit(time, buffer, out _) is int count && count > 0)
+        {
+            sim.Submit(toServer: false, buffer.AsSpan(0, count), time);
+        }
+
+        sim.Deliver(client, toServer: false, time, Path);
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsFalse(server.HandshakeComplete);
+
+        // Everything the client sends now (its acknowledgements and its Finished) is lost.
+        int lost = 0;
+        while (client.PollTransmit(time, buffer, out _) is int count && count > 0)
+        {
+            lost++;
+        }
+
+        Assert.IsTrue(lost > 0);
+        Assert.IsFalse(server.HandshakeComplete);
+
+        // From here the network is clean. Only the client's own timers can recover the connection.
+        for (int round = 0; round < 12 && !server.HandshakeComplete; round++)
+        {
+            DateTimeOffset? due = client.NextTimeout();
+            Assert.IsTrue(due.HasValue, "The client has no timer left and the server has no Finished.");
+            time = due.Value > time ? due.Value : time;
+            client.HandleTimeout(time);
+            while (client.PollTransmit(time, buffer, out _) is int count && count > 0)
+            {
+                sim.Submit(toServer: true, buffer.AsSpan(0, count), time);
+            }
+
+            sim.Deliver(server, toServer: true, time, Path);
+            while (server.PollTransmit(time, buffer, out _) is int count && count > 0)
+            {
+                sim.Submit(toServer: false, buffer.AsSpan(0, count), time);
+            }
+
+            sim.Deliver(client, toServer: false, time, Path);
+        }
+
+        Assert.IsTrue(server.HandshakeComplete, "The server never received the client Finished.");
+        Assert.IsFalse(client.IsClosed);
+        Assert.IsFalse(server.IsClosed);
+    }
+
     private static int Count(QuicQlog? qlog, string name)
     {
         return qlog is null ? 0 : qlog.Events.FindAll(item => item == name).Count;
