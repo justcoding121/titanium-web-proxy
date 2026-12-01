@@ -224,10 +224,53 @@ internal sealed class QuicLossRecovery
         }
 
         DeclareLost(space, now);
+        PruneAckedSendTimes();
         newly.Clear();
         _ptoCount = 0;
         Arm(now);
         return true;
+    }
+
+    // The send times of acknowledged packets are read only by the persistent-congestion check, which asks whether an
+    // acknowledged packet was sent between the earliest and the latest of the packets just declared lost. Those packets are in
+    // flight now or are sent later, so no send time older than the oldest packet still in flight can ever fall between them.
+    // Without this trim the list grew by one entry per acknowledged packet for the life of the connection.
+    private void PruneAckedSendTimes()
+    {
+        if (_ackedSendTimes.Count <= 32)
+        {
+            return;
+        }
+
+        DateTimeOffset? oldest = null;
+        for (int space = 0; space < _flight.Length; space++)
+        {
+            List<Flight> flight = _flight[space];
+            for (int i = 0; i < flight.Count; i++)
+            {
+                if (oldest is null || flight[i].Sent < oldest)
+                {
+                    oldest = flight[i].Sent;
+                }
+            }
+        }
+
+        if (oldest is not DateTimeOffset floor)
+        {
+            _ackedSendTimes.Clear();
+            return;
+        }
+
+        int kept = 0;
+        for (int i = 0; i < _ackedSendTimes.Count; i++)
+        {
+            if (_ackedSendTimes[i] >= floor)
+            {
+                _ackedSendTimes[kept++] = _ackedSendTimes[i];
+            }
+        }
+
+        _ackedSendTimes.RemoveRange(kept, _ackedSendTimes.Count - kept);
     }
 
     /// <summary>
