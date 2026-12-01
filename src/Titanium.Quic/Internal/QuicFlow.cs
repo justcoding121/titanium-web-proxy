@@ -338,6 +338,73 @@ internal sealed class QuicFlow
         return true;
     }
 
+    /// <summary>
+    /// Takes one contiguous run of STREAM bytes for a stream in a single step: the checks that <see cref="AcceptStream"/> makes for a frame are made once
+    /// for the whole run, and the bytes (several slices of <paramref name="source"/>, one per frame) are written into the stream's ring in one fill.
+    /// A run of frames that each pass the checks passes them as a run, because every limit compared is monotonic in the end offset.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool AcceptStreamRun(ulong streamId, ulong offset, byte[] source, ReadOnlySpan<QuicSegment> segments, long total, out ulong error, bool fin = false)
+    {
+        error = 0;
+        if (SendOnly(streamId) || (LocallyInitiated(streamId) && !_streams.ContainsKey(streamId)))
+        {
+            error = StreamStateError;
+            return false;
+        }
+
+        if (!CanOpen(streamId, peer: false))
+        {
+            error = StreamLimitError;
+            return false;
+        }
+
+        ulong end = offset + (ulong)total;
+        if (end < offset)
+        {
+            error = QuicFrameReader.ProtocolViolation;
+            return false;
+        }
+
+        StreamFlow stream = Open(streamId);
+        if (fin && ((stream.PeerFinished && stream.FinalSize != end) || end < stream.ReceivedEnd))
+        {
+            error = FinalSizeError;
+            return false;
+        }
+
+        if (end > stream.ReceiveLimit || _dataReceived - stream.ReceivedEnd + end > _localMaxData)
+        {
+            error = FlowControlError;
+            return false;
+        }
+
+        long deliveredBefore = stream.Receive.End;
+        if (!stream.Incoming.PushRun(offset, source, segments, total, FlowControlError, stream.Receive, out error))
+        {
+            return false;
+        }
+
+        if (end > stream.ReceivedEnd)
+        {
+            _dataReceived = _dataReceived - stream.ReceivedEnd + end;
+            stream.ReceivedEnd = end;
+        }
+
+        if (FirstDelivered is null && stream.Receive.End > deliveredBefore)
+        {
+            FirstDelivered = stream.Receive.First();
+        }
+
+        if (fin)
+        {
+            stream.PeerFinished = true;
+            stream.FinalSize = end;
+        }
+
+        return true;
+    }
+
     internal bool TryAllocateLocal(bool unidirectional, out ulong id) =>
         TryAllocate(unidirectional, local: true, out id);
 
@@ -951,6 +1018,61 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
     internal int Held => (int)(_end - _base);
 
+    /// <summary>Writes several slices of one array back to back, starting at <paramref name="offset"/>, with one pass over the blocks and one update of the end.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void WriteRun(long offset, byte[] source, ReadOnlySpan<QuicSegment> segments)
+    {
+        if (segments.IsEmpty)
+        {
+            return;
+        }
+
+        if (offset == 0 && segments[0].Length > 0)
+        {
+            _first = source[segments[0].Start];
+        }
+
+        int index = -1;
+        Block block = default;
+        for (int s = 0; s < segments.Length; s++)
+        {
+            ReadOnlySpan<byte> data = source.AsSpan(segments[s].Start, segments[s].Length);
+            while (!data.IsEmpty)
+            {
+                if (index < 0 || offset >= block.Start + QuicSendBuffer.BlockSize)
+                {
+                    if (index >= 0)
+                    {
+                        _blocks[index] = block;
+                    }
+
+                    index = _blocks.Count == 0 || offset >= _blocks[^1].Start + QuicSendBuffer.BlockSize ? -1 : _blocks.Count - 1;
+                    if (index < 0)
+                    {
+                        _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(QuicSendBuffer.BlockSize), offset));
+                        index = _blocks.Count - 1;
+                    }
+
+                    block = _blocks[index];
+                }
+
+                int used = (int)(offset - block.Start);
+                int take = Math.Min(QuicSendBuffer.BlockSize - used, data.Length);
+                data[..take].CopyTo(block.Data.AsSpan(used, take));
+                block.Length = used + take;
+                data = data[take..];
+                offset += take;
+            }
+        }
+
+        if (index >= 0)
+        {
+            _blocks[index] = block;
+        }
+
+        _end = offset;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Write(long offset, ReadOnlySpan<byte> data)
     {
@@ -1129,6 +1251,30 @@ internal interface IReceiveSink
     long End { get; }
 
     void Write(long offset, ReadOnlySpan<byte> data);
+
+    /// <summary>Writes slices of one array back to back from <paramref name="offset"/>.</summary>
+    void WriteRun(long offset, byte[] source, ReadOnlySpan<QuicSegment> segments)
+    {
+        for (int i = 0; i < segments.Length; i++)
+        {
+            Write(offset, source.AsSpan(segments[i].Start, segments[i].Length));
+            offset += segments[i].Length;
+        }
+    }
+}
+
+/// <summary>A slice of a plaintext buffer: where it starts and how long it is.</summary>
+internal readonly struct QuicSegment
+{
+    internal QuicSegment(int start, int length)
+    {
+        Start = start;
+        Length = length;
+    }
+
+    internal int Start { get; }
+
+    internal int Length { get; }
 }
 
 /// <summary>
@@ -1225,6 +1371,40 @@ internal sealed class QuicReassembly
         _pieces.Add(new Piece(ArrayPool<byte>.Shared.Rent(data.Length), data.Length, offset));
         data.CopyTo(_pieces[^1].Data);
         _held += data.Length;
+        return true;
+    }
+
+    /// <summary>
+    /// Takes one contiguous run, several slices of <paramref name="source"/> that are back to back in the stream starting at <paramref name="offset"/>.
+    /// A run that continues the in-order cursor, with nothing held out of order, goes to the sink in one write. Any other run goes slice by slice
+    /// through <see cref="Push"/>, so reassembly keeps its rules.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool PushRun(ulong offset, byte[] source, ReadOnlySpan<QuicSegment> segments, long total, ulong overflowError, IReceiveSink sink, out ulong error)
+    {
+        error = 0;
+        if (total <= 0)
+        {
+            return true;
+        }
+
+        if (offset == _cursor && _pieces.Count == 0)
+        {
+            sink.WriteRun((long)_cursor, source, segments);
+            _cursor = offset + (ulong)total;
+            return true;
+        }
+
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (!Push(offset, source.AsSpan(segments[i].Start, segments[i].Length), overflowError, sink, out error))
+            {
+                return false;
+            }
+
+            offset += (ulong)segments[i].Length;
+        }
+
         return true;
     }
 
