@@ -37,6 +37,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
     private const int Rounds = 10;
 
     private static readonly string[] OnValues = ["1", "true", "on", "yes"];
+    private static readonly string[] OffValues = ["0", "false", "off", "no"];
 
     // The policy is decided once. A test may force it with UseForTest.
     private static bool? _enabled;
@@ -66,9 +67,10 @@ internal sealed class QuicManagedAesGcm : IDisposable
         || (ArmAes.IsSupported && ArmAdvSimd.IsSupported);
 
     /// <summary>
-    /// True when a new protector may use this class. It is opt-in: the switch <c>TITANIUM_MANAGED_AESGCM</c> must be 1, true, on or yes. Unset, empty and
-    /// every other value use the platform <see cref="AesGcm"/>. It also needs the instructions, and the operating system must not be in FIPS mode,
-    /// because the platform library is the validated one. The instructions and FIPS are hard gates the switch cannot override.
+    /// True when a new protector may use this class. The default is per platform: managed on Linux, the platform <see cref="AesGcm"/> on Windows and on
+    /// macOS (macOS is unmeasured, so it is not switched). <c>TITANIUM_MANAGED_AESGCM</c> overrides the default in both directions: 1, true, on or yes
+    /// forces the managed cipher, 0, false, off or no forces the platform one, and unset, empty or any other value keeps the platform default.
+    /// FIPS mode and the missing instructions are hard gates the switch and the default cannot override.
     /// </summary>
     internal static bool Enabled
     {
@@ -79,35 +81,53 @@ internal sealed class QuicManagedAesGcm : IDisposable
                 return forced && IsSupported;
             }
 
-            return _enabled ??= PolicyAllows(IsSupported, Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM"), Titanium.Tls.FipsEnvironment.IsEnabled());
+            return _enabled ??= PolicyAllows(IsSupported, Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM"), Titanium.Tls.FipsEnvironment.IsEnabled(), ManagedByDefault);
         }
     }
 
-    /// <summary>The decision, on its own, so a test can ask it about a switch value and a FIPS state without changing the machine.</summary>
-    internal static bool PolicyAllows(bool supported, string? switchValue, bool fipsEnabled)
+    /// <summary>The per-platform default, computed in this one place: managed on Linux only. Windows and macOS default to the platform cipher.</summary>
+    internal static bool ManagedByDefault => OperatingSystem.IsLinux();
+
+    /// <summary>
+    /// The decision, on its own, so a test can ask it about a switch value, a FIPS state and a platform default without changing the machine.
+    /// <paramref name="managedByDefault"/> is the platform's default when the switch is unset or not recognised; the caller supplies it.
+    /// </summary>
+    internal static bool PolicyAllows(bool supported, string? switchValue, bool fipsEnabled, bool managedByDefault)
     {
-        if (!supported || fipsEnabled)
+        // FIPS comes first and is hard: the validated platform library is used on every OS, whatever the platform default or the switch says.
+        if (fipsEnabled)
         {
             return false;
         }
 
-        if (switchValue is null)
+        // The instructions are a hard gate too.
+        if (!supported)
         {
             return false;
         }
 
-        string trimmed = switchValue.Trim();
-        for (int i = 0; i < OnValues.Length; i++)
+        if (switchValue is not null)
         {
-            if (string.Equals(trimmed, OnValues[i], StringComparison.OrdinalIgnoreCase))
+            string trimmed = switchValue.Trim();
+            for (int i = 0; i < OnValues.Length; i++)
             {
-                return true;
+                if (string.Equals(trimmed, OnValues[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < OffValues.Length; i++)
+            {
+                if (string.Equals(trimmed, OffValues[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
             }
         }
 
-        return false;
+        return managedByDefault;
     }
-
     /// <summary>Test hook. Forces the policy on or off, or back to the real decision with null. Protectors made afterwards follow it.</summary>
     internal static void UseForTest(bool? enabled) => _forced = enabled;
 
