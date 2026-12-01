@@ -1208,6 +1208,60 @@ Allocated per operation, platform then managed: Windows handshake 108,282 and 18
 
 **What the fixed cell says the real gap is.** On Windows the gap is real and about the size the old cell showed: 0.408 against 0.415, managed 570.1 µs against platform 232.6 µs per 64 KiB, about 2.45 times the platform's time, from a managed side that is stable (552 to 575 µs) and a platform side that is stable after its first launch. Amortising the first wake did not narrow it, because it was shared: the platform fell from the 348.3 µs old-shape record to 232.6 µs and the managed from 839.9 to 570.1 µs, both about 30 percent. So on Windows the cold start was never the reason for the bulk shortfall, which is a per-datagram throughput deficit on a warm connection, and the next question there is the send path. On linuxmini the gap is smaller than the old cell showed and it **did move versus 0.653**: 0.770 at the median of the run medians (0.741 on the means) against the official 0.653, up 0.117, or 18 percent of ratio. The whole movement is on the managed side: managed fell from 245.7 to 208.7 µs (-37.0 µs, -15 percent) while the platform did not move (160.4 to 160.8 µs). So on Linux the cold start was a managed-only cost of about 37 µs per transfer and the platform paid essentially none, which differs from Windows, where both arms paid it. The linuxmini bulk cell still does not meet the 0.98 bar: managed is 1.30 times the platform's time per transfer, a gap of about 48 µs, and the fixed ratio sits close to the 0.803 the warm `quic-loop` probe read, as it should now that the cell is warm. One caveat on the comparison with 0.653: the old figure is from `3fa337697` and the only QUIC product change between that commit and `dbf4ffcc1` is `478c97f54` (a receive-registration fix), and the old shape cannot be re-run, so the 0.653 to 0.770 move is the fairness fix plus that one commit, not the fix alone. With a bar of 0.98, both bulk cells still fail on both operating systems; the handshake and 100-byte cells pass with room on both.
 
+### Phase F2: the Windows send offload under the fair cell
+
+Measurement only. No product code, no `TlsBenchmarkConfig`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` change. Question: the Windows send offload (candidate 3: `UDP_SEND_MSG_SIZE` through `SetRawSocketOption`, plus a non-blocking synchronous `SendTo` with `SendToAsync` on `WouldBlock`) was kept when the bulk cell was one cold transfer per invocation and could not show a per-transfer gain. Does it move the fixed cell?
+
+Method. This PC, tree `abe2b952a`, the apphost `benchmarks\Titanium.Managed.Benchmarks\bin\Release\net10.0\Titanium.Managed.Benchmarks.exe` (both inbound UDP allow rules present and enabled, no firewall prompt). `--filter "*QuicBulk*"`, managed arm only (`TITANIUM_QUIC_PLATFORM_LISTENER` unset, so the platform arm is not in the run), the fixed bulk cell (16 back-to-back 64 KiB transfers, reported per transfer). Three separate BenchmarkDotNet launches per arm, alternated on, off, on, off, on, off: `TITANIUM_UDP_OFFLOAD=1` (offload on, the default) against `TITANIUM_UDP_OFFLOAD=0` (portable path). `TITANIUM_MANAGED_AESGCM` and `TITANIUM_SOAK_SECONDS` unset, so the managed arm carries the shipped default (the platform cipher on Windows). Loopback ephemeral ports only. The pairing is launch 1 with launch 2, 3 with 4, 5 with 6. The interval is a Student-t 95% interval on the three paired differences (t = 4.303 for 2 degrees of freedom), which is wide on purpose: three launches is what the instrument has.
+
+**Per transfer, per launch** (µs, managed arm, the offload on and off):
+
+| Launch | Arm | Mean | Median | p95 | StdDev | Allocated per transfer |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | on | 759.3 | 764.7 | 818.0 | 41.9 | 66,584 B |
+| 2 | off | 806.5 | 806.0 | 897.7 | 62.8 | 75,977 B |
+| 3 | on | 794.1 | 796.6 | 817.3 | 18.8 | 66,384 B |
+| 4 | off | 824.0 | 835.3 | 858.1 | 33.9 | 77,348 B |
+| 5 | on | 739.3 | 744.7 | 757.7 | 17.9 | 66,626 B |
+| 6 | off | 737.8 | 745.7 | 839.2 | 70.6 | 76,928 B |
+
+**Per arm, over the three launches** (µs per 64 KiB transfer):
+
+| Arm | Mean of the run means | Median of the run means | Mean of the run medians | Median of the run medians | Across-launch StdDev of the run means | Range of the run means | Allocated per transfer (median of 3) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Offload on (default) | 764.2 | 759.3 | 768.7 | 764.7 | 27.7 | 739.3 to 794.1 | **66,584 B** |
+| Offload off (portable) | 789.4 | 806.5 | 795.7 | 806.0 | 45.6 | 737.8 to 824.0 | **76,928 B** |
+
+**Paired difference, off minus on** (a positive number means the offload is faster):
+
+| On what | Per-pair differences | Mean difference | 95% interval |
+| --- | --- | ---: | --- |
+| Run means | +47.2, +29.9, -1.5 | **+25.2 µs** (3.2% of the on arm) | [-36.1, +86.5] |
+| Run medians | +41.3, +38.7, +1.0 | **+27.0 µs** (3.5%) | [-29.0, +83.0] |
+
+The interval contains zero on both readings, and the point estimate (25 to 27 µs) is smaller than the spread of a single arm across its own three launches (a 55 µs range for the on arm, 87 µs for the off arm, with launch 5 against launch 6 coming out level). **On the fixed cell the offload does not move the per-transfer time beyond the run-to-run spread.** Allocation is the one thing that does move, and it moves far outside the spread: the offload arm allocates about 10.3 KB less per transfer (66,584 against 76,928 B, -13.4%), and every on launch is below every off launch. That is the synchronous send not building a `SendToAsync` operation and its socket address per datagram; it is a real saving and it did not show up as time.
+
+Two cautions on the absolute level. The managed arm read 764.7 µs here against 570.1 µs in the F1 record on this PC; the platform arm was not run in this unit, so no ratio is formed from these numbers, and an absolute time from this session must not be set against one from F1's session. The within-session on against off comparison is the only thing this section claims. Within it the launch-to-launch drift (the on arm fell from 794 to 739 across launches 3 and 5, the off arm from 824 to 738 across launches 4 and 6) is about the size of the effect, which is why the interval is as wide as it is.
+
+**What the offload covers: `sendto` per transfer.** `probe quic-loop managed bulk 8 200` (eight seconds after 200 warm-up operations, one 64 KiB transfer per operation, managed arm, `QuicPathCounters` on), three runs per arm, alternated, counters per transfer:
+
+| Arm | Send calls per transfer (`send-syscalls`) | Datagrams sent per transfer | Datagrams per send call | us per transfer | All-thread bytes per transfer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Offload on | **40.4**, 40.4, 40.4 | 96.4 | 2.39 | 511.9, 510.3, 504.1 | 66,502 to 66,537 |
+| Offload off | **101.7**, 101.7, 101.3 | 101.3 to 101.7 | 1.00 | 604.2, 611.5, 617.1 | 73,446 to 74,051 |
+
+So the offload does cut the send calls: 101.7 down to 40.4 per 64 KiB transfer (-60%), because it hands the kernel several datagrams in one call (2.39 per call) where the portable path makes one call per datagram. The datagram count itself is the same to within 5% (96.4 against 101.7; the off arm also receives 67.1 listener datagrams per transfer against 64.1, a few more ACK-only datagrams). The same counters show the rest of the per-transfer shape is unchanged by the offload: 32 to 35 client datagrams and client wakes, 128 to 136 reader notifies, 58 to 60 reader wake-ups and 84 to 88 thread-pool items per transfer on both arms. The offload changes the number of send calls and the allocation per datagram, and nothing else in the per-transfer shape.
+
+**A disagreement that is recorded and not resolved here.** The probe, one transfer at a time and eight seconds long, reads the offload about 100 µs per transfer faster (510 against 611 µs, 17%, all three pairs the same direction), where the fixed BenchmarkDotNet cell reads 25 to 27 µs inside an interval that contains zero. The probe is not the cell: it runs one transfer per operation rather than 16 back-to-back, it is one unmeasured-spread process per run, and its absolute numbers (about 510 µs) are not the cell's (about 765 µs). The decision below is taken on the cell, as the brief says, and the probe is recorded so the discrepancy is visible and nobody reads the 17% as the cell's result. It is not used to propose anything.
+
+**Is the 2.45x in the send path?** The F1 gap on this PC is managed 570.1 µs against platform 232.6 µs per transfer, 337 µs. The offload, with its 61 fewer send calls per transfer, moves the cell by at most 25 to 27 µs by the cell (about 7 to 8% of that gap) and by about 100 µs on the probe (about 30%); on either reading the managed arm with the offload on, the shipped default, is still more than twice the platform arm's time. The offload is therefore not where the 2.45x lives, and removing the remaining send calls cannot close it: with the offload on there are still 40.4 send calls and 96.4 datagrams per transfer. Which per-datagram cost the rest is, is F3's question.
+
+**Decision.**
+- **The Windows send path is NOT solved.** The offload does not move the fixed cell beyond the run-to-run spread (paired difference +25.2 µs, 95% interval [-36.1, +86.5] on the run means; +27.0 µs, [-29.0, +83.0] on the run medians), and the managed arm with it on is still more than twice the platform's per-transfer time (the F1 ratio of 0.408 is the last same-session pair; this unit did not re-run the platform arm). It stays on by default because it is already kept, it cuts send calls by 60% and allocation by 13%, and removing it would not help; but it is not to be counted as a fix for the Windows bulk gap, and the earlier wording that treated candidate 3 as the Windows send solution is withdrawn.
+- No new send-path candidate is proposed on the strength of this. The offload code was not changed.
+- The Windows fixed-cell number with the offload on (the shipped default) in this session is **764.7 µs median, 764.2 µs mean** per transfer, managed arm, allocating 66,584 B per transfer. The F1 ratio of 0.408 is unchanged because no platform arm was run here.
+- F3 was not started.
+
 ### Managed-stack request rate
 
 Measurement, not a new cell. Same commit on both sides of one Linux runner: the platform stack against `--managed-stack`. Re-run after the QUIC datagram path redesign: workflow run [46378182192](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46378182192), head `92611a08d`, baseline and candidate the same ref, `--managed-stack` on the candidate only, cooldown 15 s. The earlier run was [46347364299](https://github.com/justcoding121/titanium-web-proxy/actions/runs/46347364299), head `aa6299f22`, steady 1.077, new-connection 1.011. Both runs use mode `compare-tls-cost`, arm filter `twp-reverse-http1-tls`, c=32, 5 pairs, alternate order, 2s warmup and 8s measure. The ratio is the median candidate requests per second divided by the median baseline. A gate passes at 1.00 or above, or from 0.98 up to 1.00 when the paired intervals overlap. This does not change the Inspector default.
