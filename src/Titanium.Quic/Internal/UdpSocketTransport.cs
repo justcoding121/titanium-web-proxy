@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Quic;
@@ -493,26 +494,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     // The socket has UDP_GRO on, so a plain receive would return a whole run as one datagram without the size of its pieces. The wait is a peek of one
     // byte, which leaves the datagram queued, and the read that follows takes it with the control message that carries the size.
-    private async ValueTask<UdpReceived> WaitCoalescedAsync(Memory<byte> buffer, CancellationToken cancellationToken)
-    {
-        SocketAddress address = RentAddress();
-        try
-        {
-            while (true)
-            {
-                address.Size = address.Buffer.Length;
-                await _socket.ReceiveFromAsync(_peek, SocketFlags.Peek, address, cancellationToken).ConfigureAwait(false);
-                if (TakeOne(buffer.Span, fetch: true, out UdpReceived received))
-                {
-                    return received;
-                }
-            }
-        }
-        finally
-        {
-            ReturnAddress(address);
-        }
-    }
+    private ValueTask<UdpReceived> WaitCoalescedAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        => RentOp().Start(buffer, coalesced: true, cancellationToken);
 
     private bool TakeOne(Span<byte> destination, bool fetch, out UdpReceived received)
     {
@@ -584,20 +567,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    private async ValueTask<UdpReceived> ReceiveSocketAsync(Memory<byte> buffer, CancellationToken cancellationToken)
-    {
-        SocketAddress address = RentAddress();
-        try
-        {
-            int count = await _socket.ReceiveFromAsync(buffer, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
-            NoteReceived(count);
-            return new UdpReceived(count, EndpointFor(address));
-        }
-        finally
-        {
-            ReturnAddress(address);
-        }
-    }
+    private ValueTask<UdpReceived> ReceiveSocketAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        => RentOp().Start(buffer, coalesced: false, cancellationToken);
 
     public int ReceiveQueued(int limit)
     {
@@ -858,5 +829,171 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         return created;
+    }
+
+    // One idle receive operation, kept for the next receive. A transport has one reader, so one is nearly always enough; a second reader at the
+    // same time builds its own.
+    private ReceiveOp? _spareOp;
+
+    private ReceiveOp RentOp() => Interlocked.Exchange(ref _spareOp, null) ?? new ReceiveOp(this);
+
+    private void ReleaseOp(ReceiveOp op) => Interlocked.CompareExchange(ref _spareOp, op, null);
+
+    // A receive that waits on the socket's own pooled awaitable and turns its result into a UdpReceived without an async state machine of its own.
+    // The two async methods this replaces each allocated a state machine box every time a receive had to wait (about five times per 64 KiB transfer
+    // on the client and twice on the listener), which was a fifth and a tenth of the managed bytes per transfer. The operation is reset and reused.
+    // A coalesced receive peeks a byte to learn that a datagram is queued, then cuts it out of a batch read, and peeks again if the batch came up empty.
+    private sealed class ReceiveOp : IValueTaskSource<UdpReceived>
+    {
+        private readonly UdpSocketTransport _owner;
+
+        private readonly Action _onSocket;
+
+        private ManualResetValueTaskSourceCore<UdpReceived> _core;
+
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _awaiter;
+
+        private SocketAddress? _address;
+
+        private Memory<byte> _buffer;
+
+        private CancellationToken _token;
+
+        private bool _coalesced;
+
+        internal ReceiveOp(UdpSocketTransport owner)
+        {
+            _owner = owner;
+            _onSocket = OnSocket;
+        }
+
+        internal ValueTask<UdpReceived> Start(Memory<byte> buffer, bool coalesced, CancellationToken token)
+        {
+            _buffer = buffer;
+            _token = token;
+            _coalesced = coalesced;
+            SocketAddress address = _owner.RentAddress();
+            _address = address;
+            short version = _core.Version;
+            if (!Pump(out UdpReceived received, out Exception? error))
+            {
+                // Waiting on the socket. The completion may already be running on another thread, so nothing here touches this operation again.
+                return new ValueTask<UdpReceived>(this, version);
+            }
+
+            _address = null;
+            _owner.ReturnAddress(address);
+            _owner.ReleaseOp(this);
+            return error is null ? new ValueTask<UdpReceived>(received) : ValueTask.FromException<UdpReceived>(error);
+        }
+
+        // Issues receives until one is waiting on the socket (false) or the result is ready, a datagram or an error (true).
+        private bool Pump(out UdpReceived received, out Exception? error)
+        {
+            received = default;
+            error = null;
+            SocketAddress address = _address!;
+            try
+            {
+                while (true)
+                {
+                    ValueTask<int> pending;
+                    if (_coalesced)
+                    {
+                        address.Size = address.Buffer.Length;
+                        pending = _owner._socket.ReceiveFromAsync(_owner._peek, SocketFlags.Peek, address, _token);
+                    }
+                    else
+                    {
+                        pending = _owner._socket.ReceiveFromAsync(_buffer, SocketFlags.None, address, _token);
+                    }
+
+                    if (!pending.IsCompleted)
+                    {
+                        _awaiter = pending.ConfigureAwait(false).GetAwaiter();
+                        _awaiter.UnsafeOnCompleted(_onSocket);
+                        return false;
+                    }
+
+                    if (Take(pending.GetAwaiter().GetResult(), address, out received))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+                return true;
+            }
+        }
+
+        private bool Take(int count, SocketAddress address, out UdpReceived received)
+        {
+            if (_coalesced)
+            {
+                return _owner.TakeOne(_buffer.Span, fetch: true, out received);
+            }
+
+            _owner.NoteReceived(count);
+            received = new UdpReceived(count, _owner.EndpointFor(address));
+            return true;
+        }
+
+        private void OnSocket()
+        {
+            UdpReceived received = default;
+            Exception? error = null;
+            bool done;
+            try
+            {
+                done = Take(_awaiter.GetResult(), _address!, out received);
+                if (!done)
+                {
+                    // A coalesced peek that found nothing to cut: peek again. When that waits, the new completion owns this operation.
+                    done = Pump(out received, out error);
+                    if (!done)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                error = exception;
+                done = true;
+            }
+
+            // The address goes back before the reader runs, because the reader's continuation can post the next receive on this thread.
+            SocketAddress address = _address!;
+            _address = null;
+            _owner.ReturnAddress(address);
+            if (error is null)
+            {
+                _core.SetResult(received);
+            }
+            else
+            {
+                _core.SetException(error);
+            }
+        }
+
+        UdpReceived IValueTaskSource<UdpReceived>.GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                _core.Reset();
+                _owner.ReleaseOp(this);
+            }
+        }
+
+        ValueTaskSourceStatus IValueTaskSource<UdpReceived>.GetStatus(short token) => _core.GetStatus(token);
+
+        void IValueTaskSource<UdpReceived>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
     }
 }
