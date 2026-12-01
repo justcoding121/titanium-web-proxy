@@ -16,7 +16,7 @@ public class WindowForegroundYielderTests
     [TestMethod]
     public async Task Yield_LiftsAlwaysOnTopSoTheOpenedFolderIsVisible()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window { Topmost = true };
@@ -52,7 +52,7 @@ public class WindowForegroundYielderTests
     [TestMethod]
     public async Task Yield_LeavesANonTopmostWindowTopmostOff()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var window = new Window();
@@ -74,7 +74,7 @@ public class WindowForegroundYielderTests
     [TestMethod]
     public async Task Yield_StepsEveryWindowAside_NotJustTheClickedOne()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             // The real shape: a floating main window with a floating dialog over it. One folder open

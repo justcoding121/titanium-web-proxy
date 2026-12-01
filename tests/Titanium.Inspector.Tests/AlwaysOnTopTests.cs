@@ -60,7 +60,7 @@ public class AlwaysOnTopTests
     [TestMethod]
     public async Task ApplyAlwaysOnTop_WritesTheSavedFlagOntoTheWindow()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         var dir = Path.Combine(Path.GetTempPath(), "ti-top-win-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var settings = new SettingsService(Path.Combine(dir, "settings.json"));

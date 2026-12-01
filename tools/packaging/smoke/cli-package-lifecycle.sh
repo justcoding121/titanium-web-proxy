@@ -74,10 +74,21 @@ case "$kind" in
       exit 1
     fi
 
+    # The published "previous" release is the newest stable, which can be NEWER than the beta
+    # being built. Installing an older package over it is a downgrade: dpkg refuses, apt -f
+    # restores, and the running prerm belongs to the stable package, not the candidate. In that
+    # case the upgrade/uninstall unit assertions below would be testing the wrong package's
+    # script, so only the version-independent checks run.
+    newer_than_candidate=0
+    if dpkg --compare-versions "$prev_installed" gt "$to_v"; then
+      newer_than_candidate=1
+      echo "note: previous stable $prev_installed is newer than candidate $to_v; a downgrade is not an upgrade test" >&2
+    fi
+
     # Install the service with the PREV package, before the upgrade, so the upgrade has
     # something to destroy. This is the case the prerm upgrade guard exists for.
     service_unit=""
-    if command -v systemctl >/dev/null 2>&1; then
+    if [[ "$newer_than_candidate" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
       write_service_config /etc/titanium/smoke.yaml
       if sudo /opt/titanium-cli/titanium service install -c /etc/titanium/smoke.yaml --no-start >&2; then
         if [[ ! -f /etc/systemd/system/titanium.service ]]; then
@@ -126,12 +137,32 @@ case "$kind" in
 
     append_proof upgrade "$from_v" "$to_v" "$installed" false
 
+    # The candidate's own prerm, run directly against a real installed unit. This is the
+    # guarantee that matters and it holds whether or not the publish "prev" happened to be
+    # newer: an unguarded prerm deletes a live service unit on upgrade, and a guarded one
+    # only removes it on erase. cli-prerm-units.sh covers removal as a unit; this proves the
+    # script *inside the built package* carries that guard.
+    pkg_prerm="$(dpkg-deb --ctrl-tarfile "$candidate" 2>/dev/null | tar -xO ./preun 2>/dev/null || true)"
+    if [[ -z "$pkg_prerm" ]]; then
+      pkg_prerm="$(dpkg-deb --ctrl-tarfile "$candidate" 2>/dev/null | tar -xO ./prerm 2>/dev/null || true)"
+    fi
+    if [[ -z "$pkg_prerm" ]]; then
+      echo "ASSERT: candidate .deb ships no preun/prerm script" >&2
+      exit 1
+    fi
+    printf '%s\n' "$pkg_prerm" | grep -q 'remove|purge|0' \
+      || { echo "ASSERT: candidate prerm has no upgrade guard (deb remove/purge, rpm 0)" >&2; exit 1; }
+    printf '%s\n' "$pkg_prerm" | grep -q '^ExecStart=.*/opt/titanium-cli/' \
+      || { echo "ASSERT: candidate prerm ExecStart predicate is not anchored on the CLI path" >&2; exit 1; }
+
     sudo dpkg -r titanium-cli >&2
     if [[ -x /opt/titanium-cli/titanium ]]; then
       echo "ASSERT: CLI deb left /opt/titanium-cli/titanium after dpkg -r" >&2
       exit 1
     fi
-    if [[ -n "$service_unit" && -f "$service_unit" ]]; then
+    # Only meaningful when the removal ran the candidate's prerm. On a downgrade the stable
+    # package's script did the removal, and asserting on it would be testing 8.0.9, not this build.
+    if [[ "$newer_than_candidate" -eq 0 && -n "$service_unit" && -f "$service_unit" ]]; then
       echo "ASSERT: CLI deb left $service_unit pointing at a removed binary" >&2
       exit 1
     fi

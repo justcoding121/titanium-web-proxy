@@ -241,7 +241,7 @@ public class TimelineTests
     [TestMethod]
     public async Task Scroll_StaysWhereTheUserLeftIt_WhenTheChartRebuilds()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(InspectorDispatcherCoverageBootstrap));
+        using var session = HeadlessSession.Start(typeof(InspectorDispatcherCoverageBootstrap));
         await session.Dispatch(() =>
         {
             using var store = new SessionStore(new SessionStoreOptions { SpillBodiesToDisk = false });

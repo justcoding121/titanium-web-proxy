@@ -76,7 +76,7 @@ public class StatusFilterTests
     [TestMethod]
     public void FiltersWindow_KeepsStatusTokensInTheRemainder()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(DeferredUiCoverageBootstrap));
+        using var session = HeadlessSession.Start(typeof(DeferredUiCoverageBootstrap));
         session.Dispatch(() =>
         {
             var filters = new SearchFiltersWindow("status:2xx,304 -status:404 hide:tunnel");

@@ -34,16 +34,13 @@ public sealed partial class MainWindowViewModel
     ///     Removes the app, its root CA trust and its launchers. Runs <c>--uninstall</c> in a
     ///     child process because the running binary cannot delete itself.
     /// </summary>
-    private async Task UninstallLinuxAsync()
+    private async Task UninstallAsync()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         var owner = TryGetMainWindow();
 
         // A deb/rpm install owns /opt/titanium-inspector. Deleting files there would desync the
         // package, and the next upgrade would put them back, so point at the package manager.
-        if (IsPackageInstallPath(Environment.ProcessPath))
+        if (OperatingSystem.IsLinux() && IsPackageInstallPath(Environment.ProcessPath))
         {
             SetOutcomeStatus(
                 LanguageService.Get("uninstall.usePackageManager"),
