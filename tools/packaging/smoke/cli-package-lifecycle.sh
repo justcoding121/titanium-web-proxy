@@ -45,6 +45,20 @@ append_proof() {
     "$from_v" "$to_v" "$after_v" "$restored"
 }
 
+# titanium service install requires a config file; without one it always fails and the unit
+# assertions below would silently never run.
+write_service_config() {
+  local cfg="$1"
+  sudo mkdir -p "$(dirname "$cfg")"
+  sudo tee "$cfg" >/dev/null <<'YAML'
+schemaVersion: "7.0"
+listeners:
+  - host: "127.0.0.1"
+    port: 18765
+    decryptSsl: false
+YAML
+}
+
 case "$kind" in
   deb)
     from_v="$(deb_version_file "$prev")"
@@ -59,6 +73,26 @@ case "$kind" in
       echo "ASSERT: titanium-cli not registered after prev deb install" >&2
       exit 1
     fi
+
+    # Install the service with the PREV package, before the upgrade, so the upgrade has
+    # something to destroy. This is the case the prerm upgrade guard exists for.
+    service_unit=""
+    if command -v systemctl >/dev/null 2>&1; then
+      write_service_config /etc/titanium/smoke.yaml
+      if sudo /opt/titanium-cli/titanium service install -c /etc/titanium/smoke.yaml --no-start >&2; then
+        if [[ ! -f /etc/systemd/system/titanium.service ]]; then
+          echo "ASSERT: service install did not write /etc/systemd/system/titanium.service" >&2
+          exit 1
+        fi
+        service_unit=/etc/systemd/system/titanium.service
+      elif [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+        echo "ASSERT: service install failed (it must work on a CI runner with systemd)" >&2
+        exit 1
+      else
+        echo "note: service install unavailable in this environment; skipping unit assertion" >&2
+      fi
+    fi
+
     sudo dpkg -i "$candidate" >&2 || sudo apt-get install -y -f >&2
     installed="$(dpkg-query -W -f='${Version}' titanium-cli)"
     if [[ "$installed" != "$to_v" ]]; then
@@ -67,23 +101,30 @@ case "$kind" in
     fi
     test -x /opt/titanium-cli/titanium
     /opt/titanium-cli/titanium version >&2
-    append_proof upgrade "$from_v" "$to_v" "$installed" false
 
-    # A service installed from the package must not outlive it, or it fails on every boot.
-    service_unit=/etc/systemd/system/titanium.service
-    if command -v systemctl >/dev/null 2>&1; then
-      if /opt/titanium-cli/titanium service install >&2; then
-        if [[ ! -f "$service_unit" ]]; then
-          echo "ASSERT: service install did not write $service_unit" >&2
-          exit 1
-        fi
-      else
-        echo "note: service install unavailable in this environment; skipping unit assertion" >&2
-        service_unit=""
-      fi
-    else
-      service_unit=""
+    # The upgrade guard: an apt/dpkg upgrade must keep the service the user installed.
+    if [[ -n "$service_unit" && ! -f "$service_unit" ]]; then
+      echo "ASSERT: CLI deb upgrade removed $service_unit" >&2
+      exit 1
     fi
+    if [[ -n "$service_unit" ]] && ! systemctl is-enabled titanium.service >/dev/null 2>&1; then
+      echo "ASSERT: CLI deb upgrade disabled titanium.service" >&2
+      exit 1
+    fi
+
+    # Reinstall the candidate: the installed package's own prerm runs with 'upgrade', which is
+    # the path an in-app 'titanium update' takes and the one the broken regex used to miss.
+    sudo dpkg -i "$candidate" >&2 || sudo apt-get install -y -f >&2
+    if [[ -n "$service_unit" && ! -f "$service_unit" ]]; then
+      echo "ASSERT: CLI deb reinstall removed $service_unit" >&2
+      exit 1
+    fi
+    if [[ -n "$service_unit" ]] && ! systemctl is-enabled titanium.service >/dev/null 2>&1; then
+      echo "ASSERT: CLI deb reinstall disabled titanium.service" >&2
+      exit 1
+    fi
+
+    append_proof upgrade "$from_v" "$to_v" "$installed" false
 
     sudo dpkg -r titanium-cli >&2
     if [[ -x /opt/titanium-cli/titanium ]]; then
@@ -94,6 +135,7 @@ case "$kind" in
       echo "ASSERT: CLI deb left $service_unit pointing at a removed binary" >&2
       exit 1
     fi
+    sudo rm -rf /etc/titanium
     append_proof uninstall "$from_v" "$to_v" "" true
     echo "cli deb package lifecycle ok ($from_v -> $to_v, removed)"
     ;;
@@ -108,6 +150,20 @@ case "$kind" in
     # Distinct names: prev and candidate share basename Titanium.Cli-<rid>.rpm.
     cp -f "$prev" "$stage/prev.rpm"
     cp -f "$candidate" "$stage/candidate.rpm"
+
+    # fpm only emits a %preun when the build passed --before-remove. Without one, rpm upgrades
+    # and erases leave the service units behind and the assertions below prove nothing.
+    if command -v rpm >/dev/null 2>&1; then
+      if ! rpm -qp --scripts "$stage/candidate.rpm" 2>/dev/null | grep -q preuninstall; then
+        echo "ASSERT: candidate rpm has no preun script" >&2
+        exit 1
+      fi
+    else
+      docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
+        bash -c "rpm -qp --scripts /pkg/candidate.rpm | grep -q preuninstall \
+          || { echo 'ASSERT: candidate rpm has no preun script' >&2; exit 1; }"
+    fi
+
     docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
       bash -c "set -euo pipefail
         dnf install -y -q libicu /pkg/prev.rpm
@@ -119,8 +175,17 @@ case "$kind" in
         test \"\$got\" = \"\$want\"
         test -x /opt/titanium-cli/titanium
         /opt/titanium-cli/titanium version
+        # No systemd in this container, so write the units by hand: the prerm matches on the
+        # ExecStart content, which is exactly what a real 'titanium service install' writes.
+        printf '[Service]\nExecStart=/opt/titanium-cli/titanium run -c /etc/titanium/x.yaml --service\n' > /etc/systemd/system/titanium.service
+        printf '[Service]\nExecStart=/usr/bin/other\n' > /etc/systemd/system/other.service
+        dnf reinstall -y -q /pkg/candidate.rpm
+        test -f /etc/systemd/system/titanium.service || { echo 'ASSERT: rpm upgrade removed the unit' >&2; exit 1; }
+        test -f /etc/systemd/system/other.service || { echo 'ASSERT: rpm upgrade removed an unrelated unit' >&2; exit 1; }
         rpm -e titanium-cli
         test ! -x /opt/titanium-cli/titanium
+        test ! -f /etc/systemd/system/titanium.service || { echo 'ASSERT: rpm -e left the unit' >&2; exit 1; }
+        test -f /etc/systemd/system/other.service || { echo 'ASSERT: rpm -e removed an unrelated unit' >&2; exit 1; }
         echo \"cli rpm package lifecycle ok ($from_v -> $to_v, removed)\""
     append_proof upgrade "$from_v" "$to_v" "$to_v" false
     append_proof uninstall "$from_v" "$to_v" "" true

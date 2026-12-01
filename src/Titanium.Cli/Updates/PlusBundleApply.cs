@@ -23,17 +23,24 @@ internal static partial class UpdateCommand
     {
         // Linux installs Plus into the plugin directory; an older build put it beside the CLI,
         // so clear both. A caller-supplied directory (tests) replaces the whole list.
-        if (string.IsNullOrWhiteSpace(installDir) && OperatingSystem.IsLinux())
+        if (string.IsNullOrWhiteSpace(installDir) && PlusPaths.IsLinux)
         {
-            var rc = 0;
-            foreach (var directory in PlusPaths.SearchDirectories().ToList())
+            var withPlus = PlusPaths.SearchDirectories()
+                .Where(d => File.Exists(Path.Combine(d, PlusFileListName))
+                            || (Directory.Exists(d) && Directory.EnumerateFiles(d, "Titanium.Plus*.dll").Any()))
+                .ToList();
+            if (withPlus.Count == 0)
             {
-                if (!Directory.Exists(directory))
-                    continue;
-                rc |= RemovePlusCore(directory, announceWhenEmpty: false);
+                AsyncConsole.WriteLine("Plus is not installed on this system (nothing to remove).");
+                return 0;
             }
 
-            AsyncConsole.WriteLine("Plus is not installed on this system (nothing to remove).");
+            var rc = 0;
+            foreach (var directory in withPlus)
+                rc |= RemovePlusCore(directory, announceWhenEmpty: false);
+
+            // Only say what really happened: this used to print "nothing to remove" right after
+            // deleting Plus, because it ran unconditionally.
             return rc;
         }
 

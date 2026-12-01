@@ -92,6 +92,23 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// <summary>Unit tests set this to fake <c>XDG_CACHE_HOME</c> without touching the process environment.</summary>
     internal static string? XdgCacheHomeForTests { get; set; }
 
+    /// <summary>Unit tests replace the tree copy so a partial copy can be simulated.</summary>
+    internal static Action<string, string> CopyTreeForTests { get; set; } = CopyTree;
+
+    /// <summary>
+    /// Test hook: forces the Linux path decision. The XDG cache layout only exists on Linux and
+    /// the coverage host is Windows, so without this the resolver cannot be exercised there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    /// <summary>
+    ///     Unit tests force the cross-device path. On one filesystem <c>Directory.Move</c> succeeds,
+    ///     so the copy-then-rename branch that the partial-copy bug lived in would never run.
+    /// </summary>
+    internal static bool ForceCopyMigrationForTests { get; set; }
+
     private static string Home =>
         string.IsNullOrWhiteSpace(HomeForTests)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -105,7 +122,7 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// </summary>
     public static string GetDefaultDirectory()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
         {
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -138,7 +155,7 @@ public sealed class SessionBodyDiskCache : IDisposable
     /// <returns>True when a legacy folder was moved.</returns>
     internal static bool MigrateLegacyLinuxDirectory(string? legacyRoot = null, string? newRoot = null)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return false;
 
         legacyRoot ??= GetLegacyLinuxDirectory();
@@ -162,13 +179,30 @@ public sealed class SessionBodyDiskCache : IDisposable
 
             try
             {
+                if (ForceCopyMigrationForTests)
+                    throw new IOException("cross-device move forced by a test");
+
                 Directory.Move(legacyRoot, newRoot);
             }
             catch (IOException)
             {
-                // Different filesystem (cache on another mount): copy, then drop the original.
-                CopyTree(legacyRoot, newRoot);
-                Directory.Delete(legacyRoot, recursive: true);
+                // Different filesystem (cache on another mount). Copying straight into newRoot
+                // left a partial destination behind when the copy was interrupted, and the next
+                // launch then saw "destination exists" and never retried. Build it under a temp
+                // name and rename, so the destination is either absent or complete.
+                var temp = newRoot + ".migrating-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    CopyTreeForTests(legacyRoot, temp);
+                    Directory.Move(temp, newRoot);
+                }
+                catch
+                {
+                    TryDeleteTree(temp);
+                    throw;
+                }
+
+                TryDeleteTree(legacyRoot);
             }
 
             return true;
@@ -193,6 +227,19 @@ public sealed class SessionBodyDiskCache : IDisposable
         {
             var rel = Path.GetRelativePath(source, file);
             File.Copy(file, Path.Combine(dest, rel), overwrite: true);
+        }
+    }
+
+    private static void TryDeleteTree(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort: a leftover .migrating-* folder is ignored by the next launch.
         }
     }
 

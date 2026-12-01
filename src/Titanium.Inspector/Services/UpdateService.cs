@@ -492,7 +492,61 @@ public sealed class UpdateService
     /// <summary>Test hook: the AppImage path to treat as the running image.</summary>
     internal static string? AppImagePathForTests { get; set; }
 
-    /// <summary>The AppImage currently running, or null when the app is not AppImage-hosted.</summary>
+    /// <summary>Test hook: overrides <c>APPDIR</c> when deciding whether this process runs from an AppImage.</summary>
+    internal static string? AppDirForTests { get; set; }
+
+    /// <summary>
+    /// Test hook: forces the Linux/macOS decision. The AppImage and DMG paths only exist on those
+    /// hosts, and the coverage host is Windows, so without this they cannot be exercised there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    /// <summary>Test hook: overrides the macOS decision (DMG volume and bundle checks).</summary>
+    internal static bool? IsMacOsForTests { get; set; }
+
+    /// <summary>
+    /// The DMG-volume probe, injectable so the RefuseApplyReason branch is testable off macOS and
+    /// the platform-only call stays behind one guard.
+    /// </summary>
+    internal static Func<bool> IsRunningFromDmgProbe { get; set; } = DefaultIsRunningFromDmg;
+
+    private static bool DefaultIsRunningFromDmg() =>
+        OperatingSystem.IsMacOS() && MacAppRelocation.IsRunningFromDmgVolume();
+
+    private static bool IsRunningFromDmg() => IsRunningFromDmgProbe();
+
+    /// <summary>The local install root, injectable for the same reason.</summary>
+    internal static Func<string> LinuxDefaultInstallDirProbe { get; set; } = DefaultLinuxInstallDir;
+
+    private static string DefaultLinuxInstallDir() =>
+        OperatingSystem.IsLinux() ? LinuxAppRelocation.DefaultInstallDir() : string.Empty;
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    private static bool IsMacOs => IsMacOsForTests ?? OperatingSystem.IsMacOS();
+
+    /// <summary>Test hook: replaces the private download folder so a test can inspect its mode.</summary>
+    internal static Func<string> CreateUpdateWorkDirForTests { get; set; } = DefaultUpdateWorkDir;
+
+    /// <summary>
+    ///     A private, owner-only folder for the downloaded package. The deb/rpm path hands this file
+    ///     to a package manager running as root, so a shared, predictable /tmp folder would let
+    ///     another local user pre-create it and swap the payload after the SHA256 check.
+    /// </summary>
+    private static string DefaultUpdateWorkDir() =>
+        Directory.CreateTempSubdirectory("TitaniumInspector-update-").FullName;
+
+    private static string CreateUpdateWorkDir() => CreateUpdateWorkDirForTests();
+
+    /// <summary>
+    ///     The AppImage currently running, or null when the app is not AppImage-hosted.
+    /// </summary>
+    /// <remarks>
+    ///     <c>APPIMAGE</c> is inherited by every child process, so a deb or zip Inspector started
+    ///     from an AppImage app's terminal would otherwise believe it is that AppImage and replace
+    ///     the wrong file. Only treat it as ours when <c>APPDIR</c> is the mount this process
+    ///     actually runs from.
+    /// </remarks>
     internal static string? RunningAppImagePath()
     {
         var injected = AppImagePathForTests;
@@ -500,7 +554,18 @@ public sealed class UpdateService
             return injected;
 
         var appImage = Environment.GetEnvironmentVariable("APPIMAGE");
-        return string.IsNullOrWhiteSpace(appImage) ? null : appImage;
+        if (string.IsNullOrWhiteSpace(appImage))
+            return null;
+
+        var appDir = AppDirForTests ?? Environment.GetEnvironmentVariable("APPDIR");
+        if (string.IsNullOrWhiteSpace(appDir))
+            return null;
+
+        var mount = Path.TrimEndingDirectorySeparator(appDir);
+        var baseDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        return baseDir.StartsWith(mount + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            ? appImage
+            : null;
     }
 
     /// <summary>
@@ -509,16 +574,28 @@ public sealed class UpdateService
     /// </summary>
     public static string? RefuseApplyReason()
     {
-        if (OperatingSystem.IsMacOS() && MacAppRelocation.IsRunningFromDmgVolume())
+        if (IsMacOs && IsRunningFromDmg())
         {
             return "Move Titanium Inspector to Applications before installing updates. " +
                    "Updates cannot be applied while running from a disk image.";
         }
 
+        // Refuse up front rather than quitting the app and failing in the detached helper:
+        // the swap needs write access to the folder that holds the bundle.
+        if (IsMacOs && TryFindMacAppBundle(AppContext.BaseDirectory, out var bundle))
+        {
+            var parent = Path.GetDirectoryName(bundle);
+            if (!string.IsNullOrEmpty(parent) && !FolderIsWritable(parent))
+            {
+                return $"Cannot replace {bundle}: {parent} is not writable for this user. " +
+                       "Download the DMG from titaniumproxy.com and drag Titanium Inspector to Applications.";
+            }
+        }
+
         // An AppImage can replace itself in place when the folder is writable, which is the
         // normal case for a file the user downloaded. Only a read-only folder blocks it.
         var appImage = RunningAppImagePath();
-        if (OperatingSystem.IsLinux() && appImage is not null && !AppImageFolderIsWritable(appImage))
+        if (IsLinux && appImage is not null && !AppImageFolderIsWritable(appImage))
         {
             return $"Cannot replace {appImage}: its folder is not writable. " +
                    "Move the AppImage to a folder you own, or choose Install to add it to your app menu.";
@@ -536,15 +613,31 @@ public sealed class UpdateService
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
                 return false;
 
+            return FolderIsWritable(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Probe write access by creating and deleting a file in <paramref name="dir"/>.</summary>
+    internal static bool FolderIsWritable(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir))
+                return false;
+
             var probe = Path.Combine(dir, ".ti-update-probe-" + Guid.NewGuid().ToString("N"));
-            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
             {
-                _ = stream;
+                // Opening is the probe; DeleteOnClose removes it.
             }
 
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return false;
         }
@@ -570,8 +663,9 @@ public sealed class UpdateService
                 "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
         }
 
-        var workDir = Path.Combine(Path.GetTempPath(), "TitaniumInspector-update");
-        Directory.CreateDirectory(workDir);
+        // Private, owner-only folder (mkdtemp, 0700 on Unix): the deb/rpm path installs this file as
+        // root, so another local user must not be able to swap it after the SHA256 check.
+        var workDir = CreateUpdateWorkDir();
         var fileName = PackageFileName(check.ApplyKind, check.RemoteVersion);
         var packagePath = Path.Combine(workDir, fileName);
 
@@ -580,13 +674,8 @@ public sealed class UpdateService
             using var http = _httpFactory();
             http.DefaultRequestHeaders.UserAgent.ParseAdd("TitaniumInspector/7.0");
             var bytes = await http.GetByteArrayAsync(check.AssetUrl, cancellationToken);
-            {
-                var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (!hash.Equals(check.AssetSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, "SHA256 mismatch — aborting update.");
-                }
-            }
+            if (!HashMatches(bytes, check.AssetSha256))
+                return (false, "SHA256 mismatch — aborting update.");
 
             await File.WriteAllBytesAsync(packagePath, bytes, cancellationToken);
 
@@ -594,12 +683,15 @@ public sealed class UpdateService
 
             UpdateApplyHelper.StartDetached(
                 Environment.ProcessId,
-                check.ApplyKind,
                 packagePath,
                 installDir,
                 relaunchPath,
                 check.RemoteVersion ?? "",
-                check.ChannelDisplay);
+                check.ChannelDisplay,
+                new UpdateScriptOptions(
+                    Kind: check.ApplyKind,
+                    Downgrade: check.IsDowngrade,
+                    ExpectedSha256: check.AssetSha256));
 
             // Persist after the helper starts so a failed spawn does not claim the build is installed.
             // If MSI UAC is cancelled later, tag may ahead of assembly — ShouldOffer re-offers when they differ.
@@ -617,6 +709,11 @@ public sealed class UpdateService
         }
     }
 
+    /// <summary>True when the downloaded bytes match the expected lowercase-hex digest.</summary>
+    private static bool HashMatches(byte[] bytes, string? expectedSha256) =>
+        !string.IsNullOrEmpty(expectedSha256)
+        && Convert.ToHexString(SHA256.HashData(bytes)).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     ///     Install directory and relaunch path for the apply helper. Mac bundles relaunch
     ///     the .app; a local Linux share install relaunches that copy; an AppImage relaunches
@@ -628,7 +725,7 @@ public sealed class UpdateService
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var exeName = OperatingSystem.IsWindows() ? "TitaniumInspector.exe" : "TitaniumInspector";
         var relaunchPath = Path.Combine(installDir, exeName);
-        if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(installDir, out var appBundle))
+        if (IsMacOs && TryFindMacAppBundle(installDir, out var appBundle))
         {
             // A .app update replaces the whole bundle from the DMG, so the install directory
             // is the bundle's parent (the swap target is the bundle itself); the zip path
@@ -654,10 +751,10 @@ public sealed class UpdateService
     {
         localShare = "";
         localExe = "";
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return false;
 
-        localShare = LinuxAppRelocation.DefaultInstallDir();
+        localShare = LinuxDefaultInstallDirProbe();
         if (!Directory.Exists(localShare) || !installDir.StartsWith(localShare, StringComparison.Ordinal))
             return false;
 
@@ -668,7 +765,9 @@ public sealed class UpdateService
     private static (string InstallDir, string RelaunchPath) PreferAppImageRelaunch(
         string installDir, string relaunchPath)
     {
-        var appImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        // Use the same APPDIR-gated check as the rest of the update path: a bare APPIMAGE from
+        // an inherited environment would point the apply script at another app's image.
+        var appImage = RunningAppImagePath();
         if (string.IsNullOrWhiteSpace(appImage))
             return (installDir, relaunchPath);
 
@@ -765,7 +864,7 @@ public sealed class UpdateService
     /// </summary>
     public static UpdateApplyKind DetectLinuxPackageKind(string baseDirectory)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
         {
             return UpdateApplyKind.Zip;
         }
@@ -796,12 +895,8 @@ public sealed class UpdateService
         return File.Exists("/usr/bin/dpkg") ? UpdateApplyKind.Deb : UpdateApplyKind.Zip;
     }
 
-    /// <summary>True when this process was started from an AppImage (<c>APPIMAGE</c> is set by the runtime).</summary>
-    public static bool IsRunningAppImage()
-    {
-        var path = Environment.GetEnvironmentVariable("APPIMAGE");
-        return !string.IsNullOrWhiteSpace(path);
-    }
+    /// <summary>True when this process was started from the AppImage its <c>APPIMAGE</c> names.</summary>
+    public static bool IsRunningAppImage() => RunningAppImagePath() is not null;
 
     internal static string PackageFileName(UpdateApplyKind kind, string? remoteVersion)
     {
@@ -862,7 +957,7 @@ public sealed class UpdateService
             return "win-x64";
         }
 
-        if (OperatingSystem.IsMacOS())
+        if (IsMacOs)
         {
             return arm ? "osx-arm64" : "osx-x64";
         }
@@ -877,8 +972,9 @@ public sealed class UpdateService
 
     /// <summary>
     ///     Picks the macOS payload. Inside a <c>.app</c> bundle the signed DMG is the only asset
-    ///     that can be applied without breaking the bundle seal; a portable (non-bundle) install
-    ///     keeps the folder zip overlay. Falls back to the zip when a release published no DMG.
+    ///     that can be applied without breaking the bundle seal, so a release without one offers
+    ///     no package at all: falling back to the zip would refuse only after the app has quit.
+    ///     A portable (non-bundle) install keeps the folder zip overlay.
     /// </summary>
     internal static (UpdateApplyKind Kind, ManifestAsset? Asset) ResolveMacBundleAsset(
         InspectorReleaseManifest manifest,
@@ -891,11 +987,11 @@ public sealed class UpdateService
             return (UpdateApplyKind.Zip, null);
         }
 
-        if (isMacAppBundle
-            && assets.TryGetValue(rid + ".dmg", out var dmg)
-            && !string.IsNullOrEmpty(dmg.Url))
+        if (isMacAppBundle)
         {
-            return (UpdateApplyKind.MacDmg, dmg);
+            return assets.TryGetValue(rid + ".dmg", out var dmg) && !string.IsNullOrEmpty(dmg.Url)
+                ? (UpdateApplyKind.MacDmg, dmg)
+                : (UpdateApplyKind.MacDmg, null);
         }
 
         return assets.TryGetValue(rid, out var zip) && !string.IsNullOrEmpty(zip.Url)
@@ -919,33 +1015,15 @@ public sealed class UpdateService
         }
 
         var rid = SuggestRid();
-        var linuxKind = DetectLinuxPackageKind(AppContext.BaseDirectory);
-        if (linuxKind == UpdateApplyKind.Deb
-            && assets.TryGetValue(rid + ".deb", out var deb)
-            && !string.IsNullOrEmpty(deb.Url))
-        {
-            return (UpdateApplyKind.Deb, deb);
-        }
-
-        if (linuxKind == UpdateApplyKind.Rpm
-            && assets.TryGetValue(rid + ".rpm", out var rpm)
-            && !string.IsNullOrEmpty(rpm.Url))
-        {
-            return (UpdateApplyKind.Rpm, rpm);
-        }
-
-        if (linuxKind == UpdateApplyKind.AppImage
-            && assets.TryGetValue(rid + ".AppImage", out var appImage)
-            && !string.IsNullOrEmpty(appImage.Url))
-        {
-            return (UpdateApplyKind.AppImage, appImage);
-        }
+        var linux = ResolveLinuxAsset(assets, rid, DetectLinuxPackageKind(AppContext.BaseDirectory));
+        if (linux is not null)
+            return linux.Value;
 
         // macOS .app installs must come from the signed, notarized DMG. The RID zip below is
         // publish output: ad-hoc apphost, no bundle seal. Overlaying it into a Developer ID
         // bundle breaks the page hashes and macOS kills the app on launch
         // (CODESIGNING / Invalid Page). Only fall back to the zip when no DMG is published.
-        if (OperatingSystem.IsMacOS() && TryFindMacAppBundle(AppContext.BaseDirectory, out _))
+        if (IsMacOs && TryFindMacAppBundle(AppContext.BaseDirectory, out _))
         {
             return ResolveMacBundleAsset(manifest, rid, isMacAppBundle: true);
         }
@@ -964,6 +1042,34 @@ public sealed class UpdateService
         }
 
         return (UpdateApplyKind.Zip, null);
+    }
+
+    /// <summary>
+    ///     The package for a Linux install kind, or null when this install kind does not apply so
+    ///     the caller can fall through to the portable formats.
+    /// </summary>
+    private static (UpdateApplyKind Kind, ManifestAsset? Asset)? ResolveLinuxAsset(
+        Dictionary<string, ManifestAsset> assets, string rid, UpdateApplyKind linuxKind)
+    {
+        static bool HasAsset(Dictionary<string, ManifestAsset> map, string key, out ManifestAsset asset) =>
+            map.TryGetValue(key, out asset!) && !string.IsNullOrEmpty(asset.Url);
+
+        switch (linuxKind)
+        {
+            case UpdateApplyKind.Deb when HasAsset(assets, rid + ".deb", out var deb):
+                return (UpdateApplyKind.Deb, deb);
+            case UpdateApplyKind.Rpm when HasAsset(assets, rid + ".rpm", out var rpm):
+                return (UpdateApplyKind.Rpm, rpm);
+            case UpdateApplyKind.AppImage:
+                // An AppImage can only be replaced by another AppImage. The RID zip would be
+                // written into the read-only squashfs mount, so offer nothing rather than a
+                // doomed overlay.
+                return HasAsset(assets, rid + ".AppImage", out var appImage)
+                    ? (UpdateApplyKind.AppImage, appImage)
+                    : (UpdateApplyKind.AppImage, null);
+            default:
+                return null;
+        }
     }
 
     private static async Task<InspectorReleaseManifest?> TryGetManifestAsync(
@@ -1090,23 +1196,45 @@ public sealed class ManifestAsset
     public string? Sha256 { get; set; }
 }
 
+/// <summary>
+/// The per-update options the generated apply helper needs beyond the paths and versions, which
+/// are the same for every apply. Grouped so the script builders keep a readable signature.
+/// </summary>
+public sealed record UpdateScriptOptions(
+    UpdateApplyKind Kind = UpdateApplyKind.Zip,
+    bool Downgrade = false,
+    string? ExpectedSha256 = null)
+{
+    public static UpdateScriptOptions ForKind(UpdateApplyKind kind) => new(kind);
+}
+
 /// <summary>Spawns a detached helper that applies an update after this process exits.</summary>
 public static class UpdateApplyHelper
 {
+    /// <summary>Failure exit at the top level of a generated bash script.</summary>
+    private const string BashExitFailure = "  exit 1";
+
+    /// <summary>Failure exit inside a nested block (two extra spaces of indentation).</summary>
+    private const string BashExitFailureNested = "    exit 1";
+
     public static void StartDetached(
         int pid,
-        UpdateApplyKind kind,
         string packagePath,
         string installDir,
         string relaunchPath,
         string version,
-        string channel)
+        string channel,
+        UpdateScriptOptions? options = null)
     {
         var workDir = Path.GetDirectoryName(packagePath) ?? Path.GetTempPath();
+        options ??= new UpdateScriptOptions();
         if (OperatingSystem.IsWindows())
         {
             var ps1 = Path.Combine(workDir, "apply-update.ps1");
-            File.WriteAllText(ps1, BuildWindowsScript(pid, kind, packagePath, installDir, relaunchPath, version, channel), Encoding.UTF8);
+            File.WriteAllText(
+                ps1,
+                BuildWindowsScript(pid, options.Kind, packagePath, installDir, relaunchPath, version, channel),
+                Encoding.UTF8);
             Process.Start(new ProcessStartInfo
             {
                 // Absolute path: Sonar S4036 (PATH lookup for powershell.exe is a vulnerability).
@@ -1121,7 +1249,10 @@ public static class UpdateApplyHelper
         }
 
         var sh = Path.Combine(workDir, "apply-update.sh");
-        File.WriteAllText(sh, BuildUnixScript(pid, packagePath, installDir, relaunchPath, version, channel, kind), new UTF8Encoding(false));
+        File.WriteAllText(
+            sh,
+            BuildUnixScript(pid, packagePath, installDir, relaunchPath, version, channel, options),
+            new UTF8Encoding(false));
         Process.Start(new ProcessStartInfo
         {
             FileName = "/bin/bash",
@@ -1192,8 +1323,9 @@ public static class UpdateApplyHelper
         string relaunchPath,
         string version,
         string channel,
-        UpdateApplyKind kind = UpdateApplyKind.Zip)
+        UpdateScriptOptions? options = null)
     {
+        options ??= new UpdateScriptOptions();
         var plistVersion = StripPrereleaseSuffix(version);
         var sb = new StringBuilder();
         sb.AppendLine("#!/usr/bin/env bash");
@@ -1206,13 +1338,13 @@ public static class UpdateApplyHelper
         sb.AppendLine($"plist_version={BashQuote(plistVersion)}");
         sb.AppendLine("while kill -0 \"$pid\" 2>/dev/null; do sleep 0.4; done");
         sb.AppendLine("sleep 1");
-        if (kind == UpdateApplyKind.AppImage)
+        if (options.Kind == UpdateApplyKind.AppImage)
         {
             // Replace the image atomically: write a sibling temp file, rename over the target,
             // and keep one backup until the new process is confirmed alive.
             sb.AppendLine("if [[ ! -w \"$(dirname \"$relaunch\")\" ]]; then");
             sb.AppendLine("  echo \"Cannot replace $relaunch: folder is not writable.\" >&2");
-            sb.AppendLine("  exit 1");
+            sb.AppendLine(BashExitFailure);
             sb.AppendLine("fi");
             sb.AppendLine("tmp=\"$relaunch.new.$$\"");
             sb.AppendLine("cp -f \"$package\" \"$tmp\"");
@@ -1235,21 +1367,35 @@ public static class UpdateApplyHelper
             sb.AppendLine("    nohup \"$relaunch\" >/dev/null 2>&1 &");
             sb.AppendLine("  fi");
             sb.AppendLine("  echo 'The updated AppImage did not start; restored the previous version.' >&2");
-            sb.AppendLine("  exit 1");
+            sb.AppendLine(BashExitFailure);
             sb.AppendLine("fi");
-            sb.AppendLine($"echo 'Updated Inspector to {version} ({channel}).'");
+            sb.AppendLine($"echo 'Updated Inspector to '\"$version\"' ({channel}).'");
             return sb.ToString();
         }
 
-        if (kind is UpdateApplyKind.Deb or UpdateApplyKind.Rpm)
+        if (options.Kind is UpdateApplyKind.Deb or UpdateApplyKind.Rpm)
         {
             // Use the distribution tool so a release that adds a dependency still installs.
             // apt-get needs a path (absolute or ./-prefixed); $package is absolute.
             sb.AppendLine("if [[ \"$package\" != /* ]]; then package=\"./$package\"; fi");
-            if (kind == UpdateApplyKind.Deb)
+            if (!string.IsNullOrWhiteSpace(options.ExpectedSha256))
             {
+                // Verify again here: the file sat on disk between the download check and this
+                // root install, so a swap in that window would otherwise be installed as root.
+                sb.AppendLine($"expected_sha={BashQuote(options.ExpectedSha256.ToLowerInvariant())}");
+                sb.AppendLine("actual_sha=$(sha256sum \"$package\" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 \"$package\" | cut -d' ' -f1)");
+                sb.AppendLine("if [[ \"$actual_sha\" != \"$expected_sha\" ]]; then");
+                sb.AppendLine("  echo 'The downloaded package changed after it was verified; refusing to install it.' >&2");
+                sb.AppendLine(BashExitFailure);
+                sb.AppendLine("fi");
+            }
+
+            if (options.Kind == UpdateApplyKind.Deb)
+            {
+                // --allow-downgrades makes a deliberate channel switch work on apt; it is a
+                // no-op for an upgrade. The dpkg fallback needs no flag.
                 sb.AppendLine("if [[ -x /usr/bin/apt-get ]]; then");
-                sb.AppendLine("  tool=/usr/bin/apt-get; tool_args=(install -y \"$package\")");
+                sb.AppendLine("  tool=/usr/bin/apt-get; tool_args=(install -y --allow-downgrades \"$package\")");
                 sb.AppendLine("else");
                 sb.AppendLine("  tool=/usr/bin/dpkg; tool_args=(-i \"$package\")");
                 sb.AppendLine("fi");
@@ -1257,11 +1403,13 @@ public static class UpdateApplyHelper
             else
             {
                 sb.AppendLine("if [[ -x /usr/bin/dnf ]]; then");
-                sb.AppendLine("  tool=/usr/bin/dnf; tool_args=(install -y \"$package\")");
+                sb.AppendLine(options.Downgrade
+                    ? "  tool=/usr/bin/dnf; tool_args=(downgrade -y \"$package\")"
+                    : "  tool=/usr/bin/dnf; tool_args=(install -y \"$package\")");
                 sb.AppendLine("elif [[ -x /usr/bin/zypper ]]; then");
-                sb.AppendLine("  tool=/usr/bin/zypper; tool_args=(--non-interactive install --allow-unsigned-rpm \"$package\")");
+                sb.AppendLine("  tool=/usr/bin/zypper; tool_args=(--non-interactive install --oldpackage --allow-unsigned-rpm \"$package\")");
                 sb.AppendLine("else");
-                sb.AppendLine("  tool=/usr/bin/rpm; tool_args=(-Uvh \"$package\")");
+                sb.AppendLine("  tool=/usr/bin/rpm; tool_args=(-Uvh --oldpackage \"$package\")");
                 sb.AppendLine("fi");
             }
 
@@ -1286,7 +1434,7 @@ public static class UpdateApplyHelper
             return sb.ToString();
         }
 
-        if (kind == UpdateApplyKind.MacDmg)
+        if (options.Kind == UpdateApplyKind.MacDmg)
         {
             AppendMacDmgApplyScript(sb, channel);
             return sb.ToString();
@@ -1294,7 +1442,7 @@ public static class UpdateApplyHelper
 
         sb.AppendLine("if [[ ! -w \"$install_dir\" && \"$relaunch\" != *.app ]]; then");
         sb.AppendLine("  echo \"Cannot update $install_dir (not writable). Use the .deb or .rpm package.\" >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("tmp=$(mktemp -d)");
         sb.AppendLine("unzip -qo \"$package\" -d \"$tmp\"");
@@ -1306,7 +1454,7 @@ public static class UpdateApplyHelper
         sb.AppendLine("  echo 'This release has no macOS disk image; refusing to overlay the zip into the app bundle.' >&2");
         sb.AppendLine("  echo 'Download the DMG from the release page and drag Titanium Inspector to Applications.' >&2");
         sb.AppendLine("  rm -rf \"$tmp\"");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("mkdir -p \"$install_dir\"");
         // Linux zip installs through 8.0.5 bundled libssl/libcrypto. Drop them before the
@@ -1347,11 +1495,12 @@ public static class UpdateApplyHelper
     {
         sb.AppendLine("if [[ \"$relaunch\" != *.app ]]; then");
         sb.AppendLine("  echo 'Update payload is a DMG but this install is not an app bundle.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
-        // Detach any stale mount of the same volume before attaching.
         sb.AppendLine("mount_root=''");
-        sb.AppendLine("stage=$(mktemp -d)");
+        // Stage beside the destination so the final move is a same-volume rename, and so an
+        // unwritable Applications folder fails before the installed app is touched.
+        sb.AppendLine("stage=$(mktemp -d \"$(dirname \"$relaunch\")/.ti-update.XXXXXX\")");
         sb.AppendLine("cleanup_mac() {");
         sb.AppendLine("  if [[ -n \"$mount_root\" && -d \"$mount_root\" ]]; then");
         sb.AppendLine("    hdiutil detach \"$mount_root\" -quiet >/dev/null 2>&1 \\");
@@ -1359,14 +1508,18 @@ public static class UpdateApplyHelper
         sb.AppendLine("  fi");
         sb.AppendLine("  rm -rf \"$stage\"");
         sb.AppendLine("}");
-        sb.AppendLine("trap cleanup_mac EXIT");
+        // Any exit path that fails must bring the app back up, otherwise the user is left with
+        // no Inspector at all and no explanation.
+        sb.AppendLine("trap 'rc=$?; cleanup_mac; if [[ $rc -ne 0 && -d \"$relaunch\" ]]; then open \"$relaunch\" || true; fi' EXIT");
         sb.AppendLine("attach_out=$(hdiutil attach \"$package\" -nobrowse -readonly 2>/dev/null) || {");
         sb.AppendLine("  echo \"Could not mount the update disk image.\" >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("}");
         sb.AppendLine("mount_root=$(printf '%s\\n' \"$attach_out\" | awk -F'\\t' '/\\/Volumes\\//{print $NF; exit}')");
+        // The fallback must not abort the script on an empty match under set -e; the check
+        // below turns an empty result into a readable message instead.
         sb.AppendLine("if [[ -z \"$mount_root\" || ! -d \"$mount_root\" ]]; then");
-        sb.AppendLine("  mount_root=$(printf '%s\\n' \"$attach_out\" | grep -o '/Volumes/.*' | tail -1)");
+        sb.AppendLine("  mount_root=$(printf '%s\\n' \"$attach_out\" | grep -o '/Volumes/.*' | tail -1 || true)");
         sb.AppendLine("fi");
         sb.AppendLine("src_app=''");
         sb.AppendLine("if [[ -n \"$mount_root\" && -d \"$mount_root\" ]]; then");
@@ -1376,20 +1529,20 @@ public static class UpdateApplyHelper
         sb.AppendLine("fi");
         sb.AppendLine("if [[ -z \"$src_app\" ]]; then");
         sb.AppendLine("  echo 'No application bundle inside the update disk image.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         // Stage beside the destination so the swap is a rename on the same volume.
         sb.AppendLine("parent=$(dirname \"$relaunch\")");
         sb.AppendLine("rm -rf \"$stage\"/app");
         sb.AppendLine("ditto \"$src_app\" \"$stage/app\" || {");
         sb.AppendLine("  echo 'Could not copy the update payload out of the disk image.' >&2");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("}");
         // Never replace a good install with a payload whose seal does not validate.
         sb.AppendLine("if command -v codesign >/dev/null 2>&1; then");
         sb.AppendLine("  if ! codesign --verify --deep --strict \"$stage/app\" >/dev/null 2>&1; then");
         sb.AppendLine("    echo 'Update payload failed code-signature verification; keeping the installed copy.' >&2");
-        sb.AppendLine("    exit 1");
+        sb.AppendLine(BashExitFailureNested);
         sb.AppendLine("  fi");
         sb.AppendLine("fi");
         sb.AppendLine("chmod -R u+w \"$relaunch\" 2>/dev/null || true");
@@ -1400,13 +1553,13 @@ public static class UpdateApplyHelper
         sb.AppendLine("  had_previous=1");
         sb.AppendLine("  mv \"$relaunch\" \"$backup\" || {");
         sb.AppendLine("    echo 'Could not move the installed app aside for the update.' >&2");
-        sb.AppendLine("    exit 1");
+        sb.AppendLine(BashExitFailureNested);
         sb.AppendLine("  }");
         sb.AppendLine("fi");
         sb.AppendLine("if ! mv \"$stage/app\" \"$relaunch\"; then");
         sb.AppendLine("  echo 'Could not place the updated app.' >&2");
         sb.AppendLine("  if [[ \"$had_previous\" == 1 ]]; then rm -rf \"$relaunch\"; mv \"$backup\" \"$relaunch\" || true; fi");
-        sb.AppendLine("  exit 1");
+        sb.AppendLine(BashExitFailure);
         sb.AppendLine("fi");
         sb.AppendLine("rm -rf \"$backup\"");
         // Drop the quarantine flag the browser-facing download path may have set.

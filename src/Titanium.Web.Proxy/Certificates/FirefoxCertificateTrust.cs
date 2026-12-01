@@ -619,6 +619,45 @@ public static class FirefoxCertificateTrust
         UntrustDefaultProfile(friendlyName, new ProcessRunner());
 
     /// <summary>
+    ///     Removes the CA nickname from every installed Firefox profile NSS DB. Firefox keeps a
+    ///     separate trust entry per profile, so clearing only the default one leaves the CA
+    ///     trusted in any other profile the user opens.
+    /// </summary>
+    public static bool UntrustInstalledProfiles(string friendlyName) =>
+        UntrustInstalledProfiles(friendlyName, new ProcessRunner());
+
+    internal static bool UntrustInstalledProfiles(string friendlyName, IProcessRunner runner)
+    {
+        // certutil against a live profile DB can hang indefinitely.
+        if (IsFirefoxProcessRunning())
+            return false;
+
+        var certutil = UnixCertificateTrust.FindCertutil(runner);
+        if (certutil is null)
+            return false;
+
+        var removed = false;
+        foreach (var profileDir in ListInstalledProfileDirectories())
+        {
+            if (!File.Exists(Path.Combine(profileDir, "cert9.db")) &&
+                !File.Exists(Path.Combine(profileDir, "cert8.db")))
+                continue;
+
+            try
+            {
+                var result = runner.Run(certutil, $"-d sql:\"{profileDir}\" -D -n \"{Escape(friendlyName)}\"");
+                removed |= result is { Succeeded: true };
+            }
+            catch
+            {
+                // ignore per-profile failures; the remaining profiles still get cleared
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>
     ///     Clears enterprise-roots policy/prefs (HKCU / user.js). Does <b>not</b> run NSS
     ///     <c>certutil</c> — that can hang for minutes on a locked Firefox profile and blocked
     ///     Clear/reinstall on "Finishing root CA removal…". Use Trust/Untrust Firefox for NSS.

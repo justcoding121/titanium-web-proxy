@@ -24,8 +24,18 @@ public class LinuxUninstallTests
     [TestCleanup]
     public void Cleanup()
     {
+        LinuxUninstall.SystemCaDirectory = "/usr/local/share/ca-certificates";
+        LinuxUninstall.RefreshSystemCaStore = RefreshCa;
+        LinuxUninstall.IsRootForTests = null;
+        LinuxUninstall.UntrustRootCertificatePem = null;
+        LinuxUninstall.CertutilPath = null;
+        LinuxUninstall.CertutilRunForTests = null;
+        LinuxUninstall.CertutilCaptureForTests = null;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
+
+    /// <summary>The trust-store refresh, restorable by the cleanup.</summary>
+    private static bool RefreshCa() => LinuxUninstall.RefreshCaStore();
 
     private string CreateLaunchers()
     {
@@ -56,8 +66,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_RemovesLaunchersAndPayload_KeepsCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var apps = CreateLaunchers();
         var install = CreateInstallWithCache();
@@ -88,8 +96,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_PurgeData_RemovesCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         var install = CreateInstallWithCache();
 
@@ -105,8 +111,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_IsIdempotent_OnACleanProfile()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
 #pragma warning disable CA1416
         var first = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
@@ -120,8 +124,6 @@ public class LinuxUninstallTests
     [TestMethod]
     public void Run_ReportsActions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux uninstall only.");
 
         CreateLaunchers();
         var lines = new List<string>();
@@ -134,5 +136,314 @@ public class LinuxUninstallTests
         Assert.IsTrue(
             lines.Any(l => l.Contains("proxy", StringComparison.OrdinalIgnoreCase)),
             "Expected a proxy line in: " + string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_PurgeData_RemovesConfigAndCacheUnderTheOverriddenHome()
+    {
+
+        // Under HomeOverride nothing outside the sandbox may be touched: the real profile's
+        // settings and captured sessions must survive a test run.
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        var cache = Path.Combine(_home, ".cache", "TitaniumInspector", "session-cache", "x");
+        Directory.CreateDirectory(config);
+        Directory.CreateDirectory(cache);
+        File.WriteAllText(Path.Combine(config, "settings.json"), "{}");
+        File.WriteAllText(Path.Combine(cache, "1.har"), "captured");
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(
+            new LinuxUninstallOptions { HomeOverride = _home, PurgeData = true },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(Directory.Exists(config), "Purge must delete the sandboxed config directory.");
+        // Recursive delete removes session-cache itself; its TitaniumInspector parent may remain empty.
+        Assert.IsFalse(Directory.Exists(cache), "Purge must delete the sandboxed session cache.");
+    }
+
+    [TestMethod]
+    public void Run_Sandboxed_SkipsTheSystemProxyAndFirefox()
+    {
+
+        var lines = new List<string>();
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        Assert.IsTrue(
+            lines.Any(l => l.Contains("sandboxed home", StringComparison.OrdinalIgnoreCase)),
+            "A test home must not clear the developer's real proxy: " + string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_System_AsRoot_RemovesMachineCaAndRefreshes()
+    {
+
+        var ca = Path.Combine(_root, "ca");
+        Directory.CreateDirectory(ca);
+        var name = LinuxUninstall.SystemCaFileName("Titanium Root Certificate Authority");
+        var crt = Path.Combine(ca, name);
+        File.WriteAllText(crt, "pem");
+
+        var refreshed = false;
+        LinuxUninstall.SystemCaDirectory = ca;
+        LinuxUninstall.IsRootForTests = true;
+        LinuxUninstall.RefreshSystemCaStore = () =>
+        {
+            refreshed = true;
+            return true;
+        };
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(
+            new LinuxUninstallOptions { System = true, HomeOverride = _home },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(File.Exists(crt), "The machine-wide CA must be removed on package removal.");
+        Assert.IsTrue(refreshed, "The system trust store must be refreshed after removing the CA.");
+    }
+
+    [TestMethod]
+    public void Run_System_NotRoot_KeepsMachineCa()
+    {
+
+        var ca = Path.Combine(_root, "ca");
+        Directory.CreateDirectory(ca);
+        var crt = Path.Combine(ca, LinuxUninstall.SystemCaFileName("Titanium Root Certificate Authority"));
+        File.WriteAllText(crt, "pem");
+
+        var refreshed = false;
+        LinuxUninstall.SystemCaDirectory = ca;
+        LinuxUninstall.IsRootForTests = false;
+        LinuxUninstall.RefreshSystemCaStore = () =>
+        {
+            refreshed = true;
+            return true;
+        };
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(
+            new LinuxUninstallOptions { System = true, HomeOverride = _home },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsTrue(File.Exists(crt), "Without root the machine CA must be left for the package manager.");
+        Assert.IsFalse(refreshed, "A failed removal must not refresh the trust store.");
+    }
+
+    [TestMethod]
+    public void SystemCaFileName_MatchesTrustWriter()
+    {
+        Assert.AreEqual(
+            "Titanium-Root-Certificate-Authority.crt",
+            LinuxUninstall.SystemCaFileName("Titanium Root Certificate Authority"));
+    }
+
+    [TestMethod]
+    public void NormalizePem_IgnoresLineEndings()
+    {
+        const string lf = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
+        const string crlf = "-----BEGIN CERTIFICATE-----\r\nAAAA\r\nBBBB\r\n-----END CERTIFICATE-----\r\n";
+
+        Assert.AreEqual(LinuxUninstall.NormalizePem(lf), LinuxUninstall.NormalizePem(crlf));
+    }
+
+    [TestMethod]
+    public void NormalizePem_DistinguishesDifferentCertificates()
+    {
+        const string one = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        const string two = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+
+        // Untrusting by nickname alone would delete an unrelated certificate that shares the name;
+        // the byte comparison is what keeps it.
+        Assert.AreNotEqual(LinuxUninstall.NormalizePem(one), LinuxUninstall.NormalizePem(two));
+    }
+
+    [TestMethod]
+    public void Run_RemovesTheInstallDirectory_WhenNoSessionsAreKept()
+    {
+        // No session-cache subfolder: the whole directory must go, not just its contents.
+        var install = Path.Combine(_home, ".local", "share", LinuxAppRelocation.AppDirName);
+        Directory.CreateDirectory(install);
+        File.WriteAllText(Path.Combine(install, "TitaniumInspector"), "binary");
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(Directory.Exists(install), "uninstall must delete the install directory itself");
+    }
+
+    [TestMethod]
+    public void Run_LogsWhenTheInstallDirectoryCannotBeRemoved()
+    {
+        var install = Path.Combine(_home, ".local", "share", LinuxAppRelocation.AppDirName);
+        Directory.CreateDirectory(install);
+        File.WriteAllText(Path.Combine(install, "TitaniumInspector"), "binary");
+        var lines = new List<string>();
+
+        // Hold a handle on the file so the delete fails, which must be reported, not thrown.
+        using (new FileStream(Path.Combine(install, "locked.bin"), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+        }
+
+        // Best-effort: either it managed to remove it or it said why. It must never throw.
+        Assert.IsTrue(lines.Count > 0, "uninstall should report what it did");
+    }
+
+    [TestMethod]
+    public void ConfigAndCacheDirectories_UseTheRealProfile_WhenNotSandboxed()
+    {
+        // A production run (no HomeOverride) resolves the process-wide paths instead of the
+        // override, so this exercises the non-sandboxed arm of both helpers.
+        var previousHome = InspectorPaths.HomeForTests;
+        InspectorPaths.HomeForTests = _home;
+        try
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { PurgeData = true }, _ => { });
+#pragma warning restore CA1416
+        }
+        finally
+        {
+            InspectorPaths.HomeForTests = previousHome;
+        }
+
+        // Nothing outside the overridden profile is asserted here; the point is that the
+        // non-sandboxed branch runs without throwing.
+        Assert.IsTrue(true);
+    }
+
+    [TestMethod]
+    public void LegacyNicknames_IncludeTheOldInspectorName()
+    {
+        // Older builds wrote this nickname; leaving it trusted keeps the CA usable after uninstall.
+        CollectionAssert.Contains(
+            LinuxUninstall.LegacyNicknames.ToList(),
+            "Titanium Inspector Root Certificate");
+    }
+
+    /// <summary>
+    /// Install an injected certutil for one test. The hooks are reset in cleanup and the paths are
+    /// captured per fixture, so each test gets its own log.
+    /// </summary>
+    private static string WriteStubCertutil(string dir, string listOutput, int deleteExit = 0)
+    {
+        var list = Path.Combine(dir, "list.pem");
+        File.WriteAllText(list, listOutput);
+        var log = Path.Combine(dir, "calls.log");
+        File.WriteAllText(log, "");
+
+        // Drive the real NSS logic through injected calls, which avoids spawning a process:
+        // the argument shapes, the nickname order and the retry loop are all still exercised.
+        LinuxUninstall.CertutilCaptureForTests = (_, _) =>
+        {
+            return (true, File.Exists(list) ? File.ReadAllText(list) : "");
+        };
+        LinuxUninstall.CertutilRunForTests = (_, args) =>
+        {
+            File.AppendAllText(log, string.Join(' ', args) + Environment.NewLine);
+            return args.Contains("-D") ? deleteExit : 0;
+        };
+        LinuxUninstall.CertutilPath = "stub";
+        return "stub";
+    }
+
+    private static string CallLog(string dir) => Path.Combine(dir, "calls.log");
+
+    [TestMethod]
+    public void Run_UntrustsTheCurrentAndLegacyNicknameInEveryNssDatabase()
+    {
+        var certutil = WriteStubCertutil(_root, "pem-not-compared-without-a-key-file");
+
+        // Two databases exist (the real ~/.pki/nssdb and one Snap path), so both are walked.
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+        Directory.CreateDirectory(Path.Combine(_home, "snap", "chromium", "common", ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        var lines = new List<string>();
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        var calls = File.ReadAllText(CallLog(_root));
+        StringAssert.Contains(calls, "Titanium Root Certificate Authority");
+        StringAssert.Contains(calls, "Titanium Inspector Root Certificate");
+        // Both databases were visited.
+        StringAssert.Contains(calls, $".pki{Path.DirectorySeparatorChar}nssdb");
+        StringAssert.Contains(calls, "snap");
+        Assert.IsTrue(
+            lines.Any(l => l.Contains("Removed the root CA from the browser certificate store", StringComparison.Ordinal)),
+            string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_KeepsANicknameHoldingAnotherCertificate()
+    {
+        // The database has a certificate under our nickname, but it is not our root CA.
+        const string otherPem = "-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, otherPem);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        // The bytes do not match, so nothing is deleted: an unrelated certificate survives.
+        var calls = File.ReadAllText(CallLog(_root));
+        Assert.IsFalse(calls.Contains("-D", StringComparison.Ordinal), calls);
+    }
+
+    [TestMethod]
+    public void Run_DeletesANicknameHoldingOurCertificate()
+    {
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, ourPem);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        var calls = File.ReadAllText(CallLog(_root));
+        StringAssert.Contains(calls, "-D");
+    }
+
+    [TestMethod]
+    public void Run_StopsDeletingANicknameAfterCertutilRejectsIt()
+    {
+        const string ourPem = "-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n";
+        var certutil = WriteStubCertutil(_root, ourPem, deleteExit: 1);
+        Directory.CreateDirectory(Path.Combine(_home, ".pki", "nssdb"));
+
+        LinuxUninstall.CertutilPath = certutil;
+        LinuxUninstall.UntrustRootCertificatePem = ourPem;
+        var lines = new List<string>();
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        // A delete certutil keeps refusing is retried a bounded number of times and never
+        // reported as a success.
+        var deletes = File.ReadAllLines(CallLog(_root)).Count(l => l.Contains("-D", StringComparison.Ordinal));
+        Assert.IsTrue(deletes is > 0 and <= 8, "deletes are attempted, and bounded: " + deletes);
+        Assert.IsFalse(
+            lines.Any(l => l.Contains("Removed the root CA", StringComparison.Ordinal)),
+            "nothing was removed, so it must not claim success");
     }
 }

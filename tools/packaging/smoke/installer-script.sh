@@ -63,9 +63,17 @@ echo captured > "$cache/1.har"
 sh "$script" --from-file "$img" >/dev/null 2>&1 || { echo "ASSERT: reinstall failed" >&2; exit 1; }
 [ -f "$cache/1.har" ] || { echo "ASSERT: reinstall deleted captured sessions" >&2; exit 1; }
 
+# A crashed Inspector must not leave browsers pointed at a dead loopback port, so the
+# installer adds an XDG autostart cleanup entry when the payload ships the helper.
+autostart="$HOME/.config/autostart/titanium-inspector-clear-proxy.desktop"
+if [ -f "$HOME/.local/share/TitaniumInspector/titanium-inspector-clear" ]; then
+  [ -f "$autostart" ] || { echo "ASSERT: autostart clear-proxy entry missing" >&2; exit 1; }
+fi
+
 sh "$script" --uninstall >/dev/null 2>&1 || true
 [ ! -e "$HOME/.local/bin/titanium-inspector" ] || { echo "ASSERT: uninstall left the wrapper" >&2; exit 1; }
 [ ! -e "$entry" ] || { echo "ASSERT: uninstall left the desktop entry" >&2; exit 1; }
+[ ! -e "$autostart" ] || { echo "ASSERT: uninstall left the autostart entry" >&2; exit 1; }
 [ -f "$cache/1.har" ] || { echo "ASSERT: uninstall deleted captured sessions" >&2; exit 1; }
 
 echo "installer inspector ok"

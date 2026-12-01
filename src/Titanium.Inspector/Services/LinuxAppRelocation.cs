@@ -30,9 +30,13 @@ internal static class LinuxAppRelocation
     /// <summary>Freedesktop icon name shared by the desktop entry and the deb/rpm packages.</summary>
     internal const string IconId = "titanium-inspector";
 
-    /// <summary>Command line of a package install, if one is present.</summary>
-    internal static string PackageExecutableForTests { get; set; } = "/opt/titanium-inspector/TitaniumInspector";
+    /// <summary>
+    ///     Command line of a package install, if one is present. Tests override it; production
+    ///     reads it to decide whether a package already owns the launcher.
+    /// </summary>
+    internal static string PackageExecutablePath { get; set; } = "/opt/titanium-inspector/TitaniumInspector";
     private const string UserLocalDirName = ".local";
+    private const string ShareDirName = "share";
 
     /// <summary>Unit tests set this so the AppImage decision runs on the Windows coverage host.</summary>
     internal static bool TreatAsLinuxForTests { get; set; }
@@ -82,7 +86,7 @@ internal static class LinuxAppRelocation
         if (overridePath is not null)
             return overridePath.Length > 0 && File.Exists(overridePath);
 
-        return File.Exists(PackageExecutableForTests);
+        return File.Exists(PackageExecutablePath);
     }
 
     /// <summary>
@@ -92,6 +96,11 @@ internal static class LinuxAppRelocation
     public static bool ShouldOfferInstall(InspectorSettings settings)
     {
         if ((!OperatingSystem.IsLinux() && !TreatAsLinuxForTests) || !IsRunningFromAppImage())
+            return false;
+
+        // A package already owns the launcher: offering a local install would write ~/.local
+        // files that shadow the package and point at a copy dpkg/rpm does not track.
+        if (IsPackageInstallPresent())
             return false;
 
         if (!settings.LinuxAppImageInstallPromptDismissed)
@@ -134,7 +143,7 @@ internal static class LinuxAppRelocation
     public static string DefaultInstallDir()
     {
         var home = Home;
-        return Path.Combine(home, UserLocalDirName, "share", AppDirName);
+        return Path.Combine(home, UserLocalDirName, ShareDirName, AppDirName);
     }
 
     [SupportedOSPlatform("linux")]
@@ -377,17 +386,16 @@ internal static class LinuxAppRelocation
         try
         {
             var home = registrationRoot ?? Home;
-            var apps = Path.Combine(home, UserLocalDirName, "share", "applications");
+            var apps = Path.Combine(home, UserLocalDirName, ShareDirName, "applications");
             Directory.CreateDirectory(apps);
             var exe = Path.Combine(installDir, ExeName);
             var desktop = Path.Combine(apps, "titanium-inspector.desktop");
-            var quoted = "\"" + exe.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
             File.WriteAllText(desktop,
                 "[Desktop Entry]\n" +
                 "Type=Application\n" +
                 "Name=Titanium Inspector\n" +
                 "Comment=Desktop MITM traffic debugger\n" +
-                "Exec=" + quoted + "\n" +
+                "Exec=" + EscapeDesktopExec(exe) + "\n" +
                 "TryExec=" + exe + "\n" +
                 "Icon=" + IconId + "\n" +
                 "Terminal=false\n" +
@@ -403,6 +411,23 @@ internal static class LinuxAppRelocation
     }
 
     /// <summary>
+    ///     Quote and escape a path for a desktop entry <c>Exec=</c> value, per the Desktop Entry
+    ///     spec: inside quotes escape <c>\</c>, <c>"</c>, <c>`</c> and <c>$</c>, then escape
+    ///     <c>%</c> because it starts a field code. A path containing either otherwise produces
+    ///     an entry that will not launch.
+    /// </summary>
+    internal static string EscapeDesktopExec(string path)
+    {
+        var escaped = path
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("`", "\\`", StringComparison.Ordinal)
+            .Replace("$", "\\$", StringComparison.Ordinal)
+            .Replace("%", "%%", StringComparison.Ordinal);
+        return "\"" + escaped + "\"";
+    }
+
+    /// <summary>
     ///     Copies the hicolor icon set from the AppImage mount into the user's icon theme so the
     ///     desktop entry shows the app icon instead of a generic placeholder.
     /// </summary>
@@ -412,11 +437,11 @@ internal static class LinuxAppRelocation
         try
         {
             var home = registrationRoot ?? Home;
-            var source = Path.Combine(appImageRoot, "usr", "share", "icons", "hicolor");
+            var source = Path.Combine(appImageRoot, "usr", ShareDirName, "icons", "hicolor");
             if (!Directory.Exists(source))
                 return;
 
-            var target = Path.Combine(home, UserLocalDirName, "share", "icons", "hicolor");
+            var target = Path.Combine(home, UserLocalDirName, ShareDirName, "icons", "hicolor");
             var copied = false;
             foreach (var sizeDir in Directory.GetDirectories(source))
             {

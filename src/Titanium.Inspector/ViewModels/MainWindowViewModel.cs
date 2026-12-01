@@ -728,7 +728,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         // would shadow it with a copy the package manager does not track.
         if (LinuxAppRelocation.IsPackageInstallPresent())
         {
-            var packageExe = LinuxAppRelocation.PackageExecutableForTests;
+            var packageExe = LinuxAppRelocation.PackageExecutablePath;
             var openPackaged = await SimpleConfirmDialog.ShowAsync(
                 TryGetMainWindow(),
                 "Titanium Inspector is already installed",
@@ -737,7 +737,13 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 cancel: "Stay on AppImage",
                 height: 240).ConfigureAwait(true);
             if (!openPackaged)
+            {
+                // Remember the choice, the same way "Open installed app" does, so the prompt
+                // does not come back on the next launch.
+                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+                _settings.Save();
                 return false;
+            }
 
             LinuxAppRelocation.RelaunchInstalled(Path.GetDirectoryName(packageExe)!);
             _settings.Current.LinuxAppImageInstallPromptDismissed = true;
@@ -1860,6 +1866,18 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public ICommand UninstallLinuxCommand { get; }
 
     /// <summary>Drives menu items that only make sense on Linux.</summary>
+    /// <remarks>
+    /// Read by an Avalonia <c>{Binding IsLinuxHost}</c>, which needs an instance property; the
+    /// binding engine does not read a static one.
+    /// </remarks>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Minor Code Smell",
+        "S2325:Methods and properties that don't access instance data should be static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
     public bool IsLinuxHost => OperatingSystem.IsLinux();
     public ICommand OpenDocumentationCommand { get; }
     public ICommand OpenReportIssueCommand { get; }

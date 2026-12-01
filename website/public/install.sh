@@ -93,8 +93,13 @@ resolve_base_url() {
         return 0
     fi
 
+    # The newest *beta* tag matches the app's beta channel, and every stable ships after its
+    # beta. Split the curl out of the pipeline so an API failure is reported as one instead of
+    # looking like "no beta release".
     api="https://api.github.com/repos/${REPO}/releases?per_page=20"
-    tag=$(curl -fsSL "$api" 2>/dev/null \
+    json=$(curl -fsSL "$api" 2>/dev/null) \
+        || die "could not reach the GitHub API (offline or rate limited). Retry later, or pass --version X."
+    tag=$(printf '%s\n' "$json" \
         | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*beta[^"]*\)".*/\1/p' \
         | head -n 1)
     [ -n "$tag" ] || die "could not find a beta release. Try --channel stable."
@@ -121,8 +126,12 @@ verify_download() {
         | sed -n 's/^fpr:::::::::\(.*\):$/\1/p' | head -n 1)
     [ "$actual" = "$KEY_FINGERPRINT" ] || die "signing key fingerprint mismatch: $actual"
 
-    gpg --batch --verify "$work/SHA256SUMS.asc" "$work/SHA256SUMS" >/dev/null 2>&1 \
+    # The embedded fingerprint is not enough: the signature must come from that key, or a
+    # substituted SHA256SUMS.asc signed by any other key would verify.
+    status=$(gpg --batch --status-fd 1 --verify "$work/SHA256SUMS.asc" "$work/SHA256SUMS" 2>/dev/null) \
         || die "SHA256SUMS signature verification failed"
+    printf '%s\n' "$status" | grep -q "^\[GNUPG:\] VALIDSIG .* ${KEY_FINGERPRINT}\$" \
+        || die "SHA256SUMS was not signed by the Titanium release key"
 
     line=$(grep " ${asset}\$" "$work/SHA256SUMS" || true)
     [ -n "$line" ] || die "$asset is not listed in SHA256SUMS"
@@ -130,6 +139,9 @@ verify_download() {
     ( cd "$work" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1 ) \
         || die "SHA256 mismatch for $asset"
 
+    # GnuPG 2.4 leaves an agent and keyboxd running against the temp home; stop them before
+    # the folder is deleted, or the daemon holds it open.
+    gpgconf --homedir "$gpg_home" --kill all >/dev/null 2>&1 || true
     unset GNUPGHOME
 }
 
@@ -217,6 +229,26 @@ EOF
     chmod +x "$HOME/.local/bin/titanium-inspector"
 
     write_desktop_entry "$app_dir/TitaniumInspector"
+
+    # Dead-app proxy cleanup: without this a crashed Inspector leaves browsers pointed at a
+    # loopback port nothing is listening on. Mirrors tools/packaging/linux/install.sh.
+    clear_bin="$app_dir/titanium-inspector-clear"
+    if [ -x "$clear_bin" ] || [ -f "$clear_bin" ]; then
+        chmod +x "$clear_bin" 2>/dev/null || true
+        mkdir -p "$HOME/.config/autostart"
+        cat > "$HOME/.config/autostart/titanium-inspector-clear-proxy.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Titanium Inspector proxy cleanup
+Comment=Drop leftover loopback proxy settings when Inspector is not running
+Exec=$clear_bin
+NoDisplay=true
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Phase=Initialization
+EOF
+        chmod 644 "$HOME/.config/autostart/titanium-inspector-clear-proxy.desktop"
+    fi
 }
 
 install_cli() {
@@ -244,6 +276,10 @@ fetch_release() {
     base="$1"
     asset="$2"
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/ti-install.XXXXXX")
+    # Set the trap right after the folder exists: a failed download or verification used to
+    # leave the temp folder and its GnuPG home behind.
+    trap 'rm -rf "$WORK"' EXIT
+    trap 'rm -rf "$WORK"; exit 130' INT TERM
     say "Downloading $asset ..."
     curl -fL --progress-bar "$base/$asset" -o "$WORK/$asset" || die "download failed: $base/$asset"
     curl -fsSL "$base/SHA256SUMS" -o "$WORK/SHA256SUMS" || die "could not download SHA256SUMS"
@@ -280,7 +316,8 @@ clear_loopback_proxy() {
     host=$(gsettings get org.gnome.system.proxy.http host 2>/dev/null | tr -d "'\"" || true)
     [ "$mode" = "manual" ] || return 0
     case "$host" in
-        127.0.0.1|localhost|::1|"")
+        # An unset host is NOT ours: clearing then would wipe an unrelated manual proxy.
+        127.0.0.1|localhost|::1)
             gsettings set org.gnome.system.proxy mode none >/dev/null 2>&1 || true
             gsettings set org.gnome.system.proxy.http enabled false >/dev/null 2>&1 || true
             ;;
@@ -315,6 +352,7 @@ do_uninstall() {
     rm -f "$HOME/.local/bin/titanium-inspector"
     rm -f "$HOME/.local/share/applications/titanium-inspector.desktop"
     rm -f "$HOME/.local/share/applications/TitaniumInspector.desktop"
+    rm -f "$HOME/.config/autostart/titanium-inspector-clear-proxy.desktop"
     for size in 16x16 32x32 48x48 128x128 256x256 512x512; do
         rm -f "$HOME/.local/share/icons/hicolor/$size/apps/titanium-inspector.png"
     done
@@ -362,7 +400,9 @@ main() {
     if [ -n "$FROM_FILE" ]; then
         [ -f "$FROM_FILE" ] || die "no such file: $FROM_FILE"
         WORK=$(mktemp -d "${TMPDIR:-/tmp}/ti-install.XXXXXX")
-        trap 'rm -rf "$WORK"' EXIT INT TERM
+        # An INT/TERM trap that does not exit lets the script carry on after Ctrl+C.
+        trap 'rm -rf "$WORK"' EXIT
+        trap 'rm -rf "$WORK"; exit 130' INT TERM
         cp -f "$FROM_FILE" "$WORK/$(basename "$FROM_FILE")"
         asset=$(basename "$FROM_FILE")
         say "Installing from $FROM_FILE (checksum and signature verification skipped)"
@@ -371,8 +411,8 @@ main() {
         rid=$(detect_arch)
         asset=$(asset_name "$rid" "$PRODUCT")
         base=$(resolve_base_url)
+        # fetch_release installs the cleanup trap itself, as soon as its temp folder exists.
         fetch_release "$base" "$asset"
-        trap 'rm -rf "$WORK"' EXIT INT TERM
     fi
 
     root=$(extract_payload "$WORK" "$asset")

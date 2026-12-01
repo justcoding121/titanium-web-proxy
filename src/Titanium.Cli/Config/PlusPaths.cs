@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using Titanium.Web.Proxy.Abstractions.Updates;
 
 namespace Titanium.Cli.Config;
@@ -21,15 +22,35 @@ internal static class PlusPaths
     /// <summary>Test hook: forces the root/non-root decision.</summary>
     internal static bool? IsRootForTests { get; set; }
 
+    /// <summary>
+    /// Test hook: forces the Linux path decision. The plugin directory only exists on Linux and
+    /// the coverage host is Windows, so without this the whole resolver is untestable there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    /// <summary>
+    /// True on Linux, including when a test forces the decision. Other code that moves Plus
+    /// between locations uses this so the branch is exercised off Linux too.
+    /// </summary>
+    internal static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    /// <summary>
+    /// The effective-UID root check. Injectable so the decision can be exercised without a
+    /// Linux host, and so the platform-only call does not leak into this class.
+    /// </summary>
+    internal static Func<bool> IsRootProbe { get; set; } = DefaultIsRoot;
+
+    // GetEuid is libc-only, so the call is behind an OperatingSystem guard the analyzer accepts.
+    private static bool DefaultIsRoot() =>
+        OperatingSystem.IsLinux() && Service.SystemdServiceManager.IsRoot();
+
     private static string Home =>
         string.IsNullOrWhiteSpace(HomeForTests)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : HomeForTests;
 
     private static bool IsRoot =>
-        IsRootForTests ?? (OperatingSystem.IsLinux()
-            ? Environment.UserName == "root"
-            : false);
+        IsRootForTests ?? (IsLinux && IsRootProbe());
 
     /// <summary>
     /// Directory the update writes to and the loader reads first. Root uses the shared
@@ -37,7 +58,7 @@ internal static class PlusPaths
     /// </summary>
     internal static string Directory()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
         {
             // Windows and macOS keep Plus beside the executable.
             return AppContext.BaseDirectory.TrimEnd(

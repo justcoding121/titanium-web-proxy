@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.Inspector.ViewModels;
 
 namespace Titanium.Inspector.Tests;
 
@@ -17,14 +18,14 @@ public class LinuxLauncherTests
     {
         _root = Path.Combine(Path.GetTempPath(), "ti-launcher-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
-        LinuxAppRelocation.PackageExecutableForTests = Path.Combine(_root, "no-package", "TitaniumInspector");
+        LinuxAppRelocation.PackageExecutablePath = Path.Combine(_root, "no-package", "TitaniumInspector");
     }
 
     [TestCleanup]
     public void Cleanup()
     {
         LinuxAppRelocation.HomeForTests = null;
-        LinuxAppRelocation.PackageExecutableForTests = "/opt/titanium-inspector/TitaniumInspector";
+        LinuxAppRelocation.PackageExecutablePath = "/opt/titanium-inspector/TitaniumInspector";
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -103,14 +104,14 @@ public class LinuxLauncherTests
         var packageExe = Path.Combine(_root, "opt", "TitaniumInspector");
         Directory.CreateDirectory(Path.GetDirectoryName(packageExe)!);
         File.WriteAllText(packageExe, "packaged");
-        LinuxAppRelocation.PackageExecutableForTests = packageExe;
+        LinuxAppRelocation.PackageExecutablePath = packageExe;
 
 #pragma warning disable CA1416
         Assert.IsTrue(LinuxAppRelocation.IsPackageInstallPresent());
 #pragma warning restore CA1416
 
         // With no package, the same check is false and the local install path is offered.
-        LinuxAppRelocation.PackageExecutableForTests = Path.Combine(_root, "absent", "TitaniumInspector");
+        LinuxAppRelocation.PackageExecutablePath = Path.Combine(_root, "absent", "TitaniumInspector");
 #pragma warning disable CA1416
         Assert.IsFalse(LinuxAppRelocation.IsPackageInstallPresent());
 #pragma warning restore CA1416
@@ -131,5 +132,63 @@ public class LinuxLauncherTests
             Path.Combine(_root, "mount"),
             LinuxAppRelocation.ResolveAppImageRootFrom(Path.Combine(_root, "mount")));
 #pragma warning restore CA1416
+    }
+
+    [TestMethod]
+    public void ShouldOfferInstall_FalseWhenAPackageIsInstalled()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux only.");
+
+        var packageExe = Path.Combine(_root, "opt", "TitaniumInspector");
+        Directory.CreateDirectory(Path.GetDirectoryName(packageExe)!);
+        File.WriteAllText(packageExe, "packaged");
+        LinuxAppRelocation.PackageExecutablePath = packageExe;
+
+        var image = Path.Combine(_root, "Titanium.AppImage");
+        File.WriteAllText(image, "image");
+        var previousImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", image);
+        try
+        {
+            // A package owns the launcher; a local install would shadow it with an untracked copy.
+#pragma warning disable CA1416
+            Assert.IsFalse(LinuxAppRelocation.ShouldOfferInstall(new InspectorSettings()));
+#pragma warning restore CA1416
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previousImage);
+        }
+    }
+
+    [TestMethod]
+    public void EscapeDesktopExec_EscapesShellAndFieldCodeCharacters()
+    {
+        // "$" expands and "%" starts a field code inside Exec=, so both must be escaped or the
+        // entry will not launch the app.
+        Assert.AreEqual(
+            "\"/home/u/a\\\\b/\\$x/\\`y/%%z/\\\"q\\\"\"",
+            LinuxAppRelocation.EscapeDesktopExec("/home/u/a\\b/$x/`y/%z/\"q\""));
+    }
+
+    [TestMethod]
+    public void IsPackageInstallPath_TrueOnlyUnderThePackageRoot()
+    {
+        // Help -> Uninstall must route a deb/rpm install to the package manager. Deleting files
+        // under /opt desyncs the package and the next upgrade restores them.
+        Assert.IsTrue(MainWindowViewModel.IsPackageInstallPath("/opt/titanium-inspector/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath(
+            "/home/u/.local/share/TitaniumInspector/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath("/tmp/appimage/TitaniumInspector"));
+        Assert.IsFalse(MainWindowViewModel.IsPackageInstallPath(null));
+    }
+
+    [TestMethod]
+    public void UninstallMessage_TellsTheUserWhichPackageCommandRemovesIt()
+    {
+        var text = Titanium.Inspector.Localization.LanguageService.Get("uninstall.usePackageManager");
+        StringAssert.Contains(text, "apt remove titanium-inspector");
+        StringAssert.Contains(text, "dnf remove titanium-inspector");
     }
 }

@@ -84,6 +84,8 @@ if cli_deb="$(first "${debs[@]}")"; then
 fi
 if cli_img="$(first "${images[@]}")"; then
   "$here/appimage-run.sh" "$cli_img" "$log/cli-appimage"
+  # The one-line installer is shipped to users verbatim; run it against the real image.
+  bash "$here/installer-script.sh" "$cli_img" cli
   # AppImage is a single file; removal is deleting the file.
   if [[ ! -f "$cli_img" ]]; then
     echo "ASSERT: CLI AppImage missing before removal check" >&2
@@ -100,6 +102,9 @@ if ins_img="$(first "${iimages[@]}")"; then
     "$here/appimage-run.sh" "$ins_img" "$log/inspector-appimage"
     echo "inspector AppImage present ok"
   fi
+  bash "$here/installer-script.sh" "$ins_img" inspector
+  # The real FUSE mount, not the extract fallback every other smoke uses.
+  bash "$here/enforce.sh" appimage-mount-run -- bash "$here/appimage-mount-run.sh" "$ins_img"
 fi
 if cli_zip="$(first "${zips[@]}")"; then
   if [[ "$rid" == linux-musl-* ]]; then

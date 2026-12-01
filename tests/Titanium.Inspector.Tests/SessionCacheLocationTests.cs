@@ -19,6 +19,8 @@ public class SessionCacheLocationTests
         Directory.CreateDirectory(_root);
         SessionBodyDiskCache.HomeForTests = _root;
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
+        // The XDG cache layout is Linux only; force it so the resolver is covered everywhere.
+        SessionBodyDiskCache.IsLinuxForTests = true;
     }
 
     [TestCleanup]
@@ -26,15 +28,13 @@ public class SessionCacheLocationTests
     {
         SessionBodyDiskCache.HomeForTests = null;
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
+        SessionBodyDiskCache.IsLinuxForTests = null;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
     [TestMethod]
     public void LinuxCache_UsesXdgCacheHome_WhenSet()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var xdg = Path.Combine(_root, "xdg-cache");
         SessionBodyDiskCache.XdgCacheHomeForTests = xdg;
 
@@ -46,9 +46,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void LinuxCache_FallsBackToDotCache_WhenXdgMissingOrRelative()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var expected = Path.Combine(_root, ".cache", "TitaniumInspector", "session-cache");
 
         SessionBodyDiskCache.XdgCacheHomeForTests = null;
@@ -62,9 +59,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void LinuxCache_IsNotInsideTheInstallDirectory()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var cache = Path.GetFullPath(SessionBodyDiskCache.GetDefaultDirectory());
 #pragma warning disable CA1416
         var install = Path.GetFullPath(LinuxAppRelocation.DefaultInstallDir());
@@ -79,9 +73,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_MovesLegacyFolderContent()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var legacy = Path.Combine(_root, "legacy");
         var target = Path.Combine(_root, "new", "session-cache");
         var runDir = Path.Combine(legacy, "20260101-000000-000");
@@ -97,9 +88,6 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_IsNoOp_WhenDestinationExists()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var legacy = Path.Combine(_root, "legacy");
         var target = Path.Combine(_root, "new", "session-cache");
         Directory.CreateDirectory(legacy);
@@ -118,20 +106,55 @@ public class SessionCacheLocationTests
     [TestMethod]
     public void Migration_IsNoOp_WhenLegacyFolderMissing()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         Assert.IsFalse(SessionBodyDiskCache.MigrateLegacyLinuxDirectory(
             Path.Combine(_root, "absent"),
             Path.Combine(_root, "new")));
     }
 
     [TestMethod]
+    public void Migration_LeavesNoPartialDestination_WhenTheCopyFails()
+    {
+        var legacy = Path.Combine(_root, "legacy");
+        var target = Path.Combine(_root, "new", "session-cache");
+        Directory.CreateDirectory(Path.Combine(legacy, "20260101-000000-000"));
+        File.WriteAllText(Path.Combine(legacy, "20260101-000000-000", "1.har"), "captured");
+
+        var previous = SessionBodyDiskCache.CopyTreeForTests;
+        var previousForce = SessionBodyDiskCache.ForceCopyMigrationForTests;
+        SessionBodyDiskCache.ForceCopyMigrationForTests = true;
+        SessionBodyDiskCache.CopyTreeForTests = (_, dest) =>
+        {
+            Directory.CreateDirectory(dest);
+            File.WriteAllText(Path.Combine(dest, "partial.har"), "half");
+            throw new IOException("simulated interruption");
+        };
+
+        try
+        {
+            Assert.IsFalse(SessionBodyDiskCache.MigrateLegacyLinuxDirectory(legacy, target),
+                "An interrupted migration must report that nothing was migrated.");
+
+            // Either the destination is complete or it does not exist; a partial copy would make
+            // the next launch think the migration already happened and never retry.
+            Assert.IsFalse(Directory.Exists(target), "a partial destination must not be left behind");
+            Assert.IsTrue(
+                File.Exists(Path.Combine(legacy, "20260101-000000-000", "1.har")),
+                "the legacy folder must be intact so the next launch retries");
+            Assert.AreEqual(
+                0,
+                Directory.GetDirectories(_root, "session-cache.migrating-*", SearchOption.AllDirectories).Length,
+                "the temp migration folder must be cleaned up");
+        }
+        finally
+        {
+            SessionBodyDiskCache.CopyTreeForTests = previous;
+            SessionBodyDiskCache.ForceCopyMigrationForTests = previousForce;
+        }
+    }
+
+    [TestMethod]
     public void InstallToLocalShare_KeepsCapturedSessions()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Inconclusive("Linux path only.");
-
         var source = Path.Combine(_root, "payload");
         var dest = Path.Combine(_root, "install", LinuxAppRelocation.AppDirName);
         var stagingCache = Path.Combine(dest, LinuxAppRelocation.SessionCacheFolderName, "20260101-000000-000");

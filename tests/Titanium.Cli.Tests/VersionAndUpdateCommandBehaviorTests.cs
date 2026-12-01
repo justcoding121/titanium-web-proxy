@@ -377,10 +377,26 @@ public class VersionAndUpdateCommandBehaviorTests
         }
     }
 
-    // Bug class: a 404 on the asset URL surfaces as an unhandled exception.
+    // Bug class: a 404 on the asset URL surfaces as an unhandled exception, and a manifest with
+    // no digest must be refused up front rather than reported as a download failure.
     [TestMethod]
     [Timeout(30000)]
     public async Task Update_WhenCliAssetIsMissing_ReportsDownloadFailure()
+    {
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", ManifestWithCli(feed.Url("/missing.zip"), new string('0', 64)));
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "Download failed");
+    }
+
+    // Bug class: a manifest without a digest used to look like a network failure.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenCliAssetHasNoChecksum_RefusesBeforeDownloading()
     {
         await using var feed = await FeedServer.StartAsync();
         feed.Json("/feed.json", ManifestWithCli(feed.Url("/missing.zip"), null));
@@ -389,7 +405,9 @@ public class VersionAndUpdateCommandBehaviorTests
         var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
 
         Assert.AreEqual(1, code);
-        StringAssert.Contains(stderr, "Download failed");
+        StringAssert.Contains(stderr, "has no SHA256 checksum");
+        Assert.IsFalse(stderr.Contains("Download failed", StringComparison.Ordinal),
+            "a missing digest is a metadata problem, not a download failure: " + stderr);
     }
 
     // Bug class: `update --plus` against a feed without Plus tries to install nothing and exits 0.

@@ -30,7 +30,9 @@ log="${work}/run.log"
 pid=""
 cleanup() {
   if [[ -n "$pid" ]]; then
-    kill "$pid" 2>/dev/null || true
+    # setsid puts the image and its children in one process group; kill the group so the
+    # mount and the app both go away and the assertion below is not left running.
+    kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
   rm -rf "$work"
@@ -39,10 +41,10 @@ trap cleanup EXIT INT TERM
 
 echo "Mounting and starting $(basename "$img") without APPIMAGE_EXTRACT_AND_RUN"
 if command -v xvfb-run >/dev/null 2>&1; then
-  # Headless: the GUI needs a display to stay up.
-  xvfb-run -a "$img" >"$log" 2>&1 &
+  # Headless: the GUI needs a display to stay up. setsid gives the whole tree one pid.
+  setsid xvfb-run -a "$img" >"$log" 2>&1 &
 else
-  "$img" >"$log" 2>&1 &
+  setsid "$img" >"$log" 2>&1 &
 fi
 pid=$!
 
@@ -58,9 +60,17 @@ if ! kill -0 "$pid" 2>/dev/null; then
 fi
 
 mounts="$(find /tmp -maxdepth 1 -name '.mount_*' -type d 2>/dev/null | wc -l)"
+# The whole point of this test is the FUSE mount, so require one. A run through
+# APPIMAGE_EXTRACT_AND_RUN or a fallback extract leaves no mount at all.
+if [[ "${mounts}" -lt 1 ]]; then
+  echo "ASSERT: no /tmp/.mount_* directory; the image did not run through FUSE" >&2
+  echo "--- log ---" >&2
+  cat "$log" >&2 || true
+  exit 1
+fi
 echo "Inspector stayed up for 12s from the mount (mounts visible: ${mounts})"
 
-kill "$pid" 2>/dev/null || true
+kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
 pid=""
 echo "appimage mount run ok"

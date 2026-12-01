@@ -4,10 +4,21 @@
 # so the units would stay enabled and fail on every boot. Stop and remove them first.
 set +e
 
+# deb: remove|purge|upgrade|...; rpm %preun: 0 = erase, 1 = upgrade. An upgrade keeps the units:
+# /opt/titanium-cli/titanium is replaced in place and the service restarts on the new binary.
+case "${1:-}" in
+  remove|purge|0) ;;
+  *) exit 0 ;;
+esac
+
+SYSTEM_UNIT_DIR="${TITANIUM_PRERM_SYSTEM_UNIT_DIR:-/etc/systemd/system}"
+SYSTEMCTL="${TITANIUM_PRERM_SYSTEMCTL:-systemctl}"
+
 unit_points_at_cli() {
   local unit="$1"
   [[ -f "${unit}" ]] || return 1
-  grep -qE "^ExecStart=.*(/opt/titanium-cli/|/opt/titanium-cli\.?" "${unit}" 2>/dev/null
+  # A quoted ExecStart="/opt/titanium-cli/titanium" must still match.
+  grep -qE '^ExecStart=.*/opt/titanium-cli/' "${unit}" 2>/dev/null
 }
 
 # Remove every unit whose ExecStart runs this package. Matching on the file content beats
@@ -20,20 +31,27 @@ purge_units() {
   for unit in "${dir}"/*.service; do
     [[ -e "${unit}" ]] || continue
     unit_points_at_cli "${unit}" || continue
-    ${systemctl_cmd} disable --now "$(basename "${unit}")" >/dev/null 2>&1 || true
+    "${systemctl_cmd}" disable --now "$(basename "${unit}")" >/dev/null 2>&1 || true
     rm -f "${unit}" 2>/dev/null || true
+    # An enablement symlink left behind would point at a unit that no longer exists,
+    # which is a boot-time failure on a chroot or container that has no systemctl.
+    rm -f "${dir}"/*.wants/"$(basename "${unit}")" 2>/dev/null || true
   done
 }
 
 # System units first (root), then each logged-in user's units.
-purge_units /etc/systemd/system "systemctl"
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload >/dev/null 2>&1 || true
+purge_units "${SYSTEM_UNIT_DIR}" "${SYSTEMCTL}"
+if command -v "${SYSTEMCTL}" >/dev/null 2>&1; then
+  "${SYSTEMCTL}" daemon-reload >/dev/null 2>&1 || true
 fi
 
 desktop_users() {
   local -a users=()
   local u home
+  if [[ -n "${TITANIUM_PRERM_USERS+x}" ]]; then
+    printf '%s\n' ${TITANIUM_PRERM_USERS}
+    return 0
+  fi
   if command -v loginctl >/dev/null 2>&1; then
     while read -r u; do
       [[ -n "$u" && "$u" != "root" ]] || continue
@@ -62,6 +80,7 @@ desktop_users() {
 while read -r USER_NAME; do
   [[ -n "${USER_NAME}" ]] || continue
   home="$(getent passwd "${USER_NAME}" | cut -d: -f6)"
+  home="${TITANIUM_PRERM_HOME:-${home}}"
   uid_num="$(id -u "${USER_NAME}" 2>/dev/null || true)"
   [[ -n "${home}" && -n "${uid_num}" ]] || continue
   user_units="${home}/.config/systemd/user"
@@ -72,13 +91,14 @@ while read -r USER_NAME; do
     unit_points_at_cli "${unit}" || continue
     sudo -u "${USER_NAME}" -H \
       env XDG_RUNTIME_DIR="/run/user/${uid_num}" \
-      systemctl --user disable --now "$(basename "${unit}")" >/dev/null 2>&1 || true
+      "${SYSTEMCTL}" --user disable --now "$(basename "${unit}")" >/dev/null 2>&1 || true
     rm -f "${unit}" 2>/dev/null || true
+    rm -f "${user_units}"/*.wants/"$(basename "${unit}")" 2>/dev/null || true
   done
 
   sudo -u "${USER_NAME}" -H \
     env XDG_RUNTIME_DIR="/run/user/${uid_num}" \
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" --user daemon-reload >/dev/null 2>&1 || true
 done < <(desktop_users)
 
 # The binary is about to disappear; leave nothing that points at it.

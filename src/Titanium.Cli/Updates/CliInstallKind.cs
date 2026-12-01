@@ -28,6 +28,9 @@ internal static class CliInstallKindDetector
     /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPIMAGE.</summary>
     internal static string? AppImageEnvForTests { get; set; }
 
+    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPDIR.</summary>
+    internal static string? AppDirForTests { get; set; }
+
     /// <summary>Test hook: replaces the AppImage existence probe.</summary>
     internal static Func<string, bool> AppImageExistsForTests { get; set; } = File.Exists;
 
@@ -37,16 +40,60 @@ internal static class CliInstallKindDetector
     /// <summary>Test hook: replaces the dpkg/rpm probe with a caller-supplied predicate.</summary>
     internal static Func<string, bool> PackageOwnedProbeForTests { get; set; } = DefaultPackageOwned;
 
+    /// <summary>
+    /// The ownership decision with an injectable process probe. Production uses
+    /// <see cref="PackageQuerySucceeds"/>; tests assert the exact dpkg/rpm arguments without
+    /// running a package manager (the coverage host has neither).
+    /// </summary>
+    internal static bool QueryOwnershipForTests(string kind, Func<string, string[], bool> probe) =>
+        kind switch
+        {
+            // 'dpkg-query -W <pkg>' also succeeds for a removed package that left config files
+            // behind, so ownership is asked of the binary path instead.
+            "deb" => probe("/usr/bin/dpkg-query", ["-S", PackageRoot + "/titanium"]),
+            "rpm" => probe("/usr/bin/rpm", ["-qf", PackageRoot + "/titanium"]),
+            _ => false,
+        };
+
+    /// <summary>
+    ///     Test hook: forces the Linux decision path. The install kinds only exist on Linux, and
+    ///     the coverage host is Windows, so without this the whole decision is untestable there.
+    /// </summary>
+    internal static bool? IsLinuxForTests { get; set; }
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
     internal static string BaseDirectory =>
         (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-    /// <summary>The running AppImage path, or null when not AppImage-hosted.</summary>
+    /// <summary>
+    ///     The running AppImage path, or null when not AppImage-hosted.
+    /// </summary>
+    /// <remarks>
+    ///     <c>APPIMAGE</c> is inherited by every child process, so a deb or zip CLI started from
+    ///     an AppImage app's terminal would otherwise believe it is that AppImage and replace the
+    ///     wrong file. Require <c>APPDIR</c> to be the mount this process runs from.
+    /// </remarks>
     internal static string? RunningAppImage()
     {
         var value = AppImageEnvForTests ?? Environment.GetEnvironmentVariable("APPIMAGE");
         if (string.IsNullOrWhiteSpace(value))
             return null;
+
+        var appDir = AppDirForTests ?? Environment.GetEnvironmentVariable("APPDIR");
+        if (string.IsNullOrWhiteSpace(appDir))
+            return null;
+
+        // Compare on one separator so the decision matches on every host (the coverage host is
+        // Windows, where the separator differs from the Linux paths in the tests).
+        static string Normalize(string path) => path.Replace('\\', '/').TrimEnd('/');
+
+        var mount = Normalize(appDir);
+        var baseDir = Normalize(BaseDirectory);
+        if (!baseDir.StartsWith(mount + "/", StringComparison.Ordinal))
+            return null;
+
         return AppImageExistsForTests(value) ? value : null;
     }
 
@@ -54,7 +101,7 @@ internal static class CliInstallKindDetector
 
     internal static CliInstallKind Detect(string baseDirectory, string? appImage, Func<string, bool> packageOwned)
     {
-        if (!OperatingSystem.IsLinux())
+        if (!IsLinux)
             return CliInstallKind.Zip;
 
         if (appImage is not null)
@@ -62,8 +109,12 @@ internal static class CliInstallKindDetector
 
         var full = Path.GetFullPath(baseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var inPackageRoot = full.Equals(PackageRoot, StringComparison.Ordinal)
-            || full.StartsWith(PackageRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        // Compare the normalized root so the decision is the same on every host (the coverage
+        // host is Windows and normalizes "/opt/titanium-cli" to a drive-letter path).
+        var root = Path.GetFullPath(PackageRoot).TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var inPackageRoot = full.Equals(root, StringComparison.Ordinal)
+            || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal);
         if (!inPackageRoot)
             return CliInstallKind.Zip;
 
@@ -82,14 +133,23 @@ internal static class CliInstallKindDetector
         if (string.IsNullOrWhiteSpace(programPath))
             return false;
 
-        var full = Path.GetFullPath(programPath);
-        if (full.StartsWith("/tmp/.mount_", StringComparison.Ordinal))
+        // Build the mount prefix from the platform temp path rather than a hardcoded /tmp, so the
+        // check is the same on every host and does not name a publicly writable directory.
+        var tempRoot = NormalizeSlashes(Path.GetTempPath()).TrimEnd('/');
+        var normalized = NormalizeSlashes(Path.GetFullPath(programPath));
+        if (normalized.StartsWith(tempRoot + "/.mount_", StringComparison.Ordinal)
+            || normalized.Contains("/.mount_", StringComparison.Ordinal))
+        {
             return true;
+        }
 
-        // Anywhere else on /tmp can be cleared by the system at any time.
-        var tmp = Path.GetFullPath(Path.GetTempPath());
-        return full.StartsWith(tmp, StringComparison.Ordinal) && RunningAppImage() is not null;
+        // Anywhere else under the temp root can be cleared by the system at any time, which
+        // would leave the service pointing at a path that no longer exists.
+        return normalized.StartsWith(tempRoot + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
     }
+
+    private static string NormalizeSlashes(string path) =>
+        path.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
 
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
     internal static string PackageManagerFor(CliInstallKind kind) => kind switch
@@ -99,19 +159,10 @@ internal static class CliInstallKindDetector
         _ => "",
     };
 
-    private static bool DefaultPackageOwned(string kind)
-    {
-        if (kind == "deb")
-            return PackageQuerySucceeds("/usr/bin/dpkg-query", "-W", "titanium-cli");
+    /// <summary>Test hook: replaces the package-query probe.</summary>
+    internal static Func<string, string[], bool> PackageQueryForTests { get; set; } = PackageQuerySucceeds;
 
-        if (kind == "rpm")
-        {
-            // zypper and dnf both accept -q; try the absolute rpm path first.
-            return PackageQuerySucceeds("/usr/bin/rpm", "-q", "titanium-cli");
-        }
-
-        return false;
-    }
+    private static bool DefaultPackageOwned(string kind) => QueryOwnershipForTests(kind, PackageQuerySucceeds);
 
     private static bool PackageQuerySucceeds(string fileName, params string[] args)
     {
