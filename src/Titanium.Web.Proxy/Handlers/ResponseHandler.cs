@@ -264,7 +264,13 @@ public partial class ProxyServer
             response.ContentLength = response.Body.Length;
         }
 
-        await clientStream.WriteResponseAsync(response, cancellationToken);
+        // A body that is about to be copied verbatim and already has bytes buffered behind the origin headers
+        // leaves in the same write as the headers. Streaming compression, a body-write hook, or a body already
+        // sent take the unchanged path.
+        var deferResponseHeaders = response.OriginalHasBody && !response.IsBodySent && streamingCompression == null
+                                   && CanDeferResponseHeadersForBodyCopy(args.HttpClient.Connection.Stream,
+                                       args.IsFastPath);
+        await clientStream.WriteResponseAsync(response, deferResponseHeaders, cancellationToken);
         args.IsClientResponseCommitted = true;
 
         if (response.OriginalHasBody)
@@ -325,6 +331,14 @@ public partial class ProxyServer
             response.IsBodyReceived = true;
         }
     }
+
+    /// <summary>
+    ///     True when the client-bound response header block may be held for the body copy that follows: body bytes
+    ///     are already buffered on the origin stream (so the copy writes at once) and no per-piece body-write
+    ///     handler can delay the first write.
+    /// </summary>
+    private bool CanDeferResponseHeadersForBodyCopy(HttpStream originStream, bool isFastPath) =>
+        originStream.DataAvailable && (isFastPath || !ShouldCallBeforeResponseBodyWrite());
 
     /// <summary>
     ///     Waits for origin response status/headers under the effective response-header deadline,

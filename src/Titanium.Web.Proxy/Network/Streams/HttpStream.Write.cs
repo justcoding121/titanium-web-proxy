@@ -176,10 +176,159 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     }
 
     /// <summary>
+    ///     Largest body piece that is copied behind a deferred header block so the two leave in one transport
+    ///     write. A bigger piece is written on its own after the header block: the copy would cost more than the
+    ///     one extra write it saves.
+    /// </summary>
+    private const int DeferredHeaderCoalesceLimit = 32 * 1024;
+
+    // A header block held back so the next write on this stream carries it in front of its bytes (one transport
+    // write per message leg instead of one for the headers and one for the body). Null when nothing is held.
+    private byte[]? pendingHeaders;
+    private int pendingHeadersLength;
+
+    /// <summary>True while a header block is held for the next write (see <see cref="TryDeferHeaders" />).</summary>
+    internal bool HasPendingHeaders => pendingHeaders != null;
+
+    /// <summary>
+    ///     Holds <paramref name="headerBuilder" />'s bytes instead of writing them, so the next write on this stream
+    ///     sends them in front of its own bytes in one transport write. Only for a caller that writes body bytes
+    ///     straight away without waiting for anything first: a held header block is invisible to the peer until
+    ///     then. Anything that reads from this stream, or <see cref="FlushPendingHeadersAsync" />, releases it.
+    ///     Returns false (and holds nothing) when the stream is closed for writing or already holds a block.
+    /// </summary>
+    internal bool TryDeferHeaders(HeaderBuilder headerBuilder)
+    {
+        if (closedWrite || pendingHeaders != null)
+            return false;
+
+        var buffer = headerBuilder.GetBuffer();
+        var array = buffer.Array ??
+                    throw new InvalidOperationException("The header buffer has no backing array.");
+        var held = ArrayPool<byte>.Shared.Rent(buffer.Count);
+        Buffer.BlockCopy(array, buffer.Offset, held, 0, buffer.Count);
+        pendingHeaders = held;
+        pendingHeadersLength = buffer.Count;
+        return true;
+    }
+
+    /// <summary>Writes a header block held by <see cref="TryDeferHeaders" />, if one is still held.</summary>
+    internal ValueTask FlushPendingHeadersAsync(CancellationToken cancellationToken = default)
+    {
+        var held = pendingHeaders;
+        if (held == null)
+            return default;
+
+        var length = pendingHeadersLength;
+        pendingHeaders = null;
+        pendingHeadersLength = 0;
+        return WriteHeldHeadersAsync(held, length, ReadOnlyMemory<byte>.Empty, cancellationToken);
+    }
+
+    private ValueTask WriteWithPendingHeadersAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var held = pendingHeaders!;
+        var length = pendingHeadersLength;
+        pendingHeaders = null;
+        pendingHeadersLength = 0;
+        return WriteHeldHeadersAsync(held, length, buffer, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Sends a held header block and the bytes that follow it. A small <paramref name="body" /> is copied
+    ///     behind the header block and leaves as one write; a large one is written separately.
+    /// </summary>
+    private ValueTask WriteHeldHeadersAsync(byte[] held, int length, ReadOnlyMemory<byte> body,
+        CancellationToken cancellationToken)
+    {
+        if (body.Length > DeferredHeaderCoalesceLimit)
+        {
+            var headVt = WriteToBaseStreamCoreAsync(held.AsMemory(0, length), cancellationToken);
+            if (headVt.IsCompletedSuccessfully)
+            {
+                ArrayPool<byte>.Shared.Return(held);
+                return WriteToBaseStreamCoreAsync(body, cancellationToken);
+            }
+
+            return WriteHeldHeadersThenBodyAsync(headVt, held, body, cancellationToken);
+        }
+
+        byte[] combined;
+        if (body.IsEmpty)
+        {
+            combined = held;
+        }
+        else
+        {
+            combined = ArrayPool<byte>.Shared.Rent(length + body.Length);
+            Buffer.BlockCopy(held, 0, combined, 0, length);
+            body.CopyTo(combined.AsMemory(length));
+            ArrayPool<byte>.Shared.Return(held);
+        }
+
+        var writeVt = WriteToBaseStreamCoreAsync(combined.AsMemory(0, length + body.Length), cancellationToken);
+        if (writeVt.IsCompletedSuccessfully)
+        {
+            ArrayPool<byte>.Shared.Return(combined);
+            return default;
+        }
+
+        return AwaitHeldWriteAsync(writeVt, combined);
+    }
+
+    private async ValueTask WriteHeldHeadersThenBodyAsync(ValueTask headVt, byte[] held, ReadOnlyMemory<byte> body,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await headVt;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(held);
+        }
+
+        await WriteToBaseStreamCoreAsync(body, cancellationToken);
+    }
+
+    private static async ValueTask AwaitHeldWriteAsync(ValueTask writeVt, byte[] rented)
+    {
+        try
+        {
+            await writeVt;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>Releases a held header block without writing it (the stream is being disposed).</summary>
+    private void DiscardPendingHeaders()
+    {
+        var held = pendingHeaders;
+        if (held == null)
+            return;
+
+        pendingHeaders = null;
+        pendingHeadersLength = 0;
+        ArrayPool<byte>.Shared.Return(held);
+    }
+
+    /// <summary>
     ///     Writes to <see cref="BaseStream" /> without an async state machine when the write completes
-    ///     synchronously (typical for <see cref="NetworkStream" /> with room in the send buffer).
+    ///     synchronously (typical for <see cref="NetworkStream" /> with room in the send buffer). A header block
+    ///     held by <see cref="TryDeferHeaders" /> leaves in the same write.
     /// </summary>
     private ValueTask WriteToBaseStreamAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (pendingHeaders != null)
+            return WriteWithPendingHeadersAsync(buffer, cancellationToken);
+
+        return WriteToBaseStreamCoreAsync(buffer, cancellationToken);
+    }
+
+    private ValueTask WriteToBaseStreamCoreAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (closedWrite) return default;
 

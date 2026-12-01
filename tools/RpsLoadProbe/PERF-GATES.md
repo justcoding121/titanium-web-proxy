@@ -122,6 +122,7 @@ Sub-plan 11 Part C, managed arm, `reverse-http1-tls`, tiny keep-alive GET, c=32,
 | Item | Change | RPS A to B (paired delta, 95% interval) | OutSegs per request | `sendto` / `recvfrom` per request | Decision |
 | --- | --- | --- | ---: | ---: | --- |
 | 1 | `NoDelay` per role (`ClientNoDelay`, `OriginNoDelay`), defaults unchanged | client Nagle on: 119,098 to 118,614 (+0.23%, [-1.88, +2.34]); origin Nagle on: 119,466 to 119,397 (-0.10%, [-1.92, +1.72]); both: 117,607 to 118,966 (+1.53%, [-0.88, +3.95]) | 3.999 to 3.999 / 4.000 to 4.000 / 3.999 to 3.999 | 1.993 to 1.994 and 3.974 to 3.975 / 1.994 to 1.994 and 3.975 to 3.975 / 1.994 to 1.995 and 3.976 to 3.978 | Default kept for both roles (no role reaches 2%); knob kept as a feature |
+| 2 | Header block held and sent with the first body write (relayed response body, forwarded request body, chunked in memory) | headline 117,726 to 117,719 (+0.13%, [-1.76, +2.02]); 128 KiB response 14,201 to 14,213 (+0.28%, [-2.55, +3.10]); POST 1 KiB 73,167 to 102,834 (+41.26%, [+38.31, +44.21]) | 4.000 to 4.000 / 12.099 to 11.023 / 7.996 to 4.000 | `sendto` 1.994 to 1.994 / 4.987 to 3.989 / 3.990 to 1.995; `recvfrom` 3.977 to 3.975 / 5.979 to 5.977 / 3.979 to 3.972 | Kept (POST row clears 2%; headline unchanged; 128 KiB row is a sendto and segment defect fix) |
 
 ## Branch policy + CI gates (beta / stable)
 

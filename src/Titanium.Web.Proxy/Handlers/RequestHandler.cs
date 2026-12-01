@@ -1324,7 +1324,10 @@ public partial class ProxyServer
                 }
             }
 
-            await args.ClientStream.WriteResponseAsync(fastResponse, cancellationToken);
+            await args.ClientStream.WriteResponseAsync(fastResponse,
+                deferHeadersForBody: fastResponse.HasBody
+                                     && CanDeferResponseHeadersForBodyCopy(args.HttpClient.Connection.Stream, isFastPath: true),
+                cancellationToken);
             args.IsClientResponseCommitted = true;
 
             if (fastResponse.HasBody)
@@ -1363,8 +1366,16 @@ public partial class ProxyServer
 
         var body = request.CompressBodyAndUpdateContentLength();
 
+        // A request body that is already in memory, or already buffered behind the client headers, is sent in
+        // the same write as the request headers. Expect: 100-continue, multipart observers, and a body-write
+        // hook (which can pause before the first write) keep the headers separate.
+        var deferRequestHeaders = request.HasBody && !request.ExpectContinue
+                                  && (request.IsBodyRead || args.ClientStream.DataAvailable)
+                                  && !(args.HasMulipartEventSubscribers && request.IsMultipartFormData)
+                                  && (args.IsFastPath || request.IsBodyRead || !ShouldCallBeforeRequestBodyWrite());
+
         await args.HttpClient.SendRequest(Enable100ContinueBehaviour, args.IsTransparent,
-            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, cancellationToken);
+            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, deferRequestHeaders, cancellationToken);
 
         // If a successful 100 continue request was made, inform that to the client and reset response
         if (request.ExpectationSucceeded)

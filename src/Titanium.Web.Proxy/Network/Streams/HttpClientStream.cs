@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,6 +27,18 @@ internal sealed class HttpClientStream : HttpStream
     /// <returns>The Task.</returns>
     internal ValueTask WriteResponseAsync(Response response, CancellationToken cancellationToken = default)
     {
+        return WriteResponseAsync(response, deferHeadersForBody: false, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Writes the response. With <paramref name="deferHeadersForBody" /> and a body that is not in memory, the
+    ///     header block is held and leaves in the same write as the first body bytes the caller copies next (the
+    ///     caller must copy at once and only when body bytes are already buffered, see
+    ///     <see cref="HttpStream.TryDeferHeaders" />).
+    /// </summary>
+    internal ValueTask WriteResponseAsync(Response response, bool deferHeadersForBody,
+        CancellationToken cancellationToken)
+    {
         var headerBuilder = HeaderBuilder.Rent();
         try
         {
@@ -42,7 +54,7 @@ internal sealed class HttpClientStream : HttpStream
                 response.Headers.RemoveHeader(KnownHeaders.TransferEncoding);
             }
 
-            var writeVt = WriteAsync(response, headerBuilder, cancellationToken);
+            var writeVt = WriteAsync(response, headerBuilder, deferHeadersForBody, cancellationToken);
             if (writeVt.IsCompletedSuccessfully)
             {
                 HeaderBuilder.Return(headerBuilder);

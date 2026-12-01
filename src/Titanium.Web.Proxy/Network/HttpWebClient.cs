@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net;
 using System.Threading;
@@ -295,8 +295,22 @@ public class HttpWebClient
     ///     Prepare and send the http(s) request
     /// </summary>
     /// <returns></returns>
-    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent,
         OriginHttpVersionPolicy originHttpVersionPolicy, CancellationToken cancellationToken)
+    {
+        return SendRequest(enable100ContinueBehaviour, isTransparent, originHttpVersionPolicy,
+            deferHeadersForBody: false, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Prepare and send the http(s) request. With <paramref name="deferHeadersForBody" /> the header block is
+    ///     held (see <see cref="HttpStream.TryDeferHeaders" />) and leaves in the same write as the first request
+    ///     body bytes, which the caller must copy next without waiting for anything else. Never held for an
+    ///     <c>Expect: 100-continue</c> exchange, whose headers must reach the origin first.
+    /// </summary>
+    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+        OriginHttpVersionPolicy originHttpVersionPolicy, bool deferHeadersForBody,
+        CancellationToken cancellationToken)
     {
         RequestSentOnReusedConnection = Connection.MarkExchangeStarted();
 
@@ -377,7 +391,11 @@ public class HttpWebClient
             headerBuilder.WriteHeaders(Request.Headers, !isTransparent, upstreamProxyUserName,
                 upstreamProxyPassword, Request.UpstreamCleartextHostOverride);
 
-            writeVt = serverStream.WriteHeadersAsync(headerBuilder, cancellationToken);
+            if (deferHeadersForBody && serverStream.IsNetworkStream && !Request.ExpectContinue
+                && serverStream.TryDeferHeaders(headerBuilder))
+                writeVt = default;
+            else
+                writeVt = serverStream.WriteHeadersAsync(headerBuilder, cancellationToken);
         }
         catch
         {

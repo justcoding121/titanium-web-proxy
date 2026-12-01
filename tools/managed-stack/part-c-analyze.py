@@ -105,6 +105,10 @@ def main(argv):
         else:
             d, ci = "n/a", "n/a"
         print(f"{m:<16}{fmt(med(av), nd):>14}{fmt(med(bv), nd):>14}{d:>22}{ci:>26}  {len(deltas)}")
+    ratios = [s["A"]["rps"] / s["B"]["rps"] for s in pairs.values() if s["B"]["rps"]]
+    if ratios:
+        m, lo, hi = rps_csv.mean_ci95(ratios)
+        print(f"rps ratio A/B: median {statistics.median(ratios):.3f}, mean {m:.3f}, 95% interval [{lo:.3f}, {hi:.3f}]")
     print("per-pair rps (A, B):", [(round(s["A"]["rps"]), round(s["B"]["rps"])) for s in pairs.values()])
     return 0
 

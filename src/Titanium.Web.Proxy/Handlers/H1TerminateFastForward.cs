@@ -442,7 +442,10 @@ public partial class ProxyServer
             else if (response.HasBody)
             {
                 ApplyResponseHeaderContributor(response);
-                await clientStream.WriteResponseAsync(response, cancellationToken);
+                // Body bytes already buffered behind the origin headers: send headers and those bytes in one write.
+                await clientStream.WriteResponseAsync(response,
+                    deferHeadersForBody: CanDeferResponseHeadersForBodyCopy(connection.Stream, isFastPath: true),
+                    cancellationToken);
                 var copySession = openSession ?? CreateH1TerminateLiteColdSession(endPoint, clientStream);
                 try
                 {
@@ -765,7 +768,9 @@ public partial class ProxyServer
             else if (response.HasBody)
             {
                 ApplyResponseHeaderContributor(response);
-                await clientStream.WriteResponseAsync(response, cancellationToken);
+                await clientStream.WriteResponseAsync(response,
+                    deferHeadersForBody: CanDeferResponseHeadersForBodyCopy(connection.Stream, args.IsFastPath),
+                    cancellationToken);
                 await connection.Stream.CopyBodyAsync(response, false, clientStream, TransformationMode.None,
                     false, args, cancellationToken);
                 response.IsBodyReceived = true;

@@ -376,6 +376,10 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     private async Task<int> ReadAsyncSlow(byte[] buffer, int offset, int count,
         CancellationToken cancellationToken)
     {
+        // A held header block must reach the peer before this stream waits on it.
+        if (pendingHeaders != null)
+            await FlushPendingHeadersAsync(cancellationToken);
+
         // Large destination + empty parser window: read the transport directly (classic
         // BufferedStream rule). Body pumps that pass ≥ streamBuffer.Length avoid the
         // socket→streamBuffer→dest double-copy that dominated H2→H1 large reverse RPS.
@@ -416,6 +420,10 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
+        // A held header block must reach the peer before this stream waits on it.
+        if (pendingHeaders != null)
+            await FlushPendingHeadersAsync(cancellationToken);
+
         // See byte[] ReadAsyncSlow: large dest + empty window → direct BaseStream read.
         if (buffer.Length >= streamBuffer.Length && streamBuffer.Length > 0 && !IsClosed)
         {
@@ -674,6 +682,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             disposed = true;
             IsClosed = true;
             closedWrite = true;
+            DiscardPendingHeaders();
 
             if (disposing)
             {
