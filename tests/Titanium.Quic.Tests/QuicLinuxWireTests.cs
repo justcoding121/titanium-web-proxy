@@ -18,6 +18,9 @@ public sealed class QuicLinuxWireTests
 {
     private static bool OffloadOn => OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled;
 
+    // The path-MTU search runs on Linux with the offload on and on Windows with the send offload on. Everywhere else, and with TITANIUM_UDP_OFFLOAD=0, the path stays at 1200.
+    private static bool PathSearchOn => OffloadOn || (OperatingSystem.IsWindows() && UdpOffloadBatch.WindowsSendEnabled);
+
     [TestMethod]
     public async Task AReadThatCoalescesHandsBackEveryDatagramOfARunInOrder()
     {
@@ -173,7 +176,7 @@ public sealed class QuicLinuxWireTests
     }
 
     [TestMethod]
-    public async Task ALiveConnectionRaisesItsDatagramSizeToTheCapOnLinuxAndOnlyThere()
+    public async Task ALiveConnectionRaisesItsDatagramSizeToTheCapWhereTheOffloadIsOn()
     {
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
@@ -209,7 +212,7 @@ public sealed class QuicLinuxWireTests
         // Eight rounds of 64 KiB, each followed by a short wait, so the acknowledgements that drive the search have time to come back.
         DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
         int rounds = 0;
-        while (rounds < 8 || (OffloadOn && client.PathMtu < UdpSocketTransport.ProbeCeiling && DateTime.UtcNow < deadline && rounds < 64))
+        while (rounds < 8 || (PathSearchOn && client.PathMtu < UdpSocketTransport.ProbeCeiling && DateTime.UtcNow < deadline && rounds < 64))
         {
             for (int i = 0; i < 8; i++)
             {
@@ -220,7 +223,7 @@ public sealed class QuicLinuxWireTests
             rounds++;
         }
 
-        if (OffloadOn)
+        if (PathSearchOn)
         {
             Assert.AreEqual(1476, UdpSocketTransport.ProbeCeiling);
             Assert.AreEqual(UdpSocketTransport.ProbeCeiling, client.PathMtu, "client after " + rounds + " rounds");

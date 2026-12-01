@@ -141,11 +141,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     /// <summary>
     /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
-    /// never goes toward the loopback MTU. Zero where the offload is off, which also leaves the path at 1200.
+    /// never goes toward the loopback MTU. It applies on Linux with the offload on and on Windows with the send offload on (the Windows platform stack sends
+    /// about 57 datagrams, data and acknowledgements, for 64 KiB where a 1200-byte path sends 96, and each datagram costs a send, a receive and a wake). Zero where
+    /// the offload is off, which also leaves the path at 1200.
     /// </summary>
     internal const int ProbeCeiling = 1476;
 
-    public int PathProbeLimit => OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.IsEnabled ? ProbeCeiling : 0;
+    public int PathProbeLimit => ((OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled) || _windowsSend) && _socket.AddressFamily == AddressFamily.InterNetwork ? ProbeCeiling : 0;
 
     /// <summary>
     /// Lets this transport ask the kernel to hand a run of datagrams over as one read (<c>UDP_GRO</c>) and cut it at the size the kernel reports. Only a
