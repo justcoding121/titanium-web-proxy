@@ -18,6 +18,17 @@ internal sealed class QuicPathMtu
 
     private bool _confirming;
 
+    /// <summary>
+    /// How many probes of one size may be lost, one after another, before that size is taken as too large. A probe that was lost for another reason than
+    /// the path (a datagram that a busy receiver dropped, or one that left after the packets that followed it and was counted lost on their acknowledgement)
+    /// would otherwise end the search one step below the true limit. Three is the number the datagram path MTU discovery specification uses.
+    /// </summary>
+    internal const int MaxProbes = 3;
+
+    private int _failedSize;
+
+    private int _failedCount;
+
     internal int Ceiling { get; private set; } = Base;
 
     /// <summary>True while a probe has been sent and neither acknowledged nor lost.</summary>
@@ -87,6 +98,8 @@ internal sealed class QuicPathMtu
 
         _probe = null;
         _confirming = false;
+        _failedSize = 0;
+        _failedCount = 0;
         if (size > _confirmed)
         {
             _confirmed = size;
@@ -119,6 +132,24 @@ internal sealed class QuicPathMtu
             return;
         }
 
+        // One lost probe does not make the size too large. The confirmed size and the limit are left alone, so the search offers the same size again.
+        if (size == _failedSize)
+        {
+            _failedCount++;
+        }
+        else
+        {
+            _failedSize = size;
+            _failedCount = 1;
+        }
+
+        if (_failedCount < MaxProbes)
+        {
+            return;
+        }
+
+        _failedSize = 0;
+        _failedCount = 0;
         if (size - 1 < _limit)
         {
             _limit = size - 1;

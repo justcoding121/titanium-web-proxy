@@ -65,6 +65,12 @@ public sealed class QuicPathMtuTests
         Assert.IsTrue(raised > size);
         Assert.IsTrue(raised <= 2000);
         search.Lose();
+        for (int again = 1; again < QuicPathMtu.MaxProbes; again++)
+        {
+            Assert.AreEqual(raised, search.BeginProbe(confirm: false), "a lost probe is offered again before its size is rejected");
+            search.Lose();
+        }
+
         int afterLoss = search.BeginProbe(confirm: false);
         Assert.IsTrue(afterLoss > search.Ceiling);
         Assert.IsTrue(afterLoss < raised);
@@ -105,7 +111,121 @@ public sealed class QuicPathMtuTests
         tight.SetMaximum(QuicPathMtu.Base + 2);
         Assert.AreEqual(QuicPathMtu.Base + 1, tight.BeginProbe(confirm: false));
         tight.Lose();
+        for (int again = 1; again < QuicPathMtu.MaxProbes; again++)
+        {
+            Assert.AreEqual(QuicPathMtu.Base + 1, tight.BeginProbe(confirm: false));
+            tight.Lose();
+        }
+
         Assert.AreEqual(0, tight.BeginProbe(confirm: false));
+    }
+
+    // A probe is lost for reasons other than the path: a datagram a busy receiver dropped, or one that left after the packets that followed it and was
+    // counted lost when those were acknowledged. The search used to take that for a size the path cannot carry, and it stopped one or more steps below the cap.
+    [TestMethod]
+    public void ALostProbeIsOfferedAgainBeforeItsSizeIsRejected()
+    {
+        var search = new QuicPathMtu();
+        search.SetMaximum(1476);
+        var tried = new System.Collections.Generic.List<int>();
+        bool lostOnce = false;
+        for (int step = 0; step < 32 && !search.Finished; step++)
+        {
+            int size = search.BeginProbe(confirm: false);
+            Assert.IsTrue(size > 0);
+            tried.Add(size);
+            if (size == 1475 && !lostOnce)
+            {
+                lostOnce = true;
+                search.Lose();
+                continue;
+            }
+
+            search.Acknowledge();
+        }
+
+        CollectionAssert.AreEqual(new[] { 1338, 1407, 1442, 1459, 1468, 1472, 1474, 1475, 1475, 1476 }, tried);
+        Assert.AreEqual(1476, search.Ceiling);
+        Assert.IsTrue(search.Finished);
+    }
+
+    [TestMethod]
+    public void ASizeIsRejectedAfterItsProbeIsLostThreeTimesInARow()
+    {
+        var search = new QuicPathMtu();
+        search.SetMaximum(1476);
+        while (search.Ceiling < 1474)
+        {
+            Assert.IsTrue(search.BeginProbe(confirm: false) > 0);
+            search.Acknowledge();
+        }
+
+        // Two losses, then an acknowledgement: the count starts again for the next size that is lost.
+        Assert.AreEqual(1475, search.BeginProbe(confirm: false));
+        search.Lose();
+        Assert.AreEqual(1475, search.BeginProbe(confirm: false));
+        search.Lose();
+        Assert.AreEqual(1475, search.BeginProbe(confirm: false));
+        search.Acknowledge();
+        Assert.AreEqual(1475, search.Ceiling);
+        for (int attempt = 0; attempt < QuicPathMtu.MaxProbes; attempt++)
+        {
+            Assert.IsFalse(search.Finished);
+            Assert.AreEqual(1476, search.BeginProbe(confirm: false));
+            search.Lose();
+        }
+
+        Assert.IsTrue(search.Finished);
+        Assert.AreEqual(0, search.BeginProbe(confirm: false));
+        Assert.AreEqual(1475, search.Ceiling);
+    }
+
+    // The same, through the loss detector: a probe that three later packets overtake is declared lost, and the search still reaches the limit.
+    [TestMethod]
+    public void AProbeDeclaredLostOnceDoesNotEndTheSearchBelowTheLimit()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        Pump(client, server);
+        Assert.IsTrue(client.HandshakeComplete);
+        client.ReportTunnelMaximum(1476);
+        byte[] buffer = new byte[65536];
+        DateTimeOffset time = Now;
+        bool lostOnce = false;
+        for (int step = 0; step < 40; step++)
+        {
+            Drain(client, time, buffer);
+            if (!client.SendPathMtuProbe())
+            {
+                break;
+            }
+
+            int size = client.PollTransmit(time, buffer, out _);
+            Assert.IsTrue(size > 0);
+            ulong probe = client.LastSentApplication;
+            if (size == 1475 && !lostOnce)
+            {
+                lostOnce = true;
+                ulong newest = 0;
+                for (int extra = 0; extra < 3; extra++)
+                {
+                    client.SendKeepAlive();
+                    Assert.IsTrue(client.PollTransmit(time, buffer, out _) > 0);
+                    newest = client.LastSentApplication;
+                }
+
+                client.AcknowledgeApplication(newest, time + TimeSpan.FromMilliseconds(1));
+                continue;
+            }
+
+            client.AcknowledgeApplication(probe, time);
+        }
+
+        Assert.IsTrue(lostOnce, "the probe of 1475 was sent");
+        Assert.AreEqual(1476, client.PathMtu);
     }
 
     [TestMethod]
@@ -145,7 +265,7 @@ public sealed class QuicPathMtuTests
     {
         byte[] buffer = new byte[65536];
         DateTimeOffset time = Now;
-        for (int step = 0; step < 40; step++)
+        for (int step = 0; step < 120; step++)
         {
             Drain(client, time, buffer);
             if (!client.SendPathMtuProbe())
