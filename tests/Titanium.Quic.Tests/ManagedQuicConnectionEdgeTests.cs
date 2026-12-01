@@ -115,6 +115,67 @@ public sealed class ManagedQuicConnectionEdgeTests
     }
 
     [TestMethod]
+    public async Task AParkedReadCanBeCancelledAndTheStreamKeepsReading()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 1 }, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        byte[] one = new byte[1];
+        Assert.AreEqual(1, await inbound.ReadAsync(one, cancel.Token));
+
+        // A read that is parked and then cancelled ends with the caller's token, and takes nothing from the next read.
+        for (int round = 0; round < 3; round++)
+        {
+            using var stop = new CancellationTokenSource();
+            Task<int> parked = inbound.ReadAsync(one, stop.Token).AsTask();
+            await Task.Delay(30, cancel.Token);
+            Assert.IsFalse(parked.IsCompleted);
+            stop.Cancel();
+            OperationCanceledException cancelled = await Assert.ThrowsAsync<OperationCanceledException>(async () => await parked);
+            Assert.AreEqual(stop.Token, cancelled.CancellationToken);
+        }
+
+        // Reads that park and are woken by a write, over and over, on the one reused wait.
+        for (byte value = 2; value < 60; value++)
+        {
+            Task<int> read = inbound.ReadAsync(one, cancel.Token).AsTask();
+            await outbound.WriteAsync(new byte[] { value }, cancel.Token);
+            Assert.AreEqual(1, await read);
+            Assert.AreEqual(value, one[0]);
+        }
+
+        // A second reader at the same time is not supported, but both are woken and neither is lost.
+        byte[] other = new byte[1];
+        Task<int> firstReader = inbound.ReadAsync(one, cancel.Token).AsTask();
+        Task<int> secondReader = inbound.ReadAsync(other, cancel.Token).AsTask();
+        await Task.Delay(30, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 200 }, cancel.Token);
+        await Task.WhenAny(firstReader, secondReader).WaitAsync(cancel.Token);
+        await outbound.WriteAsync(new byte[] { 201 }, cancel.Token);
+        Assert.AreEqual(1, await firstReader);
+        Assert.AreEqual(1, await secondReader);
+
+        await client.CloseAsync(0, cancel.Token);
+    }
+
+    [TestMethod]
     public async Task AnIpv6LoopbackConnects()
     {
         using X509Certificate2 certificate = Certificate();
