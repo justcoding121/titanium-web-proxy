@@ -246,8 +246,28 @@ public class HotRestartCoordinatorTests
         using var watch = HotRestartHandoverWatch.Start(PidFile, ownPid: 100, platform, () => fired.TrySetResult());
         Assert.IsFalse(fired.Task.IsCompleted, "own pid must not be treated as a handover");
 
-        await File.WriteAllTextAsync(PidFile, "200");
+        // The watcher reads this file on its own thread, so a write can collide with an open
+        // reader. Production writers retry for the same reason; a single attempt made this test
+        // fail with "used by another process" on Windows.
+        await WritePidFileAsync(PidFile, "200");
         await fired.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    /// <summary>Write the pid file, retrying while a reader holds it.</summary>
+    private static async Task WritePidFileAsync(string path, string contents)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await File.WriteAllTextAsync(path, contents);
+                return;
+            }
+            catch (IOException) when (attempt < 40)
+            {
+                await Task.Delay(25);
+            }
+        }
     }
 
     [TestMethod]
@@ -259,7 +279,7 @@ public class HotRestartCoordinatorTests
         var fired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         using var watch = HotRestartHandoverWatch.Start(PidFile, ownPid: 100, platform, () => fired.TrySetResult());
-        await File.WriteAllTextAsync(PidFile, "300"); // dead
+        await WritePidFileAsync(PidFile, "300"); // dead
         await Task.Delay(400);
         Assert.IsFalse(fired.Task.IsCompleted);
 

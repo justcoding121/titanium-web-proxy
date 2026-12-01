@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
@@ -194,9 +195,25 @@ public class InspectorPureServiceBehaviorTests
         }
 
         Assert.IsTrue(AppContainerLoopback.TryProbeApis(out var message), message);
-        // Invalid SIDs are skipped; an empty converted set clears exemptions without throwing.
-        Assert.IsTrue(AppContainerLoopback.SetExemptions(["not-a-sid", ""]));
+
+        // Invalid SIDs are skipped rather than thrown on. Whether the configuration then applies
+        // depends on elevation: NetworkIsolationSetAppContainerConfig returns access-denied for a
+        // non-admin caller. Asserting a true return here made the test pass only on an elevated
+        // runner; what the code actually promises is "does not throw".
+        var applied = AppContainerLoopback.SetExemptions(["not-a-sid", ""]);
+        Assert.IsTrue(applied || !IsElevated(),
+            "an invalid SID must be skipped, not turned into an error, and only elevation may refuse the write");
+
         var list = AppContainerLoopback.ListContainers();
         Assert.IsNotNull(list);
+    }
+
+    /// <summary>True when the current process can change the AppContainer configuration.</summary>
+    private static bool IsElevated()
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 }
