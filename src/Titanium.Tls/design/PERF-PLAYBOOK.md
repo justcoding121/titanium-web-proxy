@@ -1067,6 +1067,35 @@ Parent `c9cca1001`, candidate `9b8863406`, reverted by `75339951c`. Change: `Man
 
 Reverted. The cold trace reproduces what the first attempt saw: the reader has every byte about 10 µs sooner (118.0 to 107.6 µs, against 119.7 to 106.7 µs before). That gain does not reach the transfer. The wall moves 1.1% and the median 1.7%, the parent's own three runs span 11.4 µs (3.4%), and run 3 of the candidate is slower than run 3 of the parent, so the sign is not consistent either. Cold is inside the run-to-run spread, which the decision rule reverts on. The warm bulk probe read -6.0% over ten runs (the first attempt read -0.9%), which is larger than anything the one-line reorder can plausibly buy against a cold gain of 1 to 2%, and is not what the cold cell shows; a warm gain that the cold cell does not carry does not keep a candidate under this rule. Handshake and 100-byte did not move. The candidate is not to be retried another way; the ordering is already recorded as a 10 µs gain on the reader's side only.
 
+#### Cold re-judge, candidate B: a dedicated listener thread with a blocking wait (reverted)
+
+Parent `813f969ae` (the revert of candidate A; its source is the same as `c9cca1001`), candidate `2b695f082`, reverted by `a8b5fcdaf`. Change, re-written from the current code and not by restoring `1d3d6657b`: on the offload path (Linux, IPv4, batch read accepted by its probe) `ManagedQuicListener` starts one `Thread` instead of the async loop. The thread blocks in `Socket.Poll` (at most 50 ms, or until the next timer), takes what is queued with the existing `ReceiveQueued`, and runs accept, wake and send on that same thread. The batch is held as it arrives: after the first read the thread reads again without blocking until the queue looks empty or 32 datagrams are in, and only then wakes the readers and sends, so there is no extra wait mid-flight. A step that does not finish synchronously (certificate callback, a send that would block) hands the rest of the pass to a continuation, the thread ends and the continuation starts the next one, so one reader of the socket exists at any time; a socket that reports readable and returns nothing four times in a row hands over to the async loop. The async receive path (`RunAsync`, `ReceiveAsync`) was not changed and is still the path for `TITANIUM_UDP_OFFLOAD=0`, Windows, IPv6 and injected listeners. No `Task.Wait`, `.Result`, `Thread.Sleep`, `Channel` or `Pipe`; `BannedSymbols.txt` is unchanged.
+
+| Warm Tier 1 on linuxmini, 5 runs of 5 s, flipped order | Parent `813f969ae` | `2b695f082` | Change |
+| --- | ---: | ---: | ---: |
+| Bulk, µs per 64 KiB, median (runs) | 144.6 (144.6, 149.2, 145.6, 143.2, 138.8) | 128.9 (134.7, 134.6, 125.7, 127.5, 128.9) | -10.9% |
+| 100-byte exchange, median (runs) | 23.8 µs (23.6, 23.8, 24.4, 23.8, 23.5) | 26.1 µs (26.3, 25.7, 26.2, 26.1, 25.6) | +9.7% |
+| Handshake, median (runs) | 1021.4 µs (1021.4, 999.1, 1027.7, 1008.2, 1038.7) | 1257.0 µs (1261.4, 1265.5, 1247.0, 1249.8, 1257.0) | +23.1% |
+| All-thread bytes per handshake | 120,815 | 246,848 | +126 KB |
+| All-thread bytes per bulk transfer | 66,382 | 66,336 | -0.1% |
+
+| Cold `probe quic-trace 2000 3000 - 2`, three runs (µs, mean of 2,000 transfers unless a count) | Parent run 1 / 2 / 3 | `2b695f082` run 1 / 2 / 3 | Change |
+| --- | ---: | ---: | ---: |
+| Transfer wall, mean | 336.7 / 347.8 / 339.0 (mean 341.2) | 343.2 / 328.1 / 335.9 (mean 335.7) | -1.6% |
+| Transfer wall, median transfer | 298.1 / 317.4 / 302.2 (mean 305.9) | 314.7 / 300.2 / 305.8 (mean 306.9) | +0.3% |
+| Last write end to the reader having all the bytes | 123.6 / 116.9 / 120.9 | 118.6 / 102.0 / 119.5 | -4% |
+| First listener wake after the first send start | 29.3 / 30.6 / 30.8 | 28.1 / 26.2 / 27.1 | -10% |
+| Receiver listener wakes | 2.9 / 2.9 / 2.9 | 4.7 / 5.0 / 4.9 | +66% |
+| Datagrams per listener wake | 18.4 / 18.8 / 18.6 | 13.5 / 12.7 / 13.2 | -29% |
+| Receiver busy | 221.3 / 233.0 / 225.1 | 199.6 / 193.9 / 199.5 | -12% |
+| ACK datagrams sent by the receiver | 4.5 / 4.3 / 4.4 | 5.0 / 5.3 / 5.2 | +17% |
+| Batch-read time inside the passes (µs) | 12.1 / 12.6 / 11.8 | 32.2 / 31.9 / 32.9 | about 2.7x |
+| ACK round trip | 45.6 / 44.1 / 43.9 | 41.8 / 35.9 / 40.7 | -10% |
+
+Reverted. The thread does what it was for: the first wake is 3 to 4 µs earlier (about 10%), and the receiver is busy 12% less in total. The transfer does not move: wall mean -1.6%, median +0.3%, parent run 1 to run 2 differ by 11 µs, and the candidate is slower than the parent in run 1 and faster in runs 2 and 3, so cold is inside the run-to-run spread and not consistent in sign. The batch splits even with the hold: the sender hands the receiver a burst of about 8 datagrams per `sendmmsg` about every 24 µs, a thread that is already running drains a burst in about 18 µs (2.2 µs a datagram), the queue looks empty before the next burst, and the batch ends there. So the thread takes 4.8 wakes of 13.1 datagrams where the pool wake takes 2.9 of 18.6, with 0.7 more ACK datagrams, a longer batch-read total (a read that comes back empty is a system call too) and one more poll for each wake. Holding the batch any longer needs a wait inside the pass, which is the poll-again-mid-flight that the constraint rules out, so the split cannot be avoided without that and the candidate is not landed.
+
+Warm, the same pattern as the first attempt (`1d3d6657b`: bulk +1.5%, 100-byte +6.3%, handshake +21.1%): the handshake probe opens a listener per handshake, so every handshake pays one thread start (+236 µs, +23.1%) and the thread's own allocation (+126 KB a handshake); that cost is expected for any dedicated thread per listener and is the explanation the rule asked for. The 100-byte exchange pays +9.7% for a `poll` system call before every batch read where the async loop's receive is already armed on the socket's readiness. Bulk reads -10.9% warm, the same direction the cold wake moved, but only the first wake and the receiver's busy time improve, not the transfer. Both warm short cells regress well past 1%, cold is inside its spread, and the batch is split, so the rule reverts it. It is not to be retried another way.
+
 ### Tier 2 after the deep redesign and allocation parity
 
 The official Tier 2 verdict for `3fa337697`, the finish of the deep redesign plus the allocation parity work. **The official bulk cell moved and still does not pass.**
