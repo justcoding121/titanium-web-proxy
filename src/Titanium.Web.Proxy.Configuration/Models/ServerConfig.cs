@@ -337,6 +337,10 @@ public sealed class PoolingConfig
 
     public bool? NoDelay { get; set; }
 
+    public bool? ClientNoDelay { get; set; }
+
+    public bool? OriginNoDelay { get; set; }
+
     public bool? EnableTcpKeepAlive { get; set; }
 
     public int? TcpTimeWaitSeconds { get; set; }

@@ -1944,6 +1944,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "clientNoDelay": {
+              "type": "boolean"
+            },
             "enableConnectionPool": {
               "type": "boolean"
             },
@@ -1969,6 +1972,9 @@
               "type": "integer"
             },
             "noDelay": {
+              "type": "boolean"
+            },
+            "originNoDelay": {
               "type": "boolean"
             },
             "reuseSocket": {

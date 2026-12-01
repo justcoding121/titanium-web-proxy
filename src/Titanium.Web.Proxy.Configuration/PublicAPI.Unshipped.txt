@@ -820,3 +820,7 @@ Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.OriginPort.ge
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.OriginPort.set -> void
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.RequireAuth.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.RequireAuth.set -> void
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.set -> void
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.set -> void

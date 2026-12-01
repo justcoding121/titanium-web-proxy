@@ -841,6 +841,13 @@ internal sealed class TwpProxyHost : IDisposable
             && rt >= 0)
             proxy.RequestTimeoutSeconds = rt;
 
+        // Per-role Nagle A/B for sub-plan 11 Part C. Unset keeps the product default (NoDelay on both roles);
+        // "0" turns TCP_NODELAY off for that role so the kernel may coalesce back-to-back small writes.
+        if (Environment.GetEnvironmentVariable("TWP_RPS_CLIENT_NODELAY") is { Length: > 0 } clientNoDelay)
+            proxy.ClientNoDelay = clientNoDelay != "0";
+        if (Environment.GetEnvironmentVariable("TWP_RPS_ORIGIN_NODELAY") is { Length: > 0 } originNoDelay)
+            proxy.OriginNoDelay = originNoDelay != "0";
+
         proxy.MaxCachedConnections = maxCachedConnections ?? 256;
         // Lossy H2 HOL: cap client streams so EnableMultipleHttp2Connections spreads across TCP
         // connections (NullOriginStream omits SETTINGS_MAX_CONCURRENT_STREAMS; Http2Helper appends this).

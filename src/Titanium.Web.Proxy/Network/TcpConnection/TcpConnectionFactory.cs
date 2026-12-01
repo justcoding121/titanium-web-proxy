@@ -1141,7 +1141,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 {
                     if (resolvedBind != null) attemptSocket.Bind(resolvedBind);
 
-                    attemptSocket.NoDelay = proxyServer.NoDelay;
+                    attemptSocket.NoDelay = proxyServer.EffectiveOriginNoDelay;
                     attemptSocket.ReceiveTimeout = proxyServer.ConnectionTimeOutSeconds * 1000;
                     attemptSocket.SendTimeout = proxyServer.ConnectionTimeOutSeconds * 1000;
                     attemptSocket.LingerState = new LingerOption(true, proxyServer.TcpTimeWaitSeconds);

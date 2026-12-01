@@ -314,6 +314,16 @@ internal static class ServerConfigApplier
             proxy.NoDelay = noDelay;
         }
 
+        if (pooling.ClientNoDelay is bool clientNoDelay)
+        {
+            proxy.ClientNoDelay = clientNoDelay;
+        }
+
+        if (pooling.OriginNoDelay is bool originNoDelay)
+        {
+            proxy.OriginNoDelay = originNoDelay;
+        }
+
         if (pooling.EnableTcpKeepAlive is bool keepAlive)
         {
             proxy.EnableTcpKeepAlive = keepAlive;

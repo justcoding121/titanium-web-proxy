@@ -735,6 +735,8 @@ server:
     maxConcurrentHttp11HttpsOriginCreates: null
     maxConcurrentClientConnections: null
     noDelay: true
+    clientNoDelay: null
+    originNoDelay: null
     enableTcpKeepAlive: true
     tcpTimeWaitSeconds: 0
     listenerBackLog: 1024

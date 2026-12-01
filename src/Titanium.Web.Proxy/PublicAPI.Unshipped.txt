@@ -616,3 +616,7 @@ static Titanium.Web.Proxy.Helpers.InstalledProxyCleanup.ForceClear() -> void
 Titanium.Web.Proxy.Helpers.LinuxInspectorProcess
 static Titanium.Web.Proxy.Helpers.LinuxInspectorProcess.IsRunning(string? procRoot = null) -> bool
 static Titanium.Web.Proxy.Helpers.InstalledProxyCleanup.TryForceClearWhenOwned() -> bool
+Titanium.Web.Proxy.ProxyServer.ClientNoDelay.get -> bool?
+Titanium.Web.Proxy.ProxyServer.ClientNoDelay.set -> void
+Titanium.Web.Proxy.ProxyServer.OriginNoDelay.get -> bool?
+Titanium.Web.Proxy.ProxyServer.OriginNoDelay.set -> void

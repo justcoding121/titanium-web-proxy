@@ -468,6 +468,8 @@ QUIC endpoint is visible without extra config.
 | `ForwardCleartext` (transparent) | `false` | `true` for TLS-terminating reverse proxy | With `DecryptSsl`, terminate client TLS and open **cleartext** TCP to `ForwardHost`/`ForwardPort`. For H2 clients, also set `UpstreamHttpProtocol.Http11` + `AllowHttpProtocolTranslation`. |
 | `EnableTcpServerConnectionPrefetch` | `true` | — | Overlaps origin connect with client work. |
 | `NoDelay` | `true` | — | Disables Nagle. |
+| `ClientNoDelay` | `null` | — | Overrides `NoDelay` for client-facing sockets; `null` uses `NoDelay`. |
+| `OriginNoDelay` | `null` | — | Overrides `NoDelay` for origin-facing sockets; `null` uses `NoDelay`. |
 | `EnableTcpKeepAlive` | `true` | — | NAT-friendly for long tunnels. |
 | `TcpTimeWaitSeconds` | `0` | — | Abortive close; avoids TIME_WAIT churn. |
 | `EnableHttp2` | `true` | — | Used when peers negotiate ALPN. |
