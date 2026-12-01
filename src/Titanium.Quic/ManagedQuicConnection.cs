@@ -25,6 +25,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>The largest datagram this connection sends now: 1200 until a path-MTU probe is acknowledged.</summary>
     internal int PathMtu => _session.PathMtu;
 
+    /// <summary>Whether this connection runs the every-fourth acknowledgement experiment. False for any connection with a fingerprint profile.</summary>
+    internal bool AcknowledgesEveryFourthInOrderPacket => _session.AcknowledgesEveryFourthInOrderPacket;
+
     /// <summary>Connects to a server and waits for the handshake.</summary>
     /// <param name="options">The remote endpoint, the server name, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels the handshake.</param>
@@ -74,6 +77,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         // The connection's receive loop is the only reader of this socket.
         transport.EnableReceiveOffload();
         var core = new QuicConnectionCore();
+        core.ConfigureAcknowledgementExperiment(options.AcknowledgeEveryFourthInOrderPacket, options.FingerprintProfile is not null);
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
         try
         {

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 
 namespace Titanium.Quic.Tests;
 
@@ -59,6 +60,40 @@ public sealed class QuicAckDelayTests
                 Assert.AreEqual(1, acknowledgement.Count, "the second is acknowledged at once");
                 Handle(client, Now, acknowledgement[0]);
             }
+        }
+    }
+
+    [TestMethod]
+    public void AConnectionWithAFingerprintProfileKeepsTheTwoPacketThresholdEvenWithTheExperimentSwitchOn()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            // The switch is asked for on the options and a profile is configured, as a MITM connection with a browser profile would be.
+            var options = new ManagedQuicClientConnectionOptions
+            {
+                FingerprintProfile = TlsFingerprintProfiles.Chrome,
+                AcknowledgeEveryFourthInOrderPacket = true,
+            };
+            Assert.IsTrue(options.AcknowledgeEveryFourthInOrderPacket, "the switch is on");
+            server.ConfigureAcknowledgementExperiment(options.AcknowledgeEveryFourthInOrderPacket, options.FingerprintProfile is not null);
+            Assert.IsFalse(server.AcknowledgeEveryFourthInOrderPacket, "the profile keeps the experiment unreachable");
+
+            for (int pair = 0; pair < 3; pair++)
+            {
+                SendAndDeliver(client, server);
+                Assert.AreEqual(0, Poll(server, Now).Count, "the first of two waits");
+                SendAndDeliver(client, server);
+                List<byte[]> acknowledgement = Poll(server, Now);
+                Assert.AreEqual(1, acknowledgement.Count, "the threshold stays two: the second packet is acknowledged at once");
+                Handle(client, Now, acknowledgement[0]);
+            }
+
+            // Asking again, in either order, cannot lift the profile's hold.
+            server.ConfigureAcknowledgementExperiment(requested: true, fingerprintProfileConfigured: true);
+            Assert.IsFalse(server.AcknowledgeEveryFourthInOrderPacket);
         }
     }
 
@@ -405,8 +440,8 @@ public sealed class QuicAckDelayTests
     private static (QuicConnectionCore Client, QuicConnectionCore Server, X509Certificate2 Certificate) ConnectedEveryFourth()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
-        client.AcknowledgeEveryFourthInOrderPacket = true;
-        server.AcknowledgeEveryFourthInOrderPacket = true;
+        client.ConfigureAcknowledgementExperiment(requested: true, fingerprintProfileConfigured: false);
+        server.ConfigureAcknowledgementExperiment(requested: true, fingerprintProfileConfigured: false);
         return (client, server, certificate);
     }
 

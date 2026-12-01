@@ -74,3 +74,7 @@ static Titanium.Quic.ManagedQuicListener.CreateInjected(Titanium.Quic.ManagedQui
 Titanium.Quic.ManagedQuicListener.DriveAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicListener.HandleDatagramAsync(System.ReadOnlyMemory<byte> datagram, System.Net.IPEndPoint! remote, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 virtual Titanium.Quic.ManagedQuicConnectionOptionsCallback.Invoke(Titanium.Quic.ManagedQuicConnection! connection, System.Net.Security.SslClientHelloInfo clientHello, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<Titanium.Quic.ManagedQuicServerConnectionOptions!>
+Titanium.Quic.ManagedQuicClientConnectionOptions.FingerprintProfile.get -> Titanium.Tls.TlsFingerprintProfile?
+Titanium.Quic.ManagedQuicClientConnectionOptions.FingerprintProfile.set -> void
+Titanium.Quic.ManagedQuicServerConnectionOptions.FingerprintProfile.get -> Titanium.Tls.TlsFingerprintProfile?
+Titanium.Quic.ManagedQuicServerConnectionOptions.FingerprintProfile.set -> void

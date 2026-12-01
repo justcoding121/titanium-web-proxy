@@ -123,6 +123,7 @@ internal static class Http3Client
             MaxInboundUnidirectionalStreams = source.MaxInboundUnidirectionalStreams,
             DefaultStreamErrorCode = source.DefaultStreamErrorCode,
             AllowManagedStackUnderFips = handler.AllowManagedStackUnderFips || source.AllowManagedStackUnderFips,
+            FingerprintProfile = handler.FingerprintProfile ?? source.FingerprintProfile,
             ClientAuthenticationOptions = CopySsl(handler.SslOptions, uri.IdnHost),
         };
     }

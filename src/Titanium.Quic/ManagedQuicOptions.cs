@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Tls;
 
 namespace Titanium.Quic;
 
@@ -67,6 +68,18 @@ public sealed class ManagedQuicClientConnectionOptions
 
     /// <summary>Gets or sets whether this connection may run while FIPS mode is on.</summary>
     public bool AllowManagedStackUnderFips { get; set; }
+
+    /// <summary>
+    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A connection
+    /// with a profile keeps the Chrome-compatible acknowledgement policy: one acknowledgement for every second ack-eliciting packet.
+    /// </summary>
+    public TlsFingerprintProfile? FingerprintProfile { get; set; }
+
+    /// <summary>
+    /// The experiment switch for acknowledging every fourth in-order packet instead of every second. Off by default; measured,
+    /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
+    /// </summary>
+    internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
 }
 
 /// <summary>Options returned by <see cref="ManagedQuicConnectionOptionsCallback"/>.</summary>
@@ -77,4 +90,16 @@ public sealed class ManagedQuicServerConnectionOptions
 
     /// <summary>Gets or sets whether this connection may run while FIPS mode is on.</summary>
     public bool AllowManagedStackUnderFips { get; set; }
+
+    /// <summary>
+    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A connection
+    /// with a profile keeps the Chrome-compatible acknowledgement policy: one acknowledgement for every second ack-eliciting packet.
+    /// </summary>
+    public TlsFingerprintProfile? FingerprintProfile { get; set; }
+
+    /// <summary>
+    /// The experiment switch for acknowledging every fourth in-order packet instead of every second. Off by default; measured,
+    /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
+    /// </summary>
+    internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
 }

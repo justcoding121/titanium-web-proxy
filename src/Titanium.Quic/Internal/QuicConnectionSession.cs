@@ -66,6 +66,25 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool AcknowledgesEveryFourthInOrderPacket
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _core.AcknowledgeEveryFourthInOrderPacket;
+            }
+        }
+    }
+
+    internal void ConfigureAcknowledgementExperiment(bool requested, bool fingerprintProfileConfigured)
+    {
+        lock (_gate)
+        {
+            _core.ConfigureAcknowledgementExperiment(requested, fingerprintProfileConfigured);
+        }
+    }
+
     internal bool IsClosed
     {
         get

@@ -550,6 +550,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         try
         {
             QuicConnectionSession.RejectFips(chosen.AllowManagedStackUnderFips);
+            tracked.Session.ConfigureAcknowledgementExperiment(chosen.AcknowledgeEveryFourthInOrderPacket, chosen.FingerprintProfile is not null);
             X509Certificate2 certificate = Certificate(chosen);
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {

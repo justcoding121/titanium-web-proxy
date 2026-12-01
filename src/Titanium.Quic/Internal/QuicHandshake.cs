@@ -133,11 +133,21 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private const int AckRunToRestore = 64;
 
     /// <summary>
-    /// The experiment switch for the 1-RTT acknowledgement threshold: when true, in-order ack-eliciting packets are acknowledged every
-    /// fourth instead of every second. Off by default, and with it off the behaviour is exactly the two-packet policy. Measured,
-    /// fingerprint-visible, not on by default: it is not the shipping policy.
+    /// Whether the 1-RTT acknowledgement threshold is the experiment: in-order ack-eliciting packets are acknowledged every fourth instead
+    /// of every second. Off by default, and with it off the behaviour is exactly the two-packet policy. Measured, fingerprint-visible,
+    /// not on by default: it is not the shipping policy. The only way to turn it on is <see cref="ConfigureAcknowledgementExperiment"/>,
+    /// which refuses it for a connection that has a fingerprint profile.
     /// </summary>
-    internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
+    internal bool AcknowledgeEveryFourthInOrderPacket { get; private set; }
+
+    /// <summary>
+    /// Applies the connection options' acknowledgement experiment. A connection with a fingerprint profile keeps the Chrome-compatible
+    /// two-packet policy whatever was asked for: the combination cannot be reached, because this is the only writer of the switch.
+    /// </summary>
+    /// <param name="requested">The experiment switch on the connection options.</param>
+    /// <param name="fingerprintProfileConfigured">Whether the connection options carry a fingerprint profile.</param>
+    internal void ConfigureAcknowledgementExperiment(bool requested, bool fingerprintProfileConfigured) =>
+        AcknowledgeEveryFourthInOrderPacket = requested && !fingerprintProfileConfigured;
 
     // Application-space acknowledgements are held back: the first packets wait for the threshold above, for
     // the next STREAM packet this endpoint sends, or for the delay below, whichever comes first.
