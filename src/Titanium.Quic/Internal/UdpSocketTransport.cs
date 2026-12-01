@@ -145,6 +145,19 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// </summary>
     internal const int ProbeCeiling = 1476;
 
+    /// <summary>
+    /// True when one dedicated thread may block in <see cref="WaitReadable"/> and then take what is queued with <see cref="ReceiveQueued"/>: Linux, an IPv4
+    /// socket, the offload not switched off, and the batch read accepted by its probe. Everywhere else the transport is read with <see cref="ReceiveAsync"/>,
+    /// which this property does not change.
+    /// </summary>
+    internal bool BlockingReceiveCapable => OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.ReceiveEnabled;
+
+    /// <summary>True when an earlier batch read still holds datagrams that were not handed out. Only the one reader asks, so it takes no lock.</summary>
+    internal bool HeldDatagrams => _gro && _batch is { HasPending: true };
+
+    /// <summary>Blocks the calling thread until the socket has a datagram to read or <paramref name="milliseconds"/> pass. Returns true when it is readable.</summary>
+    internal bool WaitReadable(int milliseconds) => _socket.Poll(checked(milliseconds * 1000), SelectMode.SelectRead);
+
     public int PathProbeLimit => OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.IsEnabled ? ProbeCeiling : 0;
 
     /// <summary>
