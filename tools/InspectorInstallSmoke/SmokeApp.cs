@@ -1603,8 +1603,15 @@ internal static class SmokeApp
 
                 if (feed.AssetHits >= 1
                     && ApplyHelperScriptExists()
-                    && !UxTraceHasUntrustedRoot(ux))
+                    && !UxTraceHasUntrustedRoot(ux)
+                    && !OperatingSystem.IsMacOS())
                 {
+                    // A staged script is enough on Windows and Linux: the MSI/deb apply may block
+                    // on UAC or pkexec, which cannot be answered headlessly, so the app stays up
+                    // and only the download + SHA + script are provable.
+                    // On macOS the swap runs unprivileged in /Applications, so "downloaded and
+                    // staged" would let a broken DMG swap pass. Keep waiting for the app to exit
+                    // and the bundle to be verified below.
                     partialApply = true;
                     break;
                 }
