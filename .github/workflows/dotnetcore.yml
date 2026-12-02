@@ -424,6 +424,12 @@ jobs:
         ) -ResultsDir coverage/unit
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+        # A test that only passed on retry is a broken test, not a green one. Before this check the
+        # retry helper turned the job green and wrote a report nothing read, so flakes accumulated
+        # until they blocked a release. The ledger makes each one owned, dated and visible.
+        & pwsh -NoProfile -File tools/test-hygiene/Assert-FlakeLedger.ps1 -Report coverage/unit/flaky-retried.json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
         # --blame-hang: ADS fake-server suites have timed out at 30s once (#1301);
         # dump the hung test instead of a silent job timeout.
         dotnet test tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/xds
@@ -1044,6 +1050,13 @@ jobs:
       - name: Preflight workflows
         shell: pwsh
         run: ./tools/ci/preflight.ps1 -Mode workflows
+      # Report the hand-rolled "wait for a background effect" shape that causes most flakes.
+      # Advisory for now: 219 files still carry the pattern and this job must stay a fast gate.
+      # New tests should use Titanium.TestKit.Shared.Wait; the count is printed on every run so
+      # it can only go down. Flip -FailOnFindings once the backlog is cleared.
+      - name: Test-hygiene polling-loop report
+        shell: pwsh
+        run: ./tools/test-hygiene/Find-PollingLoops.ps1 -Root tests
 
   # One context for branch protection. Docs-only pull requests skip the code jobs;
   # a code change requires each of them to succeed. Infra-only changes require lint-workflows.
