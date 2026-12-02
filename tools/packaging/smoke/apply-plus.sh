@@ -59,10 +59,36 @@ PY
 TITANIUM_UPDATE_FEED="http://127.0.0.1:$port/release-manifest.json" \
   "$bin" update --plus --channel beta
 
-if [[ ! -f "$cli_dir/Titanium.Plus.dll" ]]; then
-  echo "ASSERT: Titanium.Plus.dll was not applied beside the CLI" >&2
+# On Linux the CLI deliberately keeps Plus outside the install directory
+# (Titanium.Cli/Config/PlusPaths): the install dir is an AppImage mount or package-manager
+# owned, so writing there fails or leaves files dpkg/rpm do not track. A root run writes to
+# /var/lib/titanium/plus; a normal user writes to $XDG_DATA_HOME/TitaniumCli/plus. Windows and
+# macOS still keep it beside the binary. Check the location the product actually uses, and
+# still accept the legacy beside-the-binary layout.
+plus_dir=""
+if [[ -f "$cli_dir/Titanium.Plus.dll" ]]; then
+  plus_dir="$cli_dir"
+else
+  candidates=(
+    "$HOME/.local/share/TitaniumCli/plus"
+    "${XDG_DATA_HOME:-}/TitaniumCli/plus"
+    /var/lib/titanium/plus
+  )
+  for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" ]] || continue
+    if [[ -f "$candidate/Titanium.Plus.dll" ]]; then
+      plus_dir="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$plus_dir" ]]; then
+  echo "ASSERT: Titanium.Plus.dll was not applied to the CLI directory or the plugin directory" >&2
+  echo "looked in: $cli_dir, $HOME/.local/share/TitaniumCli/plus, ${XDG_DATA_HOME:-<unset>}/TitaniumCli/plus, /var/lib/titanium/plus" >&2
   exit 1
 fi
+echo "plus applied to $plus_dir"
+cli_dir="$plus_dir"
 if [[ -f "$cli_dir/Titanium.Plus.files" ]]; then
   while IFS= read -r name || [[ -n "$name" ]]; do
     name="${name//$'\r'/}"
