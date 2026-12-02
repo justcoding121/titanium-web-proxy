@@ -36,6 +36,7 @@ internal static class QuicCellProbe
         {
             // A pause lets a profiler attach after the warm-up, with the connection warm and idle.
             Console.WriteLine($"quic-cell: warm-up done, sleeping {pauseMilliseconds} ms");
+            Console.Out.Flush();
             Thread.Sleep(pauseMilliseconds);
         }
 
@@ -54,6 +55,9 @@ internal static class QuicCellProbe
         long udpSentBefore = udpBefore.DatagramsSent;
         long udpReceivedBefore = udpBefore.DatagramsReceived;
         var watch = Stopwatch.StartNew();
+        // Flushed so a measurement script can bracket this loop. The line is the probe, not a benchmark-config change.
+        Console.WriteLine("quic-cell: measure-start");
+        Console.Out.Flush();
         int operations = 0;
         var perOperationMicroseconds = new List<double>();
         double busyMicroseconds = 0;
@@ -98,6 +102,7 @@ internal static class QuicCellProbe
                 + $"cpu-us-per-transfer={userPer + kernelPer:F1} user-us-per-transfer={userPer:F1} kernel-us-per-transfer={kernelPer:F1} "
                 + $"cpu-share-of-wall={(userPer + kernelPer) / wall:P0} kernel-share-of-cpu={kernelPer / Math.Max(0.001, userPer + kernelPer):P1} "
                 + $"threadpool-items-per-transfer={poolItems / (double)transfers:F1} all-thread-bytes-per-transfer={(GC.GetTotalAllocatedBytes() - totalBefore) / transfers}"));
+        Console.Out.Flush();
 
         Console.WriteLine(
             string.Create(
@@ -117,7 +122,10 @@ internal static class QuicCellProbe
                     CultureInfo.InvariantCulture,
                     $"quic-cell counters per-transfer: listener-datagrams={counters.ListenerDatagrams / perTransfer:F1} listener-wakes={counters.ListenerWakes / perTransfer:F1} "
                     + $"client-datagrams={counters.ClientDatagrams / perTransfer:F1} client-wakes={counters.ClientWakes / perTransfer:F1} ack-only-sent={counters.AckOnlyDatagrams / perTransfer:F1} "
-                    + $"reader-notifies={counters.ReaderNotifies / perTransfer:F1} reader-wakeups={counters.ReaderResumes / perTransfer:F1} send-syscalls={counters.SendCalls / perTransfer:F1} sent-datagrams={counters.SentDatagrams / perTransfer:F1}"));
+                    + $"reader-notifies={counters.ReaderNotifies / perTransfer:F1} reader-wakeups={counters.ReaderResumes / perTransfer:F1} send-syscalls={counters.SendCalls / perTransfer:F1} sent-datagrams={counters.SentDatagrams / perTransfer:F1} "
+                    + $"aead-seals={counters.AeadSeals / perTransfer:F2} aead-opens={counters.AeadOpens / perTransfer:F2} "
+                    + $"aead-seal-bytes={counters.AeadSealBytes / perTransfer:F0} aead-open-bytes={counters.AeadOpenBytes / perTransfer:F0} "
+                    + $"aead-us={counters.AeadTicks * 1_000_000.0 / Stopwatch.Frequency / perTransfer:F2}"));
         }
 
         // Per-thread CPU over the window. A thread that did not exist before the window is counted from zero; a thread that ended is not listed, so the

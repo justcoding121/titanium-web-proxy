@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
@@ -73,6 +74,9 @@ internal sealed class QuicPacketProtector : IDisposable
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
         Span<byte> tag = destination.Slice(headerLength + plaintext.Length, 16);
+        // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
+        bool probe = QuicPathCounters.Enabled;
+        long started = probe ? Stopwatch.GetTimestamp() : 0;
         if (_managed is not null)
         {
             _managed.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
@@ -80,6 +84,11 @@ internal sealed class QuicPacketProtector : IDisposable
         else
         {
             _aead!.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
+        }
+
+        if (probe)
+        {
+            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintext.Length);
         }
 
         int total = headerLength + plaintext.Length + 16;
@@ -142,20 +151,33 @@ internal sealed class QuicPacketProtector : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext, ReadOnlySpan<byte> header)
     {
+        // PROBE-ONLY. Same counter as Seal: one AEAD open, timed around the cipher call only, off unless the probe enabled it.
+        bool probe = QuicPathCounters.Enabled;
+        long started = probe ? Stopwatch.GetTimestamp() : 0;
+        bool ok;
         if (_managed is not null)
         {
-            return _managed.Decrypt(nonce, ciphertext, tag, plaintext, header);
+            ok = _managed.Decrypt(nonce, ciphertext, tag, plaintext, header);
+        }
+        else
+        {
+            try
+            {
+                _aead!.Decrypt(nonce, ciphertext, tag, plaintext, header);
+                ok = true;
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                ok = false;
+            }
         }
 
-        try
+        if (probe)
         {
-            _aead!.Decrypt(nonce, ciphertext, tag, plaintext, header);
-            return true;
+            QuicPathCounters.AeadOpen(Stopwatch.GetTimestamp() - started, ciphertext.Length);
         }
-        catch (AuthenticationTagMismatchException)
-        {
-            return false;
-        }
+
+        return ok;
     }
 
     /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>

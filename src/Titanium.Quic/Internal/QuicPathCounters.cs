@@ -26,6 +26,17 @@ internal static class QuicPathCounters
 
     private static long _sentDatagrams;
 
+    // PROBE-ONLY. Not a shipping metric. Seal and open counts, and the ticks spent inside the AEAD call, for the benchmark probe.
+    private static long _aeadSeals;
+
+    private static long _aeadOpens;
+
+    private static long _aeadSealBytes;
+
+    private static long _aeadOpenBytes;
+
+    private static long _aeadTicks;
+
     /// <summary>Gets or sets whether the counters count. A probe sets this before it opens a connection.</summary>
     internal static bool Enabled { get; set; }
 
@@ -58,6 +69,26 @@ internal static class QuicPathCounters
         Interlocked.Add(ref _sentDatagrams, datagrams);
     }
 
+    /// <summary>
+    /// PROBE-ONLY, not a shipping metric. Counts one AEAD seal and the ticks the cipher call took. Off unless <see cref="Enabled"/> is set, which only the probe does.
+    /// </summary>
+    internal static void AeadSeal(long ticks, int bytes)
+    {
+        Interlocked.Increment(ref _aeadSeals);
+        Interlocked.Add(ref _aeadSealBytes, bytes);
+        Interlocked.Add(ref _aeadTicks, ticks);
+    }
+
+    /// <summary>
+    /// PROBE-ONLY, not a shipping metric. Counts one AEAD open and the ticks the cipher call took. Off unless <see cref="Enabled"/> is set, which only the probe does.
+    /// </summary>
+    internal static void AeadOpen(long ticks, int bytes)
+    {
+        Interlocked.Increment(ref _aeadOpens);
+        Interlocked.Add(ref _aeadOpenBytes, bytes);
+        Interlocked.Add(ref _aeadTicks, ticks);
+    }
+
     internal static Snapshot Read() => new(
         Interlocked.Read(ref _listenerDatagrams),
         Interlocked.Read(ref _listenerWakes),
@@ -67,7 +98,12 @@ internal static class QuicPathCounters
         Interlocked.Read(ref _readerNotifies),
         Interlocked.Read(ref _readerResumes),
         Interlocked.Read(ref _sendCalls),
-        Interlocked.Read(ref _sentDatagrams));
+        Interlocked.Read(ref _sentDatagrams),
+        Interlocked.Read(ref _aeadSeals),
+        Interlocked.Read(ref _aeadOpens),
+        Interlocked.Read(ref _aeadSealBytes),
+        Interlocked.Read(ref _aeadOpenBytes),
+        Interlocked.Read(ref _aeadTicks));
 
     internal readonly record struct Snapshot(
         long ListenerDatagrams,
@@ -78,7 +114,12 @@ internal static class QuicPathCounters
         long ReaderNotifies,
         long ReaderResumes,
         long SendCalls,
-        long SentDatagrams)
+        long SentDatagrams,
+        long AeadSeals,
+        long AeadOpens,
+        long AeadSealBytes,
+        long AeadOpenBytes,
+        long AeadTicks)
     {
         internal Snapshot Since(Snapshot earlier) => new(
             ListenerDatagrams - earlier.ListenerDatagrams,
@@ -89,6 +130,11 @@ internal static class QuicPathCounters
             ReaderNotifies - earlier.ReaderNotifies,
             ReaderResumes - earlier.ReaderResumes,
             SendCalls - earlier.SendCalls,
-            SentDatagrams - earlier.SentDatagrams);
+            SentDatagrams - earlier.SentDatagrams,
+            AeadSeals - earlier.AeadSeals,
+            AeadOpens - earlier.AeadOpens,
+            AeadSealBytes - earlier.AeadSealBytes,
+            AeadOpenBytes - earlier.AeadOpenBytes,
+            AeadTicks - earlier.AeadTicks);
     }
 }
