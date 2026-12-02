@@ -330,6 +330,56 @@ The handshake is 6.1 times faster and now passes its bar (at least 1.00); the 10
 
 **Gates.** `Titanium.Tls.Tests` and `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one `dotnet test` at a time, `TITANIUM_SOAK_SECONDS` unset: Windows Tls 247 passed and 2 skipped (the two macOS-only tests), Quic 250 passed; macmini Tls 237 passed, 12 skipped (the OpenSSL and platform-TLS-1.3 tests that cannot run there), 0 failed, Quic 250 passed, 0 skipped with the dyld path set; linuxmini, in a separate clean clone at the product commit (the shared checkout and the two other worktrees were not touched, nothing stashed, reset, checked out or cleaned), Tls 247 passed and 2 skipped, Quic 250 passed, 0 failed. `pwsh tools/ci/preflight.ps1 -Mode build` passed and `actionlint` passed.
 
+## macOS .NET 11 verification
+
+Measurement only. No benchmark cell ran, no product code changed, and no test changed. This section records whether a server `SslStream` on macmini can complete TLS 1.3 at all on a second runtime, and it decides nothing about the sweep: the sweep is a later unit and only runs if this server works.
+
+**Machine and the second runtime.** Apple M1 (8 cores), 16 GB, macOS 26.6.2 (25G83), Arm64. .NET 11 was installed side by side with `dotnet-install.sh --channel 11.0 --quality GA --install-dir "$HOME/.dotnet11"`; nothing was replaced and nothing else was installed. `~/.dotnet` still holds SDKs 10.0.202 and 10.0.404 with runtimes 10.0.6 and 10.0.15, `~/.zshrc` and `~/.zprofile` were not changed, and `DOTNET_ROOT` is still `/Users/jehonathant/.dotnet` in a non-interactive shell. The 11 host is addressed only by absolute path, `$HOME/.dotnet11/dotnet`.
+
+| Reading | Value |
+| --- | --- |
+| `$HOME/.dotnet11/dotnet --version` | **11.0.100** |
+| `$HOME/.dotnet11/dotnet --list-runtimes` | Microsoft.AspNetCore.App 11.0.0, Microsoft.NETCore.App **11.0.0** |
+| `$HOME/.dotnet11/dotnet --list-sdks` | 11.0.100 |
+| `RuntimeInformation.FrameworkDescription` inside the probe | **.NET 11.0.0** |
+| `~/.dotnet` (untouched) | SDKs 10.0.202 and 10.0.404; runtimes 10.0.6 and 10.0.15 |
+
+**The probe.** A Release console probe in `/tmp/macprobe*` (never in the repo, deleted after the run), targeting `net11.0`, built with `$HOME/.dotnet11/dotnet build -c Release` and run on runtime 11.0.0. It listens on a loopback ephemeral port, serves with `AuthenticateAsServerAsync` and `SslServerAuthenticationOptions { EnabledSslProtocols = SslProtocols.Tls13 }` over a self-signed P-256 certificate, and pairs it with a client `SslStream` asking for the same. It prints the negotiated protocol and cipher suite on success, or the exception type and full message on failure, and every trial is bounded by a watchdog so a handshake that never returns is recorded rather than stalling the run. `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` was set to `1` for the probe process only. It is never a parity setting and was unset for every other use.
+
+**The three results.**
+
+| Case | Result |
+| --- | --- |
+| Client `SslStream`, `Tls13`, switch `1` | **works** — `Tls13 / TLS_AES_256_GCM_SHA384` |
+| Server `AuthenticateAsServerAsync`, `EnabledSslProtocols = Tls13`, self-signed certificate, switch `1` | **works** — `Tls13 / TLS_AES_256_GCM_SHA384` |
+| Server `AuthenticateAsServerAsync`, `EnabledSslProtocols = Tls13`, same certificate, switch unset | **throws** — `System.Security.Authentication.AuthenticationException: Authentication failed, see inner exception.` wrapping `System.PlatformNotSupportedException: The requested security protocol is not supported.` |
+
+The client case is what .NET 10 could already do with the switch. The server case is the new result and it contradicts the earlier entry on this page: a server `SslStream` on macmini does complete TLS 1.3 on runtime 11.0.0 with the switch set, where it threw on both 10.0.6 and 10.0.15. On runtime 10.0.15 the same probe still throws the same `PlatformNotSupportedException` at the server and fails 0 of 3 cross-process pairs, so the change is the runtime and not the harness.
+
+**Verified against independent peers, so the server result is not an artifact of pairing two `SslStream` objects.** Against OpenSSL 4.1.0 on the same machine, `s_client -tls1_3` completes with `Protocol: TLSv1.3` and `Cipher is TLS_AES_256_GCM_SHA384` while the .NET 11 server prints `server: WORKS Tls13/TLS_AES_256_GCM_SHA384`; with the switch unset the same client gets `tlsv1 alert protocol version` (SSL alert 70) and the server throws the `PlatformNotSupportedException` above. In the other direction a .NET 11 client against `s_server -tls1_3` completes at `Tls13 / TLS_AES_256_GCM_SHA384`. Server and client in two separate .NET 11 processes complete 22 of 22 pairs, all `Tls13 / TLS_AES_256_GCM_SHA384`, 67 to 93 ms per handshake. Controls keep their meaning: `Tls12` on both sides completes on both transports with the switch set and unset, negotiating `Tls12 / TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`.
+
+**The shape the benchmark harness uses does not complete TLS 1.3, and that is what would block a cell, not the platform stack.** `TlsBenchHarness` runs both peers in one process, the server on a dedicated thread and the client on the calling thread, over either a loopback socket (`TransportKind.Loopback`) or its own 32 KiB `BlockingPipe` pair (`TransportKind.Memory`). In that single-process shape on runtime 11.0.0 with the switch set:
+
+| Transport | Auth calls | One handshake per process | Repeated handshakes in one process |
+| --- | --- | ---: | --- |
+| In-memory `BlockingPipe` | sync | 12 of 12 complete | handshake 1 completes, handshake 2 never returns (3 of 3 processes stopped at 1 of 10, 60 s watchdog) |
+| In-memory `BlockingPipe` | async | 6 of 6 complete | handshake 1 completes, handshake 2 never returns (3 of 3 processes stopped at 2 of 10) |
+| Loopback socket | sync | 1 of 12 complete | 0 of 10, stalls on the first handshake (3 of 3 processes) |
+| Loopback socket | async | 0 of 6 complete | 0 of 10, stalls on the first handshake (3 of 3 processes) |
+
+A `sample` of a stalled process shows the main thread parked in `_pthread_cond_wait` with the managed frames unnamed, and no CPU burn, so it is a wait that is never signalled rather than a slow handshake. The stall is specific to the 1.3 handshake on runtime 11 in this shape: the same probe with `Tls12` on both sides completes 5 of 5 on both transports, with the switch set and unset. On runtime 10.0.15 the same in-process shape never stalls, because it throws instead.
+
+**`probe gcm-micro` note.** The existing Release image (`benchmarks/Titanium.Managed.Benchmarks/bin/Release/net10.0/Titanium.Managed.Benchmarks.dll`), 1440-byte payload, 21 bytes of associated data, 200,000 iterations, three passes, medians, managed divided by platform:
+
+| Runtime | Decrypt managed / platform (µs) | Ratio | Encrypt managed / platform (µs) | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| 10.0.15 | 0.429 / 3.122 | 0.14 | 0.362 / 2.828 | 0.13 |
+| 11.0.0 | 0.430 / 3.133 | 0.14 | 0.361 / 2.414 | 0.15 |
+
+The managed cipher costs the same on both runtimes and the platform `AesGcm` does not improve on 11, so the roughly 7x advantage already recorded on this machine holds on the new runtime: about 7.3 times faster to decrypt and 6.7 to 7.8 times faster to encrypt. This is a note and not a verdict. No cell moved, and the macOS default stays on the platform cipher.
+
+**Branch: the 1.2 fallback stays, and the reason for it changed.** A server `SslStream` on macmini does now complete TLS 1.3, so the ceiling recorded under "macmini platform TLS" was a runtime behaviour and not a permanent property of the platform stack. It still does not make the macOS TLS arm a same-protocol 1.3-vs-1.3 comparison, for two reasons that each hold on their own. The switch that makes it work is a client-redirecting experimental setting that must never be set for a benchmark run, and without it the server throws exactly as before. And even with it set, the single-process shape the cells use stalls after the first handshake, so no cell could be measured on 1.3 as things stand. Every macOS TLS row therefore keeps the label "managed TLS 1.3 vs platform TLS 1.2", handshake wins stay round-trip arithmetic rather than implementation wins, and bulk and small-exchange losses stay `FAIL`. What the next unit inherits is two concrete questions instead of a ceiling: whether the single-process 1.3 stall is a runtime-11 probe artifact or a real constraint on both peers in one process, and whether a later runtime makes the server work without the switch.
+
 ## Direct (certain)
 
 Before numbers are the measurements already on record. After is filled when the fix is re-measured (3 runs, median).
