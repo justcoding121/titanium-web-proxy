@@ -2521,3 +2521,255 @@ The isolated 242 to 253 ns against the in-place 585 ns is a **2.3× gap, and it 
 **Verdict on the two, plainly.** The managed cipher on macOS is **worth having and is not small**: 156 µs and 18.8% per 64 KiB transfer, 9.3× on the summed AEAD time, at an unchanged wire and a 2 KB allocation cost. The Arm64 header protection is **also not small — 84.8 µs and 10.2%** — and it is the cheaper of the two to build: no key handling, no tag, no GHASH, one block per packet, the same instruction shape the x86 class already has with `AESE`/`AESMC` in place of `AESENC`/`AESENCLAST`. **Step 2 is worth doing on this evidence.** Neither number, alone or together, closes the bulk cell: 0.529 with header protection, about 0.70 with both, against a 0.98 bar. What they do is take the cell from 0.475 to about 0.70 without touching the datapath, which changes what the remaining gap is made of.
 
 Limits. Three windows per arm of 8 s, so a difference under about 5 µs on the cell or 0.1 datagrams is not claimed; the switch arms are separated by 156 µs, far outside that. The header-protection timing is from a probe-only instrumented copy and its clock pair costs 20.9 ns of the 606.2 ns it measures, which is subtracted and stated rather than hidden. The mask count is the AEAD call count by construction and is therefore exact. The 8-thread 3,141 ns figure is oversubscription on an M1's 4 performance and 4 efficiency cores as well as whatever internal serialisation the platform call has; the 1/2/4-thread points show the serialisation, and the 8-thread point is quoted as the regime the packet path reaches rather than as a clean single-cause number. Absolute microseconds are this session's on an idle machine; the platform arm's own control run read 394.0 µs here against 483.2 µs recorded at `2abb109e2`, so the platform side is the loose one and the managed-cipher ratio would be better, not worse, against the older reading. Nothing was installed, `~/.zshrc` and `DOTNET_ROOT` were not changed, `DYLD_LIBRARY_PATH` was per launch only, and the `/tmp` scratch trees were deleted.
+
+## E2: managed CPU profile and intrinsic support
+
+Measurement only. No product code changed, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` changed, no test changed, and no pull request or merge. The wire was not reopened: no datagram count, size, MTU, ACK frequency or listener-shape question is asked or answered here. Part A is the Linux CPU profile that drives Step 4 of the QUIC datapath redesign; Part B is what .NET 10 actually exposes for vector-width AES and CLMUL, printed rather than inferred from a CPU model name.
+
+**Method, Part A.** linuxmini (hostname `LinuxMini`, Ubuntu 26.04.1 LTS, kernel `7.0.0-44-generic`, 12 logical processors, AMD Ryzen 5 7640HS, .NET 10.0.15 on SDK 10.0.404). Release build of `Titanium.Managed.Benchmarks` in a detached worktree at `~/work/e2-profile` pinned to `3f35f9d6b`, never in the shared `~/work/twp`. `perf record -F 997 -e cycles -g -k 1` attached to `probe quic-cell managed 8 20 1000 0`: the fixed bulk cell, 16 back-to-back 64 KiB transfers on one warm connection, 20 warm-up operations, an 8 s measured window. **`-k 1` is required**, not optional: without it `perf inject --jit` refuses with `jitted code must be sampled with perf record -k 1` and every managed frame stays a raw address, which is exactly what F3 recorded. `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0` on the profiled process. `TITANIUM_MANAGED_AESGCM`, `TITANIUM_UDP_OFFLOAD` and `TITANIUM_QUIC_PLATFORM_LISTENER` unset, so the arm is the shipped Linux default, managed cipher included. Both peers in one process, loopback ephemeral ports, no soak, no 10k sample. Governor `powersave` before and after on every CPU and never written; `perf_event_paranoid` -1 before and after and never written. Nothing was installed.
+
+**Load, and what it means.** Load average at each window's start was **1.87, 2.14 and 1.55** and after it 2.07, 2.29 and 1.94 (the first session, which used an explicit 6 s pause, read 1.75). **The 2.14 window is above the 2 this unit names**, so absolute microseconds from it are the loosest of the three; the *shares* are not affected by load in the way the times are, and the three windows agree to within a few percent on every share below. Two independent sessions were taken before these three and agree with them (managed-leaf total 125.6 and 134.7 µs, AEAD 37.6 and 40.4 µs), so the split is not a one-window artefact.
+
+**Samples and exclusions.** 42,336 / 39,424 / 36,117 samples captured; **15,864 / 14,150 / 12,967 (37.5% / 35.9% / 35.9%) were removed**, leaving **26,472 / 25,274 / 23,150** after exclusion. The exclusion is the mandated one and nothing else: every sample whose stack contains `sched_yield` or any `LowLevelLifoSemaphore` wait frame. Shares below are of the kept samples. Microseconds are kept-sample count × (the probe's own process CPU per transfer, all threads, user plus kernel, ÷ samples captured), so the excluded spin keeps its share of the total and the kept frames are not inflated. CPU per transfer in these three windows was 854.8, 843.1 and 815.5 µs, with wall 147.4, 145.4 and 142.6 µs, so the process burns 5.7 to 5.8 cores' worth for one connection moving one 64 KiB transfer at a time. Counters are the same in every window: 53.8 to 53.9 seals and the same number of opens per transfer, 66243 to 66278 plaintext bytes per seal, 48.2 listener datagrams, 2.3 to 2.4 listener wakes, 5.6 to 5.7 client datagrams, 5.4 to 5.6 ACK-only datagrams, 13.6 to 13.7 send syscalls, 28.3 to 28.4 thread-pool items, 66.3 KB allocated per transfer.
+
+**One caveat the brief's exclusion list does not cover, measured rather than glossed.** Of the kept samples, **9,876 (39.1% of kept, 211.2 µs/transfer) have a `libcoreclr` leaf whose stack is cut at `start_thread`/`__clone3`**, and 9,750 of those sit under `PortableThreadPool+WorkerThread::WorkerThreadStart`: the thread pool's own worker loop, spinning for work with a stack the frame pointer chain does not resolve inside `libcoreclr`. This is the population F3 described in the same words and it is **not** caught by either mandated exclusion. It costs nothing in the managed population below (a spinning worker has no `Titanium.Quic` or `System.Private.CoreLib` frame in it), but it is 39% of everything the profile keeps and must not be read as protocol time. Removing it leaves a "protocol-only" population of 15,398 samples (329.3 µs/transfer) that contains every figure quoted here.
+
+**Two self views, because a managed frame's leaf is usually not managed.** `SELF` is perf's own leaf attribution: the sample's leaf frame is that exact function. For a frame that P/Invokes, the leaf is the kernel, so `SELF` is small and is the right basis for comparing against F3. A second view, `INNER-SELF`, attributes a sample to the innermost frame of the module and folds any native callee below it in; it is the "what does this managed frame cost including the syscall it makes" view and is used only where the syscall is the point. `INCLUSIVE` is the function appearing anywhere in the stack. F3's "managed Titanium and .NET library code" bucket was leaf-module attribution, so **`SELF` is the basis used for the AEAD/non-AEAD split**, and it is what makes the numbers directly comparable to F3's 129.1 µs.
+
+### The two ranked lists
+
+Window 3 (the middle one: 126.3 µs managed, 38.4 µs AEAD, 88.0 µs non-AEAD) is tabulated. The three windows are 129.7 / 126.3 / 123.2 µs managed, 37.9 / 38.4 / 36.0 µs AEAD and 91.8 / 88.0 / 87.2 µs non-AEAD, and no entry moves by more than a rank or two between them.
+
+**`Titanium.Quic`, self CPU, top 25** (share of kept samples; µs per transfer, all threads):
+
+| # | share | n | µs | function |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 5.96% | 1507 | 32.2 | `QuicManagedAesGcm::Bulk` |
+| 2 | 1.12% | 284 | 6.1 | `QuicPacketProtector::Decrypt` |
+| 3 | 1.07% | 270 | 5.8 | `QuicManagedAesGcm::Crypt` |
+| 4 | 0.42% | 107 | 2.3 | `QuicFlow::TakeReady` |
+| 5 | 0.41% | 104 | 2.2 | `ManagedQuicListener::AcceptDatagramAsync` |
+| 6 | 0.34% | 86 | 1.8 | `QuicHeaderProtection::Apply` |
+| 7 | 0.32% | 82 | 1.8 | `QuicConnectionCore::IndexOf` |
+| 8 | 0.31% | 79 | 1.7 | `QuicPacketProtector::Seal` |
+| 9 | 0.30% | 76 | 1.6 | `QuicPacketProtector::OpenFrom` |
+| 10 | 0.29% | 74 | 1.6 | `QuicFrameReader::TryNext` |
+| 11 | 0.27% | 69 | 1.5 | `QuicPathCounters::AeadSeal` |
+| 12 | 0.27% | 68 | 1.5 | `UdpSocketTransport::EndpointFor` |
+| 13 | 0.27% | 68 | 1.5 | `QuicHeaderProtection::Mask` |
+| 14 | 0.27% | 67 | 1.4 | `QuicLossRecovery::OnPacketSent` |
+| 15 | 0.27% | 67 | 1.4 | `QuicConnectionCore::StageReady` |
+| 16 | 0.23% | 59 | 1.3 | `QuicConnectionCore::TryStageSealed` |
+| 17 | 0.21% | 52 | 1.1 | `QuicConnectionSession+<RunClientAsync>d__77::MoveNext` |
+| 18 | 0.21% | 52 | 1.1 | `QuicLossRecovery::ReleasePayload` |
+| 19 | 0.20% | 51 | 1.1 | `QuicConnectionCore::PollTransmit` |
+| 20 | 0.20% | 50 | 1.1 | `QuicLossRecovery::CollectAcked` |
+| 21 | 0.19% | 47 | 1.0 | `QuicPathCounters::AeadOpen` |
+| 22 | 0.15% | 39 | 0.8 | `QuicFrameReader::Take` |
+| 23 | 0.15% | 39 | 0.8 | `QuicReceiveRing::Write` |
+| 24 | 0.15% | 38 | 0.8 | `ManagedQuicListener+<RunAsync>d__24::MoveNext` |
+| 25 | 0.15% | 37 | 0.8 | `UdpSocketTransport+<SendBatchAsync>d__48::MoveNext` |
+
+**`Titanium.Quic`, inclusive CPU, top 25:**
+
+| # | share | n | µs | function |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 30.08% | 7603 | 162.6 | `UdpSocketTransport+ReceiveOp::OnSocket` |
+| 2 | 22.86% | 5778 | 123.6 | `ManagedQuicStream+ReadOp::IThreadPoolWorkItem.Execute` |
+| 3 | 20.83% | 5265 | 112.6 | `ManagedQuicStream+<WriteAsync>d__34::MoveNext` |
+| 4 | 20.58% | 5201 | 111.2 | `ManagedQuicListener+<RunAsync>d__24::MoveNext` |
+| 5 | 19.38% | 4897 | 104.7 | `QuicConnectionSession::FlushAsync` |
+| 6 | 16.02% | 4049 | 86.6 | `QuicConnectionSession+<FlushQueuedAsync>d__61::MoveNext` |
+| 7 | 10.42% | 2633 | 56.3 | `UdpSocketTransport+<SendBatchAsync>d__48::MoveNext` |
+| 8 | 10.06% | 2542 | 54.4 | `QuicConnectionCore::AcceptDatagram` |
+| 9 | 9.09% | 2298 | 49.1 | `ManagedQuicListener::AcceptDatagramAsync` |
+| 10 | 8.65% | 2186 | 46.7 | `QuicConnectionSession+<RunClientAsync>d__77::MoveNext` |
+| 11 | 8.34% | 2108 | 45.1 | `QuicConnectionCore::StageReady` |
+| 12 | 7.00% | 1770 | 37.9 | `QuicConnectionCore::SealAndStage` |
+| 13 | 6.55% | 1655 | 35.4 | `ManagedQuicListener+<CompleteAsync>d__32::MoveNext` |
+| 14 | 6.45% | 1630 | 34.9 | `ManagedQuicListener+<CompleteBatchSlowAsync>d__28::MoveNext` |
+| 15 | 6.28% | 1588 | 34.0 | `ManagedQuicListener::CompleteBatchSlowAsync` |
+| 16 | 6.05% | 1530 | 32.7 | `QuicManagedAesGcm::Bulk` |
+| 17 | 5.91% | 1494 | 31.9 | `QuicConnectionCore::TryOpen` |
+| 18 | 5.85% | 1478 | 31.6 | `QuicPacketProtector::OpenFrom` |
+| 19 | 5.28% | 1334 | 28.5 | `UdpSocketTransport+<SendAsync>d__47::MoveNext` |
+| 20 | 5.09% | 1286 | 27.5 | `QuicPacketProtector::Seal` |
+| 21 | 4.87% | 1232 | 26.3 | `QuicPacketProtector::Decrypt` |
+| 22 | 4.31% | 1090 | 23.3 | `QuicManagedAesGcm::Crypt` |
+| 23 | 3.67% | 927 | 19.8 | `QuicConnectionCore::TakePayload` |
+| 24 | 3.04% | 768 | 16.4 | `UdpSocketTransport+ReceiveOp::Pump` |
+| 25 | 2.56% | 647 | 13.8 | `ManagedQuicStream::WriteAsync` |
+
+**`System.Private.CoreLib`, self CPU, top 25:**
+
+| # | share | n | µs | function |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 0.95% | 239 | 5.1 | `System.SpanHelpers::Memmove` |
+| 2 | 0.53% | 135 | 2.9 | `System.Threading.ThreadPoolWorkQueue::Dispatch` |
+| 3 | 0.36% | 92 | 2.0 | `System.Buffers.SharedArrayPool<byte>::Rent` |
+| 4 | 0.29% | 73 | 1.6 | `PortableThreadPool+WorkerThread::MaybeAddWorkingWorker` |
+| 5 | 0.26% | 66 | 1.4 | `System.Threading.ThreadPool::UnsafeQueueUserWorkItem` |
+| 6 | 0.23% | 58 | 1.2 | `System.Threading.ThreadPoolWorkQueue::Dequeue` |
+| 7 | 0.23% | 57 | 1.2 | `System.Buffers.SharedArrayPool<byte>::Return` |
+| 8 | 0.22% | 56 | 1.2 | `PortableThreadPool+WorkerThread::TakeActiveRequest` |
+| 9 | 0.22% | 56 | 1.2 | `ArraySortHelper<QuicLossRecovery+Flight>::IntroSort` |
+| 10 | 0.21% | 52 | 1.1 | `System.SpanHelpers::ClearWithReferences` |
+| 11 | 0.15% | 37 | 0.8 | `PortableThreadPool+WorkerThread::WorkerThreadStart` |
+| 12 | 0.14% | 35 | 0.7 | `Dictionary<ulong,object>+Enumerator::MoveNext` |
+| 13 | 0.12% | 30 | 0.6 | `PortableThreadPool+WorkerThread::RemoveWorkingWorker` |
+| 14 | 0.11% | 29 | 0.6 | `System.Threading.ThreadPoolWorkQueue::Enqueue` |
+| 15 | 0.09% | 24 | 0.5 | `System.SpanHelpers::ClearWithoutReferences` |
+| 16 | 0.09% | 23 | 0.5 | `ReadOnlySpan<byte>::get_Item` |
+| 17 | 0.07% | 18 | 0.4 | `CastHelpers::IsInstanceOfClass` |
+| 18 | 0.05% | 13 | 0.3 | `System.Threading.ExecutionContext::RunInternal` |
+| 19 | 0.05% | 12 | 0.3 | `System.Buffer::ZeroMemoryInternal` |
+| 20 | 0.05% | 12 | 0.3 | `ArraySortHelper<QuicLossRecovery+Flight>::InsertionSort` |
+| 21 | 0.04% | 11 | 0.2 | `System.Array::Clear` |
+| 22 | 0.04% | 10 | 0.2 | `List<QuicConnectionCore+Staged>::RemoveAt` |
+| 23 | 0.04% | 10 | 0.2 | `System.Array::Copy` |
+| 24 | 0.04% | 9 | 0.2 | `Dictionary<ulong,object>::FindValue` |
+| 25 | 0.04% | 9 | 0.2 | `PortableThreadPool+WorkerThread::ShouldStopProcessingWorkNow` |
+
+**`System.Private.CoreLib`, inclusive CPU, top 25:**
+
+| # | share | n | µs | function |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 95.56% | 24153 | 516.5 | `System.Threading.Thread::StartCallback` |
+| 2 | 86.63% | 21895 | 468.2 | `PortableThreadPool+WorkerThread::WorkerThreadStart` |
+| 3 | 56.97% | 14398 | 307.9 | `System.Threading.ThreadPoolWorkQueue::Dispatch` |
+| 4 | 50.79% | 12836 | 274.5 | `System.Threading.ExecutionContext::RunInternal` |
+| 5 | 20.65% | 5219 | 111.6 | `AsyncStateMachineBox<ManagedQuicListener+<RunAsync>d__24>::MoveNext` |
+| 6 | 20.29% | 5127 | 109.6 | `System.Threading.Tasks.Task::RunContinuations` |
+| 7 | 20.28% | 5126 | 109.6 | `AwaitTaskContinuation::RunOrScheduleAction` |
+| 8 | 20.26% | 5120 | 109.5 | `AsyncStateMachineBox<QuicBenchHarness+<Transfer>d__13>::MoveNext` |
+| 9 | 19.61% | 4956 | 106.0 | `System.Threading.ThreadPool+<>c::<.cctor>b__48_0` |
+| 10 | 19.36% | 4894 | 104.7 | `AsyncTaskMethodBuilder<VoidTaskResult>::SetExistingTaskResult` |
+| 11 | 18.64% | 4712 | 100.8 | `AsyncTaskMethodBuilder::SetResult` |
+| 12 | 8.71% | 2202 | 47.1 | `AsyncStateMachineBox<QuicConnectionSession+<RunClientAsync>d__77>::MoveNext` |
+| 13 | 3.58% | 905 | 19.4 | `AsyncMethodBuilderCore::Start` |
+| 14 | 3.36% | 849 | 18.2 | `ManualResetValueTaskSourceCore<UdpReceived>::SignalCompletion` |
+| 15 | 3.36% | 848 | 18.1 | `ManualResetValueTaskSourceCore<UdpReceived>::SetResult` |
+| 16 | 3.30% | 835 | 17.9 | `AsyncTaskMethodBuilder::Start` |
+| 17 | 2.63% | 665 | 14.2 | `AsyncStateMachineBox<QuicBenchHarness+<TransferRepeated>d__14>::ExecutionContextCallback` |
+| 18 | 2.63% | 665 | 14.2 | `AsyncStateMachineBox<QuicBenchHarness+<Transfer>d__13>::ExecutionContextCallback` |
+| 19 | 2.53% | 640 | 13.7 | `AsyncStateMachineBox<QuicBenchHarness+<TransferRepeated>d__14>::MoveNext` |
+| 20 | 2.49% | 630 | 13.5 | `AsyncStateMachineBox<ManagedQuicListener+<RunAsync>d__24>::ExecutionContextCallback` |
+| 21 | 2.47% | 624 | 13.3 | `AsyncValueTaskMethodBuilder::Start` |
+| 22 | 2.29% | 580 | 12.4 | `AsyncStateMachineBox<QuicBenchHarness+<ReadExactly>d__21>::ExecutionContextCallback` |
+| 23 | 1.83% | 463 | 9.9 | `AsyncStateMachineBox<QuicBenchHarness+<ReadExactly>d__21>::MoveNext` |
+| 24 | 1.30% | 328 | 7.0 | `AsyncStateMachineBox<QuicConnectionSession+<RunClientAsync>d__77>::ExecutionContextCallback` |
+| 25 | 1.19% | 301 | 6.4 | `System.SpanHelpers::Memmove` |
+
+The CoreLib inclusive list is almost entirely the async/thread-pool machinery, and its top entries are thread roots rather than costs: `StartCallback` at 95.6% is every pool thread's entry, and the `AsyncStateMachineBox<...>::MoveNext` entries are the continuations themselves. These are the price of the shape (async receive, pool dispatch), not protocol work; the protocol work is the 126.3 µs in the two `Titanium.Quic` tables and in the CoreLib self column.
+
+### The AEAD / non-AEAD split
+
+The population is F3's basis: samples whose **leaf** is a jitted `Titanium.Quic`, `Titanium.Quic.UdpOffload` or `System.Private.CoreLib` frame. That is F3's "managed Titanium and .NET library code" bucket, 129.1 µs there.
+
+| | Window 1 | Window 2 | Window 3 |
+| --- | ---: | ---: | ---: |
+| managed library leaf total, µs/transfer | 129.7 | 126.3 | 123.2 |
+| of which **AEAD** (`QuicManagedAesGcm` in the stack) | **37.9** | **38.4** | **36.0** |
+| of which **non-AEAD managed protocol** | **91.8** | **88.0** | **87.2** |
+| AEAD : non-AEAD | 1 : 2.42 | 1 : 2.29 | 1 : 2.42 |
+| AEAD share of the managed population | 29.2% | 30.4% | 29.2% |
+
+**The 40/80 split holds, and the non-AEAD half is slightly the larger of the two.** F3 established about 40 µs of AEAD and about 80 µs of other managed protocol CPU per transfer. Sampling reads **37.9 / 38.4 / 36.0 µs of AEAD** and **91.8 / 88.0 / 87.2 µs of non-AEAD**, so the ratio is 1 : 2.3 to 1 : 2.4 rather than F3's implied 1 : 2.0. The AEAD figure is the cycles actually inside the cipher body; the probe's own in-path timer, which is a `Stopwatch` pair around the whole call, reads 47.1 / 47.4 / 46.9 µs in the same windows, and F3's 40 µs and G1a's 52.8 µs sit either side of that band, so nothing here contradicts either of them. Of the AEAD half, 84% is `QuicManagedAesGcm::Bulk` (the four-block loop), 15% is `Crypt` (the GHASH setup, the AAD block and the tag), and the remainder is `Decrypt`'s `FixedTimeEquals` and `Check`. **The point of this profile is the other 88 µs, and it is not one frame.**
+
+**The non-AEAD managed protocol CPU, frame by frame** (window 3, denominator 4,113 non-AEAD samples = 88.0 µs; share is of the non-AEAD half):
+
+| # | share | n | µs | frame |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 6.90% | 284 | 6.1 | `QuicPacketProtector::Decrypt` |
+| 2 | 5.74% | 236 | 5.0 | `System.SpanHelpers::Memmove` (CoreLib) |
+| 3 | 3.28% | 135 | 2.9 | `ThreadPoolWorkQueue::Dispatch` (CoreLib) |
+| 4 | 2.60% | 107 | 2.3 | `QuicFlow::TakeReady` |
+| 5 | 2.53% | 104 | 2.2 | `ManagedQuicListener::AcceptDatagramAsync` |
+| 6 | 2.24% | 92 | 2.0 | `SharedArrayPool<byte>::Rent` (CoreLib) |
+| 7 | 2.09% | 86 | 1.8 | `QuicHeaderProtection::Apply` |
+| 8 | 1.99% | 82 | 1.8 | `QuicConnectionCore::IndexOf` |
+| 9 | 1.92% | 79 | 1.7 | `QuicPacketProtector::Seal` |
+| 10 | 1.85% | 76 | 1.6 | `QuicPacketProtector::OpenFrom` |
+| 11 | 1.80% | 74 | 1.6 | `QuicFrameReader::TryNext` |
+| 12 | 1.77% | 73 | 1.6 | `WorkerThread::MaybeAddWorkingWorker` (CoreLib) |
+| 13 | 1.68% | 69 | 1.5 | `QuicPathCounters::AeadSeal` **(probe-only)** |
+| 14 | 1.65% | 68 | 1.5 | `UdpSocketTransport::EndpointFor` |
+| 15 | 1.65% | 68 | 1.5 | `QuicHeaderProtection::Mask` |
+| 16 | 1.63% | 67 | 1.4 | `QuicLossRecovery::OnPacketSent` |
+| 17 | 1.63% | 67 | 1.4 | `QuicConnectionCore::StageReady` |
+| 18 | 1.60% | 66 | 1.4 | `ThreadPool::UnsafeQueueUserWorkItem` (CoreLib) |
+| 19 | 1.43% | 59 | 1.3 | `QuicConnectionCore::TryStageSealed` |
+| 20 | 1.41% | 58 | 1.2 | `ThreadPoolWorkQueue::Dequeue` (CoreLib) |
+| 21 | 1.39% | 57 | 1.2 | `SharedArrayPool<byte>::Return` (CoreLib) |
+| 22 | 1.36% | 56 | 1.2 | `WorkerThread::TakeActiveRequest` (CoreLib) |
+| 23 | 1.36% | 56 | 1.2 | `ArraySortHelper<QuicLossRecovery+Flight>::IntroSort` (CoreLib) |
+| 24 | 1.26% | 52 | 1.1 | `QuicConnectionSession+<RunClientAsync>d__77::MoveNext` |
+| 25 | 1.26% | 52 | 1.1 | `QuicLossRecovery::ReleasePayload` |
+| 26 | 1.26% | 52 | 1.1 | `System.SpanHelpers::ClearWithReferences` (CoreLib) |
+| 27 | 1.24% | 51 | 1.1 | `QuicConnectionCore::PollTransmit` |
+| 28 | 1.22% | 50 | 1.1 | `QuicLossRecovery::CollectAcked` |
+| 29 | 1.14% | 47 | 1.0 | `QuicPathCounters::AeadOpen` **(probe-only)** |
+| 30 | 0.95% | 39 | 0.8 | `QuicFrameReader::Take` |
+
+The top ten frames are 31.1% of the non-AEAD half, 27.4 µs. No single frame is large enough to be a candidate on its own, which is the answer to the question this profile was asked: the ~88 µs is a floor of many small per-packet steps, not one missing optimisation.
+
+**Grouped into the work areas a change would actually touch** (disjoint, every non-AEAD sample attributed once to its innermost managed frame, summing exactly to 88.0 µs):
+
+| area | share | µs | largest frames in it |
+| --- | ---: | ---: | --- |
+| packet protection: header protect/unprotect, seal/open, nonce | 15.24% | 13.4 | `Decrypt` 6.1, `HP.Apply` 1.8, `Seal` 1.7, `OpenFrom` 1.6, `HP.Mask` 1.5 |
+| stream, flow control and session dispatch | 13.96% | 12.3 | `TakeReady` 2.3, `AcceptDatagramAsync` 2.2, `RunClientAsync` 1.1 |
+| buffer copying and pooling | 13.01% | 11.4 | `Memmove` 5.0, `ArrayPool.Rent` 2.0, `ArrayPool.Return` 1.2, `ClearWithReferences` 1.1 |
+| connection core: route, open, seal-and-stage, stage, take, transmit | 12.81% | 11.3 | `IndexOf` 1.8, `StageReady` 1.4, `TryStageSealed` 1.3, `PollTransmit` 1.1 |
+| thread-pool dispatch and scheduling | 12.79% | 11.2 | `WorkQueue.Dispatch` 2.9, `MaybeAddWorkingWorker` 1.6, `UnsafeQueueUserWorkItem` 1.4 |
+| loss recovery and acknowledgement bookkeeping | 8.87% | 7.8 | `OnPacketSent` 1.4, `Flight` `IntroSort` 1.2, `ReleasePayload` 1.1, `CollectAcked` 1.1 |
+| transport plumbing inside `Titanium.Quic` | 6.93% | 6.1 | `EndpointFor` 1.5, `ReceiveRing.Write` 0.8 |
+| frame parsing and writing | 6.13% | 5.4 | `FrameReader.TryNext` 1.6, `FrameReader.Take` 0.8 |
+| UDP syscall shim | 2.12% | 1.9 | `LinuxUdp.Send` 0.7, `ReceiveBatch.FillCoalesced` 0.4 |
+| async/await machinery | 0.85% | 0.7 | builders and value-task sources |
+| Interop and environment | 0.36% | 0.3 | `GetEnvironmentVariableCore`, P/Invoke stub |
+| collections and hashing | 0.07% | 0.1 | comparers, `List` |
+| unclassified (48 distinct frames) | 6.86% | 6.0 | of which `PathCounters.AeadSeal`/`AeadOpen` 2.5 is **probe-only** |
+
+**Subtract the instrumentation before pricing anything.** `QuicPathCounters::AeadSeal` and `::AeadOpen` are 2.5 µs (2.8%) of the non-AEAD figure and exist only because the probe turns `QuicPathCounters.Enabled` on, which puts two `Stopwatch.GetTimestamp` pairs on every seal and every open. A shipping build does not pay that, so the honest non-AEAD figure for a product decision is **about 85.5 µs**, and any change that removes AEAD-adjacent work also removes part of that 2.5 µs in the probe but not in the product.
+
+**A second view, for the send path only.** Attributing each sample to the innermost managed frame with its native callee folded in puts 44.0 µs of the non-AEAD population under `UdpOffload.LinuxUdp::SendSegment` (17.15% of it) and 28.5 µs under `UdpSocketTransport+<SendAsync>d__47::MoveNext`, both of them user time of 1.6 to 3.6 µs against 25.7 to 42.4 µs of kernel time. That is the `sendmsg`/`sendmmsg` syscall, already named in F3 as 46.3 µs of `sendmmsg` and 23.1 of `sendmsg`, and it is the kernel's price for the wire the datapath chose; it is not managed protocol CPU and it is not in the 88 µs figure above.
+
+### What Step 4 should target, in order
+
+The whole non-AEAD managed protocol figure is 88.0 µs per transfer (about 85.5 µs net of probe instrumentation), spread over roughly 40 frames with a largest single frame of 6.1 µs. Ranked by addressable size, by whether the work is real, and by whether it can be changed without touching the wire or the listener shape:
+
+1. **`QuicPacketProtector::Decrypt` and the header-protection pair, 13.4 µs (15.2%).** `Decrypt`'s own body is 6.1 µs over about 54 opens, roughly 113 ns per open, and it is the tag comparison, the plaintext clear on a bad tag and the header slice bookkeeping, not the cipher: the cipher is `NoInlining`, so `QuicManagedAesGcm` never appears below it and none of this 6.1 µs is AEAD. With `HP.Apply` 1.8, `Seal` 1.7, `OpenFrom` 1.6 and `HP.Mask` 1.5 this is the one area that is both the largest and the most self-contained: five frames, all per packet, all in one file, none of them touching the datagram count or the wire. **Target this first.**
+2. **The send-path copy, inside 11.4 µs of buffer copying and pooling (13.0%).** `SpanHelpers::Memmove` alone is 5.0 µs (5.7%), with `SharedArrayPool<byte>::Rent` 2.0 and `::Return` 1.2. The plan's own candidate 4 — send from `Drain`'s buffer without the second copy into `SendScratch` — is exactly this frame and is measurable here. Second, because the copy is a real memmove of the payload and removing it removes bytes moved, not bookkeeping.
+3. **Connection core staging, 11.3 µs (12.8%).** `IndexOf` 1.8 (`QuicConnectionCore.IndexOf`, a linear scan), `StageReady` 1.4, `TryStageSealed` 1.3, `PollTransmit` 1.1, `SealAndStage` 0.7. Several small per-packet list and index operations that a change can consolidate without altering a single byte on the wire.
+4. **Loss recovery and acknowledgement bookkeeping, 7.8 µs (8.9%).** Four frames: `OnPacketSent` 1.4, `ReleasePayload` 1.1, `CollectAcked` 1.1, and — worth naming on its own — **`ArraySortHelper<QuicLossRecovery+Flight>::IntroSort` at 1.2 µs plus `InsertionSort` 0.5**, a comparison sort of the flight list that runs per acknowledgement. Sorting per ACK is avoidable work and it is the only frame in the list that looks like an algorithmic choice rather than a per-packet constant.
+5. **Flow control and dispatch, 12.3 µs (14.0%), after the four above.** `TakeReady` 2.3 and `AcceptDatagramAsync` 2.2 are the largest single frames left, but this area is entangled with the async shape: `RunClientAsync` and `AcceptDatagramAsync` are continuation entry points, so a change here drifts toward G2 and toward the listener shape. Do it last, and only if the first four do not pay.
+
+**What must not be acted on, recorded and stopped.** The `thread-pool dispatch and scheduling` row is 11.2 µs (12.8%) and it is the price of the async shape; G2 prices the addressable part of it at about 1.7 µs and forbids the rest. The profile contains no evidence that a thread-per-connection or a no-await listener would help — the `libcoreclr` worker-loop spin is 208.5 µs of the raw capture and the async machinery is the largest single CoreLib family, and both would shrink or vanish under a different shape, but **those are forbidden here**: this profile records that the shape is the dominant structural term and stops. No shape change is proposed, prototyped or measured.
+
+### Part B: intrinsic support, printed
+
+Two Release console probes on .NET 10, one per machine, built with the same runtime the cells use (10.0.15 on SDK 10.0.404 on both). The properties are printed at run time; the `V256`/`V512` members are established by **compiling a program that references them and reporting whether it compiles and what it returns**, not by inference from a model name. `Aes`, `Pclmulqdq` and `Avx10v1` were each probed as `X.IsSupported` and as a real call (`Encrypt`, `CarrylessMultiply`) so a member that exists but returns false is distinguishable from one that does not exist.
+
+| | linuxmini | this Windows PC |
+| --- | --- | --- |
+| CPU | AMD Ryzen 5 7640HS, Family 25 Model 116 | AMD Ryzen 5 7640HS, Family 25 Model 116 |
+| CPU feature flags | `aes vaes vpclmulqdq pclmulqdq avx2 avx512f avx512vl gfni`, all present | not read from `/proc`; same part, and the same `IsSupported` results below |
+| `Aes.IsSupported` | **True** | **True** |
+| `Pclmulqdq.IsSupported` | **True** | **True** |
+| `Avx2.IsSupported` | **True** | **True** |
+| `Avx512F.IsSupported` | **True** | **True** |
+| `Aes.V256` | **does not compile** — `error CS0117: 'Aes' does not contain a definition for 'V256'` | **does not compile** — same `CS0117` |
+| `Aes.V512` | **does not compile** — `error CS0117: 'Aes' does not contain a definition for 'V512'` | **does not compile** — same `CS0117` |
+| `Avx10v1.V256` | **does not compile** — `error CS0117: 'Avx10v1' does not contain a definition for 'V256'` | **does not compile** — same `CS0117` |
+| `Avx10v1.V512` | the type **exists** but has **no `Encrypt`** (`CS0117: 'Avx10v1.V512' does not contain a definition for 'Encrypt'`); its 36 members are integer/FP only (`And`, `Or`, `Xor`, `MultiplyLow`, `PermuteVar64x8`, `Compress`, `Expand`, `DetectConflicts`, …) | same |
+| `Pclmulqdq.V256` | **compiles, `IsSupported=True`**, and `CarrylessMultiply` ran and returned 0 for zero inputs | **compiles, `IsSupported=True`**, ran, returned 0 |
+| `Pclmulqdq.V512` | **compiles, `IsSupported=True`**, and `CarrylessMultiply` ran | **compiles, `IsSupported=True`**, ran |
+| `Avx512Vaes` / `Avx512Vpclmulqdq` types | **absent** from `System.Runtime.Intrinsics.X86` | absent (same assembly) |
+| `X86Base.IsSupported` | True | not separately probed; `Avx512F` True implies the same family |
+
+**The statement, plainly, per machine.** **Vector256 and Vector512 AES are not available on .NET 10 on either machine.** `Aes` exposes exactly `Encrypt`, `Decrypt`, `EncryptLast`, `DecryptLast`, `InverseMixColumns`, `KeygenAssist` and `IsSupported`, all on `Vector128`, printed by reflection over the runtime's own `System.Private.CoreLib`; there is no `V256` or `V512` nested type and no `Avx512Vaes` type, and a scan of every public member in the whole `System.Runtime.Intrinsics.X86` namespace whose name contains `ncrypt` returns only those two `Vector128` `Aes` methods. **Vector256 and Vector512 CLMUL are available on .NET 10 on both machines**, and they run: `Pclmulqdq.V256.CarrylessMultiply` and `.V512.CarrylessMultiply` compile, report `IsSupported=True`, and execute. The hardware is not the limit — both machines report `vaes` and `vpclmulqdq` in the CPU flags, and they are the same part — so this is a gap in what .NET 10 exposes, not in what the CPU can do. (`Gfni.V256` and `Gfni.V512` with `GaloisFieldMultiply` and `GaloisFieldAffineTransform` also exist and are supported, which is a second route to a vector-width GHASH.)
+
+**Consequence for Step 3, item 4.** The 8-block `Vector256`/`Vector512` AES rewrite **is not available** on .NET 10 on either machine: there is no VAES intrinsic to write it against, so the AES half of that item cannot be built and must not be planned. The GHASH half is a different story and *is* available: `Pclmulqdq.V256`/`V512` (and `Gfni.V256`/`V512`) exist and run, so a two- or four-lane GHASH is buildable while the AES stays four interleaved `Vector128` blocks as `EncryptBlocks` already does. That is a narrower item than the one the plan describes, and it targets the 15% of the AEAD half that is `Crypt`'s field arithmetic, not the 84% that is `Bulk`'s counter-mode loop. **Nothing was built. Recorded so Step 3 is not planned against an intrinsic that does not exist.**
+
+Limits. Three windows, one arm, no alternation (there is only one arm), so run-to-run drift is not cancelled by pairing; the three windows agree to within 4% on the managed total and 3% on the split, and two earlier sessions agree with them. Absolute microseconds are this session's on a box loaded at 1.55 to 2.14, so they are not compared with F3's 129.1 µs as a regression, only as a split; the shares are what is claimed. The `libcoreclr` worker-loop spin (39.1% of kept samples) is inside every share in this section and is removed only in the "protocol-only" figure quoted in the method. The AEAD figure is cycles inside the cipher; the probe's own in-path timer reads 8 to 10 µs higher because it also counts call entry and exit. `QuicPathCounters` instrumentation is 2.5 µs of the non-AEAD figure and is named rather than subtracted from the tables. The managed-cipher policy is on by default on Linux, so this profile is the shipped Linux path; Windows and macOS were not profiled here. No product code, benchmark cell, test, plan file or pull request was touched, and nothing was installed on either machine.
