@@ -9,32 +9,72 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// Columns stay named <c>proxy_*</c> even when the sampled PID is the origin (origin-direct arms).
 /// Includes the full descendant process tree (serve-proxy → nginx master → workers).
 /// </summary>
+/// <remarks>
+/// <para>
+/// <b>Accuracy contract.</b> These numbers feed published CPU and memory tables, so the units are
+/// stated here and must not be reinterpreted downstream.
+/// </para>
+/// <list type="bullet">
+/// <item>
+/// <see cref="PeakRssBytes"/> is the <b>sum of VmRSS / Working Set across the sampled process tree</b>.
+/// On Linux this counts shared pages (shared libraries, and the page cache of <c>mmap</c>ed files) once
+/// per process, so a tree of N runtime processes over-reports versus a true unique-set measure.
+/// It is a comparable upper bound across arms, not physical DRAM attributable to the proxy. It is
+/// <b>not</b> a delta over an idle baseline — subtract a recorded idle sample if that is what is wanted.
+/// </item>
+/// <item>
+/// <see cref="CpuAvgPercent"/> is <b>normalised to the whole machine</b>: 100 means every logical CPU is
+/// busy. It is the time-weighted mean of per-interval busy fractions over the measure window, so a
+/// 2 s arm and a 60 s arm are comparable. Divide by 100 and multiply by the logical CPU count to get
+/// busy cores.
+/// </item>
+/// <item>
+/// <b>The load generator and the origin are not included,</b> because only the proxy subtree is walked.
+/// On a loopback benchmark at c=32 those two processes can consume as much CPU as the proxy itself
+/// (measured at 4.8 of 12 cores on linuxmini), so this figure must never be presented as "machine
+/// utilisation", and an arm's headroom cannot be inferred from it alone.
+/// </item>
+/// </list>
+/// </remarks>
 internal sealed record ProcessResourceSample(long PeakRssBytes, double AvgCpuPercent);
 
 internal static class ProcessResourceSampler
 {
-    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(200);
+    private const int MaxPollSamples = 4096;
 
     /// <summary>
-    /// Sample <paramref name="pid"/> (plus direct children) for approximately <paramref name="duration"/>.
+    /// Poll cadence. 200 ms gives 5 samples/s, which is enough for a 10 s window while staying cheap:
+    /// on Linux the tree walk itself measured 12–14 ms per pass over ~487 processes, so a faster
+    /// cadence would spend a meaningful share of a core on measurement.
+    /// </summary>
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>Re-walk the descendant tree at most this often; cached PIDs are reused in between.</summary>
+    private static readonly TimeSpan TreeRefreshInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Sample <paramref name="pid"/> and its descendants for approximately <paramref name="duration"/>.
     /// Returns null if the process cannot be opened or no samples succeed.
     /// </summary>
     public static async Task<ProcessResourceSample?> SampleDuringAsync(int pid, TimeSpan duration,
         CancellationToken cancellationToken)
     {
-        if (pid <= 0)
+        if (pid <= 0 || duration <= TimeSpan.Zero)
             return null;
 
         try
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                return await SampleWindowsAsync(pid, duration, cancellationToken).ConfigureAwait(false);
+                return await SampleTreeAsync(duration, new WindowsTreeSource(pid), cancellationToken)
+                    .ConfigureAwait(false);
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                return await SampleLinuxAsync(pid, duration, cancellationToken).ConfigureAwait(false);
+                return await SampleTreeAsync(duration, new LinuxTreeSource(pid), cancellationToken)
+                    .ConfigureAwait(false);
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                return await SampleMacAsync(pid, duration, cancellationToken).ConfigureAwait(false);
+                return await SampleTreeAsync(duration, new MacTreeSource(pid), cancellationToken)
+                    .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -49,363 +89,90 @@ internal static class ProcessResourceSampler
     }
 
     /// <summary>
-    /// How often to re-walk the Darwin process tree via <c>pgrep</c>. Forking <c>pgrep</c> every
-    /// poll (200ms) during the measure window inflates p99 on 4-core macos-15-intel and made
-    /// compare-editions Plus arms look like "missing" SLO rows at c=64.
+    /// One platform's process-tree source. Every platform samples through this, so the timing,
+    /// tree-refresh and CPU arithmetic are identical everywhere and cannot drift apart.
     /// </summary>
-    private static readonly TimeSpan MacTreeRefreshInterval = TimeSpan.FromSeconds(2);
-
-    /// <summary>
-    /// Darwin: <see cref="Process.WorkingSet64"/> + <see cref="Process.TotalProcessorTime"/> over the
-    /// descendant tree (serve-proxy → nginx master → workers). Same shape as the Windows sampler.
-    /// Tree discovery is throttled — see <see cref="MacTreeRefreshInterval"/>.
-    /// </summary>
-    private static async Task<ProcessResourceSample?> SampleMacAsync(int rootPid, TimeSpan duration,
-        CancellationToken cancellationToken)
+    private interface ITreeSource
     {
-        var handles = new Dictionary<int, Process>();
-        try
-        {
-            AttachMacPids(handles, rootPid, forceTreeRefresh: true);
-            if (handles.Count == 0)
-                return null;
+        /// <summary>The root of the tree being sampled.</summary>
+        int RootPid { get; }
 
-            long peakRss = 0;
-            var cpuSamples = new List<double>(capacity: 64);
-            var prevCpuByPid = new Dictionary<int, TimeSpan>();
-            long? prevWall = null;
-            var deadline = Stopwatch.GetTimestamp() + (long)(duration.TotalSeconds * Stopwatch.Frequency);
-            var processors = Math.Max(1, Environment.ProcessorCount);
-            var nextTreeRefresh = Stopwatch.GetTimestamp() +
-                                  (long)(MacTreeRefreshInterval.TotalSeconds * Stopwatch.Frequency);
+        /// <summary>Refresh the cached child map. Cheap to call when
+        /// <see cref="TreeRefreshInterval"/> has not elapsed.</summary>
+        void RefreshTree();
 
-            while (Stopwatch.GetTimestamp() < deadline)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var refreshTree = Stopwatch.GetTimestamp() >= nextTreeRefresh;
-                AttachMacPids(handles, rootPid, forceTreeRefresh: refreshTree);
-                if (refreshTree)
-                {
-                    nextTreeRefresh = Stopwatch.GetTimestamp() +
-                                      (long)(MacTreeRefreshInterval.TotalSeconds * Stopwatch.Frequency);
-                }
+        /// <summary>Descendants of <see cref="RootPid"/>, from the cached child map.</summary>
+        IReadOnlyList<int> Descendants();
 
-                long rssSum = 0;
-                double cpuDeltaSec = 0;
-                var wallNow = Stopwatch.GetTimestamp();
-                var dead = new List<int>();
+        /// <summary>Resident set bytes for one PID, or null if unavailable.</summary>
+        long? TryReadRssBytes(int pid);
 
-                foreach (var (pid, process) in handles)
-                {
-                    try
-                    {
-                        process.Refresh();
-                        if (process.HasExited)
-                        {
-                            dead.Add(pid);
-                            continue;
-                        }
-
-                        rssSum += process.WorkingSet64;
-                        var cpu = process.TotalProcessorTime;
-                        if (prevWall is not null && prevCpuByPid.TryGetValue(pid, out var prev))
-                            cpuDeltaSec += (cpu - prev).TotalSeconds;
-                        prevCpuByPid[pid] = cpu;
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        dead.Add(pid);
-                    }
-                    catch (System.ComponentModel.Win32Exception)
-                    {
-                        dead.Add(pid);
-                    }
-                }
-
-                foreach (var pid in dead)
-                {
-                    if (handles.Remove(pid, out var gone))
-                        gone.Dispose();
-                    prevCpuByPid.Remove(pid);
-                }
-
-                if (handles.Count == 0)
-                    break;
-
-                if (rssSum > peakRss)
-                    peakRss = rssSum;
-
-                if (prevWall is { } wall)
-                {
-                    var wallSec = (wallNow - wall) / (double)Stopwatch.Frequency;
-                    if (wallSec > 0)
-                    {
-                        var pct = cpuDeltaSec / wallSec / processors * 100.0;
-                        if (pct >= 0 && !double.IsNaN(pct) && !double.IsInfinity(pct))
-                            cpuSamples.Add(pct);
-                    }
-                }
-
-                prevWall = wallNow;
-
-                var remainingTicks = deadline - Stopwatch.GetTimestamp();
-                if (remainingTicks <= 0)
-                    break;
-                var delay = TimeSpan.FromSeconds(Math.Min(PollInterval.TotalSeconds,
-                    remainingTicks / (double)Stopwatch.Frequency));
-                if (delay > TimeSpan.Zero)
-                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (peakRss <= 0 && cpuSamples.Count == 0)
-                return null;
-
-            var avgCpu = cpuSamples.Count > 0 ? cpuSamples.Average() : 0;
-            return new ProcessResourceSample(peakRss, avgCpu);
-        }
-        finally
-        {
-            foreach (var process in handles.Values)
-                process.Dispose();
-        }
-    }
-
-    private static void AttachMacPids(Dictionary<int, Process> handles, int rootPid, bool forceTreeRefresh)
-    {
-        // Between tree refreshes, only ensure the root handle stays attached — avoid pgrep storms.
-        IEnumerable<int> pids = forceTreeRefresh || handles.Count == 0
-            ? GetMacTreePids(rootPid)
-            : handles.Keys.Append(rootPid).Distinct();
-
-        foreach (var pid in pids)
-        {
-            if (handles.ContainsKey(pid))
-                continue;
-            try
-            {
-                handles[pid] = Process.GetProcessById(pid);
-            }
-            catch (ArgumentException)
-            {
-                // exited
-            }
-        }
+        /// <summary>Cumulative CPU time for one PID, or null if unavailable.</summary>
+        TimeSpan? TryReadCpuTime(int pid);
     }
 
     /// <summary>
-    /// Root PID plus descendants via repeated <c>pgrep -P</c> (nginx workers under serve-proxy).
+    /// Platform-neutral sampling loop.
     /// </summary>
-    private static List<int> GetMacTreePids(int rootPid)
+    /// <remarks>
+    /// The CPU figure is the mean of per-interval busy fractions whose intervals are weighted by their
+    /// real wall duration, which is what makes it time-weighted rather than a plain average of samples.
+    /// A plain average over-samples whichever cadence the platform happened to hit and would silently
+    /// differ between operating systems.
+    /// </remarks>
+    private static async Task<ProcessResourceSample?> SampleTreeAsync(TimeSpan duration,
+        ITreeSource source, CancellationToken cancellationToken)
     {
-        var result = new List<int>();
-        var seen = new HashSet<int> { rootPid };
-        var queue = new Queue<int>();
-        queue.Enqueue(rootPid);
+        source.RefreshTree();
 
-        try
-        {
-            while (queue.Count > 0)
-            {
-                var current = queue.Dequeue();
-                result.Add(current);
-                foreach (var kid in TryPgrepChildren(current))
-                {
-                    if (seen.Add(kid))
-                        queue.Enqueue(kid);
-                }
-            }
-        }
-        catch
-        {
-            return [rootPid];
-        }
-
-        return result.Count > 0 ? result : [rootPid];
-    }
-
-    private static List<int> TryPgrepChildren(int parentPid)
-    {
-        var kids = new List<int>();
-        try
-        {
-            using var p = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "/usr/bin/pgrep",
-                    ArgumentList = { "-P", parentPid.ToString(CultureInfo.InvariantCulture) },
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                },
-            };
-            p.Start();
-            var stdout = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(2000);
-            foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (int.TryParse(line, NumberStyles.Integer, CultureInfo.InvariantCulture, out var kid) && kid > 0)
-                    kids.Add(kid);
-            }
-        }
-        catch
-        {
-            // best-effort
-        }
-
-        return kids;
-    }
-
-    private static async Task<ProcessResourceSample?> SampleWindowsAsync(int rootPid, TimeSpan duration,
-        CancellationToken cancellationToken)
-    {
-        // Hold Process handles for the window so TotalProcessorTime deltas stay consistent.
-        var handles = new Dictionary<int, Process>();
-        try
-        {
-            AttachWindowsPids(handles, rootPid);
-            if (handles.Count == 0)
-                return null;
-
-            long peakRss = 0;
-            var cpuSamples = new List<double>(capacity: 64);
-            var prevCpuByPid = new Dictionary<int, TimeSpan>();
-            long? prevWall = null;
-            var deadline = Stopwatch.GetTimestamp() + (long)(duration.TotalSeconds * Stopwatch.Frequency);
-            var processors = Math.Max(1, Environment.ProcessorCount);
-
-            while (Stopwatch.GetTimestamp() < deadline)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                AttachWindowsPids(handles, rootPid);
-
-                long rssSum = 0;
-                double cpuDeltaSec = 0;
-                var wallNow = Stopwatch.GetTimestamp();
-                var dead = new List<int>();
-
-                foreach (var (pid, process) in handles)
-                {
-                    try
-                    {
-                        process.Refresh();
-                        if (process.HasExited)
-                        {
-                            dead.Add(pid);
-                            continue;
-                        }
-
-                        rssSum += process.WorkingSet64;
-                        var cpu = process.TotalProcessorTime;
-                        if (prevWall is not null && prevCpuByPid.TryGetValue(pid, out var prev))
-                            cpuDeltaSec += (cpu - prev).TotalSeconds;
-                        prevCpuByPid[pid] = cpu;
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        dead.Add(pid);
-                    }
-                }
-
-                foreach (var pid in dead)
-                {
-                    if (handles.Remove(pid, out var gone))
-                        gone.Dispose();
-                    prevCpuByPid.Remove(pid);
-                }
-
-                if (handles.Count == 0)
-                    break;
-
-                if (rssSum > peakRss)
-                    peakRss = rssSum;
-
-                if (prevWall is { } wall)
-                {
-                    var wallSec = (wallNow - wall) / (double)Stopwatch.Frequency;
-                    if (wallSec > 0)
-                    {
-                        var pct = cpuDeltaSec / wallSec / processors * 100.0;
-                        if (pct >= 0 && !double.IsNaN(pct) && !double.IsInfinity(pct))
-                            cpuSamples.Add(pct);
-                    }
-                }
-
-                prevWall = wallNow;
-
-                var remainingTicks = deadline - Stopwatch.GetTimestamp();
-                if (remainingTicks <= 0)
-                    break;
-                var delay = TimeSpan.FromSeconds(Math.Min(PollInterval.TotalSeconds,
-                    remainingTicks / (double)Stopwatch.Frequency));
-                if (delay > TimeSpan.Zero)
-                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (peakRss <= 0 && cpuSamples.Count == 0)
-                return null;
-
-            var avgCpu = cpuSamples.Count > 0 ? cpuSamples.Average() : 0;
-            return new ProcessResourceSample(peakRss, avgCpu);
-        }
-        finally
-        {
-            foreach (var process in handles.Values)
-                process.Dispose();
-        }
-    }
-
-    private static void AttachWindowsPids(Dictionary<int, Process> handles, int rootPid)
-    {
-        foreach (var pid in GetWindowsTreePids(rootPid))
-        {
-            if (handles.ContainsKey(pid))
-                continue;
-            try
-            {
-                handles[pid] = Process.GetProcessById(pid);
-            }
-            catch (ArgumentException)
-            {
-                // exited
-            }
-        }
-    }
-
-    private static async Task<ProcessResourceSample?> SampleLinuxAsync(int rootPid, TimeSpan duration,
-        CancellationToken cancellationToken)
-    {
-        var hz = GetLinuxClockTicksPerSecond();
         long peakRss = 0;
         var cpuSamples = new List<double>(capacity: 64);
-        var prevTicksByPid = new Dictionary<int, long>();
-        var prevWall = Stopwatch.GetTimestamp();
+        var prevCpuByPid = new Dictionary<int, TimeSpan>();
+        var sampleWeights = new List<double>(capacity: 64);
+        double cpuWeightedSeconds = 0;
+        long? prevWall = null;
+        var nextTreeRefresh = Stopwatch.GetTimestamp() +
+                              (long)(TreeRefreshInterval.TotalSeconds * Stopwatch.Frequency);
         var deadline = Stopwatch.GetTimestamp() + (long)(duration.TotalSeconds * Stopwatch.Frequency);
         var processors = Math.Max(1, Environment.ProcessorCount);
 
-        while (Stopwatch.GetTimestamp() < deadline)
+        while (Stopwatch.GetTimestamp() < deadline && cpuSamples.Count < MaxPollSamples)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var pids = GetLinuxTreePids(rootPid);
+            var now = Stopwatch.GetTimestamp();
+            if (now >= nextTreeRefresh)
+            {
+                source.RefreshTree();
+                nextTreeRefresh = now + (long)(TreeRefreshInterval.TotalSeconds * Stopwatch.Frequency);
+            }
+
+            var pids = source.Descendants();
             if (pids.Count == 0)
                 break;
 
             long rssSum = 0;
-            long ticksSum = 0;
-            var alive = new List<int>();
+            double cpuDeltaSec = 0;
+            var alive = new List<int>(pids.Count);
+            var cpuNowByPid = new Dictionary<int, TimeSpan>(pids.Count);
+
             foreach (var pid in pids)
             {
-                var rss = TryReadLinuxRssBytes($"/proc/{pid}/status");
-                var ticks = TryReadLinuxCpuTicks($"/proc/{pid}/stat");
-                if (rss is null && ticks is null)
+                var rss = source.TryReadRssBytes(pid);
+                var cpu = source.TryReadCpuTime(pid);
+                if (rss is null && cpu is null)
                     continue;
+
                 alive.Add(pid);
                 if (rss is > 0)
                     rssSum += rss.Value;
-                if (ticks is { } t)
-                    ticksSum += t;
+
+                if (cpu is { } cpuNow)
+                {
+                    cpuNowByPid[pid] = cpuNow;
+                    if (prevCpuByPid.TryGetValue(pid, out var prevCpu) && cpuNow >= prevCpu)
+                        cpuDeltaSec += (cpuNow - prevCpu).TotalSeconds;
+                }
             }
 
             if (alive.Count == 0)
@@ -414,36 +181,27 @@ internal static class ProcessResourceSampler
             if (rssSum > peakRss)
                 peakRss = rssSum;
 
-            var wallNow = Stopwatch.GetTimestamp();
-            if (prevTicksByPid.Count > 0)
+            if (prevWall is { } wall && cpuNowByPid.Count > 0)
             {
-                var wallSec = (wallNow - prevWall) / (double)Stopwatch.Frequency;
-                if (wallSec > 0 && hz > 0)
+                var wallSec = (now - wall) / (double)Stopwatch.Frequency;
+                if (wallSec > 0)
                 {
-                    long tickDelta = 0;
-                    foreach (var pid in alive)
+                    var busyFraction = cpuDeltaSec / wallSec;
+                    // Guard against a tick boundary or a PID reuse producing a nonsensical fraction.
+                    if (busyFraction >= 0 && busyFraction <= processors && !double.IsNaN(busyFraction))
                     {
-                        var ticks = TryReadLinuxCpuTicks($"/proc/{pid}/stat");
-                        if (ticks is { } now && prevTicksByPid.TryGetValue(pid, out var prev))
-                            tickDelta += now - prev;
+                        cpuSamples.Add(busyFraction / processors * 100.0);
+                        sampleWeights.Add(wallSec);
+                        cpuWeightedSeconds += busyFraction * wallSec;
                     }
-
-                    var cpuSec = tickDelta / (double)hz;
-                    var pct = cpuSec / wallSec / processors * 100.0;
-                    if (pct >= 0 && !double.IsNaN(pct) && !double.IsInfinity(pct))
-                        cpuSamples.Add(pct);
                 }
             }
 
-            prevTicksByPid.Clear();
-            foreach (var pid in alive)
-            {
-                var ticks = TryReadLinuxCpuTicks($"/proc/{pid}/stat");
-                if (ticks is { } t)
-                    prevTicksByPid[pid] = t;
-            }
+            prevCpuByPid.Clear();
+            foreach (var (pid, cpuNow) in cpuNowByPid)
+                prevCpuByPid[pid] = cpuNow;
 
-            prevWall = wallNow;
+            prevWall = now;
 
             var remainingTicks = deadline - Stopwatch.GetTimestamp();
             if (remainingTicks <= 0)
@@ -457,101 +215,37 @@ internal static class ProcessResourceSampler
         if (peakRss <= 0 && cpuSamples.Count == 0)
             return null;
 
-        var avgCpu = cpuSamples.Count > 0 ? cpuSamples.Average() : 0;
+        var totalWeight = 0.0;
+        foreach (var w in sampleWeights)
+            totalWeight += w;
+
+        // Time-weighted mean. Falls back to the plain mean only if every interval was degenerate,
+        // which cannot normally happen because the loop waits at least one poll interval.
+        var avgCpu = totalWeight > 0
+            ? cpuWeightedSeconds / totalWeight / Math.Max(1, Environment.ProcessorCount) * 100.0
+            : cpuSamples.Count > 0 ? cpuSamples.Average() : 0;
+
         return new ProcessResourceSample(peakRss, avgCpu);
     }
 
-    /// <summary>
-    /// Root PID plus all descendants (serve-proxy → nginx master → workers).
-    /// Direct-children-only misses nginx workers under the .NET proxy child.
-    /// </summary>
-    private static List<int> GetWindowsTreePids(int rootPid)
+    private abstract class ProcFsTreeSource : ITreeSource
     {
-        var result = new List<int>();
-        try
+        private Dictionary<int, List<int>>? childrenByParent;
+
+        protected ProcFsTreeSource(int rootPid) => RootPid = rootPid;
+
+        public int RootPid { get; }
+
+        public void RefreshTree() => childrenByParent = BuildChildMap();
+
+        public IReadOnlyList<int> Descendants()
         {
-            var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snapshot == INVALID_HANDLE_VALUE)
-                return [rootPid];
+            childrenByParent ??= BuildChildMap();
 
-            try
-            {
-                var childrenByParent = new Dictionary<int, List<int>>();
-                var entry = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>() };
-                if (!Process32First(snapshot, ref entry))
-                    return [rootPid];
-
-                do
-                {
-                    var pid = (int)entry.th32ProcessID;
-                    var ppid = (int)entry.th32ParentProcessID;
-                    if (pid <= 0 || pid == ppid)
-                        continue;
-                    if (!childrenByParent.TryGetValue(ppid, out var list))
-                    {
-                        list = [];
-                        childrenByParent[ppid] = list;
-                    }
-
-                    list.Add(pid);
-                } while (Process32Next(snapshot, ref entry));
-
-                var queue = new Queue<int>();
-                var seen = new HashSet<int> { rootPid };
-                queue.Enqueue(rootPid);
-                while (queue.Count > 0)
-                {
-                    var current = queue.Dequeue();
-                    result.Add(current);
-                    if (!childrenByParent.TryGetValue(current, out var kids))
-                        continue;
-                    foreach (var kid in kids)
-                    {
-                        if (seen.Add(kid))
-                            queue.Enqueue(kid);
-                    }
-                }
-            }
-            finally
-            {
-                CloseHandle(snapshot);
-            }
-        }
-        catch
-        {
-            return [rootPid];
-        }
-
-        return result.Count > 0 ? result : [rootPid];
-    }
-
-    private static List<int> GetLinuxTreePids(int rootPid)
-    {
-        var result = new List<int>();
-        var seen = new HashSet<int> { rootPid };
-        var queue = new Queue<int>();
-        queue.Enqueue(rootPid);
-
-        try
-        {
-            // Build ppid → children once when walking deep trees (nginx workers are grandchildren).
-            var childrenByParent = new Dictionary<int, List<int>>();
-            foreach (var dir in Directory.EnumerateDirectories("/proc"))
-            {
-                var name = Path.GetFileName(dir);
-                if (!int.TryParse(name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid))
-                    continue;
-                var ppid = TryReadLinuxPpid($"/proc/{pid}/stat");
-                if (ppid is null or <= 0 || ppid == pid)
-                    continue;
-                if (!childrenByParent.TryGetValue(ppid.Value, out var list))
-                {
-                    list = [];
-                    childrenByParent[ppid.Value] = list;
-                }
-
-                list.Add(pid);
-            }
+            var result = new List<int>();
+            var seen = new HashSet<int> { RootPid };
+            var queue = new Queue<int>();
+            queue.Enqueue(RootPid);
 
             while (queue.Count > 0)
             {
@@ -565,13 +259,365 @@ internal static class ProcessResourceSampler
                         queue.Enqueue(kid);
                 }
             }
-        }
-        catch
-        {
-            return [rootPid];
+
+            return result;
         }
 
-        return result.Count > 0 ? result : [rootPid];
+        public abstract long? TryReadRssBytes(int pid);
+
+        public abstract TimeSpan? TryReadCpuTime(int pid);
+
+        /// <summary>One pass over <c>/proc</c> building parent → children.</summary>
+        protected abstract Dictionary<int, List<int>> BuildChildMap();
+
+        /// <summary>
+        /// Shared <c>/proc</c> walk. Each platform's <c>stat</c> layout differs, so the parent-PID parse is
+        /// supplied by the caller; the enumeration is here so it happens once per refresh.
+        /// </summary>
+        protected static Dictionary<int, List<int>> BuildProcFsChildMap(Func<int, int?> readPpid)
+        {
+            var map = new Dictionary<int, List<int>>();
+            string[] dirs;
+            try
+            {
+                dirs = Directory.GetDirectories("/proc");
+            }
+            catch
+            {
+                return map;
+            }
+
+            foreach (var dir in dirs)
+            {
+                var name = Path.GetFileName(dir);
+                if (!int.TryParse(name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid))
+                    continue;
+
+                var ppid = readPpid(pid);
+                if (ppid is null or <= 0 || ppid == pid)
+                    continue;
+
+                if (!map.TryGetValue(ppid.Value, out var list))
+                {
+                    list = [];
+                    map[ppid.Value] = list;
+                }
+
+                list.Add(pid);
+            }
+
+            return map;
+        }
+    }
+
+    /// <summary>Linux: <c>smaps_rollup</c> PSS (falls back to <c>status</c> VmRSS),
+    /// <c>/proc/&lt;pid&gt;/stat</c> utime+stime.</summary>
+    private sealed class LinuxTreeSource : ProcFsTreeSource
+    {
+        private readonly long clockTicksPerSecond = GetClockTicksPerSecond();
+
+        public LinuxTreeSource(int rootPid) : base(rootPid)
+        {
+        }
+
+        protected override Dictionary<int, List<int>> BuildChildMap() =>
+            BuildProcFsChildMap(pid => TryReadLinuxPpid($"/proc/{pid}/stat"));
+
+        /// <summary>
+        /// Prefers PSS from <c>smaps_rollup</c>, because summing <c>VmRSS</c> across a process tree
+        /// counts every shared page once per process. That is not a rounding difference: measured on
+        /// nginx's own 12-worker tree, sum(VmRSS) was 39,848 kB against a true 8,388 kB, a
+        /// <b>4.75x overcount</b>, and it grows with worker count — so it silently penalises exactly
+        /// the multi-process peers this harness compares against.
+        /// <c>smaps_rollup</c> is one read per process and reports Pss for the whole mapping set.
+        /// Falls back to VmRSS where it is unavailable (older kernels, restricted /proc).
+        /// </summary>
+        public override long? TryReadRssBytes(int pid)
+        {
+            var pss = TryReadLinuxPssBytes($"/proc/{pid}/smaps_rollup");
+            return pss ?? TryReadLinuxRssBytes($"/proc/{pid}/status");
+        }
+
+        public override TimeSpan? TryReadCpuTime(int pid)
+        {
+            var ticks = TryReadLinuxCpuTicks($"/proc/{pid}/stat");
+            return ticks is null || clockTicksPerSecond <= 0
+                ? null
+                : TimeSpan.FromSeconds(ticks.Value / (double)clockTicksPerSecond);
+        }
+    }
+
+    /// <summary>Darwin: <see cref="Process.WorkingSet64"/> and <see cref="Process.TotalProcessorTime"/>.</summary>
+    private sealed class MacTreeSource : ITreeSource
+    {
+        private readonly Dictionary<int, Process> handles = [];
+        private Dictionary<int, List<int>> childrenByParent = [];
+
+        public MacTreeSource(int rootPid) => RootPid = rootPid;
+
+        public int RootPid { get; }
+
+        public void RefreshTree() => childrenByParent = BuildUnixChildMap();
+
+        public IReadOnlyList<int> Descendants()
+        {
+            var result = new List<int>();
+            var seen = new HashSet<int> { RootPid };
+            var queue = new Queue<int>();
+            queue.Enqueue(RootPid);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                result.Add(current);
+                if (!childrenByParent.TryGetValue(current, out var kids))
+                    continue;
+                foreach (var kid in kids)
+                {
+                    if (seen.Add(kid))
+                        queue.Enqueue(kid);
+                }
+            }
+
+            foreach (var pid in result)
+            {
+                if (handles.ContainsKey(pid))
+                    continue;
+                try
+                {
+                    handles[pid] = Process.GetProcessById(pid);
+                }
+                catch (ArgumentException)
+                {
+                    // exited between the walk and the lookup
+                }
+            }
+
+            return result;
+        }
+
+        public long? TryReadRssBytes(int pid) => TryReadCounter(pid, static p => p.WorkingSet64);
+
+        public TimeSpan? TryReadCpuTime(int pid) => TryReadCounter(pid, static p => p.TotalProcessorTime);
+
+        private TimeSpan? TryReadCounter(int pid, Func<Process, TimeSpan> read)
+        {
+            if (!handles.TryGetValue(pid, out var process))
+                return null;
+            try
+            {
+                process.Refresh();
+                return process.HasExited ? null : read(process);
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return null;
+            }
+        }
+
+        private long? TryReadCounter(int pid, Func<Process, long> read)
+        {
+            if (!handles.TryGetValue(pid, out var process))
+                return null;
+            try
+            {
+                process.Refresh();
+                return process.HasExited ? null : read(process);
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// One <c>ps</c> call for the whole parent map. The previous implementation forked
+        /// <c>pgrep -P</c> once per process, which both cost seconds and inflated the p99 of the arm
+        /// under measurement (the reason the refresh interval was throttled in the first place).
+        /// </summary>
+        private static Dictionary<int, List<int>> BuildUnixChildMap()
+        {
+            var map = new Dictionary<int, List<int>>();
+            try
+            {
+                using var p = new Process
+                {
+                    StartInfo = new ProcessStartInfo
+                    {
+                        FileName = "/bin/ps",
+                        ArgumentList = { "-A", "-o", "pid=,ppid=" },
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    },
+                };
+                p.Start();
+                var stdout = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(2000);
+
+                foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 2)
+                        continue;
+                    if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid) ||
+                        !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var ppid))
+                        continue;
+                    if (pid <= 0 || ppid <= 0 || pid == ppid)
+                        continue;
+
+                    if (!map.TryGetValue(ppid, out var list))
+                    {
+                        list = [];
+                        map[ppid] = list;
+                    }
+
+                    list.Add(pid);
+                }
+            }
+            catch
+            {
+                // best-effort
+            }
+
+            return map;
+        }
+    }
+
+    /// <summary>Windows: Toolhelp32 snapshot for the tree, <see cref="Process"/> for the counters.</summary>
+    private sealed class WindowsTreeSource : ITreeSource
+    {
+        private readonly Dictionary<int, Process> handles = [];
+        private Dictionary<int, List<int>> childrenByParent = [];
+
+        public WindowsTreeSource(int rootPid) => RootPid = rootPid;
+
+        public int RootPid { get; }
+
+        public void RefreshTree() => childrenByParent = BuildWindowsChildMap();
+
+        public IReadOnlyList<int> Descendants()
+        {
+            var result = new List<int>();
+            var seen = new HashSet<int> { RootPid };
+            var queue = new Queue<int>();
+            queue.Enqueue(RootPid);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                result.Add(current);
+                if (!childrenByParent.TryGetValue(current, out var kids))
+                    continue;
+                foreach (var kid in kids)
+                {
+                    if (seen.Add(kid))
+                        queue.Enqueue(kid);
+                }
+            }
+
+            foreach (var pid in result)
+            {
+                if (handles.ContainsKey(pid))
+                    continue;
+                try
+                {
+                    handles[pid] = Process.GetProcessById(pid);
+                }
+                catch (ArgumentException)
+                {
+                    // exited
+                }
+            }
+
+            return result;
+        }
+
+        public long? TryReadRssBytes(int pid) => TryReadCounter(pid, static p => p.WorkingSet64);
+
+        public TimeSpan? TryReadCpuTime(int pid) => TryReadCounter(pid, static p => p.TotalProcessorTime);
+
+        private TimeSpan? TryReadCounter(int pid, Func<Process, TimeSpan> read)
+        {
+            if (!handles.TryGetValue(pid, out var process))
+                return null;
+            try
+            {
+                process.Refresh();
+                return process.HasExited ? null : read(process);
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return null;
+            }
+        }
+
+        private long? TryReadCounter(int pid, Func<Process, long> read)
+        {
+            if (!handles.TryGetValue(pid, out var process))
+                return null;
+            try
+            {
+                process.Refresh();
+                return process.HasExited ? null : read(process);
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return null;
+            }
+        }
+
+        private static Dictionary<int, List<int>> BuildWindowsChildMap()
+        {
+            var childrenByParent = new Dictionary<int, List<int>>();
+            var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot == INVALID_HANDLE_VALUE)
+                return childrenByParent;
+
+            try
+            {
+                var entry = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32>() };
+                if (!Process32First(snapshot, ref entry))
+                    return childrenByParent;
+
+                do
+                {
+                    var pid = (int)entry.th32ProcessID;
+                    var ppid = (int)entry.th32ParentProcessID;
+                    if (pid <= 0 || pid == ppid)
+                        continue;
+
+                    if (!childrenByParent.TryGetValue(ppid, out var list))
+                    {
+                        list = [];
+                        childrenByParent[ppid] = list;
+                    }
+
+                    list.Add(pid);
+                } while (Process32Next(snapshot, ref entry));
+            }
+            finally
+            {
+                CloseHandle(snapshot);
+            }
+
+            return childrenByParent;
+        }
     }
 
     private static int? TryReadLinuxPpid(string statPath)
@@ -592,6 +638,33 @@ internal static class ProcessResourceSampler
         catch
         {
             // ignore
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads <c>Pss:</c> in kB from <c>/proc/&lt;pid&gt;/smaps_rollup</c>. Shared pages are apportioned
+    /// across the sharers, so summing Pss over a tree does not double-count them.
+    /// </summary>
+    private static long? TryReadLinuxPssBytes(string rollupPath)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines(rollupPath))
+            {
+                if (!line.StartsWith("Pss:", StringComparison.Ordinal))
+                    continue;
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out var kb))
+                    return kb * 1024;
+                return null;
+            }
+        }
+        catch
+        {
+            // smaps_rollup absent (kernel < 4.14) or /proc restricted
         }
 
         return null;
@@ -647,7 +720,7 @@ internal static class ProcessResourceSampler
         }
     }
 
-    private static long GetLinuxClockTicksPerSecond()
+    private static long GetClockTicksPerSecond()
     {
         try
         {

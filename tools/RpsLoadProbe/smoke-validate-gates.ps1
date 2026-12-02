@@ -7,11 +7,11 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("twp-gate-smoke-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
-$header = 'timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct'
+$header = 'timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count'
 
 function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsSlo = 1) {
     $ts = [DateTime]::UtcNow.ToString('o')
-    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,"
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
 }
 
 function Write-Fixture([string] $path, [string[]] $rows) {
