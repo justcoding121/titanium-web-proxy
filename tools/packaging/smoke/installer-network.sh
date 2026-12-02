@@ -22,7 +22,21 @@ if [[ "${1:-}" == "--self-test" ]]; then
   exit 0
 fi
 
-version="${1:-8.0.11-beta}"
+version="${1:-}"
+if [[ -z "$version" ]]; then
+  # The installer can only be exercised against a release that is already published. The
+  # version under test is not published yet when this runs (the release is created after the
+  # promotion PR merges), so a hardcoded "$version" made this leg unsatisfiable before its own
+  # release existed. Use the newest published beta instead: the mechanics under test - key,
+  # signed SHA256SUMS, checksum, payload layout, uninstall and failure cleanup - do not depend
+  # on which release supplies the bytes.
+  version="$(
+    gh api "repos/${GITHUB_REPOSITORY:-justcoding121/titanium-web-proxy}/releases" \
+      --jq '[.[] | select(.draft==false and .prerelease==true)][0].tag_name' 2>/dev/null || true
+  )"
+  version="${version#v}"
+fi
+version="${version:-8.0.10-beta}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
