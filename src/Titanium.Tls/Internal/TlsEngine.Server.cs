@@ -1665,6 +1665,7 @@ internal static class CertificateKeys
             return null;
         }
 
+        key = InProcessCopy(key);
         EcdsaKeys.Add(certificate, key);
         return key;
     }
@@ -1682,7 +1683,76 @@ internal static class CertificateKeys
             return null;
         }
 
+        key = InProcessCopy(key);
         RsaKeys.Add(certificate, key);
         return key;
+    }
+
+    // On macOS a key that came out of a PKCS#12 import is a keychain item, and every signature with it costs about 5.8 ms for P-256 and 18 ms for RSA 2048
+    // (the same key as plain key material signs in 0.14 ms and 1.0 ms). In a managed QUIC handshake that one signature was 6.1 ms of a 9.5 ms handshake.
+    // A key the owner allowed to be exported is copied once into key material held by the process. A key that cannot be exported (a hardware or
+    // non-exportable keychain key) stays where it is.
+    private static ECDsa InProcessCopy(ECDsa key)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return key;
+        }
+
+        ECParameters parameters = default;
+        try
+        {
+            parameters = key.ExportParameters(includePrivateParameters: true);
+            ECDsa copy = ECDsa.Create(parameters);
+            key.Dispose();
+            return copy;
+        }
+        catch (CryptographicException)
+        {
+            return key;
+        }
+        finally
+        {
+            if (parameters.D is not null)
+            {
+                CryptographicOperations.ZeroMemory(parameters.D);
+            }
+        }
+    }
+
+    private static RSA InProcessCopy(RSA key)
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return key;
+        }
+
+        RSAParameters parameters = default;
+        try
+        {
+            parameters = key.ExportParameters(includePrivateParameters: true);
+            RSA copy = RSA.Create(parameters);
+            key.Dispose();
+            return copy;
+        }
+        catch (CryptographicException)
+        {
+            return key;
+        }
+        finally
+        {
+            ZeroPrivate(ref parameters);
+        }
+    }
+
+    private static void ZeroPrivate(ref RSAParameters parameters)
+    {
+        foreach (byte[]? part in new[] { parameters.D, parameters.P, parameters.Q, parameters.DP, parameters.DQ, parameters.InverseQ })
+        {
+            if (part is not null)
+            {
+                CryptographicOperations.ZeroMemory(part);
+            }
+        }
     }
 }

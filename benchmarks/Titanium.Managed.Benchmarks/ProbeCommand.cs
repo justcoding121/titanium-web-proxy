@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -59,7 +60,14 @@ internal static class ProbeCommand
         {
             StackKind stack = args.Length > 1 && string.Equals(args[1], "platform", StringComparison.OrdinalIgnoreCase) ? StackKind.Platform : StackKind.Managed;
             int seconds = args.Length > 2 && int.TryParse(args[2], out int parsedHandshakeSeconds) ? parsedHandshakeSeconds : 5;
-            PrintQuicHandshakeLoop(stack, seconds);
+            string certificateKind = args.Length > 3 ? args[3] : "ecdsa";
+            PrintQuicHandshakeLoop(stack, seconds, certificateKind);
+            return;
+        }
+
+        if (kind is "handshake-crypto")
+        {
+            HandshakeCryptoProbe.Run(args[1..]);
             return;
         }
 
@@ -235,15 +243,27 @@ internal static class ProbeCommand
     }
 
     // Repeats the benchmark's QUIC handshake (connect, then close) for a fixed time after a warm-up of 50, the same shape as the 100-byte and bulk loops.
-    private static void PrintQuicHandshakeLoop(StackKind stack, int seconds)
+    // The optional certificate kind is a diagnostic only: "ecdsa" is the harness default, "rsa" swaps in the RSA 2048 certificate. The harness is not changed.
+    private static void PrintQuicHandshakeLoop(StackKind stack, int seconds, string certificateKind = "ecdsa")
     {
-        using X509Certificate2 certificate = TlsBenchHarness.CreateEcdsa();
+        Titanium.Quic.QuicPathCounters.Enabled = stack == StackKind.Managed;
+        using X509Certificate2 certificate = string.Equals(certificateKind, "rsa", StringComparison.OrdinalIgnoreCase) ? TlsBenchHarness.CreateRsa() : TlsBenchHarness.CreateEcdsa();
         for (int i = 0; i < 50; i++)
         {
             QuicBenchHarness.Handshake(stack, certificate).GetAwaiter().GetResult();
         }
 
+        using Process process = Process.GetCurrentProcess();
+        process.Refresh();
+        TimeSpan userBefore = process.UserProcessorTime;
+        TimeSpan kernelBefore = process.PrivilegedProcessorTime;
         long totalBefore = GC.GetTotalAllocatedBytes();
+        long poolBefore = ThreadPool.CompletedWorkItemCount;
+        Titanium.Quic.QuicPathCounters.Snapshot countersBefore = Titanium.Quic.QuicPathCounters.Read();
+        System.Net.NetworkInformation.NetworkInterface? loopback = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .FirstOrDefault(n => n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback);
+        long loopbackBytesBefore = loopback?.GetIPv4Statistics().BytesSent ?? 0;
+        System.Net.NetworkInformation.UdpStatistics udpBefore = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetUdpIPv4Statistics();
         var watch = Stopwatch.StartNew();
         int count = 0;
         while (watch.Elapsed.TotalSeconds < seconds)
@@ -253,7 +273,29 @@ internal static class ProbeCommand
         }
 
         watch.Stop();
-        Console.WriteLine($"quic-handshake stack={stack} count={count} us-per-handshake={watch.Elapsed.TotalMicroseconds / count:F1} all-thread-bytes-per-handshake={(GC.GetTotalAllocatedBytes() - totalBefore) / count}");
+        System.Net.NetworkInformation.UdpStatistics udpAfter = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetUdpIPv4Statistics();
+        long loopbackBytes = (loopback?.GetIPv4Statistics().BytesSent ?? 0) - loopbackBytesBefore;
+        process.Refresh();
+        TimeSpan user = process.UserProcessorTime - userBefore;
+        TimeSpan kernel = process.PrivilegedProcessorTime - kernelBefore;
+        long poolItems = ThreadPool.CompletedWorkItemCount - poolBefore;
+        Titanium.Quic.QuicPathCounters.Snapshot counters = Titanium.Quic.QuicPathCounters.Read().Since(countersBefore);
+        double wall = watch.Elapsed.TotalMicroseconds / count;
+        Console.WriteLine($"quic-handshake stack={stack} cert={certificateKind} count={count} us-per-handshake={wall:F1} all-thread-bytes-per-handshake={(GC.GetTotalAllocatedBytes() - totalBefore) / count}");
+        Console.WriteLine(string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"quic-handshake cpu-us-per-handshake={(user + kernel).TotalMicroseconds / count:F1} user={user.TotalMicroseconds / count:F1} kernel={kernel.TotalMicroseconds / count:F1} cpu-share-of-wall={(user + kernel).TotalMicroseconds / count / wall:P0} "
+            + $"threadpool-items-per-handshake={poolItems / (double)count:F1}"));
+        Console.WriteLine(string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"quic-handshake udp (system-wide IPv4) per-handshake: datagrams-sent={(udpAfter.DatagramsSent - udpBefore.DatagramsSent) / (double)count:F2} datagrams-received={(udpAfter.DatagramsReceived - udpBefore.DatagramsReceived) / (double)count:F2} loopback-interface-bytes-sent={loopbackBytes / (double)count:F0}"));
+        if (stack == StackKind.Managed)
+        {
+            Console.WriteLine(string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"quic-handshake counters per-handshake: listener-datagrams={counters.ListenerDatagrams / (double)count:F2} listener-wakes={counters.ListenerWakes / (double)count:F2} client-datagrams={counters.ClientDatagrams / (double)count:F2} "
+                + $"client-wakes={counters.ClientWakes / (double)count:F2} ack-only-sent={counters.AckOnlyDatagrams / (double)count:F2} send-syscalls={counters.SendCalls / (double)count:F2} sent-datagrams={counters.SentDatagrams / (double)count:F2}"));
+        }
     }
 
     private static void PrintBulk(StackKind stack, TransportKind transport, int chunk, int iterations)

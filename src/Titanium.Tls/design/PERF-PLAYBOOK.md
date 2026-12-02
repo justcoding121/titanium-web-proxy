@@ -267,6 +267,69 @@ Handshake ratio 0.155 before and 0.164 after in launches 7 to 9 (0.156 and 0.165
 
 **Decision: KEEP.** Managed datagrams per transfer fell from 96.5 to 72.4 in all four sources; the fixed bulk cell improved 23% with non-overlapping launch ranges (the bar was "beyond the run-to-run spread"); handshake (-4.9%) and 100-byte (+0.7%) did not regress by more than 1% and the search cannot start inside them; there are no new failures, and the search did not collapse on macOS (the ceiling reached 1476 on both ends, and the loopback does not refuse a 1476-byte datagram). The bulk cell is still far from the 0.98 bar (0.464), and the remaining gap is the 24.2 ACK-only datagrams per transfer that a batch read would remove, which is F5b and is not part of this unit. Not claimed: that the search is exercised against a real 1500-MTU path by the QUIC stack (only the socket-level refusal is measured there), and no claim about the platform stack's datagram size.
 
+#### macOS QUIC handshake: the signature key (crypto path, fingerprint-neutral)
+
+**Label: crypto path, fingerprint-neutral. FIXED.** Product commit is the one that adds this section. The change is which object holds the server's (and a client certificate's) private key; the signature it produces, the signature scheme, the cipher, the groups, the extensions and every handshake message are byte for byte what they were, and no fingerprint profile is read. No benchmark cell, `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` changed, and the Inspector default was not touched.
+
+**The defect.** The managed macOS handshake was 10,074 µs against the platform's 1,657 µs (ratio 0.164), where Windows reads 1.91 and linuxmini 1.47. The path-MTU fix had moved it 4.9%. The cause is the private key the server signs `CertificateVerify` with. `TlsBenchHarness.CreateEcdsa` returns a certificate that came out of `X509CertificateLoader.LoadPkcs12`; on macOS `certificate.GetECDsaPrivateKey()` is then an `ECDsaSecurityTransforms` key backed by a keychain item, and every `SignData` with it takes about 5.75 ms (ECDSA P-256) and 18.3 ms (RSA 2048). The same key as plain key material (`ECDsa.Create(ExportParameters(true))`, also `ECDsaSecurityTransforms`) signs in 0.14 ms and 1.05 ms for RSA. The platform arm does not pay it: its whole handshake, signature included, is 1.65 ms, so it signs somewhere other than the keychain (libmsquic is built on OpenSSL 4; the route System.Net.Quic takes to hand it the key was inferred from that timing and not traced).
+
+**Hypotheses ruled out, with the number.** Managed ECDSA is not the cause: `Titanium.Tls` signs and verifies through the platform `ECDsa`/`RSA` (`CertificateKeys`, `TlsCertificateVerifier`); the only managed asymmetric code in a handshake is X25519. No ML-KEM runs either: without a fingerprint profile the client offers X25519 and secp256r1 and one X25519 share, so the hybrid group (managed on macOS because `MLKem.IsSupported` is `False` there) is not in play. Not the network: counts below. Not the listener: one `ManagedQuicListener` create and dispose is 28.9 µs on macmini. Not the managed AES-GCM: it is not in the macOS default (`policy-enabled=False`), and `probe gcm-micro` on macmini shows the managed cipher 7x faster than the platform `AesGcm` there (decrypt 0.430 against 3.117 µs, encrypt 0.362 against 2.831 µs per 1440-byte record, median of three passes), the opposite of Windows.
+
+**Counts per handshake, before the fix, same session.** `probe quic-handshake` (the benchmark's connect and close, 50 warm-up handshakes, then a timed loop), with `netstat -s -p udp` and `netstat -ib -I lo0` taken around the whole process as a second source. Both sources agree to a hundredth.
+
+| Per handshake | Managed before | Managed after | Platform |
+| --- | ---: | ---: | ---: |
+| System IPv4 UDP datagrams sent / received | 12.62 / 12.63 | 11.02 / 11.02 | 7.95 / 7.95 |
+| `netstat` output / received datagrams | 12.63 / 12.63 | 11.02 / 11.02 | 7.94 / 7.94 |
+| Loopback bytes (`lo0` Obytes, IP headers included) | 4,343 | 3,817 to 3,820 | 6,525 to 6,544 |
+| Managed counters: listener datagrams / listener wakes / client datagrams / client wakes | 5.80 / 3.43 / 5.41 / 5.41 | 5.01 / 3.98 / 4.07 / 4.07 | not counted |
+| ACK-only datagrams / send syscalls | 5.82 / 12.62 | 5.01 / 11.02 | not counted |
+| Thread-pool items | 77 to 101 | 118 to 124 | 9 |
+| Process CPU, user + kernel | 8.8 to 9.2 ms | 3.65 to 3.85 ms | 1.90 ms |
+| Wall, `probe quic-handshake` | 10.3 to 10.9 ms | 1.52 to 1.56 ms | 1.65 to 1.66 ms |
+
+The managed arm sends 1.59 times the datagrams (12.62 against 7.95) and 0.67 times the bytes, so the 6x is not more round trips and not more bytes. It is also not the same datagrams at 6x the cost per packet: after the fix the managed arm sends 11.02 datagrams, still 1.39 times the platform's, in 1.52 ms, which is 138 µs per datagram. A listener is created per handshake in this cell on both arms (the managed one costs 28.9 µs), and nothing about it is macOS-specific.
+
+**Cipher, key type and signature, per arm.** Platform arm (libmsquic 2.6.4 over OpenSSL 4): `TLS_AES_256_GCM_SHA384`, ALPN `test`, certificate EC P-256 with `sha256ECDSA`. Managed arm: `TLS_AES_128_GCM_SHA256` (the QUIC client offers only `0x1301`, and the default server list starts with it), X25519 key exchange, the same P-256 certificate, signature scheme `0x0403` (ecdsa_secp256r1_sha256), certificate signature `sha256ECDSA`. The two arms negotiate different cipher suites on the same certificate; that is not a cost, because the managed suite is the cheaper one on this machine, as the `gcm-micro` figures above show.
+
+**Crypto timing alone, `probe handshake-crypto`** (new; Release, `~/.dotnet/dotnet`, runtime 10.0.15, 800 to 2000 iterations per row). The harness certificate is not changed; the RSA and ECDSA rows are diagnostics.
+
+| Operation | macmini (M1, `ECDsaSecurityTransforms`) | Windows (`ECDsaCng`) |
+| --- | ---: | ---: |
+| X25519 public key, fixed base (managed) | 25.9 to 27.6 µs | 24.6 µs |
+| X25519 agreement (managed) | 73.0 µs | 73.5 µs |
+| ECDSA P-256 sign, certificate key | **5,750 µs** | 141 µs |
+| ECDSA P-256 sign, in-memory copy of the same key | **141 µs** | not applicable |
+| ECDSA P-256 sign, `ECDsa.Create(curve)` | 141 µs | not measured |
+| ECDSA P-256 verify | 116 to 122 µs | 119 µs |
+| RSA 2048 PSS sign, certificate key | **18,300 µs** | 485 µs |
+| RSA 2048 PSS sign, in-memory copy of the same key | **1,049 µs** | not applicable |
+| RSA 2048 PSS verify | 45 to 53 µs | 15 µs |
+| `GetECDsaPrivateKey` per call | 4.2 µs | 679 µs |
+| Same sign on a thread-pool thread / a new thread each time | 5,808 / 6,124 µs | not measured |
+
+One handshake does two X25519 public keys and two agreements (about 200 µs together, 2% of the 8.4 ms gap), one signature and one verification. Only the signature differs by more than a hair between the keychain key and the in-memory key. Timed inside the real handshake with a throwaway stopwatch around the server's `SignData` (not committed): **6,121 µs per signature** with the keychain key in a 9,526 µs handshake, and 146 µs with the in-process copy in a 1,544 µs handshake.
+
+**Share of the gap.** Handshake before 9,526 µs, after 1,544 µs in that pair of runs: 7,982 µs moved. The signature alone is 5,975 µs of it, **75%**, measured in place. The other 2.0 ms disappears with it and is not a separate cost: process CPU fell by 4.65 ms and the datagram count fell from 12.62 to 11.02, so it is the handshake waiting behind a 6 ms stall (delayed acknowledgements and thread wake-ups on the other threads), and it was not isolated further. The datagram count and the bytes account for none of the gap: after the fix the managed arm is level with the platform arm at 39% more datagrams. The X25519 work is about 2% of the gap and is unchanged.
+
+**The fix.** `CertificateKeys.Ecdsa` and `CertificateKeys.Rsa` in `TlsEngine.Server.cs` now copy a key into process-held key material once, on first use, on macOS only: `ExportParameters(true)` then `ECDsa.Create` or `RSA.Create`, the original disposed, the exported private parameters zeroed. A key that cannot be exported (`CryptographicException`) is kept as it was, so a non-exportable or hardware-backed keychain key still signs, just at the keychain's speed. Other platforms are untouched. It only happens for keys the owner allowed to be exported.
+
+**Tests.** `CertificateKeysTests` (8 tests in `Titanium.Tls.Tests`): an exportable and a default-flag P-256 key and RSA 2048 key each sign and the certificate's public key verifies, a P-384 key keeps its curve, the cache returns the same instance, a certificate without that key type gives null, and two macOS-only tests bound the cached signature at 2.5 ms for P-256 and 9 ms for RSA 2048 against measured 5.8 ms and 18 ms before (and 0.14 ms and 1.0 ms after); they report inconclusive elsewhere.
+
+**Official cell after the fix**, macmini, three BenchmarkDotNet launches of the three QUIC cells in one command (`TITANIUM_QUIC_PLATFORM_LISTENER=1`, `DYLD_LIBRARY_PATH=/opt/homebrew/lib` for the launch only, `~/.dotnet/dotnet`), all exit 0, median of the three launch medians:
+
+| Cell | Platform | Managed | Ratio | Managed before |
+| --- | ---: | ---: | ---: | ---: |
+| Full handshake | 1,659 µs (1,659, 1,645, 1,662) | **1,641 µs** (1,655, 1,641, 1,635) | **1.011** (was 0.164) | 10,074 µs |
+| 100-byte exchange | 113.2 µs | 109.6 µs | 1.033 | 114.0 µs |
+| 64 KiB bulk, per transfer | 440.5 µs | 931.9 µs | 0.473 | 936.2 µs |
+
+The handshake is 6.1 times faster and now passes its bar (at least 1.00); the 100-byte and bulk cells did not move, as expected, because the signature is a handshake cost only. The managed handshake now allocates 194 to 203 KB against the platform's 117 KB. Bulk is unchanged at 0.47 and is the F5b receive-path work.
+
+**Follow-up for the user, not done here.** The managed AES-GCM is 7x faster than the platform `AesGcm` on this machine and is not in the macOS default (`QuicManagedAesGcm` states macOS is unmeasured). That is now measured for the micro case; whether it moves the bulk cell was not tried, and the default was not changed.
+
+**Gates.** `Titanium.Tls.Tests` and `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one `dotnet test` at a time, `TITANIUM_SOAK_SECONDS` unset: Windows Tls 247 passed and 2 skipped (the two macOS-only tests), Quic 250 passed; macmini Tls 237 passed, 12 skipped (the OpenSSL and platform-TLS-1.3 tests that cannot run there), 0 failed, Quic 250 passed, 0 skipped with the dyld path set; linuxmini, in a separate clean clone at the product commit (the shared checkout and the two other worktrees were not touched, nothing stashed, reset, checked out or cleaned), Tls 247 passed and 2 skipped, Quic 250 passed, 0 failed. `pwsh tools/ci/preflight.ps1 -Mode build` passed and `actionlint` passed.
+
 ## Direct (certain)
 
 Before numbers are the measurements already on record. After is filled when the fix is re-measured (3 runs, median).
