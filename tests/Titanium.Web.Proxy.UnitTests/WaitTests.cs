@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,7 +53,7 @@ public class WaitTests
     public async Task UntilAsync_TimesOutWithTheReasonAndObservedState()
     {
         var counter = 0;
-        var ex = await Assert.ThrowsExceptionAsync<TimeoutException>(() =>
+        var ex = await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
             Wait.UntilAsync(
                 () => counter > 0,
                 "the counter increments",
@@ -70,7 +70,7 @@ public class WaitTests
     [Timeout(15_000)]
     public void Until_TimesOutWithTheReason()
     {
-        var ex = Assert.ThrowsException<TimeoutException>(() =>
+        var ex = Assert.ThrowsExactly<TimeoutException>(() =>
             Wait.Until(() => false, "something that never happens", timeout: TimeSpan.FromMilliseconds(80)));
 
         StringAssert.Contains(ex.Message, "something that never happens", StringComparison.Ordinal);
@@ -81,7 +81,7 @@ public class WaitTests
     public async Task UntilAsync_SurvivesAThrowingDescribe()
     {
         // A broken diagnostics lambda must not replace the timeout with an unrelated exception.
-        var ex = await Assert.ThrowsExceptionAsync<TimeoutException>(() =>
+        var ex = await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
             Wait.UntilAsync(
                 () => false,
                 "the condition",
@@ -105,3 +105,4 @@ public class WaitTests
         Assert.IsTrue(attempts >= 3, $"expected at least 3 probes, saw {attempts}");
     }
 }
+
