@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using Titanium.Cli.Updates;
 using Titanium.Web.Proxy.Abstractions.Plugins;
+using Titanium.Web.Proxy.Abstractions.Updates;
 
 namespace Titanium.Cli.Config;
 
@@ -21,8 +22,143 @@ internal static class PlusLoader
     private static HashSet<string>? _bundleNames;
     private static int _resolverRegistered;
 
-    public static ITitaniumPlusModule? TryLoad(out string? warning) =>
-        TryLoadFrom(AppContext.BaseDirectory, out warning);
+    public static ITitaniumPlusModule? TryLoad(out string? warning)
+    {
+        if (!PlusPaths.IsLinux)
+            return TryLoadFrom(AppContext.BaseDirectory, out warning);
+
+        // Linux: the plugin directory first, then a legacy copy beside the binary.
+        // A folder that cannot serve this CLI (a different version, or a half-written bundle) must not
+        // hide a good copy in the next folder, so remember the reason and keep looking.
+        warning = null;
+        foreach (var directory in PlusPaths.SearchDirectories())
+        {
+            var dll = Path.Combine(directory, "Titanium.Plus.dll");
+            if (!File.Exists(dll))
+                continue;
+
+            if (IsWritableByOtherUsers(directory))
+            {
+                warning ??= $"Refusing to load Plus from {directory}: it is writable by other users.";
+                continue;
+            }
+
+            if (IsIncomplete(directory))
+            {
+                warning ??= $"Plus in {directory} is incomplete. Run: titanium update --plus";
+                continue;
+            }
+
+            if (!PlusPaths.VersionMatches(dll, out var plusVersion, out var cliVersion))
+            {
+                warning ??= DescribeVersionMismatch(plusVersion, cliVersion);
+                continue;
+            }
+
+            var module = TryLoadFrom(directory, out var loadWarning);
+            if (module is not null)
+            {
+                warning = loadWarning;
+                return module;
+            }
+
+            warning ??= loadWarning;
+        }
+
+        warning ??= "Plus features enabled but Titanium.Plus.dll was not found. Install it with: titanium update --plus";
+        return null;
+    }
+
+    /// <summary>
+    ///     Say which side is behind. "Does not match" left users guessing whether to update the
+    ///     CLI or Plus.
+    /// </summary>
+    internal static string DescribeVersionMismatch(string? plusVersion, string? cliVersion)
+    {
+        var prefix = PlusPaths.IsRootForTests == true ? "sudo " : "";
+        if (plusVersion is not null && cliVersion is not null
+            && Version.TryParse(plusVersion, out var plus)
+            && Version.TryParse(cliVersion, out var cli))
+        {
+            if (ReleaseVersion.ToComparable(plus) < ReleaseVersion.ToComparable(cli))
+            {
+                return $"Plus {plusVersion} is older than CLI {cliVersion}. Run: {prefix}titanium update --plus";
+            }
+
+            if (ReleaseVersion.ToComparable(plus) > ReleaseVersion.ToComparable(cli))
+            {
+                return $"Plus {plusVersion} is newer than CLI {cliVersion}. Update the CLI first: {prefix}titanium update";
+            }
+        }
+
+        return $"Plus {plusVersion} does not match CLI {cliVersion}. Run: {prefix}titanium update --plus";
+    }
+
+    /// <summary>
+    ///     True when another local user could replace <c>Titanium.Plus.dll</c>: a group- or
+    ///     world-writable directory or DLL lets anyone plant code the CLI then loads.
+    /// </summary>
+    internal static bool IsWritableByOtherUsers(string directory)
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+
+        const UnixFileMode unsafeBits = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+        try
+        {
+            if (Directory.Exists(directory)
+                && (File.GetUnixFileMode(directory) & unsafeBits) != 0)
+            {
+                return true;
+            }
+
+            var dll = Path.Combine(directory, "Titanium.Plus.dll");
+            return File.Exists(dll) && (File.GetUnixFileMode(dll) & unsafeBits) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Unknown mode: do not block loading on a probe failure.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when <c>Titanium.Plus.files</c> lists an assembly that is not in the folder: an update
+    /// was interrupted between writing the list and the files, so loading it would fail partway.
+    /// </summary>
+    internal static bool IsIncomplete(string directory)
+    {
+        var listPath = Path.Combine(directory, UpdateCommand.PlusFileListName);
+        if (!File.Exists(listPath))
+            return false;
+
+        try
+        {
+            foreach (var raw in File.ReadAllLines(listPath))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0 || line.Contains("..", StringComparison.Ordinal) ||
+                    line.IndexOfAny(['/', '\\']) >= 0)
+                {
+                    continue;
+                }
+
+                if (!line.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (!File.Exists(Path.Combine(directory, line)))
+                    return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable list: let the load attempt surface the real error.
+            return false;
+        }
+
+        return false;
+    }
 
     /// <summary>Load Plus from <paramref name="directory"/>. Tests stage a directory that is not the test host base.</summary>
     internal static ITitaniumPlusModule? TryLoadFrom(string directory, out string? warning)

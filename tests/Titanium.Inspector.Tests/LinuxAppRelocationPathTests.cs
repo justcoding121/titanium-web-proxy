@@ -47,7 +47,7 @@ public class LinuxAppRelocationPathTests
         try
         {
 #pragma warning disable CA1416
-            LinuxAppRelocation.InstallToLocalShare(source, dest);
+            LinuxAppRelocation.InstallToLocalShare(source, dest, root);
 #pragma warning restore CA1416
             Assert.IsTrue(File.Exists(Path.Combine(dest, "TitaniumInspector")));
             Assert.IsFalse(File.Exists(Path.Combine(dest, "keep.txt")));
@@ -75,7 +75,7 @@ public class LinuxAppRelocationPathTests
         {
 #pragma warning disable CA1416
             Assert.ThrowsExactly<DirectoryNotFoundException>(() =>
-                LinuxAppRelocation.InstallToLocalShare(missingSource, dest));
+                LinuxAppRelocation.InstallToLocalShare(missingSource, dest, root));
 #pragma warning restore CA1416
             Assert.IsTrue(File.Exists(Path.Combine(dest, "keep.txt")),
                 "A failed install must restore (or never move) the previous install.");

@@ -9,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using Titanium.Inspector.Localization;
 using Titanium.Inspector.Services;
 using Titanium.Inspector.Views;
 using Titanium.Web.Proxy;
@@ -28,6 +29,95 @@ public sealed partial class MainWindowViewModel
 
         await AboutWindow.ShowAsync(owner);
     }
+
+    /// <summary>
+    ///     Removes the app, its root CA trust and its launchers. Runs <c>--uninstall</c> in a
+    ///     child process because the running binary cannot delete itself.
+    /// </summary>
+    private async Task UninstallAsync()
+    {
+        var owner = TryGetMainWindow();
+
+        // A deb/rpm install owns /opt/titanium-inspector. Deleting files there would desync the
+        // package, and the next upgrade would put them back, so point at the package manager.
+        if (OperatingSystem.IsLinux() && IsPackageInstallPath(Environment.ProcessPath))
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Warning,
+                toastImportant: true);
+            return;
+        }
+
+        var confirmed = await SimpleConfirmDialog.ShowAsync(
+            owner,
+            LanguageService.Get("menu.uninstall"),
+            LanguageService.Get("uninstall.confirm"),
+            accept: LanguageService.Get("uninstall.accept"),
+            cancel: LanguageService.Get("common.cancel"),
+            height: 240).ConfigureAwait(true);
+        if (!confirmed)
+            return;
+
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+            {
+                SetOutcomeStatus("Could not find the Titanium Inspector binary.", StatusSeverity.Error, toastImportant: true);
+                return;
+            }
+
+            // Stop capture first: the uninstaller deletes the payload, and a running proxy would
+            // leave the system proxy pointed at a port nothing is listening on.
+            if (_interception.IsRunning)
+            {
+                await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
+            }
+
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                ArgumentList = { "--uninstall" },
+                UseShellExecute = false,
+            });
+            if (process is null)
+            {
+                SetOutcomeStatus("Could not start the uninstaller.", StatusSeverity.Error, toastImportant: true);
+                return;
+            }
+
+            // Wait for it, or the app reports success while the uninstall may still have failed.
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
+            if (process.ExitCode != 0)
+            {
+                SetOutcomeStatus(
+                    LanguageService.Format("uninstall.failed", process.ExitCode),
+                    StatusSeverity.Error,
+                    toastImportant: true);
+                return;
+            }
+
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.ok"),
+                StatusSeverity.Success,
+                toastImportant: true);
+            await ExitAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            SetOutcomeStatus("Could not uninstall: " + ex.Message, StatusSeverity.Error, toastImportant: true);
+        }
+    }
+
+    /// <summary>Test hook: overrides the package-install decision.</summary>
+    internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
+
+    /// <summary>True when this process runs from the deb/rpm install root.</summary>
+    internal static bool IsPackageInstallPath(string? processPath) =>
+        IsPackageInstallPathForTests?.Invoke(processPath)
+        ?? (!string.IsNullOrEmpty(processPath)
+            && processPath.StartsWith("/opt/titanium-inspector/", StringComparison.Ordinal));
     private void ReportUpToDateOrWarning(string message)
     {
         var upToDate = message.Contains("up to date", StringComparison.OrdinalIgnoreCase)
@@ -52,6 +142,8 @@ public sealed partial class MainWindowViewModel
         var refuse = UpdateService.RefuseApplyReason();
         if (refuse is not null && promptIfAvailable)
         {
+            // A refused apply is not the only outcome: an AppImage in a read-only folder can
+            // still be installed locally, so offer that rather than only reporting the block.
             SetOutcomeStatus(refuse, StatusSeverity.Warning, toastImportant: true);
             if (OperatingSystem.IsMacOS())
                 _ = await TryOfferMacDmgMoveAsync().ConfigureAwait(true);

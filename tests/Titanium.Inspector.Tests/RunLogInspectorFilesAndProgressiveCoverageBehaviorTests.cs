@@ -143,8 +143,15 @@ public class RunLogInspectorFilesAndProgressiveCoverageBehaviorTests
         var path = SessionBodyDiskCache.GetDefaultDirectory();
         StringAssert.Contains(path, "TitaniumInspector");
         StringAssert.Contains(path, "session-cache");
-        Assert.IsTrue(path.StartsWith(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            StringComparison.OrdinalIgnoreCase));
+        var expectedRoot = OperatingSystem.IsLinux()
+            ? Environment.GetEnvironmentVariable("XDG_CACHE_HOME")
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (OperatingSystem.IsLinux() && (string.IsNullOrWhiteSpace(expectedRoot) || !Path.IsPathRooted(expectedRoot)))
+        {
+            expectedRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
+        }
+
+        Assert.IsTrue(path.StartsWith(expectedRoot!, StringComparison.OrdinalIgnoreCase));
     }
 }

@@ -6,7 +6,13 @@
 # would put the proxy back on SIGTERM if we cleared first.
 set +e
 
-EXE="/opt/titanium-inspector/TitaniumInspector"
+EXE="${TITANIUM_PRERM_EXE:-/opt/titanium-inspector/TitaniumInspector}"
+
+# deb passes remove|purge|upgrade|deconfigure|failed-upgrade; rpm %preun passes 0 (erase) or 1 (upgrade).
+case "${1:-}" in
+  remove|purge|0) REMOVING=1 ;;
+  *) REMOVING=0 ;;
+esac
 
 if [[ -x "${EXE}" ]]; then
   pkill -TERM -f "^${EXE}( |$)" >/dev/null 2>&1 || true
@@ -21,6 +27,10 @@ fi
 desktop_users() {
   local -a users=()
   local u home
+  if [[ -n "${TITANIUM_PRERM_USERS+x}" ]]; then
+    printf '%s\n' ${TITANIUM_PRERM_USERS}
+    return 0
+  fi
   if command -v loginctl >/dev/null 2>&1; then
     while read -r u; do
       [[ -n "$u" && "$u" != "root" ]] || continue
@@ -83,6 +93,13 @@ clear_user_loopback_gnome() {
   if [[ -z "${uid_num}" || -z "${home}" ]]; then
     return 0
   fi
+  home="${TITANIUM_PRERM_HOME:-${home}}"
+  local action="--clear-system-proxy"
+  # Full uninstall only when the package is really going away, and never for a user who
+  # also has a home-folder install (install.sh / AppImage "Install"); that copy still needs the CA.
+  if [[ "${REMOVING}" == 1 && ! -x "${home}/.local/share/TitaniumInspector/TitaniumInspector" ]]; then
+    action="--uninstall"
+  fi
   runtime="/run/user/${uid_num}"
   ensure_user_runtime_dir "${user}" "${uid_num}" "${runtime}"
   helper="$(mktemp)"
@@ -93,14 +110,15 @@ clear_user_loopback_gnome() {
   # install-smoke driver (xvfb-run dbus-run-session). A stale /run/user/UID/bus
   # can leave the smoke-visible mode=manual untouched.
   if [[ -x "${EXE}" ]]; then
+    # --uninstall (removal only) also untrusts the root CA and removes this user's launchers.
     if command -v dbus-run-session >/dev/null 2>&1; then
       sudo -u "${user}" -H \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
-        dbus-run-session -- "${EXE}" --clear-system-proxy >/dev/null 2>&1 || true
+        dbus-run-session -- "${EXE}" "${action}" >/dev/null 2>&1 || true
     else
       sudo -u "${user}" -H \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
-        "${EXE}" --clear-system-proxy >/dev/null 2>&1 || true
+        "${EXE}" "${action}" >/dev/null 2>&1 || true
     fi
   fi
   if command -v dbus-run-session >/dev/null 2>&1; then
@@ -120,6 +138,11 @@ while read -r USER_NAME; do
   clear_user_loopback_gnome "${USER_NAME}"
 done < <(desktop_users)
 
+# Machine-wide trust entry. The per-user call above cannot touch it.
+if [[ "${REMOVING}" == 1 && -x "${EXE}" ]]; then
+  "${EXE}" --uninstall --system >/dev/null 2>&1 || true
+fi
+
 # Machine Chromium policies are root-owned. The user-level clear uses sudo -n
 # and cannot prompt during package removal.
 rm -f \
@@ -129,10 +152,9 @@ rm -f \
   /etc/brave/policies/managed/titanium-inspector-proxy.json \
   /etc/opera/policies/managed/titanium-inspector-proxy.json
 
-# On remove/purge only (not upgrade): drop the MIME defaults postinst appended so
+# On remove/purge/erase only (not upgrade): drop the MIME defaults postinst appended so
 # a leftover handler does not keep claiming .deb/.rpm after uninstall.
-action="${1:-}"
-if [[ "${action}" == "remove" || "${action}" == "purge" ]]; then
+if [[ "${REMOVING}" == 1 ]]; then
   apps=/etc/xdg/mimeapps.list
   if [[ -f "${apps}" ]]; then
     tmp="$(mktemp)"

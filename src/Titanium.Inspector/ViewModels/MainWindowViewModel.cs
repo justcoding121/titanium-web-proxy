@@ -332,6 +332,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         OpenNetworkSettingsCommand = Cmd(OpenNetworkSettingsAsync);
         OpenAboutCommand = Cmd(OpenAboutAsync);
         OpenKeyboardShortcutsCommand = Cmd(OpenKeyboardShortcutsAsync);
+        UninstallCommand = Cmd(UninstallAsync);
         OpenDocumentationCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.Documentation));
         OpenReportIssueCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.ReportIssue));
         OpenHttpsDecryptHostsCommand = Cmd(OpenExcludedHostsAsync);
@@ -723,6 +724,33 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         if (!LinuxAppRelocation.ShouldOfferInstall(_settings.Current))
             return false;
 
+        // A deb/rpm install already provides a system launcher. Writing ~/.local files here
+        // would shadow it with a copy the package manager does not track.
+        if (LinuxAppRelocation.IsPackageInstallPresent())
+        {
+            var packageExe = LinuxAppRelocation.PackageExecutablePath;
+            var openPackaged = await SimpleConfirmDialog.ShowAsync(
+                TryGetMainWindow(),
+                "Titanium Inspector is already installed",
+                "This machine has the packaged Titanium Inspector installed. Open that copy instead of adding a second one from this AppImage?",
+                accept: "Open installed app",
+                cancel: "Stay on AppImage",
+                height: 240).ConfigureAwait(true);
+            if (!openPackaged)
+            {
+                // Remember the choice, the same way "Open installed app" does, so the prompt
+                // does not come back on the next launch.
+                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+                _settings.Save();
+                return false;
+            }
+
+            LinuxAppRelocation.RelaunchInstalled(Path.GetDirectoryName(packageExe)!);
+            _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+            _settings.Save();
+            return true;
+        }
+
         var action = LinuxAppRelocation.DecideRelocateAction();
         var owner = TryGetMainWindow();
 
@@ -750,20 +778,20 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         var title = action == LinuxRelocateAction.Replace
             ? "Update Titanium Inspector"
-            : "Install Titanium Inspector";
+            : "Add Titanium Inspector to your app menu?";
         var body = action == LinuxRelocateAction.Replace
-            ? "A newer Titanium Inspector is in this AppImage. Replace the local ~/.local install with this version (recommended)."
-            : "Titanium Inspector is running from an AppImage. Install it under ~/.local for updates and a desktop entry (recommended).";
+            ? "A newer Titanium Inspector is in this AppImage. Replace the copy in your home folder with this version?"
+            : "Installs into your home folder so you can open it from the app menu and get updates. You can delete the downloaded file afterwards.";
         var accept = action == LinuxRelocateAction.Replace
-            ? "Update local install"
-            : "Install locally";
+            ? "Update"
+            : "Install";
 
         var install = await SimpleConfirmDialog.ShowAsync(
             owner,
             title,
             body,
             accept: accept,
-            cancel: "Not Now",
+            cancel: "Not now",
             height: 240).ConfigureAwait(true);
 
         if (!install)
@@ -1833,6 +1861,24 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public ICommand OpenNetworkSettingsCommand { get; }
     public ICommand OpenAboutCommand { get; }
     public ICommand OpenKeyboardShortcutsCommand { get; }
+
+    /// <summary>Linux only: remove the app, its trust entry and its launchers.</summary>
+    public ICommand UninstallCommand { get; }
+
+    /// <summary>Drives menu items that only make sense on Linux.</summary>
+    /// <remarks>
+    /// Read by an Avalonia <c>{Binding IsLinuxHost}</c>, which needs an instance property; the
+    /// binding engine does not read a static one.
+    /// </remarks>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Minor Code Smell",
+        "S2325:Methods and properties that don't access instance data should be static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    public bool IsLinuxHost => OperatingSystem.IsLinux();
     public ICommand OpenDocumentationCommand { get; }
     public ICommand OpenReportIssueCommand { get; }
     public ICommand OpenHttpsDecryptHostsCommand { get; }

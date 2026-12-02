@@ -6,5 +6,10 @@ namespace Titanium.Inspector.Tests;
 internal static class LanguageTestInit
 {
     [ModuleInitializer]
-    internal static void PinEnglish() => LanguageService.PinForTests(LanguageService.English);
+    internal static void PinEnglish()
+    {
+        LanguageService.PinForTests(LanguageService.English);
+        // Release the shared Avalonia headless session after the run.
+        HeadlessSession.RegisterAssemblyTeardown();
+    }
 }

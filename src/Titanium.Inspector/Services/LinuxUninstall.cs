@@ -1,0 +1,502 @@
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Network;
+
+namespace Titanium.Inspector.Services;
+
+/// <summary>What <see cref="LinuxUninstall"/> should remove.</summary>
+internal sealed record LinuxUninstallOptions
+{
+    /// <summary>Remove the root CA from the machine-wide store. Requires root.</summary>
+    public bool System { get; init; }
+
+    /// <summary>Also remove settings, the root key file and captured sessions.</summary>
+    public bool PurgeData { get; init; }
+
+    /// <summary>Home directory to clean. Defaults to the real profile.</summary>
+    public string? HomeOverride { get; init; }
+
+    /// <summary>
+    /// True when <see cref="HomeOverride"/> is set: nothing outside that folder is touched, so a
+    /// test never clears the developer's real proxy or certificate stores.
+    /// </summary>
+    internal bool IsSandboxed => !string.IsNullOrEmpty(HomeOverride);
+
+    /// <summary>Root CA friendly name. Matches the certificate subject CertificateManager creates.</summary>
+    public string FriendlyName { get; init; } = "Titanium Root Certificate Authority";
+}
+
+/// <summary>
+///     Removes what an Inspector install leaves behind on Linux: the loopback system proxy,
+///     the trusted root CA, the app menu entries and the payload. Captured sessions survive
+///     unless <see cref="LinuxUninstallOptions.PurgeData"/> is set.
+/// </summary>
+internal static class LinuxUninstall
+{
+    private const string LocalDirName = ".local";
+    private const string ShareDirName = "share";
+
+    private static readonly string[] LauncherFiles =
+    [
+        Path.Combine(LocalDirName, "bin", "titanium-inspector"),
+        Path.Combine(LocalDirName, ShareDirName, "applications", "titanium-inspector.desktop"),
+        Path.Combine(LocalDirName, ShareDirName, "applications", "TitaniumInspector.desktop"),
+        Path.Combine(".config", "autostart", "titanium-inspector-clear-proxy.desktop"),
+    ];
+
+    private static readonly string[] IconSizes = ["16x16", "32x32", "48x48", "128x128", "256x256", "512x512"];
+
+    /// <summary>Runs the uninstall. Never throws; every step is best-effort.</summary>
+    /// <param name="options">What to remove.</param>
+    /// <param name="write">Receives one line per action; defaults to stdout.</param>
+    /// <returns>The process exit code: 0 when it finished.</returns>
+    [SupportedOSPlatform("linux")]
+    public static int Run(LinuxUninstallOptions? options = null, Action<string>? write = null)
+    {
+        options ??= new LinuxUninstallOptions();
+        var log = write ?? Console.WriteLine;
+        var home = options.HomeOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        if (options.IsSandboxed)
+        {
+            // A test home: never touch the developer's real desktop or NSS stores.
+            log("Skipped the system proxy (sandboxed home).");
+        }
+        else
+        {
+            ClearSystemProxy(log);
+        }
+
+        UntrustRootCertificate(options, home, log);
+        RemoveLaunchers(home, log);
+        RemoveInstallDirectory(home, log);
+        if (options.PurgeData)
+            RemoveUserData(home, options, log);
+        else
+            log("Kept settings and captured sessions. Pass --purge-data to remove them.");
+        return 0;
+    }
+
+    private static void ClearSystemProxy(Action<string> log)
+    {
+        try
+        {
+            InstalledProxyCleanup.ForceClear();
+            log("Cleared the system proxy.");
+        }
+        catch (Exception ex)
+        {
+            log("Could not clear the system proxy: " + ex.Message);
+        }
+    }
+
+    /// <summary>Unit tests point this at a scratch folder instead of the system CA directory.</summary>
+    internal static string SystemCaDirectory { get; set; } = "/usr/local/share/ca-certificates";
+
+    /// <summary>Unit tests replace the trust-store refresh; returns true when it ran.</summary>
+    internal static Func<bool> RefreshSystemCaStore { get; set; } = RefreshCaStore;
+
+    /// <summary>The production refresh: <c>update-ca-certificates</c>. Also the value tests restore.</summary>
+    internal static bool RefreshCaStore() => TryRun("update-ca-certificates");
+
+    /// <summary>Unit tests force the root decision.</summary>
+    internal static bool? IsRootForTests { get; set; }
+
+    private static bool IsRoot => IsRootForTests ?? Environment.UserName == "root";
+
+    private static void UntrustRootCertificate(
+        LinuxUninstallOptions options, string home, Action<string> log)
+    {
+        // The key file normally lives in the config directory, which survives a non-purge uninstall,
+        // so read it there rather than assuming the payload is gone.
+        var removed = UntrustByNickname(options.FriendlyName, home, log);
+
+        var pfx = Path.Combine(ConfigDirectory(home, options), "rootCert.pfx");
+        if (File.Exists(pfx))
+        {
+            try
+            {
+                // Load just enough to identify the certificate; the private key is not needed.
+                using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                    pfx, password: null, X509KeyStorageFlags.EphemeralKeySet);
+                log("Found the root key file at " + pfx + " (removed with --purge-data).");
+            }
+            catch (Exception ex)
+            {
+                log("Could not read the root key file: " + ex.Message);
+            }
+        }
+
+        // Every Firefox profile can hold its own trust entry; the default profile alone is not enough.
+        if (!options.IsSandboxed)
+            removed |= FirefoxCertificateTrust.UntrustInstalledProfiles(options.FriendlyName);
+
+        if (options.System)
+            removed |= RemoveSystemTrust(options.FriendlyName, log);
+
+        log(removed ? "Untrusted the Titanium root CA." : "No Titanium root CA trust entries were found.");
+    }
+
+    /// <summary>Mirrors UnixCertificateTrust.SanitizeFileName so the name matches what TrustLinuxSystem wrote.</summary>
+    internal static string SystemCaFileName(string friendlyName)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = friendlyName.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+            if (Array.IndexOf(invalid, chars[i]) >= 0 || chars[i] == ' ')
+                chars[i] = '-';
+        return new string(chars) + ".crt";
+    }
+
+    /// <summary>
+    ///     Nicknames older builds wrote for the same certificate. Kept as a field so the removal
+    ///     path can try both without duplicating the list.
+    /// </summary>
+    internal static IReadOnlyList<string> LegacyNicknames => LegacyFriendlyNames;
+
+    private static bool RemoveSystemTrust(string friendlyName, Action<string> log)
+    {
+        if (!IsRoot)
+        {
+            log("Removing the machine-wide trust entry needs root; run this as root, or let the package manager remove it.");
+            return false;
+        }
+
+        var path = Path.Combine(SystemCaDirectory, SystemCaFileName(friendlyName));
+        if (!File.Exists(path))
+            return false;
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log($"Could not remove {path}: {ex.Message}");
+            return false;
+        }
+
+        log(RefreshSystemCaStore()
+            ? "Removed the machine-wide root CA."
+            : $"Removed {path}; run update-ca-certificates to refresh the system store.");
+        return true;
+    }
+
+    /// <summary>Nicknames older builds wrote for the same certificate.</summary>
+    private static readonly string[] LegacyFriendlyNames = ["Titanium Inspector Root Certificate"];
+
+    /// <summary>
+    ///     Deletes the CA nickname from every NSS database, repeating because a database can
+    ///     hold the same certificate under several nicknames left by older builds.
+    /// </summary>
+    /// <remarks>
+    ///     When the root key file is still on disk, a nickname is only deleted when the
+    ///     certificate under it is the Titanium root CA. Matching the nickname alone would delete
+    ///     an unrelated certificate that happens to carry the same name.
+    /// </remarks>
+    private static bool UntrustByNickname(string friendlyName, string home, Action<string> log)
+    {
+        var certutil = CertutilPath ?? FindOnPath("certutil");
+        if (certutil is null)
+            return false;
+
+        var expectedPem = UntrustRootCertificatePem ?? TryReadRootCertificatePem(home);
+        var nicknames = new List<string> { friendlyName };
+        nicknames.AddRange(LegacyFriendlyNames);
+
+        var removed = false;
+        foreach (var db in NssDatabaseDirectories(home).Where(Directory.Exists))
+        {
+            foreach (var nickname in nicknames.Distinct(StringComparer.Ordinal))
+            {
+                if (expectedPem is not null && !NicknameHoldsOurCertificate(certutil, db, nickname, expectedPem))
+                    continue;
+
+                removed |= DeleteNickname(certutil, db, nickname);
+            }
+        }
+
+        if (removed)
+            log("Removed the root CA from the browser certificate store.");
+        return removed;
+    }
+
+    /// <summary>Unit tests point this at a stub certutil so the NSS path runs without NSS.</summary>
+    internal static string? CertutilPath { get; set; }
+
+    /// <summary>
+    /// Delete one nickname, repeating because a database can hold the same certificate under
+    /// several entries left by older builds. Returns true when at least one delete succeeded.
+    /// </summary>
+    private static bool DeleteNickname(string certutil, string db, string nickname)
+    {
+        var removed = false;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            if (!TryRun(certutil, "-D", "-d", "sql:" + db, "-n", nickname))
+                break;
+            removed = true;
+        }
+
+        return removed;
+    }
+
+    /// <summary>Unit tests inject the certificate bytes instead of writing a pfx.</summary>
+    internal static string? UntrustRootCertificatePem { get; set; }
+
+    /// <summary>The PEM of the root CA in the config directory, or null when it is not there.</summary>
+    private static string? TryReadRootCertificatePem(string home)
+    {
+        try
+        {
+            var pfx = Path.Combine(home, ".config", "TitaniumInspector", "rootCert.pfx");
+            if (!File.Exists(pfx))
+                return null;
+
+            using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                pfx, password: null, X509KeyStorageFlags.EphemeralKeySet);
+            return certificate.ExportCertificatePem();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     True when the certificate stored under <paramref name="nickname"/> is the one we are
+    ///     removing, compared as normalized PEM text so line-ending differences do not matter.
+    /// </summary>
+    internal static bool NicknameHoldsOurCertificate(
+        string certutil, string db, string nickname, string expectedPem)
+    {
+        var (ok, stdout) = TryRunCapture(certutil, "-L", "-d", "sql:" + db, "-n", nickname, "-a");
+        if (!ok)
+            return false;
+
+        return NormalizePem(stdout) == NormalizePem(expectedPem);
+    }
+
+    /// <summary>Strips whitespace so the same certificate compares equal across line endings.</summary>
+    internal static string NormalizePem(string pem) =>
+        new(pem.Where(c => !char.IsWhiteSpace(c)).ToArray());
+
+    /// <summary>
+    ///     NSS databases that can hold the root CA. Mirrors
+    ///     <c>UnixCertificateTrust.LinuxNssDatabaseDirectories</c>; duplicating the list keeps
+    ///     that helper internal while the uninstaller covers the same browsers.
+    /// </summary>
+    private static IEnumerable<string> NssDatabaseDirectories(string home)
+    {
+        const string db = "nssdb";
+        yield return Path.Combine(home, ".pki", db);
+        yield return Path.Combine(home, "snap", "chromium", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "chromium", "current", ".pki", db);
+        yield return Path.Combine(home, "snap", "google-chrome", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "google-chrome", "current", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "org.chromium.Chromium", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.google.Chrome", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.brave.Browser", ".pki", db);
+        yield return Path.Combine(home, "snap", "microsoft-edge", "common", ".pki", db);
+        yield return Path.Combine(home, "snap", "microsoft-edge", "current", ".pki", db);
+        yield return Path.Combine(home, ".var", "app", "com.microsoft.Edge", ".pki", db);
+    }
+
+    private static void RemoveLaunchers(string home, Action<string> log)
+    {
+        foreach (var relative in LauncherFiles)
+        {
+            TryDelete(Path.Combine(home, relative), log);
+        }
+
+        foreach (var size in IconSizes)
+        {
+            TryDelete(
+                Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor", size, "apps",
+                    LinuxAppRelocation.IconId + ".png"),
+                log);
+        }
+
+        var apps = Path.Combine(home, LocalDirName, ShareDirName, "applications");
+        Run("update-desktop-database", apps);
+        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor"));
+    }
+
+    private static void RemoveInstallDirectory(string home, Action<string> log)
+    {
+        var dir = Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName);
+        if (!Directory.Exists(dir))
+            return;
+
+        // Older builds kept captured sessions here; never delete them on uninstall.
+        var cache = Path.Combine(dir, LinuxAppRelocation.SessionCacheFolderName);
+        try
+        {
+            foreach (var child in Directory.GetFileSystemEntries(dir))
+            {
+                if (string.Equals(child, cache, StringComparison.Ordinal))
+                    continue;
+                DeletePath(child);
+            }
+
+            if (Directory.Exists(cache))
+                log($"Kept captured sessions in {cache}");
+            else
+                Directory.Delete(dir, recursive: false);
+        }
+        catch (Exception ex)
+        {
+            log("Could not remove the install directory: " + ex.Message);
+        }
+    }
+
+    private static void RemoveUserData(string home, LinuxUninstallOptions options, Action<string> log)
+    {
+        TryDeleteDirectory(ConfigDirectory(home, options), log);
+        TryDeleteDirectory(SessionCacheDirectory(home, options), log);
+        TryDeleteDirectory(
+            Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
+                LinuxAppRelocation.SessionCacheFolderName),
+            log);
+    }
+
+    /// <summary>Config directory for <paramref name="home"/>, honouring the override in tests.</summary>
+    private static string ConfigDirectory(string home, LinuxUninstallOptions options) =>
+        options.IsSandboxed
+            ? Path.Combine(home, ".config", "TitaniumInspector")
+            : InspectorPaths.ConfigDirectory();
+
+    /// <summary>Session cache for <paramref name="home"/>, honouring the override in tests.</summary>
+    private static string SessionCacheDirectory(string home, LinuxUninstallOptions options) =>
+        options.IsSandboxed
+            ? Path.Combine(home, ".cache", "TitaniumInspector", "session-cache")
+            : SessionBodyDiskCache.GetDefaultDirectory();
+
+    private static void TryDelete(string path, Action<string> log)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                log("Removed " + path);
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"Could not remove {path}: {ex.Message}");
+        }
+    }
+
+    private static void TryDeleteDirectory(string path, Action<string> log)
+    {
+        try
+        {
+            if (!Directory.Exists(path))
+                return;
+            Directory.Delete(path, recursive: true);
+            log("Removed " + path);
+        }
+        catch (Exception ex)
+        {
+            log($"Could not remove {path}: {ex.Message}");
+        }
+    }
+
+    private static void DeletePath(string path)
+    {
+        if (Directory.Exists(path) && !File.Exists(path))
+            Directory.Delete(path, recursive: true);
+        else
+            File.Delete(path);
+    }
+
+    private static string? FindOnPath(string name)
+    {
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(
+                     Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(dir, name);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static bool TryRun(string fileName, params string[] args)
+    {
+        // A test that injects only the exit code still needs the capturing hook to stay wired,
+        // so an injected run is used for the delete path and capture is left untouched.
+        var injected = CertutilRunForTests;
+        return injected is not null && !IsCaptureCall(args)
+            ? injected(fileName, args) == 0
+            : TryRunCapture(fileName, args).Ok;
+    }
+
+    /// <summary>True for a <c>certutil -L -a</c> read, which must go through the capture hook.</summary>
+    private static bool IsCaptureCall(string[] args) =>
+        args.Contains("-L") || args.Contains("-a");
+
+    /// <summary>Unit tests replace the process call so the NSS path runs without certutil or NSS.</summary>
+    internal static Func<string, string[], int>? CertutilRunForTests { get; set; }
+
+    /// <summary>Unit tests replace the capturing variant (a <c>-L -a</c> read).</summary>
+    internal static Func<string, string[], (bool Ok, string StdOut)>? CertutilCaptureForTests { get; set; }
+
+    private static (bool Ok, string StdOut) TryRunCapture(string fileName, params string[] args)
+    {
+        var injected = CertutilCaptureForTests;
+        if (injected is not null)
+            return injected(fileName, args);
+
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            // ArgumentList quotes each value, so a home path with a space still reaches certutil intact.
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return (false, "");
+            var stdout = process.StandardOutput.ReadToEnd();
+            process.WaitForExit(15_000);
+            return (process.ExitCode == 0, stdout);
+        }
+        catch
+        {
+            return (false, "");
+        }
+    }
+
+    private static void Run(string fileName, params string[] args)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+            System.Diagnostics.Process.Start(info)?.WaitForExit(10_000);
+        }
+        catch
+        {
+            // best-effort helper
+        }
+    }
+}

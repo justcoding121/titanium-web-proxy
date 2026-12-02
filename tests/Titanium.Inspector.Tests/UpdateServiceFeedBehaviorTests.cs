@@ -32,6 +32,7 @@ public class UpdateServiceFeedBehaviorTests
     public void Cleanup()
     {
         Environment.SetEnvironmentVariable(FeedEnv, _previousFeed);
+        UpdateService.CreateUpdateWorkDirForTests = DefaultWorkDir;
         try
         {
             File.Delete(_settingsPath);
@@ -39,6 +40,40 @@ public class UpdateServiceFeedBehaviorTests
         catch
         {
             // Best-effort temp cleanup.
+        }
+    }
+
+    /// <summary>The production work-dir factory, restored by cleanup.</summary>
+    private static string DefaultWorkDir() =>
+        Directory.CreateTempSubdirectory("TitaniumInspector-update-").FullName;
+
+    // Bug class: the downloaded package is staged in a shared, predictable /tmp folder that another
+    // local user can pre-create, so the file installed as root can be swapped after verification.
+    [TestMethod]
+    public void UpdateWorkDir_IsAPrivateOwnerOnlyFolder()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Inconclusive("Unix file modes only.");
+
+        var dir = DefaultWorkDir();
+        try
+        {
+            Assert.AreNotEqual(
+                Path.Combine(Path.GetTempPath(), "TitaniumInspector-update"),
+                dir,
+                "The work folder must not be the old fixed path.");
+
+#pragma warning disable CA1416 // The test returns early off Linux.
+            var mode = File.GetUnixFileMode(dir);
+#pragma warning restore CA1416
+            Assert.AreEqual(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                mode,
+                "The download folder must be 0700 so only this user can write into it.");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
         }
     }
 
@@ -319,6 +354,10 @@ public class UpdateServiceFeedBehaviorTests
         Assert.AreEqual("SHA256 mismatch — aborting update.", result.Message);
         Assert.IsFalse(
             File.Exists(Path.Combine(Path.GetTempPath(), "TitaniumInspector-update", $"TitaniumInspector-{version}.zip")),
+            "a rejected package must not be left at the old shared path");
+        Assert.IsFalse(
+            Directory.EnumerateDirectories(Path.GetTempPath(), "TitaniumInspector-update-*")
+                .Any(d => File.Exists(Path.Combine(d, $"TitaniumInspector-{version}.zip"))),
             "a rejected package must not be left for the apply helper");
         Assert.IsNull(settings.Current.InstalledReleaseTag, "a failed update must not claim the build is installed");
     }
@@ -334,6 +373,8 @@ public class UpdateServiceFeedBehaviorTests
             {
                 UpdateAvailable = true,
                 AssetUrl = "http://dl.test/i.zip",
+                // A checksum must be present, otherwise the verify guard runs before the request.
+                AssetSha256 = new string('0', 64),
                 RemoteVersion = "99.9.9",
                 ChannelDisplay = "Stable",
             });

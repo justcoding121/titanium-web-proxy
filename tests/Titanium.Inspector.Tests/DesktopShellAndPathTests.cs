@@ -12,11 +12,21 @@ public class DesktopShellAndPathTests
     [TestMethod]
     public void GetDefaultDirectory_IsUnderLocalAppData_TitaniumInspector_SessionCache()
     {
-        var expectedRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        // Linux keeps the cache in the XDG cache directory so reinstalling the app cannot
+        // delete it; Windows and macOS stay under LocalApplicationData.
+        var expectedRoot = OperatingSystem.IsLinux()
+            ? Environment.GetEnvironmentVariable("XDG_CACHE_HOME")
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (OperatingSystem.IsLinux() && (string.IsNullOrWhiteSpace(expectedRoot) || !Path.IsPathRooted(expectedRoot)))
+        {
+            expectedRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
+        }
+
         var dir = SessionBodyDiskCache.GetDefaultDirectory();
         Assert.IsTrue(Path.IsPathRooted(dir));
         Assert.AreEqual(
-            Path.GetFullPath(Path.Combine(expectedRoot, "TitaniumInspector", "session-cache")),
+            Path.GetFullPath(Path.Combine(expectedRoot!, "TitaniumInspector", "session-cache")),
             Path.GetFullPath(dir));
     }
 

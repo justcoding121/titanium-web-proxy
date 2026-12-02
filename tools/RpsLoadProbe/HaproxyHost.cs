@@ -261,6 +261,9 @@ internal sealed class HaproxyHost : IDisposable
 global
     nbthread {Environment.ProcessorCount}
     maxconn 4096
+    # TLS binds and servers speak only TLS 1.3, matching the .NET and nginx arms.
+    ssl-default-bind-options ssl-min-ver TLSv1.3
+    ssl-default-server-options ssl-min-ver TLSv1.3
     # Match Titanium's 64 KiB HTTP/2 window and 16 KiB frames. Default tune.bufsize is 16 KiB
     # and flow-controls a large body down to that buffer.
     tune.bufsize 65536

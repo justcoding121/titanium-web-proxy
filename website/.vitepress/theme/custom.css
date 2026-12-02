@@ -124,7 +124,8 @@
   align-items: center;
   gap: 0.5rem 1rem;
   margin: 0.25rem 0 0.75rem;
-  /* Zero height when no platform is known keeps the neutral page unchanged. */
+  /* Holds the desktop CTA so detection does not shift the list.
+     DownloadPicks omits this row once there is no button (phones and tablets). */
   min-height: 2.75rem;
 }
 
@@ -164,6 +165,9 @@
   display: grid;
   gap: 0.75rem;
   margin: 1rem 0 1.5rem;
+  /* Long asset names (TitaniumInspector-linux-musl-arm64.zip) must not stretch the grid
+     past the viewport on a phone. */
+  min-width: 0;
 }
 
 .download-row {
@@ -175,10 +179,45 @@
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   background: var(--vp-c-bg-soft);
+  min-width: 0;
+}
+
+.download-row a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.download-row .vp-muted,
+.download-row .badge-pre {
+  min-width: 0;
 }
 
 .download-row strong {
   min-width: 7rem;
+}
+
+.linux-quickstart {
+  margin: 0.75rem 0 1.25rem;
+  padding: 1rem;
+  border: 1px solid var(--vp-c-brand-1);
+  border-radius: 10px;
+  background: var(--vp-c-bg-soft);
+}
+
+.linux-quickstart p {
+  margin: 0 0 0.5rem;
+}
+
+.linux-quickstart pre {
+  margin: 0.5rem 0;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  background: var(--vp-c-bg-alt);
+  overflow-x: auto;
+}
+
+.linux-quickstart code {
+  font-size: 0.9em;
 }
 
 .release-item {

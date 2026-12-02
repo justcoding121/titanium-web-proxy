@@ -46,6 +46,112 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
+    public void ResolveAsset_UsesZip_OutsideAMacAppBundle()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var rid = UpdateService.SuggestRid();
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "8.0.10-beta",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        [rid] = new ManifestAsset { Url = "https://example.test/rid.zip", Sha256 = "aa" },
+                        [rid + ".dmg"] = new ManifestAsset { Url = "https://example.test/rid.dmg", Sha256 = "bb" },
+                    },
+                },
+            },
+        };
+
+        var (kind, asset) = UpdateService.ResolveAsset(manifest);
+        // The test host is not inside a .app bundle, so the zip stays the right answer here.
+        // The DMG preference is asserted by ResolveMacBundleAsset below.
+        Assert.AreEqual(UpdateApplyKind.Zip, kind);
+        Assert.AreEqual("https://example.test/rid.zip", asset!.Url);
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_PrefersDmg_WhenBundleAndDmgPresent()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "8.0.10-beta",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        ["osx-arm64"] = new ManifestAsset { Url = "https://example.test/zip", Sha256 = "aa" },
+                        ["osx-arm64.dmg"] = new ManifestAsset { Url = "https://example.test/dmg", Sha256 = "bb" },
+                    },
+                },
+            },
+        };
+
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.MacDmg, kind);
+        Assert.AreEqual("https://example.test/dmg", asset!.Url);
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_OffersNoPackage_ForABundleWithoutADmg()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "8.0.10-beta",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        ["osx-arm64"] = new ManifestAsset { Url = "https://example.test/zip", Sha256 = "aa" },
+                    },
+                },
+            },
+        };
+
+        // A bundle must never be updated by overlaying publish output; without a DMG the only
+        // correct answer is "no package", offered before the app quits.
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.MacDmg, kind);
+        Assert.IsNull(asset);
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_IgnoresDmg_OutsideBundle()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "8.0.10-beta",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        ["osx-arm64"] = new ManifestAsset { Url = "https://example.test/zip", Sha256 = "aa" },
+                        ["osx-arm64.dmg"] = new ManifestAsset { Url = "https://example.test/dmg", Sha256 = "bb" },
+                    },
+                },
+            },
+        };
+
+        // A portable unpacked install cannot consume a DMG; keep the folder overlay.
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: false);
+        Assert.AreEqual(UpdateApplyKind.Zip, kind);
+        Assert.AreEqual("https://example.test/zip", asset!.Url);
+    }
+
+    [TestMethod]
     public void IsMsiInstall_DetectsProgramFilesPath()
     {
         if (!OperatingSystem.IsWindows())
@@ -55,6 +161,21 @@ public class UpdateServiceTests
 
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         Assert.IsTrue(UpdateService.IsMsiInstall(Path.Combine(pf, "Titanium Inspector")));
+    }
+
+    [TestMethod]
+    public void BuildWindowsScript_RefusesAppBundleTarget()
+    {
+        // Same class of bug as the macOS zip overlay: never write publish output into a bundle.
+        var script = UpdateApplyHelper.BuildWindowsScript(
+            42,
+            UpdateApplyKind.Zip,
+            @"C:\temp\a.zip",
+            @"C:\Apps\Titanium Inspector.app",
+            @"C:\Apps\Titanium Inspector.app",
+            "8.0.10",
+            "Stable");
+        StringAssert.Contains(script, "Refusing to overlay a zip into an app bundle.");
     }
 
     [TestMethod]
@@ -96,12 +217,14 @@ public class UpdateServiceTests
         var guard = script.IndexOf("compgen -G \"$install_dir\"/libmsquic.so*", StringComparison.Ordinal);
         Assert.IsTrue(guard >= 0 && remove > guard, "OpenSSL removal must be limited to a directory that contains libmsquic.");
         Assert.IsTrue(remove >= 0 && copy > remove, "Linux zip apply must drop bundled OpenSSL before the overlay.");
-        Assert.IsTrue(script.IndexOf("ditto", StringComparison.Ordinal) < script.IndexOf("else", StringComparison.Ordinal));
     }
 
     [TestMethod]
-    public void BuildUnixScript_MacApp_UsesDittoIntoContentsMacOS()
+    public void BuildUnixScript_MacAppZip_RefusesToOverlayIntoBundle()
     {
+        // Regression: overlaying publish-output zip into a Developer ID .app leaves the old
+        // seal describing replaced files, and macOS kills the app at launch
+        // (CODESIGNING / Invalid Page). The zip branch must refuse a .app target.
         var script = UpdateApplyHelper.BuildUnixScript(
             42,
             "/tmp/a.zip",
@@ -109,16 +232,59 @@ public class UpdateServiceTests
             "/Applications/Titanium Inspector.app",
             "7.1.0-beta",
             "Stable");
-        StringAssert.Contains(script, "unzip");
-        StringAssert.Contains(script, "ditto");
-        StringAssert.Contains(script, "Contents/MacOS");
-        StringAssert.Contains(script, "open");
-        StringAssert.Contains(script, "PlistBuddy");
-        StringAssert.Contains(script, "CFBundleShortVersionString");
-        StringAssert.Contains(script, "CFBundleVersion");
-        // Packaging strips the prerelease suffix for Info.plist.
-        StringAssert.Contains(script, "plist_version='7.1.0'");
+        StringAssert.Contains(script, "refusing to overlay the zip into the app bundle");
+        Assert.IsFalse(script.Contains("ditto \"$tmp\" \"$macos_dir\"", StringComparison.Ordinal),
+            "zip apply must not write publish output into a signed .app");
+        Assert.IsFalse(script.Contains("PlistBuddy", StringComparison.Ordinal),
+            "zip apply no longer edits the bundle Info.plist; the DMG path replaces it intact");
         Assert.AreEqual("7.1.0", UpdateApplyHelper.StripPrereleaseSuffix("7.1.0-beta"));
+    }
+
+    [TestMethod]
+    public void BuildUnixScript_MacDmg_ReplacesBundleAndVerifiesSeal()
+    {
+        var script = UpdateApplyHelper.BuildUnixScript(
+            42,
+            "/tmp/TitaniumInspector-8.0.10.dmg",
+            "/Applications",
+            "/Applications/Titanium Inspector.app",
+            "8.0.10-beta",
+            "Beta",
+            UpdateScriptOptions.ForKind(UpdateApplyKind.MacDmg));
+
+        // Mount, copy the sealed bundle out, verify, swap, relaunch.
+        StringAssert.Contains(script, "hdiutil attach");
+        StringAssert.Contains(script, "hdiutil detach");
+        StringAssert.Contains(script, "codesign --verify --deep --strict");
+        StringAssert.Contains(script, "ditto");
+        StringAssert.Contains(script, "open \"$relaunch\"");
+        // Must fail closed instead of leaving a half-swapped bundle.
+        StringAssert.Contains(script, "keeping the installed copy");
+        StringAssert.Contains(script, "mv \"$backup\" \"$relaunch\"");
+        // The DMG path must never overlay into Contents/MacOS (the crash cause).
+        Assert.IsFalse(script.Contains("macos_dir", StringComparison.Ordinal));
+        Assert.IsFalse(script.Contains("PlistBuddy", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void BuildUnixScript_MacNonBundle_StillUsesZipOverlay()
+    {
+        // A macOS install outside a .app (portable unpacked directory) keeps the zip overlay.
+        var script = UpdateApplyHelper.BuildUnixScript(
+            7,
+            "/tmp/a.zip",
+            "/opt/ti",
+            "/opt/ti/TitaniumInspector",
+            "8.0.10",
+            "Stable");
+        StringAssert.Contains(script, "cp -Pp \"$f\" \"$target\"");
+        Assert.IsFalse(script.Contains("hdiutil", StringComparison.Ordinal));
+        // The .app refusal is present as a guarded branch, not an unconditional abort, so a
+        // plain directory install still overlays.
+        StringAssert.Contains(script, "if [[ \"$relaunch\" == *.app ]]; then");
+        var refuse = script.IndexOf("refusing to overlay the zip into the app bundle", StringComparison.Ordinal);
+        var overlay = script.IndexOf("cp -Pp \"$f\" \"$target\"", StringComparison.Ordinal);
+        Assert.IsTrue(refuse >= 0 && overlay > refuse, "non-bundle overlay must run after the .app guard");
     }
 
     [TestMethod]
@@ -138,12 +304,15 @@ public class UpdateServiceTests
             "/opt/titanium-inspector/TitaniumInspector",
             "8.0.4",
             "Stable",
-            UpdateApplyKind.Deb);
-        StringAssert.Contains(script, "pkexec dpkg -i");
-        StringAssert.Contains(script, "sudo -n dpkg -i");
+            UpdateScriptOptions.ForKind(UpdateApplyKind.Deb));
+        StringAssert.Contains(script, "/usr/bin/apt-get");
+        StringAssert.Contains(script, "install -y");
+        StringAssert.Contains(script, "pkexec");
         StringAssert.Contains(script, "nohup \"$relaunch\"");
         Assert.IsFalse(script.Contains("settings.json", StringComparison.Ordinal));
         Assert.IsFalse(script.Contains("unzip", StringComparison.Ordinal));
+        // dpkg remains only as the fallback when apt-get is absent.
+        Assert.IsFalse(script.Contains("sudo -n dpkg -i", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -171,6 +340,7 @@ public class UpdateServiceTests
 
         var previous = Environment.GetEnvironmentVariable("APPIMAGE");
         Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
         try
         {
             Assert.AreEqual(UpdateApplyKind.AppImage, UpdateService.DetectLinuxPackageKind(Path.GetTempPath()));
@@ -178,6 +348,32 @@ public class UpdateServiceTests
         finally
         {
             Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void DetectLinuxPackageKind_InheritedAppImageWithoutOurMount_IsNotAppImage()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/OtherApp.AppImage");
+        UpdateService.AppDirForTests = "/tmp/.mount_other";
+        try
+        {
+            // A deb or zip Inspector launched from an AppImage app's terminal inherits APPIMAGE.
+            // Treating that as ours would make an update replace the other app's image.
+            Assert.AreNotEqual(UpdateApplyKind.AppImage,
+                UpdateService.DetectLinuxPackageKind(Path.Combine(Path.GetTempPath(), "titanium-inspector")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
         }
     }
 
@@ -191,9 +387,12 @@ public class UpdateServiceTests
             "/home/user/Downloads/TitaniumInspector.AppImage",
             "9.0.0",
             "Stable",
-            UpdateApplyKind.AppImage);
-        StringAssert.Contains(script, "cp -f \"$package\" \"$relaunch\"");
+            UpdateScriptOptions.ForKind(UpdateApplyKind.AppImage));
+        StringAssert.Contains(script, "mv -f \"$tmp\" \"$relaunch\"");
+        StringAssert.Contains(script, "chmod +x \"$tmp\"");
         Assert.IsFalse(script.Contains("unzip", StringComparison.Ordinal));
+        // The image is replaced atomically, never written over while it is running.
+        Assert.IsFalse(script.Contains("cp -f \"$package\" \"$relaunch\"", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -206,6 +405,9 @@ public class UpdateServiceTests
 
         var previous = Environment.GetEnvironmentVariable("APPIMAGE");
         Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        // Detection now also requires APPDIR to be the mount this process runs from; point it at
+        // the test host so the process looks AppImage-hosted.
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
         try
         {
             var rid = UpdateService.SuggestRid();
@@ -232,7 +434,146 @@ public class UpdateServiceTests
         finally
         {
             Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
         }
+    }
+
+    [TestMethod]
+    public void ResolveAsset_AppImageWithoutAppImageAsset_OffersNoPackage()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/TitaniumInspector.AppImage");
+        UpdateService.AppDirForTests = AppContext.BaseDirectory;
+        try
+        {
+            var rid = UpdateService.SuggestRid();
+            var manifest = new InspectorReleaseManifest
+            {
+                Version = "9.9.9",
+                Products = new InspectorProductsBlock
+                {
+                    Inspector = new InspectorProductAssets
+                    {
+                        Assets = new Dictionary<string, ManifestAsset>
+                        {
+                            // No AppImage asset: the RID zip would be written into the read-only
+                            // squashfs mount, so no package is the only safe answer.
+                            [rid] = new ManifestAsset { Url = "https://example.test/rid.zip", Sha256 = "aa" },
+                        },
+                    },
+                },
+            };
+
+            var (kind, asset) = UpdateService.ResolveAsset(manifest);
+            Assert.AreEqual(UpdateApplyKind.AppImage, kind);
+            Assert.IsNull(asset);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void ResolveAsset_IgnoresAnInheritedAppImage_FromAnotherAppsTerminal()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var previous = Environment.GetEnvironmentVariable("APPIMAGE");
+        Environment.SetEnvironmentVariable("APPIMAGE", "/tmp/OtherApp.AppImage");
+        // The mount belongs to a different app: this process does not run from it.
+        UpdateService.AppDirForTests = "/tmp/.mount_other";
+        try
+        {
+            Assert.IsNull(UpdateService.RunningAppImagePath());
+            Assert.IsFalse(UpdateService.IsRunningAppImage());
+            Assert.IsNull(UpdateService.RefuseApplyReason());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previous);
+            UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void PackageFileName_UsesTheKindExtension()
+    {
+        Assert.AreEqual("TitaniumInspector-7.1.0.deb", UpdateService.PackageFileName(UpdateApplyKind.Deb, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.rpm", UpdateService.PackageFileName(UpdateApplyKind.Rpm, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.AppImage", UpdateService.PackageFileName(UpdateApplyKind.AppImage, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.dmg", UpdateService.PackageFileName(UpdateApplyKind.MacDmg, "7.1.0"));
+        Assert.AreEqual("TitaniumInspector-7.1.0.msi", UpdateService.PackageFileName(UpdateApplyKind.Msi, "7.1.0"));
+        // No version in the manifest must not produce a path with a hole in it.
+        Assert.AreEqual("TitaniumInspector-update.zip", UpdateService.PackageFileName(UpdateApplyKind.Zip, null));
+        Assert.AreEqual("TitaniumInspector-update.zip", UpdateService.PackageFileName(UpdateApplyKind.Zip, "  "));
+    }
+
+    [TestMethod]
+    public void FolderIsWritable_TrueForATempFolder_FalseForAMissingOne()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ti-writable-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Assert.IsTrue(UpdateService.FolderIsWritable(dir));
+
+            // A missing folder is not writable: creating it is the caller's job, and the
+            // macOS refusal depends on this returning false rather than throwing.
+            Assert.IsFalse(UpdateService.FolderIsWritable(Path.Combine(dir, "absent")));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_NoAssets_OffersNoPackage()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "9.9.9",
+            Products = new InspectorProductsBlock { Inspector = new InspectorProductAssets { Assets = null } },
+        };
+
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.Zip, kind);
+        Assert.IsNull(asset);
+    }
+
+    [TestMethod]
+    public void ResolveMacBundleAsset_BlankDmgUrl_OffersNoPackage()
+    {
+        var manifest = new InspectorReleaseManifest
+        {
+            Version = "9.9.9",
+            Products = new InspectorProductsBlock
+            {
+                Inspector = new InspectorProductAssets
+                {
+                    Assets = new Dictionary<string, ManifestAsset>
+                    {
+                        // Present but unusable: still no package for a bundle.
+                        ["osx-arm64.dmg"] = new ManifestAsset { Url = "", Sha256 = "bb" },
+                        ["osx-arm64"] = new ManifestAsset { Url = "https://example.test/zip", Sha256 = "aa" },
+                    },
+                },
+            },
+        };
+
+        var (kind, asset) = UpdateService.ResolveMacBundleAsset(manifest, "osx-arm64", isMacAppBundle: true);
+        Assert.AreEqual(UpdateApplyKind.MacDmg, kind);
+        Assert.IsNull(asset);
     }
 
     [TestMethod]

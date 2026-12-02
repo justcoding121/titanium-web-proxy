@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -300,7 +301,8 @@ internal static class EmbeddedLoadGenerator
             {
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 // Avoid OCSP/CRL round-trips on every new-connection TLS request (Darwin especially).
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                EnabledSslProtocols = SslProtocols.Tls13
             }
         };
 
@@ -572,6 +574,7 @@ internal static class Http1OverlapLoadGenerator
                 await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
                     TargetHost = host,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true
                 }, cancellationToken);
                 stream = ssl;

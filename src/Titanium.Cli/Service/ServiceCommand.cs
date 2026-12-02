@@ -1,4 +1,5 @@
 using Titanium.Cli.Parsers;
+using Titanium.Cli.Updates;
 using Titanium.Web.Proxy.Configuration;
 
 namespace Titanium.Cli.Service;
@@ -131,6 +132,18 @@ internal static class ServiceCommand
         {
             throw new ArgumentException(
                 "--user is not supported on Windows (machine Windows Service only). Omit --user.");
+        }
+
+        // An AppImage mount is temporary: a unit pointing at it breaks on reboot.
+        var programPrefix = ServiceDefaults.ResolveProgramPrefix();
+        if (OperatingSystem.IsLinux() && programPrefix.Length > 0
+            && CliInstallKindDetector.ServiceInstallIsUnsafe(programPrefix[0]))
+        {
+            AsyncConsole.WriteError(
+                $"Refusing to install a service from {programPrefix[0]}: that path is temporary. " +
+                "Install the CLI first with the deb/rpm package or the installer " +
+                "(curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli), then run this again.");
+            return 2;
         }
 
         // Validate config before writing any unit (and before an OS permission prompt).

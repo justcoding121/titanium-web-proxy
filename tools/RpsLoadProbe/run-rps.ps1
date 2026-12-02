@@ -226,6 +226,14 @@ if ($ArmTimeoutMin -gt 0) {
 # .NET 10 SDK host onto the 11 runtime and can break `dotnet build`.
 $prevRollForward = $env:DOTNET_ROLL_FORWARD
 $env:DOTNET_ROLL_FORWARD = 'LatestMajor'
+# macOS Secure Transport cannot do TLS 1.3. This opt-in selects Network.framework so
+# the .NET 11 client and certificate-backed server negotiate TLS 1.3. Windows and Linux
+# already do that without the variable.
+$prevNetworkFramework = $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK
+$enableMacTls13 = ($PSVersionTable.PSVersion.Major -ge 6) -and $IsMacOS
+if ($enableMacTls13) {
+    $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = '1'
+}
 try {
     & $probeCmd @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe exited with code $LASTEXITCODE" }
@@ -236,6 +244,14 @@ finally {
     }
     else {
         $env:DOTNET_ROLL_FORWARD = $prevRollForward
+    }
+    if ($enableMacTls13) {
+        if ($null -eq $prevNetworkFramework) {
+            Remove-Item Env:\DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = $prevNetworkFramework
+        }
     }
 }
 

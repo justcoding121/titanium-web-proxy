@@ -15,7 +15,7 @@ public class DeferredInspectorUiCoverageTests
     [TestMethod]
     public async Task DeferredUi_PresentsOnTheNextLiveTurn_AndPostsWhileTheAppIsUp()
     {
-        var session = HeadlessUnitTestSession.StartNew(typeof(DeferredUiCoverageBootstrap));
+        var session = HeadlessSession.Start(typeof(DeferredUiCoverageBootstrap));
         var settingsPath = Path.Combine(Path.GetTempPath(), "twp-defer-ui-" + Guid.NewGuid().ToString("N") + ".json");
         var zip = Path.Combine(Path.GetTempPath(), "twp-defer-" + Guid.NewGuid().ToString("N") + ".zip");
         try

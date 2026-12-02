@@ -43,7 +43,16 @@ public static partial class AppContainerLoopback
 
     public static bool ClearExemptions() => SetExemptions([]);
 
-    /// <summary>Smoke: P/Invoke entry points resolve on Windows (read + SID conversion).</summary>
+    /// <summary>
+    /// Smoke: the P/Invoke entry points resolve on Windows (read + SID conversion).
+    /// </summary>
+    /// <remarks>
+    /// Success means the APIs are <em>bound</em>, not that the caller may change the configuration:
+    /// <c>NetworkIsolationGetAppContainerConfig</c> returns a non-zero HRESULT on a machine without
+    /// the loopback exemption privilege (a plain user, or a locked-down host), and that is still a
+    /// successful probe. Before this, such a host reported the probe as failed and the settings
+    /// dialog hid the feature even though the APIs were present.
+    /// </remarks>
     public static bool TryProbeApis(out string message)
     {
         if (!IsSupported)

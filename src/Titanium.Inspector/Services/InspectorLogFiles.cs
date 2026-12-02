@@ -9,10 +9,7 @@ public static class InspectorLogFiles
     public const string LegacyFileName = "titanium-inspector.log";
 
     public static string DefaultFolder() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector",
-            "logs");
+        Path.Combine(InspectorPaths.ConfigDirectory(), "logs");
 
     /// <summary>Resolves the configured folder, falling back to <see cref="DefaultFolder"/>.</summary>
     public static string ResolveFolder(string? configured)
@@ -70,27 +67,84 @@ public static class InspectorLogFiles
 
         var currentFull = TryGetFullPath(currentFile);
         var files = CollectInspectorLogFiles(folder);
-        files.Sort(static (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
-        var kept = 0;
+        files.Sort(NewestFirst);
+
+        var survivors = ChooseSurvivors(files, keep, currentFull);
         foreach (var file in files)
         {
-            if (!TryGetFileFullName(file, out var full))
+            if (TryGetFileFullName(file, out var full) && !survivors.Contains(full))
             {
-                continue;
+                TryDelete(full);
             }
-
-            if (IsProtectedOrWithinKeep(full, currentFull, keep, ref kept))
-            {
-                continue;
-            }
-
-            TryDelete(file);
         }
     }
 
-    private static string? TryGetFullPath(string? path)
+    /// <summary>
+    /// Newest first. LastWriteTimeUtc alone is not enough: within one second every file compares
+    /// equal, so the order fell back to whatever the directory enumeration returned and the wrong
+    /// file could survive. Tie-break on the <c>_N</c> suffix, then on the name.
+    /// </summary>
+    private static int NewestFirst(FileInfo a, FileInfo b)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        var byWrite = b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc);
+        if (byWrite != 0)
+        {
+            return byWrite;
+        }
+
+        var bySuffix = FileOrderSuffix(b.Name).CompareTo(FileOrderSuffix(a.Name));
+        return bySuffix != 0 ? bySuffix : string.CompareOrdinal(b.Name, a.Name);
+    }
+
+    /// <summary>
+    /// The files that stay: the protected current file (when present) plus the newest others up to
+    /// <paramref name="keep"/>. Deciding this first, rather than counting during the delete pass,
+    /// is what stops "keep: 2" leaving three files when the current file sorts last.
+    /// </summary>
+    private static HashSet<string> ChooseSurvivors(
+        List<FileInfo> files, int keep, string? currentFull)
+    {
+        var survivors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (currentFull is not null
+            && files.Any(f => string.Equals(f.FullName, currentFull, StringComparison.OrdinalIgnoreCase)))
+        {
+            survivors.Add(currentFull);
+        }
+
+        foreach (var file in files)
+        {
+            if (survivors.Count >= keep)
+            {
+                break;
+            }
+
+            if (TryGetFileFullName(file, out var full))
+            {
+                survivors.Add(full);
+            }
+        }
+
+        return survivors;
+    }
+
+    /// <summary>
+    /// The <c>_N</c> generation in a dated log name (<c>_2</c>, <c>_4</c>, …), or 1 for the first
+    /// file of that timestamp. Used only to break LastWriteTime ties within the same second.
+    /// </summary>
+    internal static int FileOrderSuffix(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var underscore = stem.LastIndexOf('_');
+        if (underscore < 0)
+        {
+            return 1;
+        }
+
+        return int.TryParse(stem.AsSpan(underscore + 1), out var n) && n > 0 ? n : 1;
+    }
+
+    private static string? TryGetFullPath(string? path)
+    {        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
@@ -146,33 +200,11 @@ public static class InspectorLogFiles
         }
     }
 
-    private static bool IsProtectedOrWithinKeep(
-        string full,
-        string? currentFull,
-        int keep,
-        ref int kept)
-    {
-        if (currentFull is not null
-            && string.Equals(full, currentFull, StringComparison.OrdinalIgnoreCase))
-        {
-            kept++;
-            return true;
-        }
-
-        if (kept < keep)
-        {
-            kept++;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static void TryDelete(FileInfo file)
+    private static void TryDelete(string path)
     {
         try
         {
-            file.Delete();
+            File.Delete(path);
         }
         catch (IOException)
         {

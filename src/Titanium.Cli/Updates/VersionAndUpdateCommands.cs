@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -158,11 +159,9 @@ internal static class VersionCommand
 
     internal static Version? TryGetLocalPlusVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
-        {
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
             return null;
-        }
 
         try
         {
@@ -174,10 +173,28 @@ internal static class VersionCommand
         }
     }
 
+    /// <summary>
+    /// Plus assembly in use: the plugin directory on Linux, otherwise beside the CLI.
+    /// Returns null when Plus is not installed anywhere we look.
+    /// </summary>
+    internal static string? ResolveInstalledPlusDll()
+    {
+        foreach (var directory in PlusPaths.SearchDirectories())
+        {
+            var candidate = Path.Combine(directory, "Titanium.Plus.dll");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
     internal static string? TryGetLocalPlusInformationalVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
+        // Same DLL the version check reads. On Linux that is the plugin directory, not the
+        // directory beside the CLI, so this used to come back null.
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
         {
             return null;
         }
@@ -206,7 +223,7 @@ internal static class VersionCommand
         Print("Abstractions", typeof(Titanium.Web.Proxy.Abstractions.ReverseProxyOptions).Assembly);
         Print("Configuration", typeof(Titanium.Web.Proxy.Configuration.TwpConfigLoader).Assembly);
 
-        if (includePlus || File.Exists(Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll")))
+        if (includePlus || ResolveInstalledPlusDll() is not null)
         {
             var module = PlusLoader.TryLoad(out var warning);
             if (warning is not null)
@@ -393,6 +410,17 @@ internal static partial class UpdateCommand
         try
         {
             Directory.CreateDirectory(installDir);
+            // The root-owned plugin directory must be readable by every user who runs the CLI;
+            // a 0700 folder would break `titanium run` for anyone who is not root.
+            if (OperatingSystem.IsLinux()
+                && string.Equals(
+                    Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(PlusPaths.SystemDirectory).TrimEnd(Path.DirectorySeparatorChar),
+                    StringComparison.Ordinal))
+            {
+                TryWidenSystemDirectory(installDir);
+            }
+
             var probe = Path.Combine(installDir, ".plus-write-" + Guid.NewGuid().ToString("N"));
             File.WriteAllText(probe, "");
             File.Delete(probe);
@@ -401,6 +429,29 @@ internal static partial class UpdateCommand
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     Make <c>/var/lib/titanium/plus</c> mode 0755. A root-created directory is 0755 by default
+    ///     under the usual umask, but an explicit mode keeps a restrictive umask from producing a
+    ///     folder that only root can read.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    private static void TryWidenSystemDirectory(string installDir)
+    {
+        try
+        {
+            var readable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                           | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                           | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            if (File.GetUnixFileMode(installDir) != readable)
+                File.SetUnixFileMode(installDir, readable);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort; a permission problem surfaces on the write probe below.
         }
     }
 
@@ -509,7 +560,9 @@ internal static partial class UpdateCommand
         }
 
         var rid = ResolveRid();
-        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(rid);
+        var kind = CliInstallKindDetector.Detect();
+        var assetKey = AssetKeyFor(kind, rid);
+        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(assetKey);
         if (asset?.Url is null)
         {
             AsyncConsole.WriteError(
@@ -522,6 +575,15 @@ internal static partial class UpdateCommand
             ? $"Update {localDisplay} → {remoteText} ({channelDisplay})"
             : $"Switching to {remoteText} ({channelDisplay})";
         AsyncConsole.WriteLine($"{action}. Installing…");
+
+        // A channel switch to an older build needs the distribution tool's downgrade flags,
+        // otherwise apt/dnf refuse the package outright.
+        var downgrade = ReleaseVersion.ParseComparable(remoteText) < ReleaseVersion.ToComparable(local);
+
+        // AppImage and package installs are not a directory overlay.
+        if (kind is CliInstallKind.AppImage or CliInstallKind.Deb or CliInstallKind.Rpm)
+            return await UpdateNonZipAsync(kind, asset, remoteText, channelDisplay, downgrade).ConfigureAwait(false);
+
         AsyncConsole.WriteLine("Downloading…");
 
         var workDir = Path.Combine(Path.GetTempPath(), "TitaniumCli-update");
@@ -591,9 +653,18 @@ internal static partial class UpdateCommand
         return relaunch;
     }
 
-    private static async Task<int> DownloadVerifiedAssetAsync(
+    internal static async Task<int> DownloadVerifiedAssetAsync(
         AssetBlock asset, string destPath, string shaMismatchMessage)
     {
+        // Refuse an asset we cannot verify before making any network call: a missing checksum is a
+        // metadata problem, and reporting "download failed" for it hides the real cause.
+        if (string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            AsyncConsole.WriteError(
+                "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
+            return 1;
+        }
+
         try
         {
             using var http = UpdateHttp.CreateClientForUrl(
@@ -602,15 +673,13 @@ internal static partial class UpdateCommand
                 UpdateHttp.IsLoopbackProxy);
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Titanium.Cli/7.0");
             var bytes = await http.GetByteArrayAsync(asset.Url);
+
             AsyncConsole.WriteLine("Verifying SHA256…");
-            if (!string.IsNullOrEmpty(asset.Sha256))
+            var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    AsyncConsole.WriteError(shaMismatchMessage);
-                    return 1;
-                }
+                AsyncConsole.WriteError(shaMismatchMessage);
+                return 1;
             }
 
             await File.WriteAllBytesAsync(destPath, bytes);
@@ -643,8 +712,9 @@ internal static partial class UpdateCommand
         }
 
         var remoteLabel = ReleaseVersion.NormalizeTag(plus.Version ?? manifest.Version ?? "unknown");
-        var installDir = AppContext.BaseDirectory.TrimEnd(
-            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // On Linux, Plus lives in a plugin directory outside the install dir: an AppImage
+        // mount is read-only and /opt belongs to the package manager.
+        var installDir = PlusPaths.Directory();
         var plusLocal = VersionCommand.TryGetLocalPlusVersion();
         var plusInfo = VersionCommand.TryGetLocalPlusInformationalVersion();
         if (ShouldSkipPlusUpdate(useBundle, asset, installDir, plusLocal, remoteLabel, channelDisplay, plusInfo))
@@ -872,6 +942,240 @@ internal static partial class UpdateCommand
     }
 
     private static string ResolveRid() => Http3DepsCommand.SuggestRid();
+
+    /// <summary>Manifest key for the asset that matches how this copy was installed.</summary>
+    internal static string AssetKeyFor(CliInstallKind kind, string rid) => kind switch
+    {
+        CliInstallKind.AppImage => rid + ".AppImage",
+        CliInstallKind.Deb => rid + ".deb",
+        CliInstallKind.Rpm => rid + ".rpm",
+        _ => rid,
+    };
+
+    /// <summary>
+    /// Replaces the running AppImage, or installs the matching package through the
+    /// distribution tool. Neither path writes into the install directory.
+    /// </summary>
+    private static async Task<int> UpdateNonZipAsync(
+        CliInstallKind kind, AssetBlock asset, string remoteText, string channelDisplay, bool downgrade)
+    {
+        if (kind == CliInstallKind.AppImage)
+            return await UpdateAppImageAsync(asset, remoteText, channelDisplay).ConfigureAwait(false);
+
+        return await UpdatePackageAsync(kind, asset, channelDisplay, downgrade).ConfigureAwait(false);
+    }
+
+    private static async Task<int> UpdateAppImageAsync(
+        AssetBlock asset, string remoteText, string channelDisplay)
+    {
+        var appImage = CliInstallKindDetector.RunningAppImage();
+        if (string.IsNullOrEmpty(appImage))
+        {
+            AsyncConsole.WriteError("APPIMAGE is not set; cannot replace the running image.");
+            return 1;
+        }
+
+        var dir = Path.GetDirectoryName(Path.GetFullPath(appImage));
+        if (string.IsNullOrEmpty(dir) || !DirectoryIsWritable(dir))
+        {
+            AsyncConsole.WriteError(
+                $"Cannot replace {appImage}: its folder is not writable. " +
+                "Move the AppImage to a folder you own, or use the installer: " +
+                "curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli");
+            return 1;
+        }
+
+        var staged = Path.Combine(dir, Path.GetFileName(appImage) + ".new");
+        var rc = await DownloadVerifiedAssetAsync(asset, staged, "SHA256 mismatch — aborting update.")
+            .ConfigureAwait(false);
+        if (rc != 0)
+            return rc;
+
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(staged,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+            // Renaming over a running AppImage is safe on Linux: the old inode stays mapped.
+            File.Move(staged, appImage, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            try { File.Delete(staged); } catch { /* best-effort */ }
+            AsyncConsole.WriteError($"Could not replace {appImage}: {ex.Message}");
+            return 1;
+        }
+
+        RestartServiceIfInstalled();
+        AsyncConsole.WriteLine(
+            $"Updated {appImage} to {remoteText} ({channelDisplay}). Restart it to use the new version.");
+        return 0;
+    }
+
+    private static async Task<int> UpdatePackageAsync(
+        CliInstallKind kind, AssetBlock asset, string channelDisplay, bool downgrade = false)
+    {
+        var ext = kind == CliInstallKind.Deb ? ".deb" : ".rpm";
+        // Private, owner-only folder: the package is installed as root, so a predictable shared
+        // /tmp folder would let another local user swap it after the SHA256 check.
+        var workDir = Directory.CreateTempSubdirectory("TitaniumCli-update-").FullName;
+        var package = Path.Combine(workDir, "Titanium.Cli-update" + ext);
+
+        var rc = await DownloadVerifiedAssetAsync(asset, package, "SHA256 mismatch — aborting update.")
+            .ConfigureAwait(false);
+        if (rc != 0)
+            return rc;
+
+        // The file sat on disk between the download check and this elevated install. Verify it
+        // again so a file swapped in that window is never installed as root.
+        if (!string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            var bytes = await File.ReadAllBytesAsync(package).ConfigureAwait(false);
+            var actual = Convert.ToHexString(SHA256.HashData(bytes));
+            if (!actual.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                AsyncConsole.WriteError("The downloaded package changed after it was verified; refusing to install it.");
+                return 1;
+            }
+        }
+
+        // The package manager owns /opt/titanium-cli. Overwriting files there would desync
+        // dpkg/rpm from the real binary, so always install through the tool.
+        var (tool, args) = PackageInstallCommand(kind, package, downgrade);
+        AsyncConsole.WriteLine($"Installing {Path.GetFileName(package)} with {Path.GetFileName(tool)}…");
+
+        var exit = RunElevated(tool, args);
+        if (exit != 0)
+        {
+            AsyncConsole.WriteLine(
+                "The package install did not complete without elevation. Run:\n  sudo " +
+                tool + " " + string.Join(' ', args));
+            return exit;
+        }
+
+        RestartServiceIfInstalled();
+        AsyncConsole.WriteLine($"Updated the CLI package ({channelDisplay}). Run: titanium version");
+        return 0;
+    }
+
+    /// <summary>
+    ///     The distribution tool that installs <paramref name="packagePath"/>. <paramref name="downgrade"/>
+    ///     asks for "install an older version" flags so a deliberate channel switch is not refused.
+    /// </summary>
+    internal static (string Tool, string[] Args) PackageInstallCommand(
+        CliInstallKind kind, string packagePath, bool downgrade)
+    {
+        if (kind == CliInstallKind.Rpm)
+        {
+            if (File.Exists("/usr/bin/dnf"))
+            {
+                return downgrade
+                    ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
+                    : ("/usr/bin/dnf", ["install", "-y", packagePath]);
+            }
+
+            if (File.Exists("/usr/bin/zypper"))
+            {
+                return ("/usr/bin/zypper",
+                    ["--non-interactive", "install", "--oldpackage", "--allow-unsigned-rpm", packagePath]);
+            }
+
+            return ("/usr/bin/rpm", ["-Uvh", "--oldpackage", packagePath]);
+        }
+
+        if (File.Exists("/usr/bin/apt-get"))
+        {
+            // --allow-downgrades is a no-op for an upgrade, so it is always safe to pass.
+            return ("/usr/bin/apt-get", ["install", "-y", "--allow-downgrades", packagePath]);
+        }
+
+        return ("/usr/bin/dpkg", ["-i", packagePath]);
+    }
+
+    private static int RunElevated(string tool, string[] args)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = tool,
+                UseShellExecute = false,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+
+            // The CLI has a terminal, so an interactive sudo can prompt here.
+            if (Environment.UserName != "root" && File.Exists("/usr/bin/sudo"))
+            {
+                info.ArgumentList.Clear();
+                info.FileName = "/usr/bin/sudo";
+                info.ArgumentList.Add(tool);
+                foreach (var arg in args)
+                    info.ArgumentList.Add(arg);
+            }
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return 1;
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        catch (Exception ex)
+        {
+            AsyncConsole.WriteError($"Could not run {tool}: {ex.Message}");
+            return 1;
+        }
+    }
+
+    /// <summary>Bounces an installed <c>titanium service</c> so it runs the new binary.</summary>
+    internal static void RestartServiceIfInstalled()
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux() || !File.Exists("/etc/systemd/system/titanium.service"))
+                return;
+
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "/usr/bin/systemctl",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            info.ArgumentList.Add("restart");
+            info.ArgumentList.Add("titanium.service");
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return;
+            process.WaitForExit(20_000);
+            AsyncConsole.WriteLine(process.ExitCode == 0
+                ? "Restarted the titanium service."
+                : "Could not restart the titanium service; run: sudo systemctl restart titanium");
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
+
+    private static bool DirectoryIsWritable(string dir)
+    {
+        try
+        {
+            var probe = Path.Combine(dir, ".ti-probe-" + Guid.NewGuid().ToString("N"));
+            // Opening with DeleteOnClose is the whole probe: if this succeeds the folder is writable.
+            using var _ = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>Detached helper that replaces the CLI install after this process exits.</summary>

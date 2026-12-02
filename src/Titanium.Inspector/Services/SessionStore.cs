@@ -41,6 +41,9 @@ public sealed class SessionStore : IDisposable
         if (_options.SpillBodiesToDisk)
         {
             var root = cacheDirectory ?? SessionBodyDiskCache.GetDefaultDirectory();
+            // One-time move of the pre-XDG Linux cache out of the install directory.
+            if (cacheDirectory is null && SessionBodyDiskCache.MigrateLegacyLinuxDirectory())
+                root = SessionBodyDiskCache.GetDefaultDirectory();
             _disk = new SessionBodyDiskCache(root, _options.DiskCacheMaxBytes, TimeSpan.FromDays(7));
             // Prior runs stay under other timestamped folders for Import HAR; this run writes here only.
             _spillChannel = Channel.CreateUnbounded<SpillWork>(new UnboundedChannelOptions

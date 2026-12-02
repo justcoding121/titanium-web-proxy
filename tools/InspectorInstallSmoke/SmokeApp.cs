@@ -13,6 +13,12 @@ namespace Titanium.Inspector.InstallSmoke;
 
 internal static class SmokeApp
 {
+    /// <summary>
+    /// The root CA nickname the product itself uses and untrusts. The driver imports under this name so
+    /// "is the CA trusted" refers to the certificate the package's prerm will delete.
+    /// </summary>
+    internal const string ProductRootNickname = "Titanium Root Certificate Authority";
+
     private static readonly int[] ForbiddenPorts = [8000, 8866, 9080, 9464];
     private static readonly JsonSerializerOptions SettingsJson = new()
     {
@@ -890,15 +896,53 @@ internal static class SmokeApp
         Console.WriteLine("firefox: imported root into the temp profile");
     }
 
-    private static void PrintRecentHarEntries(DateTime notBeforeUtc)
+    /// <summary>
+    /// Every place Inspector spills captured session HARs, newest location first.
+    /// </summary>
+    /// <remarks>
+    /// Linux moved to the XDG cache directory (0c0976029) so replacing the app cannot delete a user's
+    /// captures; Windows and macOS keep the original LocalApplicationData location. Both Linux paths
+    /// are returned because this driver also exercises the <em>previous</em> release: 8.0.9 and older
+    /// still write to <c>~/.local/share/TitaniumInspector/session-cache</c>, so checking only the new
+    /// path made every seed step report "no decrypted GET".
+    /// </remarks>
+    private static IReadOnlyList<string> SessionCacheRoots()
     {
-        var root = Path.Combine(
+        var roots = new List<string>();
+
+        if (OperatingSystem.IsLinux())
+        {
+            var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            var cacheHome = !string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg)
+                ? xdg
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
+            roots.Add(Path.Combine(cacheHome, "TitaniumInspector", "session-cache"));
+
+            // Pre-0c0976029 location, still used by the published package this driver upgrades from.
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            roots.Add(Path.Combine(home, ".local", "share", "TitaniumInspector", "session-cache"));
+            return roots;
+        }
+
+        roots.Add(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "TitaniumInspector",
-            "session-cache");
-        if (!Directory.Exists(root))
-            return;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+            "session-cache"));
+        return roots;
+    }
+
+    /// <summary>The existing cache roots only.</summary>
+    private static IEnumerable<string> ExistingSessionCacheRoots() =>
+        SessionCacheRoots().Where(Directory.Exists);
+
+    /// <summary>Every HAR file under any existing cache root.</summary>
+    private static IEnumerable<string> EnumerateHarFiles() =>
+        ExistingSessionCacheRoots()
+            .SelectMany(root => Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories));
+
+    private static void PrintRecentHarEntries(DateTime notBeforeUtc)
+    {
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -1051,13 +1095,7 @@ internal static class SmokeApp
 
     private static bool HarHasDecryptedGet(DateTime notBeforeUtc, string host)
     {
-        var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TitaniumInspector",
-            "session-cache");
-        if (!Directory.Exists(root))
-            return false;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -1311,7 +1349,11 @@ internal static class SmokeApp
         var pem = Path.Combine(Path.GetTempPath(), "titanium-smoke-root.pem");
         File.WriteAllText(pem, ExportPem(pfx));
         Run("certutil", $"-N -d sql:{db} --empty-password", 15000);
-        Run("certutil", $"-d sql:{db} -A -t \"C,,\" -n \"Titanium Smoke Root\" -i \"{pem}\"", 15000);
+        // Import under the product's own nickname, not a smoke-only one: the package's prerm untrusts
+        // that name on removal, so a check for "is the CA trusted" has to refer to the same certificate
+        // the uninstaller will actually delete. A distinct smoke nickname made the removal check report
+        // "left the root CA trusted" for a certificate the package never owned.
+        Run("certutil", $"-d sql:{db} -A -t \"C,,\" -n \"{ProductRootNickname}\" -i \"{pem}\"", 15000);
         // Edge reads the system CA bundle. NSS alone is enough for Chrome.
         var crt = Path.Combine(Path.GetTempPath(), "titanium-smoke-root.crt");
         File.Copy(pem, crt, overwrite: true);
@@ -1561,8 +1603,15 @@ internal static class SmokeApp
 
                 if (feed.AssetHits >= 1
                     && ApplyHelperScriptExists()
-                    && !UxTraceHasUntrustedRoot(ux))
+                    && !UxTraceHasUntrustedRoot(ux)
+                    && !OperatingSystem.IsMacOS())
                 {
+                    // A staged script is enough on Windows and Linux: the MSI/deb apply may block
+                    // on UAC or pkexec, which cannot be answered headlessly, so the app stays up
+                    // and only the download + SHA + script are provable.
+                    // On macOS the swap runs unprivileged in /Applications, so "downloaded and
+                    // staged" would let a broken DMG swap pass. Keep waiting for the app to exit
+                    // and the bundle to be verified below.
                     partialApply = true;
                     break;
                 }
@@ -1592,6 +1641,19 @@ internal static class SmokeApp
 
             if (fullApply)
             {
+                // On macOS "the app exited" only means the detached helper started. Wait for the
+                // DMG swap to finish, then prove it left a valid bundle behind rather than a
+                // half-written one; a swapped-in broken app would pass the exit check and fail
+                // much later as an unexplained launch failure.
+                if (OperatingSystem.IsMacOS())
+                {
+                    await WaitForMacApplyHelperAsync(TimeSpan.FromMinutes(5));
+                    var (bundleOk, bundleDetail) = VerifyMacBundleAfterApply(exe);
+                    if (!bundleOk)
+                        return Fail(1, "in-app-apply: " + bundleDetail);
+                    Console.WriteLine("in-app-apply: " + bundleDetail);
+                }
+
                 Console.WriteLine(
                     $"pass in-app-apply full hits={feed.Hits} assetHits={feed.AssetHits} process-exited");
                 Console.WriteLine(
@@ -1609,6 +1671,12 @@ internal static class SmokeApp
         }
         finally
         {
+            // The app starts apply-update.sh detached and exits immediately, so let the helper
+            // finish before the pkill below can interrupt a macOS bundle swap mid-write. When the
+            // app is still alive the helper is blocked waiting for it, so there is nothing to wait
+            // for and the pkill below is the right way to end it.
+            if (app.HasExited)
+                await WaitForMacApplyHelperAsync(TimeSpan.FromMinutes(5));
             StopDetachedUpdateHelpers();
             if (!app.HasExited)
                 await app.DisposeAsync();
@@ -1748,12 +1816,109 @@ internal static class SmokeApp
 
     private static bool ApplyHelperScriptExists()
     {
-        var workDir = Path.Combine(Path.GetTempPath(), "TitaniumInspector-update");
-        if (!Directory.Exists(workDir))
-            return false;
-        if (OperatingSystem.IsWindows())
-            return File.Exists(Path.Combine(workDir, "apply-update.ps1"));
-        return File.Exists(Path.Combine(workDir, "apply-update.sh"));
+        foreach (var script in ApplyHelperScriptPaths())
+        {
+            if (File.Exists(script))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    ///     Every apply-update.{sh,ps1} the app has staged.
+    /// </summary>
+    /// <remarks>
+    ///     The app stages each update in a private, randomly named
+    ///     <c>TitaniumInspector-update-*</c> folder (<c>UpdateService.DefaultUpdateWorkDir</c>) so
+    ///     another local user cannot pre-create the path and swap the payload after the SHA256
+    ///     check. Probing one fixed name would never match; enumerate those folders instead.
+    /// </remarks>
+    private static List<string> ApplyHelperScriptPaths()
+    {
+        var script = OperatingSystem.IsWindows() ? "apply-update.ps1" : "apply-update.sh";
+        var found = new List<string>();
+        var root = Path.GetTempPath();
+        if (!Directory.Exists(root))
+            return found;
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(root, "TitaniumInspector-update*"))
+            {
+                var path = Path.Combine(dir, script);
+                if (File.Exists(path))
+                    found.Add(path);
+            }
+        }
+        catch (IOException) { /* racing cleanup */ }
+        catch (UnauthorizedAccessException) { /* not ours */ }
+        return found;
+    }
+
+    /// <summary>
+    ///     Confirms the in-app DMG swap left a launchable, correctly signed bundle in place.
+    /// </summary>
+    /// <remarks>
+    ///     Checks the executable still exists, the bundle still seals under <c>codesign --verify</c>,
+    ///     and Info.plist is still readable. A half-finished swap (helper killed between the move
+    ///     aside and the move back) fails at least one of these, which is exactly the state the
+    ///     gate must not report as a pass.
+    /// </remarks>
+    private static (bool Ok, string Detail) VerifyMacBundleAfterApply(string exe)
+    {
+        if (!File.Exists(exe))
+            return (false, "the app executable is missing after the update: " + exe);
+
+        var bundle = Path.GetDirectoryName(Path.GetFullPath(exe));
+        while (!string.IsNullOrEmpty(bundle) && !bundle.EndsWith(".app", StringComparison.OrdinalIgnoreCase))
+            bundle = Path.GetDirectoryName(bundle);
+        if (string.IsNullOrEmpty(bundle))
+            return (false, "could not locate the .app bundle for " + exe);
+
+        if (!File.Exists(Path.Combine(bundle, "Contents", "Info.plist")))
+            return (false, "Contents/Info.plist is missing after the update: " + bundle);
+
+        var verify = RunCapture("codesign", $"--verify --deep --strict \"{bundle}\"", 120_000);
+        if (verify.Code != 0)
+            return (false, $"the updated bundle does not verify: {verify.Output.Trim()}");
+
+        var version = TryReadMacBundleShortVersion(exe) ?? "unknown";
+        return (true, $"updated bundle intact and signed (version {version})");
+    }
+
+    /// <summary>
+    ///     Waits until the detached macOS apply helper has finished.
+    /// </summary>
+    /// <remarks>
+    ///     The app writes apply-update.sh, starts it detached, then quits at once. "Process exited"
+    ///     therefore only proves the helper started, and this driver's finally-block runs
+    ///     <c>pkill -f apply-update.sh</c>, which would otherwise kill the swap part-way and leave a
+    ///     half-written .app in /Applications. Nothing removes the script on success, so liveness of
+    ///     the bash process is the signal, not the file's existence.
+    /// </remarks>
+    private static async Task WaitForMacApplyHelperAsync(TimeSpan timeout)
+    {
+        if (!OperatingSystem.IsMacOS())
+            return;
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            int code;
+            try
+            {
+                code = RunCapture("pgrep", "-f apply-update.sh", 8000).Code;
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                // No pgrep on this host: fall back to the file probe rather than skipping the wait.
+                Console.WriteLine("in-app-apply: pgrep unavailable (" + ex.Message + "); probing the script path");
+                code = ApplyHelperScriptExists() ? 0 : 1;
+            }
+            // pgrep exits 1 when nothing matches: the helper is done.
+            if (code != 0)
+                return;
+            await Task.Delay(500);
+        }
+        Console.WriteLine("in-app-apply: the macOS apply helper was still running after 5 minutes");
     }
 
     private static bool UxTraceHasUntrustedRoot(string uxPath)
@@ -1880,13 +2045,7 @@ internal static class SmokeApp
 
     private static bool HarMentionsHost(DateTime notBeforeUtc, string hostToken)
     {
-        var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TitaniumInspector",
-            "session-cache");
-        if (!Directory.Exists(root))
-            return false;
-        foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+        foreach (var file in EnumerateHarFiles())
         {
             DateTime write;
             try { write = File.GetLastWriteTimeUtc(file); }
@@ -2394,18 +2553,16 @@ internal static class SmokeApp
 
     private static void DumpDiagnostics(string? outDir)
     {
-        var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TitaniumInspector",
-            "session-cache");
-        if (Directory.Exists(root))
+        var roots = SessionCacheRoots();
+        var existing = roots.Where(Directory.Exists).ToList();
+        if (existing.Count > 0)
         {
-            foreach (var file in Directory.EnumerateFiles(root, "*.har", SearchOption.AllDirectories))
+            foreach (var file in EnumerateHarFiles())
                 Console.WriteLine("har " + file);
         }
         else
         {
-            Console.WriteLine("har directory missing " + root);
+            Console.WriteLine("har directory missing " + string.Join(" | ", roots));
         }
 
         var ux = Path.Combine(ProfileDir(), "logs", "ux-trace.log");

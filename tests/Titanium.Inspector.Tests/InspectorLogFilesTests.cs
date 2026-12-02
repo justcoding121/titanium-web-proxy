@@ -34,8 +34,7 @@ public class InspectorLogFilesTests
     }
 
     [TestMethod]
-    public void Prune_KeepsNewestByWriteTime_NeverDeletesCurrent_IgnoresUnrelated()
-    {
+    public void Prune_KeepsNewestByWriteTime_NeverDeletesCurrent_IgnoresUnrelated()    {
         var dir = Path.Combine(Path.GetTempPath(), "twp-prune-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         try
@@ -63,6 +62,49 @@ public class InspectorLogFilesTests
         {
             Directory.Delete(dir, recursive: true);
         }
+    }
+
+    [TestMethod]
+    public void Prune_LeavesExactlyKeepFiles_WhenAllWriteTimesTie()
+    {
+        // Regression: files created within one second share LastWriteTimeUtc, so the old sort had no
+        // stable order, the protected current file could be counted last, and keep:2 left three
+        // logs behind. Ordering now tie-breaks on the _N generation suffix.
+        var dir = Path.Combine(Path.GetTempPath(), "twp-prune-tie-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var stamp = new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc);
+            var first = Path.Combine(dir, "titanium-inspector-2026-11-30_12-00-00.log");
+            var second = Path.Combine(dir, "titanium-inspector-2026-11-30_12-00-00_2.log");
+            var third = Path.Combine(dir, "titanium-inspector-2026-11-30_12-00-00_4.log");
+            foreach (var path in new[] { third, first, second })
+            {
+                File.WriteAllText(path, "x");
+                File.SetLastWriteTimeUtc(path, stamp);
+            }
+
+            InspectorLogFiles.Prune(dir, keep: 2, currentFile: third);
+
+            var remaining = Directory.GetFiles(dir, "titanium-inspector*.log*");
+            Assert.AreEqual(2, remaining.Length,
+                "expected exactly 2 files, got " + string.Join(", ", remaining.Select(Path.GetFileName)));
+            Assert.IsTrue(File.Exists(third), "the protected current file must survive");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void FileOrderSuffix_ReadsTheGeneration()
+    {
+        Assert.AreEqual(1, InspectorLogFiles.FileOrderSuffix("titanium-inspector-2026-11-30_12-00-00.log"));
+        Assert.AreEqual(2, InspectorLogFiles.FileOrderSuffix("titanium-inspector-2026-11-30_12-00-00_2.log"));
+        Assert.AreEqual(12, InspectorLogFiles.FileOrderSuffix("titanium-inspector-2026-11-30_12-00-00_12.log"));
+        // A legacy name has no generation and sorts as the oldest.
+        Assert.AreEqual(1, InspectorLogFiles.FileOrderSuffix("titanium-inspector.log"));
     }
 
     [TestMethod]

@@ -34,6 +34,7 @@ RUN case "${TARGETARCH}" in \
          -c Release -r "${RID}" --self-contained true \
          -p:Version="${VERSION}" -p:SourceRevisionId="${COMMIT}" \
          -p:DebugType=None -p:DebugSymbols=false \
+         --disable-build-servers \
          -o /out
 
 # Build Lua on BUILDPLATFORM (cross-compile for arm64 only when the builder is not arm64).
@@ -47,12 +48,13 @@ ARG BUILDARCH
 WORKDIR /work
 COPY tools/packaging tools/packaging
 COPY tools/scripting tools/scripting
-RUN apt-get update \
+RUN apt-get update -o Acquire::Retries=5 \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+         -o Acquire::Retries=5 \
          build-essential ca-certificates curl \
-
     && if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \
          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+           -o Acquire::Retries=5 \
            gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
        fi \
     && case "${BUILDARCH}" in \
@@ -60,7 +62,8 @@ RUN apt-get update \
          arm64) PWSH_ARCH=arm64 ;; \
          *) echo "unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL "https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/powershell-7.4.6-linux-${PWSH_ARCH}.tar.gz" \
+    && curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+         "https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/powershell-7.4.6-linux-${PWSH_ARCH}.tar.gz" \
          -o /tmp/pwsh.tgz \
     && mkdir -p /opt/microsoft/powershell/7 \
     && tar -xzf /tmp/pwsh.tgz -C /opt/microsoft/powershell/7 \

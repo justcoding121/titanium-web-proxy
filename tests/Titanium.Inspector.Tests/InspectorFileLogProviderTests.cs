@@ -59,17 +59,23 @@ public class InspectorFileLogProviderTests
         Directory.CreateDirectory(dir);
         try
         {
-            using var provider = new InspectorFileLogProvider(dir, maxBytes: 60, keep: 2, queueCapacity: 64);
-            var logger = provider.CreateLogger("Cat");
-            for (var i = 0; i < 80; i++)
+            // Dispose before asserting: the writer rolls on its own thread, and while it is still
+            // writing a third file exists between creating it and the prune that follows. Waiting a
+            // fixed time raced that window; draining first makes the count deterministic.
+            using (var provider = new InspectorFileLogProvider(dir, maxBytes: 60, keep: 2, queueCapacity: 64))
             {
-                logger.Log(LogLevel.Warning, 0, "line-" + i + "-yyyyyyyyyyyyyyyy", null, static (s, _) => s);
+                var logger = provider.CreateLogger("Cat");
+                for (var i = 0; i < 80; i++)
+                {
+                    logger.Log(LogLevel.Warning, 0, "line-" + i + "-yyyyyyyyyyyyyyyy", null, static (s, _) => s);
+                }
+
+                await WaitUntil(() => Directory.GetFiles(dir, "titanium-inspector*.log*").Length >= 2);
             }
 
-            await WaitUntil(() => Directory.GetFiles(dir, "titanium-inspector-*.log").Length >= 2);
-            await Task.Delay(200);
             var files = Directory.GetFiles(dir, "titanium-inspector*.log*");
-            Assert.IsTrue(files.Length <= 2, "expected at most 2 files, got " + files.Length);
+            Assert.IsTrue(files.Length <= 2, "expected at most 2 files, got " + files.Length +
+                                             ": " + string.Join(", ", files.Select(Path.GetFileName)));
         }
         finally
         {
