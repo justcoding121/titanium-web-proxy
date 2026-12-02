@@ -18,8 +18,8 @@ public sealed class QuicLinuxWireTests
 {
     private static bool OffloadOn => OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled;
 
-    // The path-MTU search runs on Linux with the offload on and on Windows with the send offload on. Everywhere else, and with TITANIUM_UDP_OFFLOAD=0, the path stays at 1200.
-    private static bool PathSearchOn => OffloadOn || (OperatingSystem.IsWindows() && UdpOffloadBatch.WindowsSendEnabled);
+    // The path-MTU search runs on Linux with the offload on, on Windows with the send offload on, and on macOS over the ordinary socket. Everywhere else, and with TITANIUM_UDP_OFFLOAD=0, the path stays at 1200.
+    private static bool PathSearchOn => OffloadOn || (OperatingSystem.IsWindows() && UdpOffloadBatch.WindowsSendEnabled) || (OperatingSystem.IsMacOS() && UdpOffloadBatch.MacOsPathSearchEnabled(UdpSocketTransport.ProbeCeiling));
 
     [TestMethod]
     public async Task AReadThatCoalescesHandsBackEveryDatagramOfARunInOrder()

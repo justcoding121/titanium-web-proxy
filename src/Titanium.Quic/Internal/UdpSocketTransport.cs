@@ -122,7 +122,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                 // The default buffer still works. A burst may lose datagrams that the peer then sends again.
             }
         }
-        QuicDatagramSocket.TryEnableDontFragment(_socket);
+        bool dontFragment = QuicDatagramSocket.TryEnableDontFragment(_socket);
         _socket.Bind(local);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
         MaximumDatagramSize = local.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
@@ -132,7 +132,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             _socket.Blocking = false;
             _windowsSend = true;
         }
+
+        // macOS sends with the ordinary portable socket. The search needs the don't-fragment flag on this socket, so a probe above the interface MTU is
+        // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
+        _macSearch = dontFragment && local.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.MacOsPathSearchEnabled(ProbeCeiling);
     }
+
+    // macOS path-MTU search: no send offload, no batch read. Only the datagram size changes.
+    private readonly bool _macSearch;
 
     /// <summary>The size of the receive buffer the operating system gave this socket, in bytes.</summary>
     internal int ReceiveBufferBytes => _socket.ReceiveBufferSize;
@@ -159,11 +166,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
     /// never goes toward the loopback MTU. It applies on Linux with the offload on and on Windows with the send offload on (the Windows platform stack sends
     /// about 57 datagrams, data and acknowledgements, for 64 KiB where a 1200-byte path sends 96, and each datagram costs a send, a receive and a wake). Zero where
-    /// the offload is off, which also leaves the path at 1200.
+    /// the offload is off, which also leaves the path at 1200. On macOS the search runs over the ordinary socket with the don't-fragment flag on, with no
+    /// send offload or batch read, and <c>TITANIUM_UDP_OFFLOAD=0</c> turns it off.
     /// </summary>
     internal const int ProbeCeiling = 1476;
 
-    public int PathProbeLimit => ((OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled) || _windowsSend) && _socket.AddressFamily == AddressFamily.InterNetwork ? ProbeCeiling : 0;
+    public int PathProbeLimit => ((OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled) || _windowsSend || _macSearch) && _socket.AddressFamily == AddressFamily.InterNetwork ? ProbeCeiling : 0;
 
     /// <summary>
     /// Lets this transport ask the kernel to hand a run of datagrams over as one read (<c>UDP_GRO</c>) and cut it at the size the kernel reports. Only a
@@ -288,6 +296,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             }
 
             return await _socket.SendToAsync(datagram, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SocketException e) when (_macSearch && datagram.Length is > QuicPathMtu.Base and <= ProbeCeiling && e.SocketErrorCode == SocketError.MessageSize)
+        {
+            // A probe above the interface MTU (larger than the base size and never more than ProbeCeiling bytes), refused by the kernel with the
+            // don't-fragment flag on. It is a lost probe: nothing went out, and loss detection returns the size to the confirmed one. Throwing here would
+            // also drop the datagrams queued behind it in the same flush. A larger datagram is not a probe, and its refusal still reaches the caller.
+            return 0;
         }
         catch (NullReferenceException)
         {

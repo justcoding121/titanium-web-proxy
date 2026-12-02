@@ -60,6 +60,70 @@ internal static class UdpOffloadBatch
         }
     }
 
+    private static int _macState;
+
+    /// <summary>
+    /// True on macOS when <c>TITANIUM_UDP_OFFLOAD</c> is not <c>0</c> and a probe saw an ordinary socket with the don't-fragment flag on carry a datagram of
+    /// <paramref name="probeBytes"/> bytes across loopback unchanged. This enables the path-MTU search only: macOS has no batch read, no segmented send and
+    /// no coalescing read in this library, and this does not turn any of them on. The switch has no other meaning on macOS (<see cref="IsEnabled"/> is
+    /// always false there), so here it only gates the search. Always false elsewhere.
+    /// </summary>
+    internal static bool MacOsPathSearchEnabled(int probeBytes)
+    {
+        if (!OperatingSystem.IsMacOS() || string.Equals(Environment.GetEnvironmentVariable("TITANIUM_UDP_OFFLOAD"), "0", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int state = Volatile.Read(ref _macState);
+        if (state == 0)
+        {
+            state = ProbeMacOsDatagram(probeBytes) ? 1 : 2;
+            Volatile.Write(ref _macState, state);
+        }
+
+        return state == 1;
+    }
+
+    // One datagram of the probe size over a fresh loopback pair with don't-fragment on. The flag must read back as set, so a probe that is too large for a
+    // path is refused by the kernel (EMSGSIZE) and not cut into fragments that would arrive and make the size look usable.
+    private static bool ProbeMacOsDatagram(int probeBytes)
+    {
+        try
+        {
+            using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            using var receiver = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            sender.DontFragment = true;
+            if (!sender.DontFragment)
+            {
+                return false;
+            }
+
+            sender.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            receiver.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            receiver.ReceiveTimeout = 1000;
+            var datagram = new byte[probeBytes];
+            datagram[0] = 0x5a;
+            datagram[probeBytes - 1] = 0xa5;
+            if (sender.SendTo(datagram, (IPEndPoint)receiver.LocalEndPoint!) != probeBytes)
+            {
+                return false;
+            }
+
+            var buffer = new byte[probeBytes + 64];
+            int got = receiver.Receive(buffer);
+            return got == probeBytes && buffer[0] == 0x5a && buffer[probeBytes - 1] == 0xa5;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Sets the size a large send is cut to on a Windows socket. Zero turns the cutting off. Returns false when the socket refuses.</summary>
     internal static bool TrySetSendSegmentSize(Socket socket, int size)
     {
