@@ -116,15 +116,27 @@ TOOL_IMG="${WORK}/appimagetool.AppImage"
 # couples the produced AppImage to the tool build; pinning keeps the runtime reproducible and
 # auditable. A hash change here means someone replaced the upstream asset: update the pin
 # deliberately after reviewing the diff, never to make a build pass.
+#
+# The runtime is the AppImage's own entry point, so it must match the TARGET arch, not the
+# build host. This script is documented to run on an x86_64 runner for both arches, and the
+# release jobs do exactly that, so selecting by TOOL_ARCH (the host) produced arm64 images
+# carrying an x86_64 runtime: they built fine and failed at run time with
+# "./foo.AppImage: cannot execute binary file: Exec format error" (exit 126).
 TYPE2_RUNTIME_VERSION="20251108"
-case "${TOOL_ARCH}" in
+case "${ARCH_HINT}" in
+  x86_64|amd64) TYPE2_RUNTIME_ARCH=x86_64 ;;
+  aarch64|arm64) TYPE2_RUNTIME_ARCH=aarch64 ;;
+  *) echo "error: no pinned type2 runtime digest for target arch ${ARCH_HINT}" >&2; exit 1 ;;
+esac
+case "${TYPE2_RUNTIME_ARCH}" in
   x86_64) TYPE2_RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d" ;;
   aarch64) TYPE2_RUNTIME_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444" ;;
-  *) echo "error: no pinned type2 runtime digest for ${TOOL_ARCH}" >&2; exit 1 ;;
+  *) echo "error: no pinned type2 runtime digest for ${TYPE2_RUNTIME_ARCH}" >&2; exit 1 ;;
 esac
-RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/${TYPE2_RUNTIME_VERSION}/runtime-${TOOL_ARCH}"
-RUNTIME_FILE="${WORK}/runtime-${TOOL_ARCH}"
-echo "Fetching type2 runtime ${TYPE2_RUNTIME_VERSION} (${TOOL_ARCH})"
+# appimagetool still runs on the host (TOOL_ARCH); only the embedded runtime follows the target.
+RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/${TYPE2_RUNTIME_VERSION}/runtime-${TYPE2_RUNTIME_ARCH}"
+RUNTIME_FILE="${WORK}/runtime-${TYPE2_RUNTIME_ARCH}"
+echo "Fetching type2 runtime ${TYPE2_RUNTIME_VERSION} (${TYPE2_RUNTIME_ARCH})"
 curl -fsSL "${RUNTIME_URL}" -o "${RUNTIME_FILE}"
 ACTUAL_RUNTIME_SHA256="$(sha256sum "${RUNTIME_FILE}" | awk '{print $1}')"
 if [[ "${ACTUAL_RUNTIME_SHA256}" != "${TYPE2_RUNTIME_SHA256}" ]]; then
