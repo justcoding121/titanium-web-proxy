@@ -199,6 +199,74 @@ Allocation per operation is the MemoryDiagnoser `Allocated` column, managed byte
 
 Three machines disagreeing this widely is a signal about the design, not a per-OS quirk that can be tuned away per machine. The instruction for this unit was to say that plainly and stop, so that is what is recorded here: **no optimisation is proposed, none was attempted, and no candidate was started.** The numbers above are the measurement and nothing follows from them in this unit. The one thing that should travel with them is the scope: the macOS arm runs the portable receive path with no batch receive or segmented send, it puts 96.5 datagrams on the wire per transfer against linuxmini's 68.6 (the same 64.2 data datagrams, with the difference in acknowledgements), and its handshake is 6.9 times the platform's on a machine where the managed handshake itself costs about ten times what the same managed code costs on linuxmini (11.5 ms here against 1.18 ms recorded there), so the managed stack's own per-handshake cost dominates every cell here before any per-datagram work is reached. Whether that is one cause or several is a question for a later unit with a profile in hand, and it must be answered across all three machines at once, not per OS.
 
+#### macOS path-MTU search (datapath change, fingerprint-neutral)
+
+**Label: datapath, fingerprint-neutral.** Product commit `8e3c90794`. The record above ended on the counts, and this unit acts on one of them. It changes the datagram size the managed arm reaches on macOS and nothing else; it does not touch a handshake message, an acknowledgement threshold or a fingerprint profile, and no benchmark cell, `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` changed.
+
+**The defect, from code.** `UdpSocketTransport.PathProbeLimit` was `((Linux and offload on) or Windows send offload) and IPv4`, so on macOS it returned 0, the path-MTU search never started, and the managed arm stayed at 1200-byte datagrams. It is the bug class F3 fixed on Windows (`6298e5280`), and the counts below show the same signature: 96.5 datagrams per 64 KiB transfer against the platform's 57.8, with the managed data datagrams (64.2 per transfer) at 1200 bytes.
+
+**The fix.** One more term in the condition, `_macSearch`, set in the constructor to: the don't-fragment flag took on this socket, the socket is IPv4, and `UdpOffloadBatch.MacOsPathSearchEnabled(ProbeCeiling)`. The ceiling is the same `ProbeCeiling` of 1476 as on Linux and Windows, and the search never goes toward the loopback MTU (16384 on this machine). Nothing else is turned on: no batch read, no send offload, no GRO or GSO, `ReceiveQueued` still returns 0 and `UdpOffloadBatch.IsEnabled` is still false on macOS.
+
+**What the search does on a plain BSD socket, checked rather than assumed.** A probe is an ordinary `sendto` of a larger datagram, acknowledged or lost like any other packet. Two properties of the macOS socket decide whether that is safe, and both were measured on macmini with .NET sockets (a throwaway probe in `/tmp`, deleted):
+
+| Destination | Don't-fragment | 1472 | 1473 | 1476 | 1500 | 2000 | 8000 | 17000 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Loopback (MTU 16384) | on, `DontFragment` reads back true | arrives | not tried | arrives | arrives | arrives | arrives | `EMSGSIZE` |
+| A real 1500-MTU path (macmini en0 to linuxmini) | on | sent | **`EMSGSIZE` at the call** | **`EMSGSIZE`** | **`EMSGSIZE`** | **`EMSGSIZE`** | not tried | not tried |
+| The same path | off | sent | sent | sent | sent | sent | not tried | not tried |
+
+So with the flag on, the kernel refuses a probe above the interface MTU instead of cutting it into fragments, and the search cannot be fooled by fragments that arrive and look like a usable size; with the flag off, the kernel accepts the same probe (`sendto` returns the full length and it goes out fragmented), which could make a size above the interface MTU look usable, and that is why the term requires the flag to have taken. On the real path the table records what `sendto` returned; a receiver was not run there. The refused probe is thrown as `SocketException(MessageSize)` from the send call, so `SendAsync` now turns that one error, for a datagram larger than the 1200 base and at most `ProbeCeiling`, into a lost probe (it returns 0): nothing went out, loss detection returns the size to the confirmed one after the usual three tries, and the datagrams queued behind it in the same flush are not dropped by an exception. A refusal of anything else, including the 65507-byte datagram that `QuicUdpTransportTests` sends to check the maximum, still reaches the caller; a first version swallowed that one too and failed `BatchSizeFamilyAndAnOversizedDatagramAreEdges` on macmini, so the filter is part of the fix. On a real 1500-MTU path the ceiling of 1476 is above the 1472 an Ethernet payload carries, so the search there settles at 1472 through those refusals; the measurements below are loopback only and do not exercise that case end to end.
+
+`UdpOffloadBatch.MacOsPathSearchEnabled` also runs one probe per process: an ordinary loopback socket pair with the flag on carries a 1476-byte datagram intact. A failure turns the search off, which leaves the path at 1200.
+
+**`TITANIUM_UDP_OFFLOAD`.** On macOS `UdpOffloadBatch.IsEnabled` is always false (its probe is Linux-only), so the switch means nothing to the macOS send path itself. It still gates this search through its own property, as on the other platforms: with `TITANIUM_UDP_OFFLOAD=0` the managed arm is back at 96.5 datagrams per transfer and 1051.9 µs per transfer, the same as before the change.
+
+**Datagrams per 64 KiB transfer, managed arm, macmini, three sources.** Release, `~/.dotnet/dotnet` with `DYLD_LIBRARY_PATH=/opt/homebrew/lib` for each launch only, runtime 10.0.15, libmsquic 2.6.4, same machine and session, the build before and the build after. The first two rows are `probe quic-cell managed 8 20` and `probe quic-loop managed bulk 8`; the third is `netstat -s -p udp` taken around `probe quic-loop managed bulk 60 200 2000` (2,200 transfers including the warm-up).
+
+| Source | Before | After | Platform arm |
+| --- | ---: | ---: | ---: |
+| System IPv4 UDP counters (`quic-cell`), sent / received | 96.5 / 96.6 | **72.4 / 72.4** | 57.8 / 57.8 |
+| Managed path counters (`quic-cell`), sent datagrams / send syscalls | 96.6 / 96.6 | **72.4 / 72.4** | not counted |
+| `quic-loop managed bulk` counters, sent datagrams | 96.6 | **72.5** | not counted |
+| `netstat -s -p udp`, output / received | 96.4 / 96.5 | **72.4 / 72.5** | not run |
+| Data datagrams the listener received (`listener-datagrams`) | 64.2 | 48.1 | not counted |
+| ACK-only datagrams sent | 32.2 | 24.2 | not counted |
+| Send syscalls per transfer | 96.6 | 72.4 | not counted |
+| Thread-pool items per transfer | 103.2 | 77.8 | 15.0 |
+| All-thread bytes allocated per transfer (probe) | 80,532 | 76,804 | 67,691 |
+
+The three sources agree to a tenth of a datagram, and they agree with the Windows result of the same fix (96.4 to 72.4). The target moved from 96.5 toward the platform's 57.8 and stopped at 72.4: 24 fewer datagrams (-25%), 8 of them ACK-only, the same shape as Windows. The remaining 14.6 datagrams over the platform (72.4 against 57.8) are the acknowledgement-only datagrams (24.2 per transfer, one datagram per client wake, `client-datagrams-per-wake` 1.00), which the platform stack batches and this arm cannot, because macOS has no batch read. That is the F5b input and is not touched here. After the final code the same counts repeat (72.4 / 72.4, 72.5, netstat 72.5 / 72.5), so the measured build is the committed code. The platform arm's mean packet on the loopback interface is 1201 to 1202 bytes (IP header included) with 57.8 datagrams; this unit does not infer the platform's datagram size from that.
+
+**Fixed bulk cell, managed against platform, before and after.** `dotnet Titanium.Managed.Benchmarks.dll --filter '*QuicHandshakeBenchmarks*' '*QuicSmallFlowBenchmarks*' '*QuicBulkBenchmarks*'` from two separate clones of `069d8774b` (one unchanged, one with this change), each built and run from its own tree, `TITANIUM_QUIC_PLATFORM_LISTENER=1`, the child BenchmarkDotNet process launched fresh each time, nine launches per arm in alternating before and after order (launches 1 to 3 first, then 4 to 6, then 7 to 9 on the final code). Every figure is the median of the per-launch medians; the ratio is platform median over managed median. All 18 launches exited 0, all 108 result rows were present, and no benchmark was reported as failed: **0 failures**.
+
+Launches 7 to 9 (final code, the three launches that make the headline), per 64 KiB transfer:
+
+| Arm | Build | Median | p95 | Allocated | Failures |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Managed | before | 1215.8 µs | 1261.0 µs | 78.57 KB | 0 |
+| Managed | after | **936.2 µs** | 962.7 µs | 74.96 KB | 0 |
+| Platform | before | 452.9 µs | 519.7 µs | 66.23 KB | 0 |
+| Platform | after | 434.7 µs | 517.3 µs | 66.21 KB | 0 |
+
+Bulk ratio (platform over managed): **0.373 before, 0.464 after**, managed -23.0%. The managed launches do not overlap: before 1207.5 to 1236.3 µs, after 936.1 to 945.7 µs. Allocation is 3.6 KB lower per transfer because fewer datagrams are sent, and the stack's own share is still above the platform's (74.96 against 66.21 KB). Across all nine launches the managed median is 1227.6 µs before and 944.1 µs after (-23.1%), ratio 0.369 against 0.466, p95 1273.6 against 970.0 µs. Launches 1 to 3 ran in a noisier minute for this machine and are the widest: managed before 1546.8, 1581.8, 1304.6 µs, after 1149.4, 1148.1, 930.5 µs (ratio 0.278 against 0.383), and across all 18 launches the slowest managed after (1149.4 µs) is still below the fastest managed before (1199.9 µs). The platform median itself moves 400 to 510 µs from launch to launch, so the ratio's spread is the platform's as well as the managed arm's. The earlier record's 0.383 sits inside that range.
+
+Short cells, same launches, final code (launches 7 to 9), and all nine:
+
+| Cell | Arm | Before median | After median | After p95 | Allocated | Failures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Handshake, final code | Managed | 10597.0 µs | 10074.0 µs | 13228.0 µs | 179 KB (before 214 KB) | 0 |
+| Handshake, final code | Platform | 1647.0 µs | 1657.0 µs | 1688.0 µs | 117.07 KB | 0 |
+| 100-byte, final code | Managed | 113.2 µs | 114.0 µs | 118.8 µs | 64.91 KB | 0 |
+| 100-byte, final code | Platform | 115.3 µs | 113.3 µs | 130.1 µs | 65.07 KB | 0 |
+| Handshake, all nine | Managed | 10597.0 µs | 10074.0 µs | 12646.0 µs | 145 KB (before 174 KB) | 0 |
+| 100-byte, all nine | Managed | 113.2 µs | 114.0 µs | 121.2 µs | 64.91 KB | 0 |
+
+Handshake ratio 0.155 before and 0.164 after in launches 7 to 9 (0.156 and 0.165 over all nine; the record above had 0.144). 100-byte ratio 1.019 before and 0.994 after in launches 7 to 9 (0.982 and 0.979 over all nine; the record above had 0.994). Managed handshake -4.9% and managed 100-byte +0.7% over all nine launches (+0.7% in launches 7 to 9 too), both inside the launch-to-launch spread of those cells (managed handshake launch medians 9.3 to 11.4 ms, 100-byte 102 to 127 µs), and neither is a regression above 1%. The managed handshake's allocated column varies from 126 to 224 KB from launch to launch in both builds, and its `Exceptions` column from 4 to 82 per invocation in both, so neither moves with this change. The search cannot start in these cells: it waits for the handshake and 32 KiB of data, and the 100-byte cell moves 5 KB per invocation. To confirm that outside BenchmarkDotNet, five alternating 5 s runs of the Tier-1 loops, before and after: `probe quic-loop managed small` 71.0, 70.6, 69.7, 69.9, 69.9 µs against 70.2, 68.8, 70.4, 69.1, 69.5 µs (mean 70.2 against 69.6, -0.9%); `probe quic-handshake managed` 9171.6, 9144.7, 8949.7, 8837.4, 9043.2 µs against 9196.1, 8940.0, 9010.5, 9167.9, 9050.4 µs (mean 9029.3 against 9073.0, +0.5%). Both are within 1%.
+
+**Gates.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one `dotnet test` at a time, `TITANIUM_SOAK_SECONDS` unset, loopback ephemeral ports only: this Windows PC 250 passed, 0 failed with `TITANIUM_UDP_OFFLOAD` unset and again with it at `0`; linuxmini, in a separate clean clone at `8e3c90794` (the shared checkout and the other worktree were not touched, nothing stashed, reset, checked out or cleaned), 250 passed, 0 failed in both modes; macmini 249 passed with 1 skipped (`APlatformClientReachesTheManagedListener`, which needs the platform listener switch) and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and the same 249 passed, 1 skipped, 0 failed with it at `0`. The set includes the path-MTU, black-hole, simulator and Linux wire tests. `QuicLinuxWireTests.ALiveConnectionRaisesItsDatagramSizeToTheCapWhereTheOffloadIsOn` now also runs on macOS (its `PathSearchOn` includes the macOS search) and passes on macmini: both ends reach a `PathMtu` of 1476, and with the switch at `0` the same test asserts both stay at 1200. `pwsh tools/ci/preflight.ps1 -Mode build` passed, and `actionlint` passed.
+
+**Decision: KEEP.** Managed datagrams per transfer fell from 96.5 to 72.4 in all four sources; the fixed bulk cell improved 23% with non-overlapping launch ranges (the bar was "beyond the run-to-run spread"); handshake (-4.9%) and 100-byte (+0.7%) did not regress by more than 1% and the search cannot start inside them; there are no new failures, and the search did not collapse on macOS (the ceiling reached 1476 on both ends, and the loopback does not refuse a 1476-byte datagram). The bulk cell is still far from the 0.98 bar (0.464), and the remaining gap is the 24.2 ACK-only datagrams per transfer that a batch read would remove, which is F5b and is not part of this unit. Not claimed: that the search is exercised against a real 1500-MTU path by the QUIC stack (only the socket-level refusal is measured there), and no claim about the platform stack's datagram size.
+
 ## Direct (certain)
 
 Before numbers are the measurements already on record. After is filled when the fix is re-measured (3 runs, median).
