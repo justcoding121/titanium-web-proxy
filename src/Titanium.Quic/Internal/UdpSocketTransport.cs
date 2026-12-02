@@ -261,6 +261,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
     private const int CoalescedMessages = 16;
 
+    // The batch read that ended the last drain found the socket empty, so the next receive tries a batch read before it waits.
+    private bool _probedEmpty;
+
     public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         if (datagram.Length > MaximumDatagramSize)
@@ -520,7 +523,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         // Datagrams already cut out of an earlier read come first, with no system call.
-        return TakeOne(buffer.Span, fetch: false, out UdpReceived held)
+        bool again = _probedEmpty;
+        _probedEmpty = false;
+        return TakeOne(buffer.Span, fetch: again, out UdpReceived held)
             ? new ValueTask<UdpReceived>(held)
             : WaitCoalescedAsync(buffer, cancellationToken);
     }
@@ -652,6 +657,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                 batch ??= UdpOffloadBatch.RentReceiveBatch();
                 if (FetchCoalesced(batch) == 0)
                 {
+                    _probedEmpty = true;
                     return 0;
                 }
             }
