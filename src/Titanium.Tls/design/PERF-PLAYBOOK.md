@@ -2903,3 +2903,58 @@ Both ratios are above the Tier 2 figures (Windows 0.988, macOS 1.048). The quick
 **Unit gate.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one run at a time. Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini, in the detached worktree, the same 251 and 251. The shared checkout was not checked out, reset, or cleaned.
 
 **Decision.** Kept. Linux allocation is back at 66.3 KB and the mean sits on the median in every window, including the windows that started under load. Windows and macOS still take the queued drain. No revert.
+
+## Step 3: per-call AES-GCM, measured and reverted
+
+**Label: datapath, fingerprint-neutral. Reverted.** No transport parameter, connection id, Initial size, or acknowledgement-frequency change. The acknowledgement threshold stays 2. `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount`, and `OperationsPerInvoke` were not touched. `ManagedByDefault` was not flipped: managed stays off on Windows. The attempt is commit `7a71b410`. This section's commit reverts it. Ratio is platform divided by managed.
+
+The four changes were measured as one cipher, after a Windows check that picked the width. The round keys became an `[InlineArray(11)]` field of the cipher instead of a separate `Vector128<byte>[]`. GHASH became a three-product Karatsuba and the Gueron-Kounavis reduction (two carry-less multiplies by the public constant `0xC200000000000000`), and `Pclmulqdq.V256` computes two products at a time on the hot path. `Pclmulqdq.V512` compiles and is supported on linuxmini and this PC; it is not the hot path. `Aes.V256` and `Aes.V512` were not used: .NET 10 does not expose them. AES stays the counted four-block `Vector128` loop, AES-NI on x86 and `AESE` on Arm64. The counter is stored little endian in the last four bytes, incremented with an add of lane 3, and turned big endian with one fixed shuffle of those four bytes. Decrypt issues the unreduced GHASH products before the AES rounds, because the ciphertext is already in hand. `BulkEncrypt` and `BulkDecrypt` stay `[NoInlining]`. The disassembly of the loop showed `EncryptBlocks`, the product, and the reduction inlined into it, and no call inside it. Inlining that loop into `Crypt` is the shape that previously made a 1440-byte open about ten times slower, so `Bulk` was not inlined into `Crypt`.
+
+**What each change bought.** The inline keys remove one indirection per round and the heap array from `Create`. They do not show up in the cells: the 64 KiB transfer stayed at 66.3 KB, and the handshake stayed near 169 KB against the platform's 117 KB, so two key schedules are not the 53 KB handshake gap. The wide multiply was tried at 512 bits first. On this Zen 4 the 512-bit product lowers to two 256-bit multiplies plus a spill of both vectors on every 64-byte chunk, and Windows decrypt went from 0.515 µs to 0.567 µs. The hot path is two `V256` Karatsuba products, and `V512` remains in `VerifyWideGhashMatchesScalar`. A hand-unrolled nine-round AES form was compiled and then removed: Windows decrypt went from 0.515 µs to 0.531 µs, and the counted loop is what the numbers below measure. With that shape, Linux decrypt got slower (0.359 µs to 0.380 µs) and Windows decrypt did not move (0.515 µs). The old sixteen scalar products sit behind four-wide AES, and AES is the long pole, so fewer GHASH multiplies did not shorten the call. Encrypt and decrypt stayed within a few hundredths of a microsecond on every OS, so issuing GHASH before AES on decrypt did not show a separate win. `[SkipLocalsInit]` is on `Decrypt`, `Crypt`, both bulk methods, and the counter setup, and only where every stack slot is written before it is read. That needs `AllowUnsafeBlocks` on `Titanium.Quic`. The assembly still has no pointer code, and `BannedSymbols.txt` still forbids P/Invoke. Both left with the revert.
+
+**`probe gcm-micro`, 1440-byte payload, 21-byte associated data, managed / platform.** linuxmini had all 12 CPUs on `powersave` (`not_powersave=0`) for these windows and again after the bulk windows. This PC is the same Ryzen 5 7640HS. macmini is the Apple M1, native `~/.dotnet/dotnet` (Mach-O arm64), `DYLD_LIBRARY_PATH=/opt/homebrew/lib` on the launch only.
+
+| | Decrypt before | Decrypt after | Encrypt before | Encrypt after |
+| --- | ---: | ---: | ---: | ---: |
+| linuxmini | 0.359 / 0.597 | 0.380 / 0.706 | 0.376 / 0.592 | 0.370 / 0.707 |
+| Windows | 0.515 / 0.376 | 0.515 / 0.366 | 0.543 / 0.372 | 0.529 / 0.355 |
+| macmini | 0.434 / 3.106 | 0.422 / 3.088 | 0.367 / 2.836 | 0.357 / 2.816 |
+
+The Linux platform side moved (0.597 to 0.706), so the managed microseconds are the comparison: decrypt slower by 0.021 µs, encrypt flat. macOS decrypt is 0.012 µs faster, which cannot move a 1.8 ms handshake. Windows managed does not beat `BCrypt` (0.515 against 0.366). That is recorded as an option only. `ManagedByDefault` stays false on Windows.
+
+**linuxmini in-packet AEAD.** `probe quic-cell managed 8 20 0 0`, three windows, the old tree and the new tree alternating, both detached worktrees. The shared checkout was not checked out, reset, or cleaned. µs/call is `aead-us` divided by seals plus opens. G1a's 0.493 µs was a different session. The same-session old median is 0.457 µs/call.
+
+| | Old | New |
+| --- | ---: | ---: |
+| Wall, µs | 142.9, 168.6, 155.1 | 226.7, 162.1, 155.2 |
+| AEAD µs/call | 0.431, 0.457, 0.460 | 0.496, 0.470, 0.453 |
+| **Median µs/call** | **0.457** | **0.470** |
+| Allocation, bytes | 66,266, 66,346, 66,328 | 66,350, 66,300, 66,333 |
+
+The first new window is a loaded tail (wall 226.7 µs, and the load was 6.82 after it). The third windows match on the wall (155.1 against 155.2) and the call is 0.460 against 0.453. The median went from 0.457 to 0.470. That is not a cut. Allocation did not move.
+
+**linuxmini Tier 1 bulk, the new tree.** `probe quic-loop`, 6 seconds, three windows, managed then platform, `TITANIUM_QUIC_PLATFORM_LISTENER=1` on the platform arm. Load at the starts was 1.97, 2.43 and 3.20.
+
+| Window | Managed µs | Platform µs | Ratio | Managed bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 161.5 | 134.8 | 0.835 | 66,291 |
+| 2 | 154.1 | 126.3 | 0.820 | 66,277 |
+| 3 | 146.6 | 126.4 | 0.862 | 66,272 |
+
+The median of the three ratios is **0.835**, against the open cell **0.834**. A 3% move would have taken the ratio to about 0.859, and one window at 0.862 does not do that: the managed time and the platform time both fell together as the run went on. Allocation stayed 66.3 KB. The bulk bar is not cleared.
+
+**macmini handshake.** Three BenchmarkDotNet launches of `QuicHandshakeBenchmarks` only, `TITANIUM_QUIC_PLATFORM_LISTENER=1`, `DYLD_LIBRARY_PATH=/opt/homebrew/lib` on each launch. `QuicListener.IsSupported` was false without that variable and true with it, in the same native `dotnet`. Load at the three launches was 1.74, 1.85 and 1.88. The figure is the median of the three launch medians, which is how the 0.933 cell was taken.
+
+| Launch | Platform median | Managed median | Managed allocated |
+| --- | ---: | ---: | ---: |
+| 1 | 1.695 ms | 1.728 ms | 168.97 KB |
+| 2 | 1.696 ms | 1.762 ms | 181.15 KB |
+| 3 | 1.682 ms | 1.787 ms | 147.79 KB |
+
+Platform median of medians 1.695 ms, managed 1.762 ms, ratio **0.962**. The platform allocation is 117.02 KB on every launch. The median of the three launch means is 1.719 ms and 1.763 ms, ratio 0.975. The open cell is 0.933 (managed 1.799 ms, 170.2 KB against 117.0 KB). Neither reading reaches 0.98, and the allocation did not come down: the median managed allocation is 168.97 KB. The 0.012 µs micro gain is not a handshake recovery.
+
+**Correctness, on the attempt, before the revert.** `QuicManagedAesGcmTests` is the NIST cases, the full Wycheproof AES-GCM set, every length from 0 to 300, and a new test that checks the 256-bit and 512-bit products against the scalar Karatsuba product and then checks long buffers (64, 65, 128, 1440, 4096) against platform `AesGcm`, including an in-place decrypt. 8 passed and 0 failed on Windows, on linuxmini, and on macmini. On macmini the test asserts `Arm.Aes` and `Arm.AdvSimd` and fails if they are missing, so the Arm64 path executed; it was not a compile-only check. `probe gcm-micro` printed that the managed cipher and the platform cipher agreed on the sealed and opened bytes on all three systems. Constant-time review, also in the message of `7a71b410`: every instruction that touches the key, the keystream, the hash key or the data is AESENC, AESENCLAST, AESKEYGENASSIST, AESE, AESMC, PCLMULQDQ, VPCLMULQDQ or PMULL, a fixed lane shuffle, a lane shift, an add of the public counter, or an XOR. None of them depends on the operand. There is no table and no branch or loop bound that depends on the key, the nonce or the data. Loop bounds are the public lengths, and the 128/256/512-bit multiply choice is a CPU feature. The reduction multiplies by the public constant `0xC200000000000000`. The byte reversal and the counter-word reversal are fixed shuffles. On Arm the key schedule takes SubWord from AESE. The tag compare is `CryptographicOperations.FixedTimeEquals`, and a failed tag clears the plaintext. The round keys and the hash-key powers live in the object and `Dispose` clears them. `SkipLocalsInit` is only where every stack slot is written before it is read. No test was weakened. The revert is the speed bar, not a failing test.
+
+**Unit gate, the reverted tree.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one run at a time, `TITANIUM_UDP_OFFLOAD` unset and then `=0`. Windows 251 passed and 0 failed, both runs. linuxmini 251 passed and 0 failed, both runs, in the shared checkout at `087a03be8` (clean; not checked out, reset, or cleaned). macmini 251 passed and 0 failed, both runs, native `dotnet`, `DYLD_LIBRARY_PATH=/opt/homebrew/lib` so MsQuic loaded. The product code of the revert is that tree; this commit only adds this section.
+
+**Decision.** Reverted. The in-packet call did not get cheaper (0.457 µs to 0.470 µs in the same session), linuxmini bulk stayed at 0.835 against 0.834, and the macOS handshake stayed under 0.98 (0.962 on the launch medians, 0.975 on the launch means) with the allocation still near 169 KB. Windows managed does not beat `BCrypt`, so the Windows default stays the platform cipher.
