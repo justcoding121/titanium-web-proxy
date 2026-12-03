@@ -67,10 +67,10 @@ internal sealed class QuicManagedAesGcm : IDisposable
         || (ArmAes.IsSupported && ArmAdvSimd.IsSupported);
 
     /// <summary>
-    /// True when a new protector may use this class. The default is per platform: managed on Linux, the platform <see cref="AesGcm"/> on Windows and on
-    /// macOS (macOS is unmeasured, so it is not switched). <c>TITANIUM_MANAGED_AESGCM</c> overrides the default in both directions: 1, true, on or yes
-    /// forces the managed cipher, 0, false, off or no forces the platform one, and unset, empty or any other value keeps the platform default.
-    /// FIPS mode and the missing instructions are hard gates the switch and the default cannot override.
+    /// True when a new protector may use this class. The default is per platform: managed on Linux and on macOS, the platform <see cref="AesGcm"/> on
+    /// Windows. <c>TITANIUM_MANAGED_AESGCM</c> overrides the default in both directions: 1, true, on or yes forces the managed cipher, 0, false, off or
+    /// no forces the platform one, and unset, empty or any other value keeps the platform default. FIPS mode and the missing instructions are hard
+    /// gates the switch and the default cannot override. FIPS is checked first.
     /// </summary>
     internal static bool Enabled
     {
@@ -85,8 +85,8 @@ internal sealed class QuicManagedAesGcm : IDisposable
         }
     }
 
-    /// <summary>The per-platform default, computed in this one place: managed on Linux only. Windows and macOS default to the platform cipher.</summary>
-    internal static bool ManagedByDefault => OperatingSystem.IsLinux();
+    /// <summary>The per-platform default, computed in this one place: managed on Linux and macOS. Windows defaults to the platform cipher.</summary>
+    internal static bool ManagedByDefault => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
 
     /// <summary>
     /// The decision, on its own, so a test can ask it about a switch value, a FIPS state and a platform default without changing the machine.

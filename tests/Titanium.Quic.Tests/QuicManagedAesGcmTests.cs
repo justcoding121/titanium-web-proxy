@@ -243,13 +243,13 @@ public sealed class QuicManagedAesGcmTests
     {
         const bool Linux = true;
         const bool Windows = false;
-        const bool MacOS = false;
+        const bool MacOS = true;
 
-        // Per-platform default when the switch is unset: managed on Linux, platform on Windows, platform on macOS. The platform is passed in, so
+        // Per-platform default when the switch is unset: managed on Linux, platform on Windows, managed on macOS. The platform is passed in, so
         // one machine asserts all three.
         Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false, managedByDefault: Linux), "Linux unset is managed");
         Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false, managedByDefault: Windows), "Windows unset is platform");
-        Assert.IsFalse(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false, managedByDefault: MacOS), "macOS unset is platform");
+        Assert.IsTrue(QuicManagedAesGcm.PolicyAllows(supported: true, null, fipsEnabled: false, managedByDefault: MacOS), "macOS unset is managed");
 
         // Empty, blank and unrecognised values are the same as unset: the platform default.
         foreach (string? value in new string?[] { string.Empty, "  ", "2", "enabled", "y", "maybe" })
@@ -317,20 +317,20 @@ public sealed class QuicManagedAesGcmTests
         using QuicPacketProtector platform = QuicPacketProtector.FromSecret(secret);
         Assert.IsFalse(platform.UsesManagedAead, "a policy that says no (the switch not explicitly on, no instructions, or FIPS) builds the platform cipher");
 
-        // The real, unforced policy is per platform with the switch as a two-way override: unset (or unrecognised) is managed on Linux and the
-        // platform cipher on Windows and macOS; 1/true/on/yes forces managed and 0/false/off/no forces platform on every OS. The instructions and
-        // FIPS stay hard gates. This holds in a run with the switch unset, with =1 and with =0.
+        // The real, unforced policy is per platform with the switch as a two-way override: unset (or unrecognised) is managed on Linux and macOS and
+        // the platform cipher on Windows; 1/true/on/yes forces managed and 0/false/off/no forces platform on every OS. The instructions and FIPS
+        // stay hard gates, and FIPS is checked first. This holds in a run with the switch unset, with =1 and with =0.
         QuicManagedAesGcm.UseForTest(null);
         string? switchValue = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM");
         string? trimmedSwitch = switchValue?.Trim();
         bool switchOn = trimmedSwitch is not null && Array.Exists(["1", "true", "on", "yes"], v => string.Equals(v, trimmedSwitch, StringComparison.OrdinalIgnoreCase));
         bool switchOff = trimmedSwitch is not null && Array.Exists(["0", "false", "off", "no"], v => string.Equals(v, trimmedSwitch, StringComparison.OrdinalIgnoreCase));
-        bool platformDefault = OperatingSystem.IsLinux();
+        bool platformDefault = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
         bool wantsManaged = switchOn || (!switchOff && platformDefault);
         bool expectManaged = wantsManaged && QuicManagedAesGcm.IsSupported && !Titanium.Tls.FipsEnvironment.IsEnabled();
         using QuicPacketProtector real = QuicPacketProtector.FromSecret(secret);
         Assert.AreEqual(expectManaged, real.UsesManagedAead, $"unforced policy with TITANIUM_MANAGED_AESGCM={(switchValue ?? "(unset)")} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}");
-        Assert.AreEqual(QuicManagedAesGcm.ManagedByDefault, platformDefault, "the one place that computes the platform default is Linux only");
+        Assert.AreEqual(QuicManagedAesGcm.ManagedByDefault, platformDefault, "the one place that computes the platform default is Linux and macOS");
 
         Assert.AreEqual(expectManaged, QuicManagedAesGcm.Enabled);
 
