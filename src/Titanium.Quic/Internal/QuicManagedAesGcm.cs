@@ -560,8 +560,17 @@ internal sealed class QuicManagedAesGcm : IDisposable
             return;
         }
 
-        // Arm has no key-generation assist. SubWord comes from AESE with a zero round key: with the same word in all four columns ShiftRows changes
-        // nothing, so the instruction leaves SubBytes of each byte, in constant time and without a table.
+        // Arm has no key-generation assist. One schedule, shared with header protection.
+        WriteArmRoundKeys(key, _round);
+    }
+
+    /// <summary>
+    /// AES-128 round keys on Arm. SubWord comes from AESE with a zero round key: with the same word in all four columns ShiftRows changes nothing, so
+    /// the instruction leaves SubBytes of each byte, in constant time and without a table. The branch follows the word index, which is public. Header
+    /// protection calls this rather than carrying a second schedule. <paramref name="rounds"/> receives the eleven round keys.
+    /// </summary>
+    internal static void WriteArmRoundKeys(ReadOnlySpan<byte> key, Span<Vector128<byte>> rounds)
+    {
         Span<uint> words = stackalloc uint[4 * (Rounds + 1)];
         for (int i = 0; i < 4; i++)
         {
@@ -583,7 +592,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
         for (int r = 0; r <= Rounds; r++)
         {
-            _round[r] = Vector128.Create(words[4 * r], words[(4 * r) + 1], words[(4 * r) + 2], words[(4 * r) + 3]).AsByte();
+            rounds[r] = Vector128.Create(words[4 * r], words[(4 * r) + 1], words[(4 * r) + 2], words[(4 * r) + 3]).AsByte();
         }
 
         CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(words));

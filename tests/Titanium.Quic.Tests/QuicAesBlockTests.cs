@@ -1,6 +1,9 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ArmAdvSimd = System.Runtime.Intrinsics.Arm.AdvSimd;
+using ArmAes = System.Runtime.Intrinsics.Arm.Aes;
 
 namespace Titanium.Quic.Tests;
 
@@ -47,6 +50,39 @@ public sealed class QuicAesBlockTests
             aes.EncryptEcb(plain, reference, PaddingMode.None);
             block.Encrypt(plain, fast);
             CollectionAssert.AreEqual(reference, fast);
+        }
+    }
+
+    [TestMethod]
+    public void ArmPathMatchesTheFallbackMaskOnRandomKeysAndBlocks()
+    {
+        bool arm = ArmAes.IsSupported && ArmAdvSimd.IsSupported;
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+        {
+            Assert.IsTrue(arm, "Arm64 executes the AESE header-protection path");
+            Assert.IsTrue(QuicAesBlock.IsSupported);
+        }
+
+        if (!arm)
+        {
+            return;
+        }
+
+        byte[] key = new byte[16];
+        byte[] plain = new byte[16];
+        byte[] fast = new byte[16];
+        byte[] reference = new byte[16];
+        for (int i = 0; i < 2000; i++)
+        {
+            RandomNumberGenerator.Fill(key);
+            RandomNumberGenerator.Fill(plain);
+            QuicAesBlock block = QuicAesBlock.TryCreate(key)!;
+            Assert.IsTrue(block.UsesArmInstructions, "the Arm path produced this mask");
+            using var aes = Aes.Create();
+            aes.Key = key;
+            aes.EncryptEcb(plain, reference, PaddingMode.None);
+            block.Encrypt(plain, fast);
+            CollectionAssert.AreEqual(reference, fast, "the Arm mask matches Aes.EncryptEcb");
         }
     }
 
