@@ -615,6 +615,9 @@ internal sealed class QuicConnectionSession : IDisposable
     // A datagram never exceeds the transport maximum, which is below this. A batch stops here and the next round continues.
     private const int DrainRoom = 2048;
 
+    // The most datagrams one wake of the client loop handles. The same bound as the listener batch and the Linux batch read.
+    private const int MaxReceiveBatch = 32;
+
     /// <summary>Polls datagrams into one buffer and records one slice per datagram. <paramref name="more"/> is true when the batch stopped for space.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int Drain(byte[] buffer, ReadOnlyMemory<byte>[] slices, out bool more)
@@ -709,17 +712,51 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
-                    if (QuicPathCounters.Enabled)
+                    // The datagram that woke this wait, then whatever is already queued behind it, are one batch. The hold is the listener's:
+                    // one release acknowledges them together when the threshold is met. One notification for the batch, so a datagram that
+                    // delivered no stream bytes does not wake a reader of its own. An empty queue costs one non-blocking check and nothing else.
+                    int taken = 1;
+                    PathInfo path = CurrentPath();
+                    try
                     {
-                        QuicPathCounters.ClientPass(1);
+                        Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+                        while (taken < MaxReceiveBatch && !cancellationToken.IsCancellationRequested && _transport.DatagramPending)
+                        {
+                            int queued = _transport.ReceiveQueued(MaxReceiveBatch - taken);
+                            if (queued <= 0)
+                            {
+                                break;
+                            }
+
+                            try
+                            {
+                                for (int i = 0; i < queued; i++)
+                                {
+                                    Handle(_transport.QueuedDatagram(i), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+                                }
+                            }
+                            finally
+                            {
+                                _transport.ReleaseQueued();
+                            }
+
+                            taken += queued;
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseAcknowledgement();
                     }
 
-                    PathInfo path = CurrentPath();
-                    Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow());
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ClientPass(taken);
+                    }
+
                     NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);
 #if QUIC_TRACE
-                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, 1);
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)

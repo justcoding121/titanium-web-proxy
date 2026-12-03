@@ -101,6 +101,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // Storage for the batch read. Null when the offload is off or this is not Linux.
     private LinuxUdp.ReceiveBatch? _batch;
 
+    // Storage for the non-blocking drain on Windows and macOS. Null when that drain is not holding datagrams.
+    private PlainReceiveBatch? _plainBatch;
+
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
@@ -617,7 +620,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         if (_batchMode != 1)
         {
-            return 0;
+            return ReceiveQueuedPlain(limit);
         }
 
         // A slice holds 65536 bytes and the largest UDP payload is 65527, so no datagram is cut short.
@@ -640,6 +643,95 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         return count;
+    }
+
+    // macOS MSG_DONTWAIT. A read past the queue returns EAGAIN, and the socket's blocking mode is left as the rest of the transport set it.
+    private const SocketFlags MacDontWait = (SocketFlags)0x80;
+
+    /// <summary>
+    /// Takes datagrams the socket already holds on Windows and macOS. The socket is non-blocking for the read (it already is when the Windows send
+    /// offload is on), and the read stops at <see cref="SocketError.WouldBlock"/>, so an empty queue does not wait. Linux keeps the <c>recvmmsg</c> path,
+    /// and anywhere else this returns zero, which is the portable path the caller already has.
+    /// </summary>
+    private int ReceiveQueuedPlain(int limit)
+    {
+        if (limit <= 0 || _socket.AddressFamily != AddressFamily.InterNetwork || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()))
+        {
+            return 0;
+        }
+
+        bool restoreBlocking = false;
+        SocketFlags flags = SocketFlags.None;
+        if (OperatingSystem.IsMacOS())
+        {
+            flags = MacDontWait;
+        }
+        else if (_socket.Blocking)
+        {
+            // Overlapped receives do not use this flag. It is put back before the next one is posted, including when the drain throws.
+            try
+            {
+                _socket.Blocking = false;
+                restoreBlocking = true;
+            }
+            catch (SocketException)
+            {
+                return 0;
+            }
+            catch (ObjectDisposedException)
+            {
+                return 0;
+            }
+        }
+
+        try
+        {
+            return DrainPlain(limit, flags);
+        }
+        finally
+        {
+            if (restoreBlocking)
+            {
+                try
+                {
+                    _socket.Blocking = true;
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    private int DrainPlain(int limit, SocketFlags flags)
+    {
+        PlainReceiveBatch batch = _plainBatch ?? PlainReceiveBatch.Rent();
+        _plainBatch = null;
+        try
+        {
+            int count = batch.Fill(_socket, limit, flags, out int reads, out int stops);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReceiveFrom(reads, stops);
+            }
+
+            if (count == 0)
+            {
+                PlainReceiveBatch.Return(batch);
+                return 0;
+            }
+
+            _plainBatch = batch;
+            return count;
+        }
+        catch
+        {
+            PlainReceiveBatch.Return(batch);
+            throw;
+        }
     }
 
     private int ReceiveQueuedCoalesced(int limit)
@@ -669,6 +761,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public void ReleaseQueued()
     {
+        if (_plainBatch is not null)
+        {
+            PlainReceiveBatch held = _plainBatch;
+            _plainBatch = null;
+            PlainReceiveBatch.Return(held);
+            return;
+        }
+
         if (_gro)
         {
             // Datagrams the read has not handed out yet stay in the batch for the next read.
@@ -688,12 +788,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    public ReadOnlySpan<byte> QueuedDatagram(int index) => _gro ? _batch!.Taken(index) : _batch!.Datagram(index);
+    public ReadOnlySpan<byte> QueuedDatagram(int index) => _plainBatch is not null ? _plainBatch.Datagram(index) : _gro ? _batch!.Taken(index) : _batch!.Datagram(index);
 
     public IPEndPoint QueuedRemote(int index)
     {
         Span<byte> raw = stackalloc byte[4];
-        int port = _gro ? _batch!.TakenRemoteAddress(index, raw) : _batch!.RemoteAddress(index, raw);
+        int port = _plainBatch is not null
+            ? _plainBatch.RemoteAddress(index, raw)
+            : _gro ? _batch!.TakenRemoteAddress(index, raw) : _batch!.RemoteAddress(index, raw);
         return EndpointFor(raw, port);
     }
 
@@ -738,6 +840,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public void Dispose()
     {
+        PlainReceiveBatch? plain = _plainBatch;
+        _plainBatch = null;
+        if (plain is not null)
+        {
+            PlainReceiveBatch.Return(plain);
+        }
+
         _socket.Dispose();
         if (_gro)
         {
@@ -1028,5 +1137,140 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         void IValueTaskSource<UdpReceived>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _core.OnCompleted(continuation, state, token, flags);
+    }
+
+    /// <summary>
+    /// Datagrams a Windows or macOS socket already holds. One slice per datagram, the source address kept beside it, rented from a pool, which is the
+    /// shape <see cref="LinuxUdp.ReceiveBatch"/> gives the caller on Linux. A read stops when the socket would block, so the queue is drained and not waited on.
+    /// </summary>
+    private sealed class PlainReceiveBatch
+    {
+        private const int Capacity = LinuxUdp.ReceiveBatch.Capacity;
+
+        private const int SliceBytes = LinuxUdp.ReceiveBatch.SliceBytes;
+
+        private static readonly PlainReceiveBatch?[] Pool = new PlainReceiveBatch?[8];
+
+        private readonly byte[] _storage = GC.AllocateUninitializedArray<byte>(Capacity * SliceBytes);
+
+        private readonly int[] _lengths = new int[Capacity];
+
+        private readonly byte[] _addresses = new byte[Capacity * 4];
+
+        private readonly int[] _ports = new int[Capacity];
+
+        private readonly SocketAddress _address = new(AddressFamily.InterNetwork);
+
+        private int _count;
+
+        internal static PlainReceiveBatch Rent()
+        {
+            for (int i = 0; i < Pool.Length; i++)
+            {
+                PlainReceiveBatch? held = Volatile.Read(ref Pool[i]);
+                if (held is not null && Interlocked.CompareExchange(ref Pool[i], null, held) == held)
+                {
+                    return held;
+                }
+            }
+
+            return new PlainReceiveBatch();
+        }
+
+        internal static void Return(PlainReceiveBatch batch)
+        {
+            batch._count = 0;
+            for (int i = 0; i < Pool.Length; i++)
+            {
+                if (Volatile.Read(ref Pool[i]) is null && Interlocked.CompareExchange(ref Pool[i], batch, null) is null)
+                {
+                    return;
+                }
+            }
+        }
+
+        internal ReadOnlySpan<byte> Datagram(int index) => _storage.AsSpan(index * SliceBytes, _lengths[index]);
+
+        internal int RemoteAddress(int index, Span<byte> address)
+        {
+            _addresses.AsSpan(index * 4, 4).CopyTo(address);
+            return _ports[index];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int Fill(Socket socket, int limit, SocketFlags flags, out int reads, out int stops)
+        {
+            reads = 0;
+            stops = 0;
+            _count = 0;
+            if (limit > Capacity)
+            {
+                limit = Capacity;
+            }
+
+            if (limit <= 0)
+            {
+                return 0;
+            }
+
+            int interrupted = 0;
+            while (_count < limit)
+            {
+                // Nothing queued is the WouldBlock condition. Checking it first keeps the refusing read from throwing on the short cells, where a
+                // burst is one datagram and the drain that follows it is empty. A read that still refuses is the same stop.
+                bool empty;
+                try
+                {
+                    empty = socket.Available == 0;
+                }
+                catch (SocketException)
+                {
+                    empty = false;
+                }
+
+                if (empty)
+                {
+                    stops++;
+                    break;
+                }
+
+                _address.Size = _address.Buffer.Length;
+                int read;
+                try
+                {
+                    read = socket.ReceiveFrom(_storage.AsSpan(_count * SliceBytes, SliceBytes), flags, _address);
+                }
+                catch (SocketException exception) when (exception.SocketErrorCode == SocketError.WouldBlock)
+                {
+                    stops++;
+                    break;
+                }
+                catch (SocketException exception) when (exception.SocketErrorCode == SocketError.Interrupted)
+                {
+                    if (++interrupted > 4)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+                catch (SocketException)
+                {
+                    // A read the socket will not do is the same as an empty queue. The caller keeps the datagram it already took,
+                    // which is what it did before this drain existed.
+                    stops++;
+                    break;
+                }
+
+                reads++;
+                ReadOnlySpan<byte> raw = _address.Buffer.Span;
+                _ports[_count] = (raw[2] << 8) | raw[3];
+                raw.Slice(4, 4).CopyTo(_addresses.AsSpan(_count * 4, 4));
+                _lengths[_count] = read;
+                _count++;
+            }
+
+            return _count;
+        }
     }
 }

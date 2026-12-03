@@ -37,6 +37,11 @@ internal static class QuicPathCounters
 
     private static long _aeadTicks;
 
+    // PROBE-ONLY. Successful non-blocking ReceiveFrom reads, and the drains that stopped because the socket would block.
+    private static long _receiveFromReads;
+
+    private static long _receiveFromStops;
+
     /// <summary>Gets or sets whether the counters count. A probe sets this before it opens a connection.</summary>
     internal static bool Enabled { get; set; }
 
@@ -67,6 +72,20 @@ internal static class QuicPathCounters
     {
         Interlocked.Increment(ref _sendCalls);
         Interlocked.Add(ref _sentDatagrams, datagrams);
+    }
+
+    /// <summary>PROBE-ONLY. Counts non-blocking <c>ReceiveFrom</c> reads and the drains that stopped on <c>WouldBlock</c>.</summary>
+    internal static void ReceiveFrom(int reads, int stops)
+    {
+        if (reads != 0)
+        {
+            Interlocked.Add(ref _receiveFromReads, reads);
+        }
+
+        if (stops != 0)
+        {
+            Interlocked.Add(ref _receiveFromStops, stops);
+        }
     }
 
     /// <summary>
@@ -103,7 +122,9 @@ internal static class QuicPathCounters
         Interlocked.Read(ref _aeadOpens),
         Interlocked.Read(ref _aeadSealBytes),
         Interlocked.Read(ref _aeadOpenBytes),
-        Interlocked.Read(ref _aeadTicks));
+        Interlocked.Read(ref _aeadTicks),
+        Interlocked.Read(ref _receiveFromReads),
+        Interlocked.Read(ref _receiveFromStops));
 
     internal readonly record struct Snapshot(
         long ListenerDatagrams,
@@ -119,7 +140,9 @@ internal static class QuicPathCounters
         long AeadOpens,
         long AeadSealBytes,
         long AeadOpenBytes,
-        long AeadTicks)
+        long AeadTicks,
+        long ReceiveFromReads,
+        long ReceiveFromStops)
     {
         internal Snapshot Since(Snapshot earlier) => new(
             ListenerDatagrams - earlier.ListenerDatagrams,
@@ -135,6 +158,8 @@ internal static class QuicPathCounters
             AeadOpens - earlier.AeadOpens,
             AeadSealBytes - earlier.AeadSealBytes,
             AeadOpenBytes - earlier.AeadOpenBytes,
-            AeadTicks - earlier.AeadTicks);
+            AeadTicks - earlier.AeadTicks,
+            ReceiveFromReads - earlier.ReceiveFromReads,
+            ReceiveFromStops - earlier.ReceiveFromStops);
     }
 }

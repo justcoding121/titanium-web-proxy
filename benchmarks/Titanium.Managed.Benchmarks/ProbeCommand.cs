@@ -229,7 +229,8 @@ internal static class ProbeCommand
                 $"quic-loop counters per-op: listener-datagrams={counters.ListenerDatagrams / perOp:F1} listener-wakes={counters.ListenerWakes / perOp:F1} listener-datagrams-per-wake={(double)counters.ListenerDatagrams / listenerWakes:F2} "
                 + $"client-datagrams={counters.ClientDatagrams / perOp:F1} client-wakes={counters.ClientWakes / perOp:F1} client-datagrams-per-wake={(double)counters.ClientDatagrams / clientWakes:F2} "
                 + $"ack-only-sent={counters.AckOnlyDatagrams / perOp:F1} reader-notifies={counters.ReaderNotifies / perOp:F1} reader-wakeups={counters.ReaderResumes / perOp:F1} "
-                + $"send-syscalls={counters.SendCalls / perOp:F1} sent-datagrams={counters.SentDatagrams / perOp:F1} threadpool-items={poolItems / perOp:F1}");
+                + $"send-syscalls={counters.SendCalls / perOp:F1} sent-datagrams={counters.SentDatagrams / perOp:F1} threadpool-items={poolItems / perOp:F1} "
+                + $"receive-from={counters.ReceiveFromReads / perOp:F1} receive-from-stop={counters.ReceiveFromStops / perOp:F1}");
         }
         else
         {
@@ -294,7 +295,8 @@ internal static class ProbeCommand
             Console.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
                 $"quic-handshake counters per-handshake: listener-datagrams={counters.ListenerDatagrams / (double)count:F2} listener-wakes={counters.ListenerWakes / (double)count:F2} client-datagrams={counters.ClientDatagrams / (double)count:F2} "
-                + $"client-wakes={counters.ClientWakes / (double)count:F2} ack-only-sent={counters.AckOnlyDatagrams / (double)count:F2} send-syscalls={counters.SendCalls / (double)count:F2} sent-datagrams={counters.SentDatagrams / (double)count:F2}"));
+                + $"client-wakes={counters.ClientWakes / (double)count:F2} ack-only-sent={counters.AckOnlyDatagrams / (double)count:F2} send-syscalls={counters.SendCalls / (double)count:F2} sent-datagrams={counters.SentDatagrams / (double)count:F2} "
+                + $"receive-from={counters.ReceiveFromReads / (double)count:F2} receive-from-stop={counters.ReceiveFromStops / (double)count:F2}"));
         }
     }
 
