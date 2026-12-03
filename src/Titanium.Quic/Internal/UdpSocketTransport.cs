@@ -163,7 +163,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public int MaximumDatagramSize { get; }
 
-    public bool DatagramPending => _socket.Available > 0 || (_gro && _batch is { HasPending: true });
+    public bool DatagramPending =>
+        (OperatingSystem.IsMacOS() ? _socket.Poll(0, SelectMode.SelectRead) : _socket.Available > 0)
+        || (_gro && _batch is { HasPending: true });
 
     /// <summary>
     /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
@@ -1210,12 +1212,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             int interrupted = 0;
             while (_count < limit)
             {
-                // Nothing queued is the WouldBlock condition. Checking it first keeps the refusing read from throwing on the short cells, where a
-                // burst is one datagram and the drain that follows it is empty. A read that still refuses is the same stop.
+                // Nothing queued is the WouldBlock condition. Poll is the check on macOS: Available there flickers to zero while datagrams are still queued.
                 bool empty;
                 try
                 {
-                    empty = socket.Available == 0;
+                    empty = OperatingSystem.IsMacOS()
+                        ? !socket.Poll(0, SelectMode.SelectRead)
+                        : socket.Available == 0;
                 }
                 catch (SocketException)
                 {
