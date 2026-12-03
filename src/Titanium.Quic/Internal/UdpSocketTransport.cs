@@ -645,12 +645,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         return count;
     }
 
-    // macOS MSG_DONTWAIT. A read past the queue returns EAGAIN, and the socket's blocking mode is left as the rest of the transport set it.
-    private const SocketFlags MacDontWait = (SocketFlags)0x80;
-
     /// <summary>
     /// Takes datagrams the socket already holds on Windows and macOS. The socket is non-blocking for the read (it already is when the Windows send
-    /// offload is on), and the read stops at <see cref="SocketError.WouldBlock"/>, so an empty queue does not wait. Linux keeps the <c>recvmmsg</c> path,
+    /// offload is on), and the read stops at <see cref="SocketError.WouldBlock"/>, so an empty queue does not wait. <c>ReceiveFrom</c> rejects
+    /// <c>MSG_DONTWAIT</c>, so a socket that is still blocking is switched for the drain and put back. Linux keeps the <c>recvmmsg</c> path,
     /// and anywhere else this returns zero, which is the portable path the caller already has.
     /// </summary>
     private int ReceiveQueuedPlain(int limit)
@@ -661,12 +659,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         bool restoreBlocking = false;
-        SocketFlags flags = SocketFlags.None;
-        if (OperatingSystem.IsMacOS())
-        {
-            flags = MacDontWait;
-        }
-        else if (_socket.Blocking)
+        if (_socket.Blocking)
         {
             // Overlapped receives do not use this flag. It is put back before the next one is posted, including when the drain throws.
             try
@@ -686,7 +679,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         try
         {
-            return DrainPlain(limit, flags);
+            return DrainPlain(limit, SocketFlags.None);
         }
         finally
         {
@@ -788,14 +781,33 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    public ReadOnlySpan<byte> QueuedDatagram(int index) => _plainBatch is not null ? _plainBatch.Datagram(index) : _gro ? _batch!.Taken(index) : _batch!.Datagram(index);
+    public ReadOnlySpan<byte> QueuedDatagram(int index)
+    {
+        if (_plainBatch is not null)
+        {
+            return _plainBatch.Datagram(index);
+        }
+
+        LinuxUdp.ReceiveBatch? batch = _batch;
+        ObjectDisposedException.ThrowIf(batch is null, typeof(UdpSocketTransport));
+        return _gro ? batch.Taken(index) : batch.Datagram(index);
+    }
 
     public IPEndPoint QueuedRemote(int index)
     {
         Span<byte> raw = stackalloc byte[4];
-        int port = _plainBatch is not null
-            ? _plainBatch.RemoteAddress(index, raw)
-            : _gro ? _batch!.TakenRemoteAddress(index, raw) : _batch!.RemoteAddress(index, raw);
+        int port;
+        if (_plainBatch is not null)
+        {
+            port = _plainBatch.RemoteAddress(index, raw);
+        }
+        else
+        {
+            LinuxUdp.ReceiveBatch? batch = _batch;
+            ObjectDisposedException.ThrowIf(batch is null, typeof(UdpSocketTransport));
+            port = _gro ? batch.TakenRemoteAddress(index, raw) : batch.RemoteAddress(index, raw);
+        }
+
         return EndpointFor(raw, port);
     }
 
@@ -840,27 +852,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public void Dispose()
     {
-        PlainReceiveBatch? plain = _plainBatch;
-        _plainBatch = null;
-        if (plain is not null)
-        {
-            PlainReceiveBatch.Return(plain);
-        }
-
+        // The batch stays for the reader that ReceiveQueued already returned. Clearing it here races that reader, which is still
+        // walking the datagrams, and ReleaseQueued is what gives the storage back.
         _socket.Dispose();
-        if (_gro)
-        {
-            // A read that was cut short leaves datagrams in the batch. The storage is large, so it goes back to the pool instead of to the collector.
-            lock (_groGate)
-            {
-                LinuxUdp.ReceiveBatch? held = _batch;
-                _batch = null;
-                if (held is not null)
-                {
-                    UdpOffloadBatch.ReturnReceiveBatch(held);
-                }
-            }
-        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
