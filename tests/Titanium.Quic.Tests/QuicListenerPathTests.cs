@@ -127,6 +127,12 @@ public sealed class QuicListenerPathTests
             (i % 2 == 0 ? first : second).SendTo(new byte[] { (byte)i, 7, 7 }, receiver.LocalEndpoint);
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            // SendTo returns before a loopback datagram is queued. The drain reads only what is already there.
+            Thread.Sleep(5);
+        }
+
         int count = receiver.ReceiveQueued(32);
         // Linux drains with recvmmsg when the offload is on, and returns nothing when it is off. Windows and macOS drain with a non-blocking
         // ReceiveFrom whether or not the send offload is on. Anywhere else the listener still takes these one at a time.
