@@ -667,6 +667,20 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    // Linux: only datagrams recvmmsg already buffered. The socket probe (FIONREAD / poll) stays on Windows and macOS,
+    // where there is no batch and that probe is what lets one wake acknowledge a burst. OperatingSystem.IsLinux is a
+    // constant for the JIT, so those two builds keep the DatagramPending call they had.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool MoreDatagramsBuffered()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return _transport is UdpSocketTransport udp && udp.LinuxBatchPending;
+        }
+
+        return _transport.DatagramPending;
+    }
+
     private async Task RunClientAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
@@ -712,15 +726,19 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
 #endif
-                    // The datagram that woke this wait, then whatever is already queued behind it, are one batch. The hold is the listener's:
+                    // The datagram that woke this wait, then whatever is already buffered behind it, are one batch. The hold is the listener's:
                     // one release acknowledges them together when the threshold is met. One notification for the batch, so a datagram that
-                    // delivered no stream bytes does not wake a reader of its own. An empty queue costs one non-blocking check and nothing else.
+                    // delivered no stream bytes does not wake a reader of its own.
+                    // Linux has already read the queue: ReceiveAsync's recvmmsg left the tail in the batch, and the next receive returns it
+                    // with no syscall. Probing DatagramPending here is FIONREAD on every wake. That ioctl takes the UDP receive-queue lock
+                    // and stalls the GRO softirq, which is a whole-cell tail on a path whose listener already batches. Windows and macOS
+                    // have no batch, so the non-blocking probe is the only signal they have, and an empty queue costs that one check.
                     int taken = 1;
                     PathInfo path = CurrentPath();
                     try
                     {
                         Handle(buffer.AsSpan(0, received.Count), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-                        while (taken < MaxReceiveBatch && !cancellationToken.IsCancellationRequested && _transport.DatagramPending)
+                        while (taken < MaxReceiveBatch && !cancellationToken.IsCancellationRequested && MoreDatagramsBuffered())
                         {
                             int queued = _transport.ReceiveQueued(MaxReceiveBatch - taken);
                             if (queued <= 0)

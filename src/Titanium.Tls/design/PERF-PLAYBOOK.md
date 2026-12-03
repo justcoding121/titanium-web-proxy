@@ -2867,3 +2867,39 @@ Launch medians, bulk: platform 457.4, 512.2, 463.7 and managed 442.3, 439.6, 442
 The before windows keep the mean within 7 µs of the median, including the window whose load rose to 1.83 while it ran. Every after window, started under load 1.0, has a mean far above its median. That is the same tail F5b recorded (629 and 194 against operation medians near 140), and it is not the load spike: the before tree on the same machine, interleaved, does not have it. Allocation is higher in every after window (median 73,935 against 66,293, more than the +1.1 KB of the original cleanest window). `receive-from` stayed 0, so Linux is still on `recvmmsg`. Client wakes fell (5.9 before, 4.8 to 5.3 after), which is `RunClientAsync` now calling `DatagramPending` and `ReceiveQueued` and draining a batch. The acknowledgement count did not move. Step 4b should look at that client drain on Linux. It was not changed in this step.
 
 **Decision.** Kept, both commits. The cipher default is worth 202 µs per 64 KiB transfer on the post-F5b cell and takes the probe ratio from 0.685 to 1.055, with the platform cell unchanged at 397 µs. The Arm64 header path is worth 23.5 µs on that cell, not the pre-F5b 84.8 µs, and the mask matches the fallback. Tier 2 bulk is 1.048. No revert.
+
+## Linux client drain: the readiness probe
+
+**Label: datapath, fingerprint-neutral.** No transport parameter, connection id, Initial size, or acknowledgement-frequency change. The acknowledgement threshold stays 2. `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount`, and `OperationsPerInvoke` were not touched.
+
+**The mechanism.** On Linux the client socket is already on `UDP_GRO` and `recvmmsg`. `ReceiveAsync` peeks, then `TakeOne` reads the queued messages into the batch and returns one datagram. Anything left in that batch comes back from the next `ReceiveAsync` with no system call. The listener uses the same batch and calls `ReceiveQueued` only when that read has already completed with datagrams in hand. F5b's client loop, on every wake, called `DatagramPending` first. On Linux that property evaluates `Socket.Available`, which is `ioctl(FIONREAD)`, before it looks at the batch. `FIONREAD` takes the UDP receive-queue lock. That lock is the one the GRO softirq needs to flush a coalesced skb, so a few percent of wakes stall for milliseconds. The operation median and the p95, which are the wakes that did not stall, got slightly faster, and the mean of the window was pulled up by the stall. That is a tail on the cell, paid at setup of the wake, while the per-datagram work got cheaper. The same probe is what allocated the extra 3 to 8 KB: a wake whose ioctl said the kernel queue was non-empty rented a batch and issued another `recvmmsg` for datagrams the coalesced read had already taken or that were still being coalesced. The acknowledgement count did not move (5.7 to 5.8), so the probe was not coalescing acknowledgements. The listener had already done that. Windows and macOS have no GRO batch, `ReceiveQueued` used to return 0 there, and `Available` / `Poll` is the only non-blocking signal they have. That signal is what took Windows bulk from 0.408 to 0.988 and macOS to 1.048.
+
+**The fix, and why this shape.** `RunClientAsync` still drains on Windows and macOS through `DatagramPending`, the same call as before. `OperatingSystem.IsLinux` is a constant to the JIT, so those two builds keep that call. On Linux the loop drains only `LinuxBatchPending`: datagrams `recvmmsg` has already placed in the batch. That handoff does not probe the socket, does not rent a batch, and does not wait. Gating the whole client drain off would also drop that handoff. The handoff is the listener's own batch read and it is free; the cost was the kernel probe on the wakes whose batch was already empty. In this cell the batch is usually empty after the waking read, which is why client wakes go back to 5.9.
+
+**linuxmini, after.** All 12 CPUs `powersave` (`not_powersave=0`) before the work (1-minute load 0.12) and again before the windows below. The recorded windows waited until the 1-minute load was 0.99, then ran three `probe quic-cell managed 8 20 0 0` in a detached worktree. The shared checkout was not checked out, reset, or cleaned. The probe itself then lifted the load (1.63 and 2.30 at the start of the second and third windows), the same way the baseline's own windows did.
+
+| | Baseline `6ba4da5af` | Regressed `b2149b628` | This fix, idle |
+| --- | ---: | ---: | ---: |
+| Wall, µs | 142.6, 143.4, 140.0 | 377.5, 529.6, 195.9 | **146.9, 146.8, 147.1** |
+| Operation median, µs | 136.9, 136.5, 135.6 | 148.1, 145.1, 129.0 | 140.6, 140.7, 140.7 |
+| Operation p95, µs | 185.9 on the clean cell | 174.3 where the median had improved | **194.3, 193.6, 198.0** |
+| Allocation, bytes | 66,293, 66,295, 66,268 | 73,935, 74,805, 69,445 | **66,310, 66,293, 66,306** |
+| Thread-pool items |  |  | 31.4, 31.2, 31.2 |
+| Client wakes | 5.9 | 4.8 to 5.3 | 5.9, 5.8, 5.9 |
+| ACK-only | 5.8, 5.6, 5.8 | 5.8, 6.0, 5.8 | 5.7, 5.7, 5.7 |
+| Datagrams sent (stack) | 54.1, 54.0, 54.1 | 56.3, 56.6, 55.0 | 54.1, 54.0, 54.1 |
+
+**Tails.** None. Every idle window keeps the mean within 7 µs of its median (146.9 against 140.6, 146.8 against 140.7, 147.1 against 140.7). The regressed windows were 377, 530 and 196 against medians near 140. A second trio, started while the load was already 1.73, 2.07 and 2.52, read 143.6, 144.3 and 140.5 µs with medians 136.9, 138.0 and 134.0, p95 190.6, 195.5 and 187.5, and allocation 66,305, 66,288 and 66,296. Same shape under load: the mean stays on the median. The ten hottest threads on the first idle window span 67.6 to 88.3 µs per transfer, and the other windows sit in that same band. `receive-from` stayed 0, so Linux is still on `recvmmsg`.
+
+**Windows and macOS, same build, F5b intact.** One `probe quic-cell` per arm, 8 seconds, warmup 20. Ratio is platform / managed.
+
+| | Managed µs | Platform µs | Ratio | What shows the drain is still the F5b drain |
+| --- | ---: | ---: | ---: | --- |
+| Windows, this PC, `TITANIUM_QUIC_PLATFORM_LISTENER=1` on the platform arm | 426.3 | 446.5 | **1.047** | `receive-from` 40.4 and 13.4 empty stops, ACK-only 6.9, stack datagrams 55.2 against the platform's 56.9. F5b recorded 41.0 / 12.5, ACK-only 6.2, datagrams 54.5 against 56.9. |
+| macOS, `DYLD_LIBRARY_PATH=/opt/homebrew/lib` on each launch only, native `~/.dotnet/dotnet` | 353.2 | 391.8 | **1.109** | `QuicListener.IsSupported=True`, `MsQuicApi.Version=2.6.4.0`, `libmsquic.dylib 2.6.4.0`, `UsesSChannelBackend=False`. `receive-from` 45.2, ACK-only 2.4, datagrams 50.9 against 57.7. The managed wall is the recorded post-header probe median of 353.2, and F5b's macOS `receive-from` was 45.2. |
+
+Both ratios are above the Tier 2 figures (Windows 0.988, macOS 1.048). The quick probe is a different harness from Tier 2; the wire counts are the check that the drain still runs on those two systems and still does not run as a `ReceiveFrom` loop on Linux.
+
+**Unit gate.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one run at a time. Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini, in the detached worktree, the same 251 and 251. The shared checkout was not checked out, reset, or cleaned.
+
+**Decision.** Kept. Linux allocation is back at 66.3 KB and the mean sits on the median in every window, including the windows that started under load. Windows and macOS still take the queued drain. No revert.

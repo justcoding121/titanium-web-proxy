@@ -168,6 +168,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         || (_gro && _batch is { HasPending: true });
 
     /// <summary>
+    /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call.
+    /// This does not probe the socket. <see cref="DatagramPending"/> on Linux also calls <c>FIONREAD</c>, and the client must not:
+    /// that ioctl takes the UDP receive-queue lock on a socket whose listener-side peer is already batching with <c>UDP_GRO</c>.
+    /// </summary>
+    internal bool LinuxBatchPending => _gro && _batch is { HasPending: true };
+
+    /// <summary>
     /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
     /// never goes toward the loopback MTU. It applies on Linux with the offload on and on Windows with the send offload on (the Windows platform stack sends
     /// about 57 datagrams, data and acknowledgements, for 64 KiB where a 1200-byte path sends 96, and each datagram costs a send, a receive and a wake). Zero where
