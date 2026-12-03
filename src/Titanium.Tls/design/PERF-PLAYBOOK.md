@@ -2812,3 +2812,58 @@ The drain took on both machines where it was missing. Windows acknowledgement-on
 Launch medians, bulk: platform 339.0, 344.7, 360.7 and managed 344.9, 349.0, 387.8. Handshake managed 3.005, 2.945, 3.002 ms. 100-byte managed 85.26, 72.08, 79.91 µs. The stale Windows bulk row was 0.408 (managed 570.1 µs against platform 232.6 µs) and predated the path-MTU fix. This session's pair is the row above. The paired probe, same machine, before this change against after, is the 714.9 to 470.9 µs (−34%) and the 24.1 to 6.2 acknowledgement-only datagrams.
 
 **Decision.** Kept. Bulk is down 34% on Windows and 29% on macOS in the paired probe, past the 3% bar, and the Tier 2 bulk ratio is 0.988 with managed allocation below the platform. The handshake and the 100-byte cell are faster than the platform in the same three launches (ratios 1.87 and 1.18), and the handshake median of 3.002 ms sits on the earlier Windows reading of about 3.0 ms. linuxmini's acknowledgement count and operation median did not move. No revert.
+
+## Step 2: macOS cipher default and Arm64 header protection
+
+**Label: datapath, fingerprint-neutral. Both commits kept.** No transport parameter, connection id, Initial size, or acknowledgement-frequency change. The acknowledgement threshold stays 2. `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount`, and `OperationsPerInvoke` were not touched. The Inspector default was not flipped.
+
+**Commit `1feff9ebe`, the cipher default.** `QuicManagedAesGcm.ManagedByDefault` is now `OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()`. FIPS stays the first check in `PolicyAllows` and is hard: FIPS forces the platform `AesGcm` on every OS, ahead of the platform default and ahead of `TITANIUM_MANAGED_AESGCM`. The switch is still a two-way override. The policy test asserts Linux managed, macOS managed, Windows platform, FIPS forcing platform on all three with the switch on, the switch forcing managed on Windows, the switch forcing platform on Linux and macOS, and an unsupported CPU forcing platform.
+
+**Commit `144684172`, Arm64 header protection.** `QuicAesBlock` encrypts one block with `System.Runtime.Intrinsics.Arm.Aes` and `AdvSimd` when those instructions exist: ten `AESE`, nine `AESMC`, one `EOR`, unrolled, no table and no branch on the key or the block. The round keys are `QuicManagedAesGcm.WriteArmRoundKeys`, the same `AESE` SubWord schedule the managed cipher already had, not a second one. x86 stays on AES-NI. A CPU without the instructions still takes `Aes.EncryptEcb`. Header protection still computes one mask per seal and one per open. `ArmPathMatchesTheFallbackMaskOnRandomKeysAndBlocks` compares that mask to `Aes.EncryptEcb` over 2,000 random keys and blocks, and it ran on macmini, where Arm64 executes.
+
+**Method.** macmini, Apple M1, arm64, native `~/.dotnet/dotnet` (Mach-O, never the Homebrew bash wrapper). `DYLD_LIBRARY_PATH=/opt/homebrew/lib` on each measured launch only. `QuicListener.IsSupported` was false without that variable (`NotSupportedReason=Unable to load MsQuic library version '2'`) and true with it (`MsQuicApi.Version=2.6.4.0`, `libmsquic.dylib 2.6.4.0`, `UsesSChannelBackend=False`). Each commit was measured from its own detached worktree. The probe is `probe quic-cell managed` and `platform`, 8 seconds, warmup 20, three windows, arms alternated. `TITANIUM_MANAGED_AESGCM` and `TITANIUM_UDP_OFFLOAD` unset, so the managed arm is the new macOS default. The starting point is the F5b probe: managed 578.8 µs, platform 396.4 µs, ratio 0.685.
+
+| | Cipher `1feff9ebe` | Header `144684172` |
+| --- | ---: | ---: |
+| Managed wall, three windows, µs | 520.6, 369.2, 376.7 | 362.0, 353.2, 351.5 |
+| **Managed wall median** | **376.7** | **353.2** |
+| Platform wall median | 397.6 (397.1, 399.4, 397.6) | 398.5 (392.6, 403.9, 398.5) |
+| **Probe bulk ratio, platform / managed** | **1.055** | **1.128** |
+| Datagrams sent, managed | 51.1 | 50.8 |
+| ACK-only, managed | 2.4 | 2.4 |
+| Allocation, bytes, managed | 73,826 | 66,316 |
+| AEAD µs / transfer, managed | 46.9 | 47.4 |
+
+The first cipher window (520.6 µs) started with a 1-minute load of 21, left over from the build. The median drops it. The platform cell in that same window was 397.1 µs, and every platform window sits on the F5b platform reading of 396.4, so the anchor did not move. Datagrams stay about 51 against the platform's 57.8, and ACK-only stays 2.4 against the F5b 2.1. The wire did not change.
+
+**The 156 µs materialized, and it was larger on this cell.** Managed wall fell 578.8 → 376.7 µs, **202 µs**, against a platform cell that stayed at 397 µs. The ratio went from 0.685 to 1.055. `probe gcm-micro` on the same builds, decrypt then encrypt, managed / platform: cipher commit 0.430 / 3.083 µs and 0.362 / 2.814 µs; header commit 0.430 / 3.122 µs and 0.362 / 2.822 µs. The fresh protector was `QuicManagedAesGcm` with `policy-enabled=True`, which is the new default and not the switch.
+
+**The 84.8 µs did not.** Header protection moved the same cell from 376.7 to 353.2 µs, **23.5 µs**. E1 priced 84.8 µs on the pre-F5b transfer (145 masks at 585 ns, serialized inside CommonCrypto). F5b had already cut the mask count to about 102 (50.8 seals and 50.8 opens), and a same-session single-thread `Aes.EncryptEcb` cost 298 ns, which is about 30 µs for those 102 masks. The Arm sequence measured 1.67 ns per block in that same process, **0.17 µs per transfer** for 101.5 masks. The wall gave back the ~23 µs that was still there. The masks match `Aes.EncryptEcb`, which the macmini test ran.
+
+**macmini Tier 2**, tree `144684172`, three BenchmarkDotNet launches of the three QUIC cells, both arms, `TITANIUM_QUIC_PLATFORM_LISTENER=1`, the other switches unset. Load at the first launch was 1.56. All three launches exited 0. The figure is the median of the three launch medians. Ratio is platform divided by managed. macOS has no cpufreq governor; the powersave check is the linuxmini one below.
+
+| Cell | Platform | Managed | Ratio | Allocated, managed | Allocated, platform |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Handshake | 1.678 ms | 1.799 ms | **0.933** | 170.2 KB | 117.0 KB |
+| 100-byte | 112.3 µs | 94.02 µs | **1.19** | 64.63 KB | 65.07 KB |
+| Bulk 64 KiB | 463.7 µs | 442.3 µs | **1.048** | 64.77 KB | 66.24 KB |
+
+Launch medians, bulk: platform 457.4, 512.2, 463.7 and managed 442.3, 439.6, 442.3. Handshake platform 1.678, 1.669, 1.679 ms and managed 1.799, 1.812, 1.792 ms. 100-byte platform 112.28, 111.53, 115.53 µs and managed 93.84, 94.02, 95.52 µs. The bulk ratio against the 0.685 probe starting point is 1.048. Launch 1's 99.9% intervals for the handshake overlap (platform 1.645 to 1.707 ms, managed 1.683 to 1.890 ms), so the 0.933 handshake ratio is not claimed as a regression. Managed bulk allocation is under the platform.
+
+**Unit gate.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one run at a time, `TITANIUM_UDP_OFFLOAD` unset and then `=0`. Windows 251 passed and 0 failed, both runs, on the final tree. linuxmini 251 passed and 0 failed, both runs, at `144684172` in a detached worktree (the shared checkout was not checked out, reset, or cleaned). macmini 250 passed and 1 skipped (`APlatformClientReachesTheManagedListener`, the platform listener switch was unset), both runs, and the Arm mask test executed there.
+
+### F5b Linux sanity, idle
+
+**The 629 µs tail is real. Flag it for Step 4b. Not fixed here.** linuxmini, all 12 CPUs `powersave` before and after, load under 1.0 at the start of every window (0.99, 0.96, 0.93, 0.94, 0.97, 0.97). Three windows of `probe quic-cell managed 8 20 0 0`, interleaved, `6ba4da5af` against `b2149b628`, each in its own detached worktree. The shared checkout stayed at `b2149b628`.
+
+| | `6ba4da5af` | `b2149b628` |
+| --- | ---: | ---: |
+| Wall, µs | 142.6, 143.4, 140.0 | 377.5, 529.6, 195.9 |
+| Operation median, µs | 136.9, 136.5, 135.6 | 148.1, 145.1, 129.0 |
+| Allocation, bytes | 66,293, 66,295, 66,268 | 73,935, 74,805, 69,445 |
+| ACK-only | 5.8, 5.6, 5.8 | 5.8, 6.0, 5.8 |
+| Datagrams sent (stack) | 54.1, 54.0, 54.1 | 56.3, 56.6, 55.0 |
+
+The before windows keep the mean within 7 µs of the median, including the window whose load rose to 1.83 while it ran. Every after window, started under load 1.0, has a mean far above its median. That is the same tail F5b recorded (629 and 194 against operation medians near 140), and it is not the load spike: the before tree on the same machine, interleaved, does not have it. Allocation is higher in every after window (median 73,935 against 66,293, more than the +1.1 KB of the original cleanest window). `receive-from` stayed 0, so Linux is still on `recvmmsg`. Client wakes fell (5.9 before, 4.8 to 5.3 after), which is `RunClientAsync` now calling `DatagramPending` and `ReceiveQueued` and draining a batch. The acknowledgement count did not move. Step 4b should look at that client drain on Linux. It was not changed in this step.
+
+**Decision.** Kept, both commits. The cipher default is worth 202 µs per 64 KiB transfer on the post-F5b cell and takes the probe ratio from 0.685 to 1.055, with the platform cell unchanged at 397 µs. The Arm64 header path is worth 23.5 µs on that cell, not the pre-F5b 84.8 µs, and the mask matches the fallback. Tier 2 bulk is 1.048. No revert.
