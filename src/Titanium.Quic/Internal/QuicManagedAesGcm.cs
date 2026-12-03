@@ -15,16 +15,19 @@ namespace Titanium.Quic;
 
 /// <summary>
 /// AES-128-GCM with a 96-bit nonce and a 128-bit tag, written on the hardware instructions: AES-NI and PCLMULQDQ on x86, and the AES and PMULL
-/// instructions on Arm64. There is no call into a platform library, so a packet pays no per-call entry cost. The counter mode and the GHASH run four
-/// blocks at a time, and the four GHASH products share one reduction.
+/// instructions on Arm64. There is no call into a platform library, so a packet pays no per-call entry cost. The counter mode runs four blocks at a
+/// time on <see cref="Vector128{T}"/> AES (AES-NI or AESE). GHASH multiplies with a three-product Karatsuba and a two-product reduction, and where the
+/// CPU has them, <c>Pclmulqdq.V512</c> or <c>Pclmulqdq.V256</c> computes two to four of those products in one instruction. AES stays on <see cref="Vector128{T}"/>.
 /// </summary>
 /// <remarks>
 /// Constant-time review. Every instruction that touches the key, the keystream, the hash key or the data is AESENC, AESENCLAST, AESKEYGENASSIST (x86),
-/// AESE, AESMC (Arm), PCLMULQDQ or PMULL, a lane shift, or an XOR, and all of them take the same time for every operand. There is no table lookup and no
-/// branch or loop bound that depends on the key, the nonce or the data: the loops depend on the lengths, which are public. On Arm the key schedule
-/// takes SubWord from AESE rather than from an S-box table. The tag is compared with <see cref="CryptographicOperations.FixedTimeEquals"/>, and a packet
-/// that fails the tag has its plaintext cleared before the call returns, as <see cref="AesGcm"/> does. The round keys and the hash key powers are
-/// secret, live on the heap in this object, and are cleared by <see cref="Dispose"/>.
+/// AESE, AESMC (Arm), PCLMULQDQ, VPCLMULQDQ or PMULL, a fixed lane shuffle, a lane shift, an add of the public counter, or an XOR. All of them take the
+/// same time for every operand. There is no table lookup and no branch or loop bound that depends on the key, the nonce or the data: the loops depend
+/// on the lengths, which are public, and the choice of a 128-bit, 256-bit or 512-bit carry-less multiply is a CPU feature, fixed for the process. The
+/// GHASH reduction multiplies by the public polynomial constant <c>0xC200000000000000</c>. The byte reversal and the counter-word reversal are fixed
+/// shuffles, not secret-dependent lookups. On Arm the key schedule takes SubWord from AESE rather than from an S-box table. The tag is compared with
+/// <see cref="CryptographicOperations.FixedTimeEquals"/>, and a packet that fails the tag has its plaintext cleared before the call returns, as
+/// <see cref="AesGcm"/> does. The round keys and the hash key powers are secret, live in this object, and are cleared by <see cref="Dispose"/>.
 /// </remarks>
 internal sealed class QuicManagedAesGcm : IDisposable
 {
@@ -44,7 +47,14 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
     private static bool? _forced;
 
-    private readonly Vector128<byte>[] _round = new Vector128<byte>[Rounds + 1];
+    // Eleven round keys in the object, so a round does not chase a separate array.
+    [InlineArray(11)]
+    private struct RoundKeys
+    {
+        private Vector128<byte> _e0;
+    }
+
+    private RoundKeys _round;
 
     // Powers of the hash key in the byte-reflected form the multiply uses, h1 = H, h2 = H squared, up to h4.
     private Vector128<ulong> _h1;
@@ -177,6 +187,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
     /// Decrypts <paramref name="ciphertext"/> into <paramref name="plaintext"/> and returns true when the tag is right. On a wrong tag the plaintext is
     /// cleared and the result is false. The two buffers may be the same buffer or not overlap at all.
     /// </summary>
+    [SkipLocalsInit]
     internal bool Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext, ReadOnlySpan<byte> associatedData)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -200,7 +211,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
         }
 
         _disposed = true;
-        Array.Clear(_round);
+        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref _round[0], Rounds + 1)));
         _h1 = default;
         _h2 = default;
         _h3 = default;
@@ -225,14 +236,61 @@ internal sealed class QuicManagedAesGcm : IDisposable
         }
     }
 
+    /// <summary>
+    /// The 256-bit and 512-bit GHASH products must equal the scalar product. A test calls this on every CPU that has the wide instructions. A CPU
+    /// without them returns without comparing, and the scalar path is what the NIST and Wycheproof tests run there.
+    /// </summary>
+    internal static void VerifyWideGhashMatchesScalar()
+    {
+        if (!X86Pclmulqdq.V256.IsSupported && !X86Pclmulqdq.V512.IsSupported)
+        {
+            return;
+        }
+
+        Vector128<ulong> a = Vector128.Create(0x0123456789abcdefUL, 0xfedcba9876543210UL);
+        Vector128<ulong> b = Vector128.Create(0x0f1e2d3c4b5a6978UL, 0x8877665544332211UL);
+        Vector128<ulong> c = Vector128.Create(0x1111222233334444UL, 0x5555666677778888UL);
+        Vector128<ulong> d = Vector128.Create(0x9999aaaabbbbccccUL, 0xddddeeeeffff0000UL);
+        Vector128<ulong> h0 = Vector128.Create(0x0101010101010101UL, 0x0202020202020202UL);
+        Vector128<ulong> h1 = Vector128.Create(0x0303030303030303UL, 0x0404040404040404UL);
+        Vector128<ulong> h2 = Vector128.Create(0x0505050505050505UL, 0x0606060606060606UL);
+        Vector128<ulong> h3 = Vector128.Create(0x0707070707070707UL, 0x0808080808080808UL);
+        Product(a, h0, out Vector128<ulong> lo, out Vector128<ulong> hi);
+        Product(b, h1, out Vector128<ulong> lo1, out Vector128<ulong> hi1);
+        Product(c, h2, out Vector128<ulong> lo2, out Vector128<ulong> hi2);
+        Product(d, h3, out Vector128<ulong> lo3, out Vector128<ulong> hi3);
+        lo ^= lo1 ^ lo2 ^ lo3;
+        hi ^= hi1 ^ hi2 ^ hi3;
+
+        if (X86Pclmulqdq.V256.IsSupported)
+        {
+            Karatsuba256(Vector256.Create(a, b), Vector256.Create(h0, h1), out Vector128<ulong> loA, out Vector128<ulong> hiA);
+            Karatsuba256(Vector256.Create(c, d), Vector256.Create(h2, h3), out Vector128<ulong> loB, out Vector128<ulong> hiB);
+            if ((loA ^ loB) != lo || (hiA ^ hiB) != hi)
+            {
+                throw new InvalidOperationException("The 256-bit GHASH product disagrees with the scalar product.");
+            }
+        }
+
+        if (X86Pclmulqdq.V512.IsSupported)
+        {
+            Karatsuba512(Pack4(a, b, c, d), Pack4(h0, h1, h2, h3), out Vector128<ulong> loW, out Vector128<ulong> hiW);
+            if (loW != lo || hiW != hi)
+            {
+                throw new InvalidOperationException("The 512-bit GHASH product disagrees with the scalar product.");
+            }
+        }
+    }
+
     // One pass: counter mode and GHASH over the ciphertext together. The tag is E(J0) xor GHASH, with J0 = nonce || 1.
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Crypt(bool encrypt, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> input, Span<byte> output, Span<byte> tag, ReadOnlySpan<byte> associatedData)
     {
-        Span<byte> ivBytes = stackalloc byte[16];
-        nonce.CopyTo(ivBytes);
-        Vector128<uint> iv = Vector128.Create<byte>(ivBytes).AsUInt32();
-        Vector128<byte> mask = EncryptBlock(WithCounter(iv, 1));
+        // Counter 1 is the tag mask. The data counters start at 2. The counter word is little endian so a vector add increments it.
+        Vector128<byte> ctr = CounterLe(nonce, 1);
+        Vector128<byte> mask = EncryptBlock(CounterBe(ctr));
+        ctr = AddCounter(ctr, 1);
         Vector128<ulong> y = Vector128<ulong>.Zero;
 
         // Associated data, a block at a time, the last padded with zeros.
@@ -247,18 +305,18 @@ internal sealed class QuicManagedAesGcm : IDisposable
         {
             Span<byte> pad = stackalloc byte[16];
             associatedData[aadAt..].CopyTo(pad);
+            pad[(associatedData.Length - aadAt)..].Clear();
             y = Multiply(y ^ Reflect(Vector128.Create<byte>(pad)).AsUInt64(), _h1);
         }
 
         int length = input.Length;
         ref readonly byte src = ref MemoryMarshal.GetReference(input);
         ref byte dst = ref MemoryMarshal.GetReference(output);
-        uint counter = 2;
-        int at = Bulk(encrypt, in src, ref dst, length, iv, ref counter, ref y);
+        int at = encrypt ? BulkEncrypt(in src, ref dst, length, ref ctr, ref y) : BulkDecrypt(in src, ref dst, length, ref ctr, ref y);
         while (length - at >= 16)
         {
-            Vector128<byte> k = WithCounter(iv, counter++);
-            k = EncryptBlock(k);
+            Vector128<byte> k = EncryptBlock(CounterBe(ctr));
+            ctr = AddCounter(ctr, 1);
             Vector128<byte> i = Vector128.LoadUnsafe(in src, (nuint)at);
             Vector128<byte> o = i ^ k;
             o.StoreUnsafe(ref dst, (nuint)at);
@@ -273,15 +331,16 @@ internal sealed class QuicManagedAesGcm : IDisposable
             // The last partial block goes through a zero-padded copy. The input is read before the output is written, so the two may be one buffer.
             Span<byte> padded = stackalloc byte[16];
             input.Slice(at, rest).CopyTo(padded);
+            padded[rest..].Clear();
             Vector128<byte> i = Vector128.Create<byte>(padded);
-            Vector128<byte> o = i ^ EncryptBlock(WithCounter(iv, counter));
+            Vector128<byte> o = i ^ EncryptBlock(CounterBe(ctr));
             o.CopyTo(padded);
             padded[..rest].CopyTo(output.Slice(at, rest));
-            padded.Slice(rest).Clear();
+            padded[rest..].Clear();
 
             // The ciphertext block is the output when encrypting and the input when decrypting, zero padded either way.
-            Vector128<byte> c = encrypt ? Vector128.Create<byte>(padded) : i;
-            y = Multiply(y ^ Reflect(c).AsUInt64(), _h1);
+            Vector128<byte> block = encrypt ? Vector128.Create<byte>(padded) : i;
+            y = Multiply(y ^ Reflect(block).AsUInt64(), _h1);
         }
 
         // The length block: the bit lengths of the associated data and the ciphertext, each as 64 bits, big endian.
@@ -293,20 +352,22 @@ internal sealed class QuicManagedAesGcm : IDisposable
         result.CopyTo(tag);
     }
 
-    // The four-block loop on its own, so the compiler sees a body small enough to inline every helper into. Returns the bytes done.
+    // Kept out of Crypt on purpose. Inlining this loop into Crypt pulls the associated-data and tag code into the same method, and that is the shape
+    // that stops EncryptBlocks, the product and the reduction from inlining. With the helpers out of line a 1440-byte open was about ten times slower.
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private int Bulk(bool encrypt, in byte src, ref byte dst, int length, Vector128<uint> iv, ref uint counterRef, ref Vector128<ulong> yRef)
+    private int BulkEncrypt(in byte src, ref byte dst, int length, ref Vector128<byte> ctrRef, ref Vector128<ulong> yRef)
     {
+        Vector128<byte> ctr = ctrRef;
         Vector128<ulong> y = yRef;
-        uint counter = counterRef;
         int at = 0;
         while (length - at >= 64)
         {
-            Vector128<byte> k0 = WithCounter(iv, counter);
-            Vector128<byte> k1 = WithCounter(iv, counter + 1);
-            Vector128<byte> k2 = WithCounter(iv, counter + 2);
-            Vector128<byte> k3 = WithCounter(iv, counter + 3);
-            counter += 4;
+            Vector128<byte> k0 = CounterBe(ctr);
+            Vector128<byte> k1 = CounterBe(AddCounter(ctr, 1));
+            Vector128<byte> k2 = CounterBe(AddCounter(ctr, 2));
+            Vector128<byte> k3 = CounterBe(AddCounter(ctr, 3));
+            ctr = AddCounter(ctr, 4);
             EncryptBlocks(ref k0, ref k1, ref k2, ref k3);
             Vector128<byte> i0 = Vector128.LoadUnsafe(in src, (nuint)at);
             Vector128<byte> i1 = Vector128.LoadUnsafe(in src, (nuint)(at + 16));
@@ -320,41 +381,104 @@ internal sealed class QuicManagedAesGcm : IDisposable
             o1.StoreUnsafe(ref dst, (nuint)(at + 16));
             o2.StoreUnsafe(ref dst, (nuint)(at + 32));
             o3.StoreUnsafe(ref dst, (nuint)(at + 48));
-
-            // GHASH reads the ciphertext: the output when encrypting, the input when decrypting.
-            Vector128<byte> c0 = encrypt ? o0 : i0;
-            Vector128<byte> c1 = encrypt ? o1 : i1;
-            Vector128<byte> c2 = encrypt ? o2 : i2;
-            Vector128<byte> c3 = encrypt ? o3 : i3;
-            y = FourBlocks(y, Reflect(c0).AsUInt64(), Reflect(c1).AsUInt64(), Reflect(c2).AsUInt64(), Reflect(c3).AsUInt64());
+            ProductFour(y ^ Reflect(o0).AsUInt64(), Reflect(o1).AsUInt64(), Reflect(o2).AsUInt64(), Reflect(o3).AsUInt64(), out Vector128<ulong> lo, out Vector128<ulong> hi);
+            y = Reduce(lo, hi);
             at += 64;
         }
 
         yRef = y;
-        counterRef = counter;
+        ctrRef = ctr;
         return at;
     }
-    // The counter block: the nonce in bytes 0 to 11 and the 32-bit counter, big endian, in bytes 12 to 15.
+
+    // Decrypt can hash the ciphertext before the keystream exists. The products are issued first, the AES rounds run while those multiplies are in
+    // flight, and the reduction consumes the products afterwards. NoInlining for the same reason as <see cref="BulkEncrypt"/>.
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private int BulkDecrypt(in byte src, ref byte dst, int length, ref Vector128<byte> ctrRef, ref Vector128<ulong> yRef)
+    {
+        Vector128<byte> ctr = ctrRef;
+        Vector128<ulong> y = yRef;
+        int at = 0;
+        while (length - at >= 64)
+        {
+            Vector128<byte> i0 = Vector128.LoadUnsafe(in src, (nuint)at);
+            Vector128<byte> i1 = Vector128.LoadUnsafe(in src, (nuint)(at + 16));
+            Vector128<byte> i2 = Vector128.LoadUnsafe(in src, (nuint)(at + 32));
+            Vector128<byte> i3 = Vector128.LoadUnsafe(in src, (nuint)(at + 48));
+            ProductFour(y ^ Reflect(i0).AsUInt64(), Reflect(i1).AsUInt64(), Reflect(i2).AsUInt64(), Reflect(i3).AsUInt64(), out Vector128<ulong> lo, out Vector128<ulong> hi);
+
+            Vector128<byte> k0 = CounterBe(ctr);
+            Vector128<byte> k1 = CounterBe(AddCounter(ctr, 1));
+            Vector128<byte> k2 = CounterBe(AddCounter(ctr, 2));
+            Vector128<byte> k3 = CounterBe(AddCounter(ctr, 3));
+            ctr = AddCounter(ctr, 4);
+            EncryptBlocks(ref k0, ref k1, ref k2, ref k3);
+            y = Reduce(lo, hi);
+            (i0 ^ k0).StoreUnsafe(ref dst, (nuint)at);
+            (i1 ^ k1).StoreUnsafe(ref dst, (nuint)(at + 16));
+            (i2 ^ k2).StoreUnsafe(ref dst, (nuint)(at + 32));
+            (i3 ^ k3).StoreUnsafe(ref dst, (nuint)(at + 48));
+            at += 64;
+        }
+
+        yRef = y;
+        ctrRef = ctr;
+        return at;
+    }
+
+    // Nonce in bytes 0 to 11, and the 32-bit counter little endian in bytes 12 to 15, so a vector add increments it.
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<byte> WithCounter(Vector128<uint> iv, uint counter) =>
-        iv.WithElement(3, BinaryPrimitives.ReverseEndianness(counter)).AsByte();
+    private static Vector128<byte> CounterLe(ReadOnlySpan<byte> nonce, uint counter)
+    {
+        Span<byte> iv = stackalloc byte[16];
+        nonce.CopyTo(iv);
+        BinaryPrimitives.WriteUInt32LittleEndian(iv.Slice(12, 4), counter);
+        return Vector128.Create<byte>(iv);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> AddCounter(Vector128<byte> littleEndianCounter, uint delta) =>
+        (littleEndianCounter.AsUInt32() + Vector128.Create(0u, 0u, 0u, delta)).AsByte();
+
+    // The AES input wants the counter big endian. Only the last four bytes move.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> CounterBe(Vector128<byte> littleEndianCounter) =>
+        Vector128.Shuffle(littleEndianCounter, Vector128.Create((byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 14, 13, 12));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<byte> Reflect(Vector128<byte> value) =>
         Vector128.Shuffle(value, Vector128.Create((byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
 
-    // Four blocks in one reduction: ((y ^ x0) * h4) ^ (x1 * h3) ^ (x2 * h2) ^ (x3 * h1). The carry-less products add before the shift and the reduction
-    // because both are linear, so one reduction serves all four.
+    // ((y ^ x0) * h4) ^ (x1 * h3) ^ (x2 * h2) ^ (x3 * h1), as the unreduced 256-bit sum. The products add before the reduction because both are linear.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Vector128<ulong> FourBlocks(Vector128<ulong> y, Vector128<ulong> x0, Vector128<ulong> x1, Vector128<ulong> x2, Vector128<ulong> x3)
+    private void ProductFour(Vector128<ulong> x0, Vector128<ulong> x1, Vector128<ulong> x2, Vector128<ulong> x3, out Vector128<ulong> lo, out Vector128<ulong> hi)
     {
-        Product(y ^ x0, _h4, out Vector128<ulong> lo, out Vector128<ulong> hi);
+        // V256 is the hot width. On Zen 4 the 512-bit product lowers to two 256-bit multiplies plus a spill of both
+        // vectors on every 64-byte chunk, and that measured slower than two native 256-bit products. V512 stays available
+        // for the agreement test and for a CPU that has it without the 256-bit form.
+        if (X86Pclmulqdq.V256.IsSupported)
+        {
+            Karatsuba256(Vector256.Create(x0, x1), Vector256.Create(_h4, _h3), out Vector128<ulong> loA, out Vector128<ulong> hiA);
+            Karatsuba256(Vector256.Create(x2, x3), Vector256.Create(_h2, _h1), out Vector128<ulong> loB, out Vector128<ulong> hiB);
+            lo = loA ^ loB;
+            hi = hiA ^ hiB;
+            return;
+        }
+
+        if (X86Pclmulqdq.V512.IsSupported)
+        {
+            Karatsuba512(Pack4(x0, x1, x2, x3), Pack4(_h4, _h3, _h2, _h1), out lo, out hi);
+            return;
+        }
+
+        Product(x0, _h4, out lo, out hi);
         Product(x1, _h3, out Vector128<ulong> lo1, out Vector128<ulong> hi1);
         Product(x2, _h2, out Vector128<ulong> lo2, out Vector128<ulong> hi2);
         Product(x3, _h1, out Vector128<ulong> lo3, out Vector128<ulong> hi3);
         lo ^= lo1 ^ lo2 ^ lo3;
         hi ^= hi1 ^ hi2 ^ hi3;
-        return Reduce(lo, hi);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -364,21 +488,69 @@ internal sealed class QuicManagedAesGcm : IDisposable
         return Reduce(lo, hi);
     }
 
-    // The 256-bit carry-less product of two 128-bit values, as its low and high halves.
+    // Karatsuba: three carry-less products instead of four. The middle one is (a0 ^ a1) * (b0 ^ b1), and cancelling the two squares leaves the cross terms.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Product(Vector128<ulong> a, Vector128<ulong> b, out Vector128<ulong> lo, out Vector128<ulong> hi)
     {
-        Vector128<ulong> t0 = Clmul(a, b, 0x00);
-        Vector128<ulong> t1 = Clmul(a, b, 0x10) ^ Clmul(a, b, 0x01);
-        Vector128<ulong> t3 = Clmul(a, b, 0x11);
-        lo = t0 ^ ShiftBytesLeft8(t1);
-        hi = t3 ^ ShiftBytesRight8(t1);
+        Vector128<ulong> low = Clmul(a, b, 0x00);
+        Vector128<ulong> high = Clmul(a, b, 0x11);
+        Vector128<ulong> mid = Clmul(a ^ SwapHalves(a), b ^ SwapHalves(b), 0x11) ^ low ^ high;
+        lo = low ^ ShiftBytesLeft8(mid);
+        hi = high ^ ShiftBytesRight8(mid);
     }
 
-    // Shifts the 256-bit product left one bit, which turns the product of two reflected values into the product the field wants, then reduces it
-    // by x^128 + x^7 + x^2 + x + 1. This is the reduction of the Intel carry-less multiplication paper for the byte-reflected form.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Karatsuba256(Vector256<ulong> a, Vector256<ulong> b, out Vector128<ulong> lo, out Vector128<ulong> hi)
+    {
+        Vector256<ulong> low = X86Pclmulqdq.V256.CarrylessMultiply(a, b, 0x00);
+        Vector256<ulong> high = X86Pclmulqdq.V256.CarrylessMultiply(a, b, 0x11);
+        Vector256<ulong> swap = Vector256.Create(1UL, 0UL, 3UL, 2UL);
+        Vector256<ulong> mid = X86Pclmulqdq.V256.CarrylessMultiply(a ^ Vector256.Shuffle(a, swap), b ^ Vector256.Shuffle(b, swap), 0x11) ^ low ^ high;
+        Vector128<ulong> low128 = low.GetLower() ^ low.GetUpper();
+        Vector128<ulong> high128 = high.GetLower() ^ high.GetUpper();
+        Vector128<ulong> mid128 = mid.GetLower() ^ mid.GetUpper();
+        lo = low128 ^ ShiftBytesLeft8(mid128);
+        hi = high128 ^ ShiftBytesRight8(mid128);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<ulong> Pack4(Vector128<ulong> a, Vector128<ulong> b, Vector128<ulong> c, Vector128<ulong> d) =>
+        Vector512.Create(Vector256.Create(a, b), Vector256.Create(c, d));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Karatsuba512(Vector512<ulong> a, Vector512<ulong> b, out Vector128<ulong> lo, out Vector128<ulong> hi)
+    {
+        Vector512<ulong> low = X86Pclmulqdq.V512.CarrylessMultiply(a, b, 0x00);
+        Vector512<ulong> high = X86Pclmulqdq.V512.CarrylessMultiply(a, b, 0x11);
+        Vector512<ulong> swap = Vector512.Create(1UL, 0UL, 3UL, 2UL, 5UL, 4UL, 7UL, 6UL);
+        Vector512<ulong> mid = X86Pclmulqdq.V512.CarrylessMultiply(a ^ Vector512.Shuffle(a, swap), b ^ Vector512.Shuffle(b, swap), 0x11) ^ low ^ high;
+        Vector128<ulong> low128 = XorLanes(low);
+        Vector128<ulong> high128 = XorLanes(high);
+        Vector128<ulong> mid128 = XorLanes(mid);
+        lo = low128 ^ ShiftBytesLeft8(mid128);
+        hi = high128 ^ ShiftBytesRight8(mid128);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> XorLanes(Vector512<ulong> value)
+    {
+        Vector256<ulong> folded = value.GetLower() ^ value.GetUpper();
+        return folded.GetLower() ^ folded.GetUpper();
+    }
+
+    // Byte-reflected inputs: shift the 256-bit product left one bit, then Gueron-Kounavis, two multiplies by 0xC200000000000000.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<ulong> Reduce(Vector128<ulong> lo, Vector128<ulong> hi)
+    {
+        ShiftLeftOne(ref lo, ref hi);
+        Vector128<ulong> poly = Vector128.Create(0xC200000000000000UL, 0UL);
+        lo = SwapHalves(lo) ^ Clmul(lo, poly, 0x00);
+        lo = SwapHalves(lo) ^ Clmul(lo, poly, 0x00);
+        return hi ^ lo;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ShiftLeftOne(ref Vector128<ulong> lo, ref Vector128<ulong> hi)
     {
         Vector128<uint> a = lo.AsUInt32();
         Vector128<uint> b = hi.AsUInt32();
@@ -390,16 +562,20 @@ internal sealed class QuicManagedAesGcm : IDisposable
         carryHi = ShiftBytesLeft4(carryHi.AsUInt64()).AsUInt32();
         carryLo = ShiftBytesLeft4(carryLo.AsUInt64()).AsUInt32();
         a |= carryLo;
-        b |= carryHi;
-        b |= carryAcross;
+        b |= carryHi | carryAcross;
+        lo = a.AsUInt64();
+        hi = b.AsUInt64();
+    }
 
-        Vector128<uint> fold = Vector128.ShiftLeft(a, 31) ^ Vector128.ShiftLeft(a, 30) ^ Vector128.ShiftLeft(a, 25);
-        Vector128<uint> foldRight = ShiftBytesRight4(fold.AsUInt64()).AsUInt32();
-        fold = ShiftBytesLeft12(fold.AsUInt64()).AsUInt32();
-        a ^= fold;
-        Vector128<uint> back = Vector128.ShiftRightLogical(a, 1) ^ Vector128.ShiftRightLogical(a, 2) ^ Vector128.ShiftRightLogical(a, 7) ^ foldRight;
-        a ^= back;
-        return (b ^ a).AsUInt64();
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> SwapHalves(Vector128<ulong> value)
+    {
+        if (X86Sse2.IsSupported)
+        {
+            return X86Sse2.Shuffle(value.AsInt32(), 0x4E).AsUInt64();
+        }
+
+        return Vector128.Create(value.GetUpper(), value.GetLower());
     }
 
     // Lane shifts by whole bytes. _mm_slli_si128 moves bytes toward the high addresses, _mm_srli_si128 toward the low ones.
@@ -414,18 +590,6 @@ internal sealed class QuicManagedAesGcm : IDisposable
         X86Sse2.IsSupported
             ? X86Sse2.ShiftLeftLogical128BitLane(value, 8)
             : ArmAdvSimd.ExtractVector128(Vector128<byte>.Zero, value.AsByte(), 8).AsUInt64();
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<ulong> ShiftBytesLeft12(Vector128<ulong> value) =>
-        X86Sse2.IsSupported
-            ? X86Sse2.ShiftLeftLogical128BitLane(value, 12)
-            : ArmAdvSimd.ExtractVector128(Vector128<byte>.Zero, value.AsByte(), 4).AsUInt64();
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<ulong> ShiftBytesRight4(Vector128<ulong> value) =>
-        X86Sse2.IsSupported
-            ? X86Sse2.ShiftRightLogical128BitLane(value, 4)
-            : ArmAdvSimd.ExtractVector128(value.AsByte(), Vector128<byte>.Zero, 4).AsUInt64();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<ulong> ShiftBytesRight8(Vector128<ulong> value) =>
@@ -460,7 +624,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Vector128<byte> EncryptBlock(Vector128<byte> state)
     {
-        ref Vector128<byte> keys = ref MemoryMarshal.GetArrayDataReference(_round);
+        ref Vector128<byte> keys = ref _round[0];
         if (X86Aes.IsSupported)
         {
             state ^= keys;
@@ -485,7 +649,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EncryptBlocks(ref Vector128<byte> a, ref Vector128<byte> b, ref Vector128<byte> c, ref Vector128<byte> d)
     {
-        ref Vector128<byte> keys = ref MemoryMarshal.GetArrayDataReference(_round);
+        ref Vector128<byte> keys = ref _round[0];
         Vector128<byte> s0 = a;
         Vector128<byte> s1 = b;
         Vector128<byte> s2 = c;
@@ -516,11 +680,11 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
         for (int i = 0; i < Rounds - 1; i++)
         {
-            Vector128<byte> k = Unsafe.Add(ref keys, i);
-            s0 = ArmAes.MixColumns(ArmAes.Encrypt(s0, k));
-            s1 = ArmAes.MixColumns(ArmAes.Encrypt(s1, k));
-            s2 = ArmAes.MixColumns(ArmAes.Encrypt(s2, k));
-            s3 = ArmAes.MixColumns(ArmAes.Encrypt(s3, k));
+            Vector128<byte> round = Unsafe.Add(ref keys, i);
+            s0 = ArmAes.MixColumns(ArmAes.Encrypt(s0, round));
+            s1 = ArmAes.MixColumns(ArmAes.Encrypt(s1, round));
+            s2 = ArmAes.MixColumns(ArmAes.Encrypt(s2, round));
+            s3 = ArmAes.MixColumns(ArmAes.Encrypt(s3, round));
         }
 
         Vector128<byte> penultimate = Unsafe.Add(ref keys, Rounds - 1);
@@ -561,7 +725,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
         }
 
         // Arm has no key-generation assist. One schedule, shared with header protection.
-        WriteArmRoundKeys(key, _round);
+        WriteArmRoundKeys(key, MemoryMarshal.CreateSpan(ref _round[0], Rounds + 1));
     }
 
     /// <summary>

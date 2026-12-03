@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="..\Titanium.Managed.Common.props" />
   <PropertyGroup>
+    <!-- SkipLocalsInit on the AES-GCM path. This assembly still has no pointer code, and BannedSymbols.txt still forbids P/Invoke. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Titanium.Quic</RootNamespace>
     <Description>Managed QUIC v1 for .NET.</Description>
     <PackageId>Titanium.Quic</PackageId>

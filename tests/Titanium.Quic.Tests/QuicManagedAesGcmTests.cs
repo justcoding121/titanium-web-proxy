@@ -1,8 +1,11 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ArmAdvSimd = System.Runtime.Intrinsics.Arm.AdvSimd;
+using ArmAes = System.Runtime.Intrinsics.Arm.Aes;
 
 namespace Titanium.Quic.Tests;
 
@@ -128,6 +131,47 @@ public sealed class QuicManagedAesGcmTests
 
         Assert.IsTrue(valid >= 30, "valid vectors " + valid);
         Assert.IsTrue(refused > 10, "refused vectors " + refused);
+    }
+
+    [TestMethod]
+    public void TheWideProductMatchesScalarAndALongBufferAgrees()
+    {
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+        {
+            Assert.IsTrue(ArmAes.IsSupported && ArmAdvSimd.IsSupported, "Arm64 must execute AESE and PMULL, not a compiled-only path");
+            Assert.IsTrue(QuicManagedAesGcm.IsSupported);
+        }
+        else
+        {
+            Skip();
+        }
+
+        QuicManagedAesGcm.VerifyWideGhashMatchesScalar();
+        var random = new Random(2401);
+        foreach (int length in new[] { 64, 65, 128, 1440, 4096 })
+        {
+            byte[] key = new byte[16];
+            byte[] nonce = new byte[12];
+            byte[] aad = new byte[21];
+            byte[] plaintext = new byte[length];
+            random.NextBytes(key);
+            random.NextBytes(nonce);
+            random.NextBytes(aad);
+            random.NextBytes(plaintext);
+            using QuicManagedAesGcm managed = QuicManagedAesGcm.Create(key);
+            using var platform = new AesGcm(key, 16);
+            byte[] expectedCipher = new byte[length];
+            byte[] expectedTag = new byte[16];
+            platform.Encrypt(nonce, plaintext, expectedCipher, expectedTag, aad);
+            byte[] cipher = new byte[length];
+            byte[] tag = new byte[16];
+            managed.Encrypt(nonce, plaintext, cipher, tag, aad);
+            CollectionAssert.AreEqual(expectedCipher, cipher, "cipher " + length);
+            CollectionAssert.AreEqual(expectedTag, tag, "tag " + length);
+            byte[] opened = (byte[])expectedCipher.Clone();
+            Assert.IsTrue(managed.Decrypt(nonce, opened, expectedTag, opened, aad), "open " + length);
+            CollectionAssert.AreEqual(plaintext, opened, "plain " + length);
+        }
     }
 
     [TestMethod]
