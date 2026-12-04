@@ -169,6 +169,22 @@ if [[ "${REMOVING}" == 1 ]]; then
   fi
 fi
 
+# Drop the app from software centres now rather than at their next refresh. The cache is
+# per-user (~/.cache/appstream), so refreshing as root would leave every desktop user's
+# copy stale and the app still listed.
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli refresh --force >/dev/null 2>&1 || true
+  while read -r appstream_user; do
+    [[ -n "${appstream_user}" ]] || continue
+    appstream_uid="$(id -u "${appstream_user}" 2>/dev/null || true)"
+    appstream_home="$(getent passwd "${appstream_user}" 2>/dev/null | cut -d: -f6)"
+    [[ -n "${appstream_uid}" && -n "${appstream_home}" ]] || continue
+    sudo -u "${appstream_user}" -H \
+      env HOME="${appstream_home}" XDG_RUNTIME_DIR="/run/user/${appstream_uid}" \
+      appstreamcli refresh --force >/dev/null 2>&1 || true
+  done < <(desktop_users)
+fi
+
 if command -v systemctl >/dev/null 2>&1; then
   systemctl disable --global titanium-inspector-clear-proxy.timer >/dev/null 2>&1 || true
   systemctl disable --global titanium-inspector-clear-proxy.service >/dev/null 2>&1 || true

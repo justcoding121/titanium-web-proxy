@@ -3,6 +3,28 @@ set -e
 # Make double-clicking a downloaded package offer Update for Titanium packages.
 # Other packages are forwarded to App Center by open-downloaded-package.sh.
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+# Refresh the AppStream cache so a software centre lists the app without waiting for
+# its own next refresh. The cache is per-user (~/.cache/appstream), so a root-level
+# refresh alone leaves every desktop user's copy stale and the app still missing.
+refresh_appstream_for_users() {
+  command -v appstreamcli >/dev/null 2>&1 || return 0
+  appstreamcli refresh --force >/dev/null 2>&1 || true
+  # This script runs under /bin/sh (dash), so no process substitution or arrays:
+  # pipe the session users through a while-read loop instead.
+  command -v loginctl >/dev/null 2>&1 || return 0
+  loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | sort -u |
+  while read -r u; do
+    [ -n "$u" ] || continue
+    [ "$u" != "root" ] || continue
+    uid_num="$(id -u "$u" 2>/dev/null || true)"
+    home="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
+    [ -n "$uid_num" ] || continue
+    [ -n "$home" ] || continue
+    sudo -u "$u" -H env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid_num" \
+      appstreamcli refresh --force >/dev/null 2>&1 || true
+  done
+}
+refresh_appstream_for_users
 apps="${TITANIUM_PRERM_MIMEAPPS:-/etc/xdg/mimeapps.list}"
 if ! grep -q 'titanium-inspector-package.desktop' "$apps" 2>/dev/null; then
   mkdir -p "$(dirname "$apps")"
