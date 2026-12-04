@@ -170,6 +170,28 @@ internal sealed partial class TlsEngine
         return true;
     }
 
+    internal bool TryCopyEarlyTrafficSecret(Span<byte> destination)
+    {
+        if (_earlyTraffic is null || destination.Length < _earlyTraffic.Length)
+        {
+            return false;
+        }
+
+        _earlyTraffic.Span.CopyTo(destination[.._earlyTraffic.Length]);
+        return true;
+    }
+
+    internal int CopyEarlyApplicationData(Span<byte> destination)
+    {
+        if (!_offeringEarly || _earlyPlaintext is null || _earlySent <= 0 || destination.Length < _earlySent)
+        {
+            return 0;
+        }
+
+        _earlyPlaintext.AsSpan(0, _earlySent).CopyTo(destination);
+        return _earlySent;
+    }
+
     private void RememberTrafficSecrets(ReadOnlySpan<byte> client, ReadOnlySpan<byte> server, ReadOnlySpan<byte> exporter)
     {
         _clientApplication?.Dispose();

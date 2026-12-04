@@ -263,6 +263,15 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    internal bool EarlyDataAccepted => _core.EarlyDataAccepted;
+
+    internal bool EarlyDataLacksForwardSecrecy => _core.EarlyDataLacksForwardSecrecy;
+
+    internal void ApplyEarlyData(QuicEarlyDataSession session, ReadOnlySpan<byte> payload, bool fingerprintProfile) =>
+        session.Apply(_core, payload, fingerprintProfile);
+
+    internal void DisableEarlyData() => _core.DisableEarlyData();
+
     internal bool CompleteHello(X509Certificate2 certificate, string[]? applicationProtocols = null)
     {
         lock (_gate)

@@ -113,10 +113,37 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        if (type == HandshakeType.EndOfEarlyData)
+        {
+            OnEndOfEarlyData(bodyLength, output);
+            return;
+        }
+
         if (type == HandshakeType.KeyUpdate)
         {
             OnKeyUpdate(bodyLength, output);
         }
+    }
+
+    private void OnEndOfEarlyData(int bodyLength, TlsOutput output)
+    {
+        byte[] message = Message(HandshakeType.EndOfEarlyData, bodyLength);
+        if (!HandshakeMessages.TryReadEndOfEarlyData(message, out HandshakeAlert alert))
+        {
+            Fail(output, (byte)alert);
+            return;
+        }
+
+        if (!_acceptEarly)
+        {
+            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            return;
+        }
+
+        _transcript!.Append(message);
+        _acceptEarly = false;
+        _earlyRead?.Dispose();
+        _earlyRead = null;
     }
 
     private void OnClientHello(int bodyLength, TlsOutput output)
@@ -129,7 +156,7 @@ internal sealed partial class TlsEngine
         }
 
         _loggedRandom = hello.Random.ToArray();
-        _ignoreEarlyData = TryExtension(hello.Extensions, ExtensionType.EarlyData, out _);
+        _clientOfferedEarly = TryExtension(hello.Extensions, ExtensionType.EarlyData, out _);
         if (_hrrSeen)
         {
             ContinueAfterRetry(message, hello, output);
@@ -214,6 +241,11 @@ internal sealed partial class TlsEngine
 
         if (share is null)
         {
+            if (_clientOfferedEarly)
+            {
+                _ignoreEarlyData = true;
+            }
+
             _transcript.Append(_firstHello);
             SendHelloRetry(group, output);
             return;
@@ -315,6 +347,7 @@ internal sealed partial class TlsEngine
 
     private void EmitFlight(ushort group, byte[] clientShare, HashAlgorithmName hash, TlsAeadSuite aead, int keyLength, TlsOutput output)
     {
+        bool acceptEarly = DecideEarlyData();
         Span<byte> serverShare = stackalloc byte[1216];
         Span<byte> secret = stackalloc byte[64];
         if (!TryAgree(group, clientShare, serverShare, secret, out int serverWritten, out int secretWritten))
@@ -334,7 +367,7 @@ internal sealed partial class TlsEngine
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(secret[..secretWritten]);
         InstallServerHandshakeKeys(hash, aead, keyLength, hashLength, transcriptHash);
-        byte[] ee = EncryptedExtensionsMessage(_selectedAlpn, DatagramTransport ? LocalTransportParameters : null);
+        byte[] ee = EncryptedExtensionsMessage(_selectedAlpn, DatagramTransport ? LocalTransportParameters : null, acceptEarly);
         _transcript.Append(ee);
         var flight = new System.Collections.Generic.List<byte>(ee.Length + 2048);
         flight.AddRange(ee);
@@ -768,6 +801,9 @@ internal sealed partial class TlsEngine
 
         psk = ticket.Psk;
         _resumed = true;
+        _ticketMaxEarlyData = ticket.MaxEarlyData;
+        _ticketExpires = ticket.Issued + ticket.Lifetime;
+        _resumedIdentity = identity.ToArray();
         return true;
     }
 
@@ -777,7 +813,8 @@ internal sealed partial class TlsEngine
         _entropy.Fill(nonce);
         var psk = new byte[TlsHkdf.HashLength(hash)];
         TlsKeySchedule.ResumptionPsk(hash, _resumptionMaster!.Span, nonce, psk);
-        byte[] plain = WriteTicket(_selectedCipher, psk, _clientHelloInfo?.ServerName, _selectedAlpn, Now(), DefaultTicketLifetime, SHA256.HashData(_selection!.Certificate.RawData));
+        uint maxEarly = EnableEarlyData && EarlyDataReplay is not null && FingerprintProfile is null ? (uint)TlsEarlyData.MaxEarlyDataSize : 0;
+        byte[] plain = WriteTicket(_selectedCipher, psk, _clientHelloInfo?.ServerName, _selectedAlpn, Now(), DefaultTicketLifetime, SHA256.HashData(_selection!.Certificate.RawData), maxEarly);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(psk);
         byte[] identity = _selection.Tickets!.Protect(plain);
@@ -785,7 +822,12 @@ internal sealed partial class TlsEngine
         CryptographicOperations.ZeroMemory(plain);
         var age = new byte[4];
         _entropy.Fill(age);
-        byte[] message = NewSessionTicketMessage(DefaultTicketLifetime, age, nonce, identity);
+        byte[] message = NewSessionTicketMessage(DefaultTicketLifetime, age, nonce, identity, maxEarly);
+        if (DatagramTransport)
+        {
+            output.AddDatagram(3, message);
+            return;
+        }
         ProtectHandshake(output, message);
     }
 
@@ -1415,7 +1457,62 @@ internal sealed partial class TlsEngine
         return body.ToArray();
     }
 
-    private static byte[] EncryptedExtensionsMessage(string? alpn, byte[]? transportParameters)
+    private bool DecideEarlyData()
+    {
+        bool accept = _clientOfferedEarly
+            && EnableEarlyData
+            && EarlyDataReplay is not null
+            && FingerprintProfile is null
+            && _resumed
+            && !_hrrSeen
+            && _ticketMaxEarlyData > 0
+            && _resumedIdentity is not null
+            && EarlyDataReplay.TryAdmit(_resumedIdentity, Now(), _ticketExpires);
+        if (accept)
+        {
+            InstallEarlyReadKeys();
+            return true;
+        }
+
+        if (_clientOfferedEarly)
+        {
+            _ignoreEarlyData = true;
+        }
+
+        return false;
+    }
+
+    private void InstallEarlyReadKeys()
+    {
+        HashAlgorithmName hash = HashOf(_selectedCipher);
+        int hashLength = TlsHkdf.HashLength(hash);
+        Span<byte> transcriptHash = stackalloc byte[48];
+        _transcript!.CurrentHash(transcriptHash);
+        Span<byte> secret = stackalloc byte[48];
+        _schedule!.DeriveEarly("c e traffic"u8, transcriptHash[..hashLength], secret[..hashLength]);
+        _earlyTraffic?.Dispose();
+        _earlyTraffic = new SecretBuffer(hashLength);
+        secret[..hashLength].CopyTo(_earlyTraffic.Span);
+        if (!DatagramTransport)
+        {
+            Suite(_selectedCipher, out _, out TlsAeadSuite aead, out int keyLength);
+            Span<byte> key = stackalloc byte[32];
+            Span<byte> iv = stackalloc byte[12];
+            TlsKeySchedule.DeriveTrafficKeys(hash, secret[..hashLength], key[..keyLength], iv);
+            _earlyRead?.Dispose();
+            _earlyRead = new TlsRecordProtector(aead, key[..keyLength], iv);
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(iv);
+        }
+
+        CryptographicOperations.ZeroMemory(secret);
+        _acceptEarly = true;
+        _acceptedMaxEarlyData = _ticketMaxEarlyData;
+        EarlyDataAccepted = true;
+        EarlyDataLacksForwardSecrecy = true;
+    }
+
+    private static byte[] EncryptedExtensionsMessage(string? alpn, byte[]? transportParameters, bool acceptEarly)
     {
         var extensions = new System.Collections.Generic.List<byte>();
         if (alpn is not null)
@@ -1431,6 +1528,11 @@ internal sealed partial class TlsEngine
         if (transportParameters is not null)
         {
             AddExtension(extensions, ExtensionType.QuicTransportParameters, transportParameters);
+        }
+
+        if (acceptEarly)
+        {
+            AddExtension(extensions, ExtensionType.EarlyData, []);
         }
 
         if (extensions.Count == 0)
@@ -1502,9 +1604,10 @@ internal sealed partial class TlsEngine
         return message;
     }
 
-    private static byte[] NewSessionTicketMessage(uint lifetime, byte[] ageAdd, byte[] nonce, byte[] ticket)
+    private static byte[] NewSessionTicketMessage(uint lifetime, byte[] ageAdd, byte[] nonce, byte[] ticket, uint maxEarly)
     {
-        int body = 4 + 4 + 1 + nonce.Length + 2 + ticket.Length + 2;
+        int extensionBytes = maxEarly == 0 ? 0 : 8;
+        int body = 4 + 4 + 1 + nonce.Length + 2 + ticket.Length + 2 + extensionBytes;
         var message = new byte[4 + body];
         message[0] = 4;
         // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
@@ -1521,14 +1624,26 @@ internal sealed partial class TlsEngine
         message[at] = (byte)(ticket.Length >> 8);
         message[at + 1] = (byte)ticket.Length;
         ticket.CopyTo(message.AsSpan(at + 2));
+        at += 2 + ticket.Length;
+        message[at] = (byte)(extensionBytes >> 8);
+        message[at + 1] = (byte)extensionBytes;
+        if (maxEarly != 0)
+        {
+            message[at + 2] = 0;
+            message[at + 3] = 42;
+            message[at + 4] = 0;
+            message[at + 5] = 4;
+            WriteUint(message, at + 6, maxEarly);
+        }
+
         return message;
     }
 
-    private static byte[] WriteTicket(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash)
+    private static byte[] WriteTicket(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash, uint maxEarly)
     {
         byte[] name = System.Text.Encoding.ASCII.GetBytes(serverName ?? string.Empty);
         byte[] protocol = System.Text.Encoding.ASCII.GetBytes(alpn ?? string.Empty);
-        var plain = new byte[2 + 1 + psk.Length + 2 + name.Length + 1 + protocol.Length + 8 + 4 + 32];
+        var plain = new byte[2 + 1 + psk.Length + 2 + name.Length + 1 + protocol.Length + 8 + 4 + 32 + (maxEarly == 0 ? 0 : 4)];
         int at = 0;
         plain[at++] = (byte)(cipher >> 8);
         plain[at++] = (byte)cipher;
@@ -1551,6 +1666,12 @@ internal sealed partial class TlsEngine
         WriteUint(plain, at, lifetime);
         at += 4;
         leafHash.CopyTo(plain.AsSpan(at));
+        at += 32;
+        if (maxEarly != 0)
+        {
+            WriteUint(plain, at, maxEarly);
+        }
+
         return plain;
     }
 
@@ -1568,7 +1689,20 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        if (!reader.TryReadBytes(8, out ReadOnlySpan<byte> issuedBytes) || !reader.TryReadUInt32(out uint lifetime) || !reader.TryReadBytes(32, out ReadOnlySpan<byte> leaf) || reader.Remaining != 0)
+        if (!reader.TryReadBytes(8, out ReadOnlySpan<byte> issuedBytes) || !reader.TryReadUInt32(out uint lifetime) || !reader.TryReadBytes(32, out ReadOnlySpan<byte> leaf))
+        {
+            return false;
+        }
+
+        uint maxEarly = 0;
+        if (reader.Remaining == 4)
+        {
+            if (!reader.TryReadUInt32(out maxEarly))
+            {
+                return false;
+            }
+        }
+        else if (reader.Remaining != 0)
         {
             return false;
         }
@@ -1579,7 +1713,7 @@ internal sealed partial class TlsEngine
             issued = (issued << 8) | part;
         }
 
-        ticket = new TicketView(cipher, psk.ToArray(), name.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(name), alpn.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(alpn), issued, lifetime, leaf.ToArray());
+        ticket = new TicketView(cipher, psk.ToArray(), name.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(name), alpn.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(alpn), issued, lifetime, leaf.ToArray(), maxEarly);
         return true;
     }
 
@@ -1620,7 +1754,7 @@ internal sealed partial class TlsEngine
 
     private readonly struct TicketView
     {
-        internal TicketView(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash)
+        internal TicketView(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash, uint maxEarlyData = 0)
         {
             Cipher = cipher;
             Psk = psk;
@@ -1629,6 +1763,7 @@ internal sealed partial class TlsEngine
             Issued = issued;
             Lifetime = lifetime;
             LeafHash = leafHash;
+            MaxEarlyData = maxEarlyData;
         }
 
         internal ushort Cipher { get; }
@@ -1644,6 +1779,8 @@ internal sealed partial class TlsEngine
         internal uint Lifetime { get; }
 
         internal byte[] LeafHash { get; }
+
+        internal uint MaxEarlyData { get; }
     }
 }
 

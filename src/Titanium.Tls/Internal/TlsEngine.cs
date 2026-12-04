@@ -52,7 +52,8 @@ internal readonly struct TlsEvent
 /// <summary>Bytes to write and events from one <see cref="TlsEngine.Advance"/> or Resume call.</summary>
 internal sealed class TlsOutput
 {
-    private const int MaxBytes = 16384;
+    // A 0-RTT flight carries the ClientHello plus up to 16 KiB of early records. The ordinary handshake stays well under 16 KiB.
+    private const int MaxBytes = 32768;
     private byte[] _bytes = [];
     private readonly TlsEvent[] _events = new TlsEvent[8];
     private readonly TlsSegment[] _segments = new TlsSegment[8];
@@ -209,6 +210,42 @@ internal sealed partial class TlsEngine : IDisposable
     private bool _ignoreEarlyData;
     private int _earlyDataSkipped;
     private const int MaxIgnoredEarlyData = 16384;
+    private bool _clientOfferedEarly;
+    private bool _acceptEarly;
+    private int _earlyReceived;
+    private uint _acceptedMaxEarlyData;
+    private TlsRecordProtector? _earlyRead;
+    private TlsRecordProtector? _earlyWrite;
+    private SecretBuffer? _earlyTraffic;
+    private byte[]? _earlyPlaintext;
+    private int _earlySent;
+    private bool _replayEarlyAtApplication;
+    private bool _offeringEarly;
+    private uint _ticketMaxEarlyData;
+    private byte[]? _resumedIdentity;
+    private long _ticketExpires;
+
+    internal bool EnableEarlyData { get; set; }
+
+    internal EarlyDataAntiReplay? EarlyDataReplay { get; set; }
+
+    internal bool SendOversizedEarlyData { get; set; }
+
+    internal byte[]? EarlyApplicationData
+    {
+        get => _earlyPlaintext;
+        set => _earlyPlaintext = value is { Length: > 0 } ? (byte[])value.Clone() : null;
+    }
+
+    internal bool EarlyDataAccepted { get; private set; }
+
+    internal bool EarlyDataLacksForwardSecrecy { get; private set; }
+
+    internal bool OfferedEarlyData => _offeringEarly;
+
+    internal int EarlyOctetsSent => _earlySent;
+
+    internal uint AcceptedMaxEarlyData => _acceptedMaxEarlyData;
     private byte[]? _plaintext;
     private int _plaintextLength;
     private int _plaintextOffset;
@@ -402,6 +439,15 @@ internal sealed partial class TlsEngine : IDisposable
             {
                 if (_read == null)
                 {
+                    if (_ignoreEarlyData &&
+                        State != TlsEngineState.Connected &&
+                        _earlyDataSkipped + recordLength <= MaxIgnoredEarlyData)
+                    {
+                        _earlyDataSkipped += recordLength;
+                        Consume(recordLength);
+                        continue;
+                    }
+
                     Consume(recordLength);
                     if (State != TlsEngineState.Connected)
                     {
@@ -411,7 +457,26 @@ internal sealed partial class TlsEngine : IDisposable
                     continue;
                 }
 
-                RecordResult result = _read.TryUnprotect(_stash.AsSpan(0, TlsRecordProtector.HeaderLength + recordLength));
+                int recordBytes = TlsRecordProtector.HeaderLength + recordLength;
+                byte[]? saved = null;
+                if (_earlyRead is not null)
+                {
+                    saved = System.Buffers.ArrayPool<byte>.Shared.Rent(recordBytes);
+                    _stash.AsSpan(0, recordBytes).CopyTo(saved);
+                }
+
+                RecordResult result = _read.TryUnprotect(_stash.AsSpan(0, recordBytes));
+                if (!result.Success && saved is not null)
+                {
+                    saved.AsSpan(0, recordBytes).CopyTo(_stash);
+                    result = _earlyRead!.TryUnprotect(_stash.AsSpan(0, recordBytes));
+                }
+
+                if (saved is not null)
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(saved);
+                }
+
                 if (!result.Success)
                 {
                     if (result.Alert == TlsRecordAlert.BadRecordMac &&
@@ -486,6 +551,26 @@ internal sealed partial class TlsEngine : IDisposable
                         break;
                     }
 
+                    continue;
+                }
+
+                if (result.ContentType == 23 && _acceptEarly && State != TlsEngineState.Connected)
+                {
+                    if ((ulong)_earlyReceived + (ulong)result.ContentLength > _acceptedMaxEarlyData)
+                    {
+                        Consume(recordLength);
+                        Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                        break;
+                    }
+
+                    _earlyReceived += result.ContentLength;
+                    if (result.ContentLength > 0)
+                    {
+                        AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                        _keepRecordBuffer = true;
+                    }
+
+                    Consume(recordLength);
                     continue;
                 }
 
@@ -844,7 +929,7 @@ internal sealed partial class TlsEngine : IDisposable
             TlsEngineState.WaitClientHello => type == HandshakeType.ClientHello,
             TlsEngineState.WaitClientCertificate => type == HandshakeType.Certificate,
             TlsEngineState.WaitClientCertificateVerify => type == HandshakeType.CertificateVerify,
-            TlsEngineState.WaitFinished => type == HandshakeType.Finished,
+            TlsEngineState.WaitFinished => type == HandshakeType.Finished || (_acceptEarly && type == HandshakeType.EndOfEarlyData),
             TlsEngineState.Connected => type == HandshakeType.KeyUpdate,
             _ => false,
         };

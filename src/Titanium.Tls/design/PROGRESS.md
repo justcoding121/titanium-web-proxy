@@ -112,3 +112,7 @@ The schedule walks Early, Handshake, and Master. A transition zeroes the secret 
 ## T1.1
 
 `TlsHkdf.ExpandLabel` matches every Expand-Label output in RFC 8448 sections 3 to 5, including traffic secrets, finished keys, key, and iv. `TranscriptStore.ReplaceWithMessageHash` reproduces the section 5 HelloRetryRequest transcript hash. RFC 5869 cases 1 to 3 pass through `HKDF.Extract` and `HKDF.Expand`. A one-block Expand-Label is a single `HMACSHA256` or `HMACSHA384` call, and that path allocates nothing in a Release run on this PC (64 iterations). Outputs longer than one hash block still go through `HKDF.Expand`. Traceability rows for RFC 8446 sections 7.1 and 4.4.1 are in `TRACEABILITY.md`.
+
+## 09. 0-RTT
+
+0-RTT is off unless the caller sets `EnableEarlyData` and the peer accepts it. The default ClientHello and the default QUIC transport parameters do not carry it. `EarlyDataAntiReplay` admits each ticket once until the ticket expires (6 hours on this stack), holds 4,096 entries, and fails closed when it is full. It is process-local and does not bind the application bytes. `EarlyDataLacksForwardSecrecy` is true when early bytes were written or accepted. A peer that rejects early data gets the bytes once, after the handshake. The numbers and the limits are in `PERF-PLAYBOOK.md`.

@@ -394,7 +394,12 @@ internal static class QuicPackets
             return 0;
         }
 
-        byte type = kind == QuicPacketKind.Handshake ? (byte)0xE0 : (byte)0xC0;
+        byte type = kind switch
+        {
+            QuicPacketKind.ZeroRtt => 0xD0,
+            QuicPacketKind.Handshake => 0xE0,
+            _ => 0xC0,
+        };
         int at = 0;
         destination[at++] = (byte)(type | (packetNumberLength - 1));
         BinaryPrimitives.WriteUInt32BigEndian(destination[at..], 1);

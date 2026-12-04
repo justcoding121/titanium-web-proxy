@@ -18,6 +18,7 @@ internal sealed partial class TlsEngine
     private const int MaxStoredTicketBytes = 2048;
 
     private static readonly byte[] EmptyCertificate = [11, 0, 0, 4, 0, 0, 0, 0];
+    private static readonly byte[] EndOfEarlyDataMessage = [5, 0, 0, 0];
     private const string ProfileName = "tls";
 
     private static ReadOnlySpan<byte> DowngradeTls12 => [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01];
@@ -94,6 +95,9 @@ internal sealed partial class TlsEngine
         _extraShare?.Dispose();
         _read?.Dispose();
         _write?.Dispose();
+        _earlyRead?.Dispose();
+        _earlyWrite?.Dispose();
+        _earlyTraffic?.Dispose();
         _clientHandshakeSecret?.Dispose();
         _serverHandshakeSecret?.Dispose();
         _clientApplication?.Dispose();
@@ -166,6 +170,21 @@ internal sealed partial class TlsEngine
 
         _offeredCiphers = [CipherAes128GcmSha256];
         _transcript!.Append(hello);
+        _offeringEarly = OfferingEarlyData();
+        if (_offeringEarly)
+        {
+            InstallClientEarlyKeys();
+            int budget = SendOversizedEarlyData
+                ? _earlyPlaintext!.Length
+                : (int)Math.Min(_earlyPlaintext!.Length, _ticketMaxEarlyData);
+            _earlySent = budget;
+            EarlyDataLacksForwardSecrecy = true;
+        }
+        else if (_earlyPlaintext is { Length: > 0 })
+        {
+            _replayEarlyAtApplication = true;
+        }
+
         if (DatagramTransport)
         {
             output.AddDatagram(0, hello);
@@ -173,6 +192,10 @@ internal sealed partial class TlsEngine
         else
         {
             WritePlaintextHandshake(output, hello);
+            if (_offeringEarly)
+            {
+                WriteEarlyRecords(output, _earlyPlaintext.AsSpan(0, _earlySent));
+            }
         }
     }
 
@@ -301,6 +324,7 @@ internal sealed partial class TlsEngine
         }
 
         _pskSelected = selectedPreSharedKey;
+        _resumed = selectedPreSharedKey;
         if (!selectedPreSharedKey && _psk is not null)
         {
             _schedule!.AbandonPreSharedKey();
@@ -413,6 +437,15 @@ internal sealed partial class TlsEngine
         }
 
         _cookie = hasCookie ? cookie.ToArray() : null;
+        if (_earlySent > 0)
+        {
+            _offeringEarly = false;
+            EarlyDataAccepted = false;
+            _replayEarlyAtApplication = true;
+            _earlyWrite?.Dispose();
+            _earlyWrite = null;
+        }
+
         // RFC 8446 section 4.4.1: the message_hash entry uses the hash of the suite the retry selected.
         _transcript!.Retarget(retryHash);
         _transcript.ReplaceWithMessageHash();
@@ -530,6 +563,11 @@ internal sealed partial class TlsEngine
         _schedule.ApplicationTrafficSecret(false, hash[..hashLength], serverApp[..hashLength]);
         _schedule.ExporterMaster(hash[..hashLength], exporter[..hashLength]);
         RememberTrafficSecrets(clientApp[..hashLength], serverApp[..hashLength], exporter[..hashLength]);
+        if (EarlyDataAccepted && !DatagramTransport)
+        {
+            _transcript.Append(EndOfEarlyDataMessage);
+        }
+
         ReadOnlySpan<byte> clientCertificate = default;
         ReadOnlySpan<byte> clientVerify = default;
         byte[]? certificateMessage = null;
@@ -560,6 +598,10 @@ internal sealed partial class TlsEngine
 
             _transcript.CurrentHash(hash);
         }
+        else if (EarlyDataAccepted && !DatagramTransport)
+        {
+            _transcript.CurrentHash(hash);
+        }
 
         TlsKeySchedule.FinishedKey(_hash, _clientHandshakeSecret!.Span, finishedKey[..hashLength]);
         Mac(_hash, finishedKey[..hashLength], hash[..hashLength], expected[..hashLength]);
@@ -583,7 +625,7 @@ internal sealed partial class TlsEngine
     private void OnTicket(int bodyLength, TlsOutput output)
     {
         byte[] message = Message(HandshakeType.NewSessionTicket, bodyLength);
-        if (!HandshakeMessages.TryReadNewSessionTicket(message, out uint lifetime, out uint ageAdd, out ReadOnlySpan<byte> nonce, out ReadOnlySpan<byte> ticket, out _, out HandshakeAlert alert))
+        if (!HandshakeMessages.TryReadNewSessionTicket(message, out uint lifetime, out uint ageAdd, out ReadOnlySpan<byte> nonce, out ReadOnlySpan<byte> ticket, out ReadOnlySpan<byte> ticketExtensions, out HandshakeAlert alert))
         {
             Fail(output, (byte)alert);
             return;
@@ -602,9 +644,21 @@ internal sealed partial class TlsEngine
         }
 
         _ticketsStored++;
+        uint maxEarly = 0;
+        if (EnableEarlyData && TryExtension(ticketExtensions, ExtensionType.EarlyData, out ReadOnlySpan<byte> earlyBody))
+        {
+            if (earlyBody.Length != 4)
+            {
+                Fail(output, (byte)HandshakeAlert.DecodeError);
+                return;
+            }
+
+            maxEarly = (uint)((earlyBody[0] << 24) | (earlyBody[1] << 16) | (earlyBody[2] << 8) | earlyBody[3]);
+        }
+
         var psk = new byte[HashLength];
         TlsKeySchedule.ResumptionPsk(_hash, _resumptionMaster.Span, nonce, psk);
-        _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(ticket.ToArray(), lifetime, ageAdd, nonce.ToArray(), psk, _selectedCipher, Now()));
+        _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(ticket.ToArray(), lifetime, ageAdd, nonce.ToArray(), psk, _selectedCipher, Now(), maxEarly));
     }
 
     private void OnSimple(HandshakeType type, int bodyLength, TlsOutput output, Func<byte[], HandshakeAlert?> validate, TlsEngineState next)
@@ -664,6 +718,15 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        if (EarlyDataAccepted && _earlyWrite is not null)
+        {
+            var encrypted = new byte[64];
+            int written = _earlyWrite.Protect(22, EndOfEarlyDataMessage, encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+            _earlyWrite.Dispose();
+            _earlyWrite = null;
+        }
+
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
         TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret!.Span, key[.._keyLength], iv);
@@ -691,6 +754,68 @@ internal sealed partial class TlsEngine
         CryptographicOperations.ZeroMemory(key);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(iv);
+        if (!DatagramTransport)
+        {
+            WriteEarlyFallback(output);
+        }
+    }
+
+    private void WriteEarlyFallback(TlsOutput output)
+    {
+        if (_earlyPlaintext is null)
+        {
+            return;
+        }
+
+        int from = EarlyDataAccepted ? _earlySent : (_replayEarlyAtApplication ? 0 : _earlyPlaintext.Length);
+        if (from >= _earlyPlaintext.Length)
+        {
+            return;
+        }
+
+        WriteProtectedRecords(output, 23, _earlyPlaintext.AsSpan(from));
+    }
+
+    private void InstallClientEarlyKeys()
+    {
+        int hashLength = HashLength;
+        Span<byte> hash = stackalloc byte[48];
+        _transcript!.CurrentHash(hash);
+        Span<byte> secret = stackalloc byte[48];
+        _schedule!.DeriveEarly("c e traffic"u8, hash[..hashLength], secret[..hashLength]);
+        _earlyTraffic?.Dispose();
+        _earlyTraffic = new SecretBuffer(hashLength);
+        secret[..hashLength].CopyTo(_earlyTraffic.Span);
+        if (!DatagramTransport)
+        {
+            Span<byte> key = stackalloc byte[32];
+            Span<byte> iv = stackalloc byte[12];
+            TlsKeySchedule.DeriveTrafficKeys(_hash, secret[..hashLength], key[.._keyLength], iv);
+            _earlyWrite?.Dispose();
+            _earlyWrite = new TlsRecordProtector(_aead, key[.._keyLength], iv);
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(iv);
+        }
+
+        CryptographicOperations.ZeroMemory(secret);
+    }
+
+    private void WriteEarlyRecords(TlsOutput output, ReadOnlySpan<byte> plaintext) =>
+        WriteWith(_earlyWrite, output, 23, plaintext);
+
+    private void WriteProtectedRecords(TlsOutput output, byte contentType, ReadOnlySpan<byte> plaintext) =>
+        WriteWith(_write, output, contentType, plaintext);
+
+    private static void WriteWith(TlsRecordProtector? protector, TlsOutput output, byte contentType, ReadOnlySpan<byte> plaintext)
+    {
+        while (!plaintext.IsEmpty)
+        {
+            int count = Math.Min(plaintext.Length, TlsRecordProtector.MaxPlaintext);
+            var encrypted = new byte[count + 64];
+            int written = protector!.Protect(contentType, plaintext[..count], encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+            plaintext = plaintext[count..];
+        }
     }
 
     private void ProtectHandshakeRecord(TlsOutput output, ReadOnlySpan<byte> plaintext)
@@ -988,6 +1113,11 @@ internal sealed partial class TlsEngine
             return null;
         }
 
+        if (OfferingEarlyData() && !WriteOffered(ref writer, ExtensionType.EarlyData, []))
+        {
+            return null;
+        }
+
         if (OfferStatusRequest
             && (!WriteOffered(ref writer, ExtensionType.StatusRequest, [1, 0, 0, 0, 0])
                 || !WriteOffered(ref writer, ExtensionType.SignedCertificateTimestamp, [])))
@@ -1101,7 +1231,16 @@ internal sealed partial class TlsEngine
         _ticketAgeAdd = ticket.AgeAdd;
         _ticketLifetime = ticket.LifetimeSeconds;
         _ticketIssued = ticket.IssuedUnixSeconds;
+        _ticketMaxEarlyData = ticket.MaxEarlyData;
     }
+
+    private bool OfferingEarlyData() =>
+        EnableEarlyData &&
+        FingerprintProfile is null &&
+        !_hrrSeen &&
+        _psk is not null &&
+        _ticketMaxEarlyData > 0 &&
+        _earlyPlaintext is { Length: > 0 };
 
     private bool TrySelectedPreSharedKey(ReadOnlySpan<byte> extensions, out bool selected, out byte alert)
     {
@@ -1278,6 +1417,24 @@ internal sealed partial class TlsEngine
         if (!TryRememberSelectedProtocol(extensions, out byte protocolAlert))
         {
             Fail(output, protocolAlert);
+            return;
+        }
+
+        bool acceptedEarly = TryExtension(extensions, ExtensionType.EarlyData, out ReadOnlySpan<byte> earlyIndication) && earlyIndication.IsEmpty;
+        if (_offeringEarly && acceptedEarly)
+        {
+            EarlyDataAccepted = true;
+        }
+        else if (_offeringEarly)
+        {
+            EarlyDataAccepted = false;
+            _replayEarlyAtApplication = true;
+            _earlyWrite?.Dispose();
+            _earlyWrite = null;
+        }
+        else if (acceptedEarly)
+        {
+            Fail(output, (byte)HandshakeAlert.UnsupportedExtension);
             return;
         }
 

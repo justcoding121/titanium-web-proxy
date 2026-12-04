@@ -34,6 +34,15 @@ public sealed class ManagedQuicListenerOptions
 
     /// <summary>Gets or sets whether this listener may run while FIPS mode is on.</summary>
     public bool AllowManagedStackUnderFips { get; set; }
+
+    /// <summary>
+    /// When true, and <see cref="EarlyDataSession"/> is set, resumed connections may accept QUIC 0-RTT.
+    /// Off by default. 0-RTT is not forward secret. A fingerprint profile on the accepted connection suppresses it.
+    /// </summary>
+    public bool EnableEarlyData { get; set; }
+
+    /// <summary>The ticket and anti-replay state shared with the clients that resume here.</summary>
+    public QuicEarlyDataSession? EarlyDataSession { get; set; }
 }
 
 /// <summary>Options for <see cref="ManagedQuicConnection.ConnectAsync"/>.</summary>
@@ -80,6 +89,75 @@ public sealed class ManagedQuicClientConnectionOptions
     /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
     /// </summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
+
+    /// <summary>
+    /// When true, and <see cref="EarlyDataSession"/> is set, a resumed connection may send the bytes in <see cref="EarlyData"/> as QUIC 0-RTT.
+    /// Off by default. The bytes are not forward secret. A fingerprint profile suppresses the offer.
+    /// </summary>
+    public bool EnableEarlyData { get; set; }
+
+    /// <summary>Bytes to send as 0-RTT on a resumed connection. If the server rejects them, they are sent once after the handshake.</summary>
+    public byte[]? EarlyData { get; set; }
+
+    /// <summary>Ticket cache and anti-replay register shared with the server.</summary>
+    public QuicEarlyDataSession? EarlyDataSession { get; set; }
+}
+
+/// <summary>
+/// Tickets and the single-use 0-RTT register shared by a client and a server.
+/// 0-RTT stays off unless both sides hold the same session and the caller asks for it.
+/// </summary>
+public sealed class QuicEarlyDataSession : IDisposable
+{
+    private readonly FirstTicketCache _cache = new();
+
+    internal ITlsSessionCache Cache => _cache;
+
+    internal MemoryTicketProtector Tickets { get; } = new();
+
+    internal EarlyDataAntiReplay Replay { get; } = new();
+
+    /// <summary>
+    /// When true, only the first ticket is kept. A later connection presents that same ticket,
+    /// so the anti-replay register rejects its 0-RTT. Tests use this to prove the replay rule.
+    /// </summary>
+    internal bool RetainFirstTicket
+    {
+        get => _cache.RetainFirst;
+        set => _cache.RetainFirst = value;
+    }
+
+    /// <summary>Releases the ticket keys.</summary>
+    public void Dispose() => Tickets.Dispose();
+
+    internal void Apply(QuicConnectionCore core, ReadOnlySpan<byte> payload, bool fingerprintProfile) =>
+        core.UseEarlyData(_cache, Tickets, Replay, payload, fingerprintProfile);
+
+    private sealed class FirstTicketCache : ITlsSessionCache
+    {
+        private readonly MemoryTlsSessionCache _inner = new();
+
+        internal bool RetainFirst;
+
+        private bool _stored;
+
+        public bool TryGet(string serverName, string profileName, long nowUnixSeconds, out TlsResumptionTicket ticket) =>
+            _inner.TryGet(serverName, profileName, nowUnixSeconds, out ticket);
+
+        public void Store(string serverName, string profileName, TlsResumptionTicket ticket)
+        {
+            if (RetainFirst && _stored)
+            {
+                ticket.Clear();
+                return;
+            }
+
+            _stored = true;
+            _inner.Store(serverName, profileName, ticket);
+        }
+
+        public void Forget(string serverName, string profileName) => _inner.Forget(serverName, profileName);
+    }
 }
 
 /// <summary>Options returned by <see cref="ManagedQuicConnectionOptionsCallback"/>.</summary>
@@ -102,4 +180,13 @@ public sealed class ManagedQuicServerConnectionOptions
     /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
     /// </summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
+
+    /// <summary>
+    /// When true, and <see cref="EarlyDataSession"/> is set, this connection may accept QUIC 0-RTT.
+    /// Off by default. A fingerprint profile suppresses it.
+    /// </summary>
+    public bool EnableEarlyData { get; set; }
+
+    /// <summary>Ticket cache and anti-replay register shared with the client. Required before 0-RTT is accepted.</summary>
+    public QuicEarlyDataSession? EarlyDataSession { get; set; }
 }

@@ -28,6 +28,15 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Whether this connection runs the every-fourth acknowledgement experiment. False for any connection with a fingerprint profile.</summary>
     internal bool AcknowledgesEveryFourthInOrderPacket => _session.AcknowledgesEveryFourthInOrderPacket;
 
+    /// <summary>True when the peer accepted 0-RTT early data on this handshake.</summary>
+    public bool EarlyDataAccepted => _session.EarlyDataAccepted;
+
+    /// <summary>
+    /// True when this connection sent or accepted 0-RTT bytes.
+    /// Those bytes are encrypted under the resumption PSK and are not forward secret.
+    /// </summary>
+    public bool EarlyDataLacksForwardSecrecy => _session.EarlyDataLacksForwardSecrecy;
+
     /// <summary>Connects to a server and waits for the handshake.</summary>
     /// <param name="options">The remote endpoint, the server name, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels the handshake.</param>
@@ -90,6 +99,11 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             }
 
             session.DefaultStreamErrorCode = options.DefaultStreamErrorCode;
+            if (options.EnableEarlyData && options.EarlyDataSession is not null)
+            {
+                options.EarlyDataSession.Apply(core, options.EarlyData, options.FingerprintProfile is not null);
+            }
+
             core.StartClient(
                 path,
                 localId,

@@ -115,6 +115,36 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ulong _pnApplication;
 
+    private ulong _pnZeroRtt;
+
+    private bool _zeroRtt;
+
+    private bool _zeroRttSent;
+
+    private bool _earlyFallbackDone;
+
+    private int _zeroRttBytes;
+
+    private int _appCryptoReceived;
+
+    private int _appCryptoSent;
+
+    private ITlsSessionCache? _sessionCache;
+
+    private ITicketProtector? _tickets;
+
+    private EarlyDataAntiReplay? _earlyReplay;
+
+    private byte[]? _earlyPayload;
+
+    private QuicPacketProtector? _zeroSend;
+
+    private QuicPacketProtector? _zeroRecv;
+
+    private QuicPacketReplayWindow _replayZeroRtt;
+
+    private QuicAckTracker _acksZeroRtt = new();
+
     private QuicPacketReplayWindow _replayInitial;
 
     private QuicPacketReplayWindow _replayHandshake;
@@ -200,6 +230,49 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool CorruptNextHandshakePayload { get; set; }
 
+    internal void UseEarlyData(ITlsSessionCache cache, ITicketProtector tickets, EarlyDataAntiReplay replay, ReadOnlySpan<byte> payload, bool fingerprintProfile)
+    {
+        if (fingerprintProfile)
+        {
+            DisableEarlyData();
+            return;
+        }
+
+        _zeroRtt = true;
+        _sessionCache = cache;
+        _tickets = tickets;
+        _earlyReplay = replay;
+        _earlyPayload = payload.Length == 0 ? null : payload.ToArray();
+        if (_engine is null)
+        {
+            return;
+        }
+
+        _engine.EnableEarlyData = true;
+        _engine.EarlyDataReplay = replay;
+        _engine.EarlyApplicationData = _earlyPayload;
+    }
+
+    internal void DisableEarlyData()
+    {
+        _zeroRtt = false;
+        _earlyPayload = null;
+        if (_engine is null)
+        {
+            return;
+        }
+
+        _engine.EnableEarlyData = false;
+        _engine.EarlyDataReplay = null;
+        _engine.EarlyApplicationData = null;
+    }
+
+    internal bool EarlyDataAccepted => _engine?.EarlyDataAccepted == true;
+
+    internal bool OfferedEarlyData => _engine?.OfferedEarlyData == true;
+
+    internal bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
+
     internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null)
     {
         _client = true;
@@ -214,11 +287,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         AddReceived(path, 0);
         InstallInitial(remoteId, clientSend: true);
         RememberLocalLimits(transportParameters, fromServer: false);
-        _engine = new TlsEngine(TlsRole.Client, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName)
+        _engine = new TlsEngine(TlsRole.Client, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
         {
             DatagramTransport = true,
             LocalTransportParameters = transportParameters.ToArray(),
             ApplicationProtocols = applicationProtocols,
+            EnableEarlyData = _zeroRtt,
+            EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
+            EarlyApplicationData = _zeroRtt ? _earlyPayload : null,
         };
         var output = new TlsOutput();
         _engine.AdvanceDatagram([], output);
@@ -243,6 +319,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             DatagramTransport = true,
             LocalTransportParameters = transportParameters.ToArray(),
+            EnableEarlyData = _zeroRtt,
+            EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
         };
     }
 
@@ -363,6 +441,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _keys = null;
         _applicationSend?.Dispose();
         _applicationRecv?.Dispose();
+        _zeroSend?.Dispose();
+        _zeroRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
         CryptographicOperations.ZeroMemory(_openPlain);
         _flow.Discard();
@@ -485,6 +565,23 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
                 // Acknowledging 1-RTT before the handshake finishes lets the peer drop handshake
                 // keys and stop resending the packet that would complete this handshake.
+                if (kind == QuicPacketKind.ZeroRtt)
+                {
+                    TakePayload(kind, plain.AsSpan(0, plainLength));
+                    if (!IsClosed)
+                    {
+                        NotePeerPacket();
+                    }
+
+                    if (!opened || packetLength >= datagram.Length)
+                    {
+                        return;
+                    }
+
+                    datagram = datagram[packetLength..];
+                    continue;
+                }
+
                 bool hold = kind == QuicPacketKind.OneRtt && !HandshakeComplete;
                 if (hold && _heldApplication.Count >= HeldApplicationLimit)
                 {
@@ -615,6 +712,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
             tokenLength = (int)encodedToken;
             at += tokenUsed + tokenLength;
         }
+        else if (kind == QuicPacketKind.ZeroRtt)
+        {
+            if (!_zeroRtt)
+            {
+                return false;
+            }
+        }
         else if (kind != QuicPacketKind.Handshake)
         {
             return false;
@@ -675,6 +779,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ref QuicAckTracker Acks(QuicPacketKind kind)
     {
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return ref _acksZeroRtt;
+        }
+
         if (kind == QuicPacketKind.Handshake)
         {
             return ref _acksHandshake;
@@ -690,6 +799,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private ref QuicPacketReplayWindow Window(QuicPacketKind kind)
     {
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return ref _replayZeroRtt;
+        }
+
         if (kind == QuicPacketKind.Handshake)
         {
             return ref _replayHandshake;
@@ -756,6 +870,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             if (frame.Kind == QuicFrameKind.Stream)
             {
+                if (kind == QuicPacketKind.ZeroRtt)
+                {
+                    _zeroRttBytes += frame.Data.Length;
+                    if (_engine is not null && (ulong)_zeroRttBytes > _engine.AcceptedMaxEarlyData)
+                    {
+                        MarkClosed(CryptoError(10), send: true);
+                        return false;
+                    }
+                }
+
                 if (!_flow.AcceptStream(frame.StreamId, frame.Offset, frame.Data, out ulong error, frame.Fin))
                 {
                     MarkClosed(error, send: true);
@@ -898,8 +1022,23 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         if (kind == QuicPacketKind.OneRtt)
         {
-            MarkClosed(CryptoError(10), send: true);
-            return false;
+            if (!_zeroRtt || _engine is null || offset != (ulong)_appCryptoReceived)
+            {
+                MarkClosed(CryptoError(10), send: true);
+                return false;
+            }
+
+            _appCryptoReceived += data.Length;
+            var application = new TlsOutput();
+            _engine.AdvanceDatagram(data, application);
+            if (_engine.State == TlsEngineState.Closed)
+            {
+                MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
+                return false;
+            }
+
+            Emit(application);
+            return true;
         }
 
         if (kind is not (QuicPacketKind.Initial or QuicPacketKind.Handshake) || _engine is null)
@@ -960,7 +1099,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             if (hello)
             {
-                _engine.Resume(_ => new TlsServerSelection { Certificate = _certificate! }, output);
+                _engine.Resume(_ => new TlsServerSelection
+                {
+                    Certificate = _certificate!,
+                    Tickets = _zeroRtt ? _tickets : null,
+                }, output);
             }
             else
             {
@@ -1043,6 +1186,68 @@ internal sealed partial class QuicConnectionCore : IDisposable
             {
                 StageCrypto(QuicPacketKind.Handshake, _handshakeSend, ref _sentHandshake, bytes, 0, CorruptNextHandshakePayload);
             }
+            else if (level == 3 && _zeroRtt && _applicationSend is not null)
+            {
+                StageCrypto(QuicPacketKind.OneRtt, _applicationSend, ref _appCryptoSent, bytes, 0, false);
+            }
+        }
+
+        if (_client && _zeroRtt && _zeroSend is not null && !_zeroRttSent && _engine is not null && _engine.OfferedEarlyData && _engine.EarlyOctetsSent > 0)
+        {
+            var early = new byte[_engine.EarlyOctetsSent];
+            if (_engine.CopyEarlyApplicationData(early) == early.Length)
+            {
+                SendZeroRtt(early);
+                _zeroRttSent = true;
+            }
+        }
+
+        if (_client && _zeroRtt && HandshakeComplete && !_earlyFallbackDone && _earlyPayload is { Length: > 0 } && _engine is not null)
+        {
+            _earlyFallbackDone = true;
+            if (_engine.EarlyDataAccepted)
+            {
+                _flow.FastForwardSendForTest(0, _engine.EarlyOctetsSent, 1 << 20);
+                if (_engine.EarlyOctetsSent < _earlyPayload.Length)
+                {
+                    SendStream(0, _earlyPayload.AsSpan(_engine.EarlyOctetsSent));
+                }
+            }
+            else
+            {
+                // Rejected, or never offered because there was no ticket. Send the bytes once, after the handshake.
+                SendStream(0, _earlyPayload);
+            }
+        }
+    }
+
+    private void SendZeroRtt(ReadOnlySpan<byte> data)
+    {
+        if (_zeroSend is null || data.IsEmpty)
+        {
+            return;
+        }
+
+        byte[] frame = ArrayPool<byte>.Shared.Rent(data.Length + 32);
+        try
+        {
+            var stream = new QuicFrame
+            {
+                Kind = QuicFrameKind.Stream,
+                StreamId = 0,
+                Offset = 0,
+                HasLength = true,
+                Data = data,
+            };
+            int written = QuicFrameWriter.Write(in stream, default, frame);
+            if (written > 0)
+            {
+                SealAndStage(QuicPacketKind.ZeroRtt, _zeroSend, frame.AsSpan(0, written), 0);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
         }
     }
 
@@ -1128,6 +1333,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             {
                 QuicPacketKind.Handshake => _pnHandshake,
                 QuicPacketKind.OneRtt => _pnApplication,
+                QuicPacketKind.ZeroRtt => _pnZeroRtt,
                 _ => _pnInitial,
             };
             bool keyPhase = false;
@@ -1201,7 +1407,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 _initialFlight = copy;
             }
 
-            if (kind == QuicPacketKind.Handshake)
+            if (kind == QuicPacketKind.ZeroRtt)
+            {
+                _pnZeroRtt++;
+            }
+            else if (kind == QuicPacketKind.Handshake)
             {
                 _pnHandshake++;
             }
@@ -1296,6 +1506,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _applicationRecv = _keys.Recv;
         }
 
+        if (_zeroRtt && _engine is not null && _engine.TryCopyEarlyTrafficSecret(secret))
+        {
+            if (_client && _zeroSend is null)
+            {
+                _zeroSend = QuicPacketProtector.FromSecret(secret);
+            }
+
+            if (!_client && _zeroRecv is null && _engine.EarlyDataAccepted)
+            {
+                _zeroRecv = QuicPacketProtector.FromSecret(secret);
+            }
+        }
+
         CryptographicOperations.ZeroMemory(secret);
     }
 
@@ -1324,6 +1547,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Certificate = certificate,
             ApplicationProtocols = applicationProtocols,
             RequireApplicationProtocol = applicationProtocols is { Length: > 0 },
+            Tickets = _zeroRtt ? _tickets : null,
         }, output);
         if (_engine.State == TlsEngineState.Closed)
         {
@@ -1445,6 +1669,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (kind == QuicPacketKind.OneRtt)
         {
             return send ? _applicationSend : _applicationRecv;
+        }
+
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return _zeroRtt ? (send ? _zeroSend : _zeroRecv) : null;
         }
 
         return send ? _initialSend : _initialRecv;

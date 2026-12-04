@@ -6,7 +6,7 @@ namespace Titanium.Tls;
 
 internal sealed class TlsResumptionTicket
 {
-    internal TlsResumptionTicket(byte[] ticket, uint lifetimeSeconds, uint ageAdd, byte[] nonce, byte[] psk, ushort cipherSuite, long issuedUnixSeconds)
+    internal TlsResumptionTicket(byte[] ticket, uint lifetimeSeconds, uint ageAdd, byte[] nonce, byte[] psk, ushort cipherSuite, long issuedUnixSeconds, uint maxEarlyData = 0)
     {
         Ticket = ticket;
         LifetimeSeconds = lifetimeSeconds;
@@ -15,6 +15,7 @@ internal sealed class TlsResumptionTicket
         Psk = psk;
         CipherSuite = cipherSuite;
         IssuedUnixSeconds = issuedUnixSeconds;
+        MaxEarlyData = maxEarlyData;
     }
 
     internal byte[] Ticket { get; }
@@ -30,6 +31,9 @@ internal sealed class TlsResumptionTicket
     internal ushort CipherSuite { get; }
 
     internal long IssuedUnixSeconds { get; }
+
+    /// <summary>Bytes of 0-RTT the ticket allows. Zero means the client must not offer early data.</summary>
+    internal uint MaxEarlyData { get; }
 
     internal void Clear()
     {

@@ -102,3 +102,23 @@ Titanium.Tls.TlsStreamOptions.KeyLog.set -> void
 Titanium.Tls.TlsStreamOptions.StrictCloseNotify.get -> bool
 Titanium.Tls.TlsStreamOptions.StrictCloseNotify.set -> void
 Titanium.Tls.TlsStreamOptions.TlsStreamOptions() -> void
+Titanium.Tls.EarlyDataAntiReplay
+Titanium.Tls.EarlyDataAntiReplay.EarlyDataAntiReplay() -> void
+const Titanium.Tls.EarlyDataAntiReplay.Capacity = 4096 -> int
+Titanium.Tls.EarlyDataAntiReplay.TryAdmit(System.ReadOnlySpan<byte> ticketIdentity, long nowUnixSeconds, long expiresUnixSeconds) -> bool
+Titanium.Tls.TlsEarlyData
+const Titanium.Tls.TlsEarlyData.HeaderName = "Early-Data" -> string!
+const Titanium.Tls.TlsEarlyData.HeaderValue = "1" -> string!
+const Titanium.Tls.TlsEarlyData.MaxEarlyDataSize = 16384 -> int
+const Titanium.Tls.TlsEarlyData.TooEarlyStatusCode = 425 -> int
+static Titanium.Tls.TlsEarlyData.IsSafeMethod(string? method) -> bool
+static Titanium.Tls.TlsEarlyData.MaySendAsEarlyData(string? method, bool callerAsked) -> bool
+static Titanium.Tls.TlsEarlyData.ShouldAnswerTooEarly(string? method, bool receivedAsEarlyData, bool upstreamRejectedEarlyData) -> bool
+Titanium.Tls.TlsStream.EarlyDataAccepted.get -> bool
+Titanium.Tls.TlsStream.EarlyDataLacksForwardSecrecy.get -> bool
+Titanium.Tls.TlsStreamOptions.EarlyData.get -> byte[]?
+Titanium.Tls.TlsStreamOptions.EarlyData.set -> void
+Titanium.Tls.TlsStreamOptions.EarlyDataReplay.get -> Titanium.Tls.EarlyDataAntiReplay?
+Titanium.Tls.TlsStreamOptions.EarlyDataReplay.set -> void
+Titanium.Tls.TlsStreamOptions.EnableEarlyData.get -> bool
+Titanium.Tls.TlsStreamOptions.EnableEarlyData.set -> void

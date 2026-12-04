@@ -60,9 +60,9 @@ internal sealed class QuicLossRecovery
 
     private readonly ICongestionController _controller;
 
-    private readonly QuicNumberRanges[] _sent = [new(), new(), new()];
+    private readonly QuicNumberRanges[] _sent = [new(), new(), new(), new()];
 
-    private readonly List<Flight>[] _flight = [[], [], []];
+    private readonly List<Flight>[] _flight = [[], [], [], []];
 
     private readonly List<DateTimeOffset> _ackedSendTimes = [];
 
@@ -74,11 +74,11 @@ internal sealed class QuicLossRecovery
 
     private readonly List<Flight> _congestionScratch = [];
 
-    private readonly DateTimeOffset?[] _lossTime = new DateTimeOffset?[3];
+    private readonly DateTimeOffset?[] _lossTime = new DateTimeOffset?[4];
 
-    private readonly DateTimeOffset?[] _lastAckEliciting = new DateTimeOffset?[3];
+    private readonly DateTimeOffset?[] _lastAckEliciting = new DateTimeOffset?[4];
 
-    private readonly ulong?[] _largestAcked = new ulong?[3];
+    private readonly ulong?[] _largestAcked = new ulong?[4];
 
     private TimeSpan _smoothed = InitialRtt;
 
@@ -319,7 +319,7 @@ internal sealed class QuicLossRecovery
         }
 
         // A lost Handshake packet must be resent even while an Initial packet is still in flight.
-        for (int probe = 0; probe < 3; probe++)
+        for (int probe = 0; probe < _flight.Length; probe++)
         {
             if (HandshakeConfirmed && probe == 1)
             {
@@ -546,7 +546,7 @@ internal sealed class QuicLossRecovery
         if (EarliestLoss() is int)
         {
             DateTimeOffset? soonest = null;
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < _lossTime.Length; i++)
             {
                 if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
                 {
@@ -559,7 +559,7 @@ internal sealed class QuicLossRecovery
         }
 
         DateTimeOffset? pto = null;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < _flight.Length; i++)
         {
             if (_flight[i].Count == 0 || _lastAckEliciting[i] is not DateTimeOffset sent)
             {
@@ -608,7 +608,7 @@ internal sealed class QuicLossRecovery
     {
         int? space = null;
         DateTimeOffset? soonest = null;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < _lossTime.Length; i++)
         {
             if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
             {
@@ -849,6 +849,11 @@ internal sealed class QuicLossRecovery
         if (kind == QuicPacketKind.OneRtt)
         {
             return 2;
+        }
+
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return 3;
         }
 
         return 0;

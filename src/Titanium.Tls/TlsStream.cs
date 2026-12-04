@@ -122,6 +122,15 @@ public sealed class TlsStream : Stream
     /// <summary>The name passed to client authentication, or the server name from the ClientHello.</summary>
     public string TargetHostName => _clientOptions?.TargetHost ?? _engine?.ClientHello?.ServerName ?? string.Empty;
 
+    /// <summary>True when the peer accepted 0-RTT early data on this handshake.</summary>
+    public bool EarlyDataAccepted => _engine?.EarlyDataAccepted == true;
+
+    /// <summary>
+    /// True when this connection put 0-RTT bytes on the wire or accepted them.
+    /// Those bytes are encrypted under the resumption PSK and are not forward secret.
+    /// </summary>
+    public bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
+
     /// <summary>The fingerprint profile's fidelity, or the built-in hello's fidelity when no profile is set. FIPS policy reports <see cref="TlsFingerprintFidelity.ReducedFipsPolicy"/>.</summary>
     public TlsFingerprintFidelity FingerprintFidelity =>
         EffectivePolicy == TlsAlgorithmPolicy.FipsApprovedOnly
@@ -717,6 +726,10 @@ public sealed class TlsStream : Stream
             AlgorithmPolicy = policy,
             DeferSealedAlerts = true,
             FingerprintProfile = _options.FingerprintProfile,
+            EnableEarlyData = _options.EnableEarlyData && _options.FingerprintProfile is null,
+            EarlyDataReplay = _options.EarlyDataReplay,
+            EarlyApplicationData = _options.EnableEarlyData && _options.FingerprintProfile is null ? _options.EarlyData : null,
+            SendOversizedEarlyData = _options.SendOversizedEarlyData,
         };
         if (options.LocalCertificateSelectionCallback is { } select)
         {
@@ -746,6 +759,8 @@ public sealed class TlsStream : Stream
         {
             AlgorithmPolicy = policy,
             DeferSealedAlerts = true,
+            EnableEarlyData = _options.EnableEarlyData && _options.EarlyDataReplay is not null,
+            EarlyDataReplay = _options.EarlyDataReplay,
         };
     }
 

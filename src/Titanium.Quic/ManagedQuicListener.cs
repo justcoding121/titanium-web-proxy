@@ -46,12 +46,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly bool _injected;
 
-    private ManagedQuicListener(IUdpPacketTransport transport, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected)
+    private readonly bool _enableEarlyData;
+
+    private readonly QuicEarlyDataSession? _earlySession;
+
+    private ManagedQuicListener(IUdpPacketTransport transport, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected, bool enableEarlyData, QuicEarlyDataSession? earlySession)
     {
         _transport = transport;
         _callback = callback;
         _handshakeTimeout = handshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : handshakeTimeout;
         _injected = injected;
+        _enableEarlyData = enableEarlyData;
+        _earlySession = earlySession;
         LocalEndPoint = transport.LocalEndpoint;
         _loop = injected ? Task.CompletedTask : RunAsync(_stop.Token);
     }
@@ -78,7 +84,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             // The listener loop is the only reader of this socket.
             transport.EnableReceiveOffload();
-            return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false));
+            return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false, options.EnableEarlyData, options.EarlyDataSession));
         }
         catch
         {
@@ -109,7 +115,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumDatagramSize, 1200);
 
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true);
+        return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
     }
 
     /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
@@ -556,6 +562,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private Tracked StartServer(byte[] localId, IPEndPoint remote)
     {
         var core = new QuicConnectionCore();
+        if (_enableEarlyData && _earlySession is not null)
+        {
+            _earlySession.Apply(core, default, fingerprintProfile: false);
+        }
+
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
         return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout);
@@ -580,6 +591,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             QuicConnectionSession.RejectFips(chosen.AllowManagedStackUnderFips);
             tracked.Session.ConfigureAcknowledgementExperiment(chosen.AcknowledgeEveryFourthInOrderPacket, chosen.FingerprintProfile is not null);
+            if (chosen.FingerprintProfile is not null)
+            {
+                tracked.Session.DisableEarlyData();
+            }
+            else if (chosen.EnableEarlyData && chosen.EarlyDataSession is not null)
+            {
+                tracked.Session.ApplyEarlyData(chosen.EarlyDataSession, default, fingerprintProfile: false);
+            }
             X509Certificate2 certificate = Certificate(chosen);
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {

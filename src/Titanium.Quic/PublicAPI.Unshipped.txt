@@ -78,3 +78,22 @@ Titanium.Quic.ManagedQuicClientConnectionOptions.FingerprintProfile.get -> Titan
 Titanium.Quic.ManagedQuicClientConnectionOptions.FingerprintProfile.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.FingerprintProfile.get -> Titanium.Tls.TlsFingerprintProfile?
 Titanium.Quic.ManagedQuicServerConnectionOptions.FingerprintProfile.set -> void
+Titanium.Quic.ManagedQuicClientConnectionOptions.EarlyData.get -> byte[]?
+Titanium.Quic.ManagedQuicClientConnectionOptions.EarlyData.set -> void
+Titanium.Quic.ManagedQuicClientConnectionOptions.EarlyDataSession.get -> Titanium.Quic.QuicEarlyDataSession?
+Titanium.Quic.ManagedQuicClientConnectionOptions.EarlyDataSession.set -> void
+Titanium.Quic.ManagedQuicClientConnectionOptions.EnableEarlyData.get -> bool
+Titanium.Quic.ManagedQuicClientConnectionOptions.EnableEarlyData.set -> void
+Titanium.Quic.ManagedQuicConnection.EarlyDataAccepted.get -> bool
+Titanium.Quic.ManagedQuicConnection.EarlyDataLacksForwardSecrecy.get -> bool
+Titanium.Quic.ManagedQuicListenerOptions.EarlyDataSession.get -> Titanium.Quic.QuicEarlyDataSession?
+Titanium.Quic.ManagedQuicListenerOptions.EarlyDataSession.set -> void
+Titanium.Quic.ManagedQuicListenerOptions.EnableEarlyData.get -> bool
+Titanium.Quic.ManagedQuicListenerOptions.EnableEarlyData.set -> void
+Titanium.Quic.ManagedQuicServerConnectionOptions.EarlyDataSession.get -> Titanium.Quic.QuicEarlyDataSession?
+Titanium.Quic.ManagedQuicServerConnectionOptions.EarlyDataSession.set -> void
+Titanium.Quic.ManagedQuicServerConnectionOptions.EnableEarlyData.get -> bool
+Titanium.Quic.ManagedQuicServerConnectionOptions.EnableEarlyData.set -> void
+Titanium.Quic.QuicEarlyDataSession
+Titanium.Quic.QuicEarlyDataSession.Dispose() -> void
+Titanium.Quic.QuicEarlyDataSession.QuicEarlyDataSession() -> void

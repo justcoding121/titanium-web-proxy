@@ -35,6 +35,29 @@ public sealed class TlsStreamOptions
 
     internal ITicketProtector? Tickets { get; set; }
 
+    /// <summary>
+    /// When true, a resumed connection may use TLS 1.3 0-RTT early data. Off by default.
+    /// The server advertises it only when this is set and <see cref="EarlyDataReplay"/> is set.
+    /// The client offers it only when this is set, <see cref="EarlyData"/> is not empty, and the ticket allows it.
+    /// A fingerprint profile suppresses it. Early data is not forward secret; see <see cref="TlsStream.EarlyDataLacksForwardSecrecy"/>.
+    /// </summary>
+    public bool EnableEarlyData { get; set; }
+
+    /// <summary>
+    /// Bytes to send on a resumed client when <see cref="EnableEarlyData"/> is set.
+    /// If the server accepts them, they are not sent again. If the server rejects them, they are sent once after the handshake.
+    /// </summary>
+    public byte[]? EarlyData { get; set; }
+
+    /// <summary>
+    /// The shared single-use register a server must hold before it will accept 0-RTT.
+    /// Without it, early data is rejected and the handshake continues at 1-RTT.
+    /// </summary>
+    public EarlyDataAntiReplay? EarlyDataReplay { get; set; }
+
+    /// <summary>Test switch. Sends <see cref="EarlyData"/> past the ticket limit so the peer alerts.</summary>
+    internal bool SendOversizedEarlyData { get; set; }
+
     internal bool RequestClientCertificate { get; set; }
 
     internal X509Certificate2Collection? ClientTrustAnchors { get; set; }
