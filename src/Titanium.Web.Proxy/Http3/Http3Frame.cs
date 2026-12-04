@@ -6,6 +6,7 @@ using System.Net.Quic;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Logging;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Options;
 using FrameCodec = Titanium.Http3.Http3FrameCodec;
 
@@ -223,7 +224,7 @@ internal sealed class Http3Frame
     ///     Coalesces the VarInt header (and small payloads) into a single socket write —
     ///     single-span header flush pattern (VarInt header + small payload coalesced into one write).
     ///     When <paramref name="completeWrites"/> is true and <paramref name="stream"/> is a
-    ///     <see cref="QuicStream"/>, STREAM data and FIN share one MsQuic write. Callers must still
+    ///     <see cref="Http3QuicStream"/>, STREAM data and FIN share one MsQuic write. Callers must still
     ///     <c>FlushAsync</c> (Darwin skip-Flush is banned).
     /// </summary>
     public static ValueTask WriteAsync(
@@ -248,7 +249,7 @@ internal sealed class Http3Frame
             var rented = ArrayPool<byte>.Shared.Rent(headerCap + payload.Length);
             var total = FrameCodec.Write(rented, frameType, payload.Span);
             // Always await before ArrayPool.Return. Returning on IsCompletedSuccessfully without
-            // consuming the ValueTask let QuicStream/MsQuic keep the Memory while the next frame
+            // consuming the ValueTask let Http3QuicStream/MsQuic keep the Memory while the next frame
             // Rent reused the same array — H3_FRAME_ERROR on streamed H3 bodies (≥16 KiB chunks /
             // H3→H2 above the 8 KiB origin buffer). Introduced by e781b009 ValueTask fast-path.
             return AwaitWriteAndReturnAsync(
@@ -271,7 +272,7 @@ internal sealed class Http3Frame
 
     /// <summary>
     ///     Copies the frame into <paramref name="scratch"/> and does not release it until the
-    ///     <see cref="QuicStream"/> write has been consumed. Sync completion calls <c>GetResult</c>
+    ///     <see cref="Http3QuicStream"/> write has been consumed. Sync completion calls <c>GetResult</c>
     ///     before release so MsQuic cannot still hold the memory (the e781b009 ArrayPool bug).
     ///     A second write while this one is in flight must not call <see cref="Http3FrameScratch.TryAcquire"/>
     ///     successfully; callers fall back to <see cref="ArrayPool{T}"/>.
@@ -396,10 +397,10 @@ internal sealed class Http3Frame
             rented);
     }
 
-#pragma warning disable CA1416 // QuicStream.WriteAsync(completeWrites) is gated on the runtime stream type.
+#pragma warning disable CA1416 // Http3QuicStream.WriteAsync(completeWrites) is gated on the runtime stream type.
     /// <summary>
     ///     When <paramref name="completeWrites"/> is set, pack STREAM payload + FIN on
-    ///     <see cref="QuicStream"/>; other streams ignore the flag (unit tests use MemoryStream).
+    ///     <see cref="Http3QuicStream"/>; other streams ignore the flag (unit tests use MemoryStream).
     /// </summary>
     private static ValueTask WriteBufferAsync(
         Stream stream,
@@ -407,7 +408,7 @@ internal sealed class Http3Frame
         bool completeWrites,
         CancellationToken cancellationToken)
     {
-        if (completeWrites && stream is QuicStream quic)
+        if (completeWrites && stream is Http3QuicStream quic)
             return quic.WriteAsync(buffer, completeWrites: true, cancellationToken);
         return stream.WriteAsync(buffer, cancellationToken);
     }

@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Net.Quic;
+using Titanium.Web.Proxy.Network.Quic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,14 +14,14 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class Http3TunnelStream : Stream
 {
-    private readonly QuicStream _stream;
+    private readonly Http3QuicStream _stream;
     private readonly long _maxFramePayloadBytes;
     private readonly Func<ValueTask> _onDisposed;
 
     private bool disposed;
     private int disposeStarted;
 
-    internal Http3TunnelStream(QuicStream stream, long maxFramePayloadBytes, Func<ValueTask> onDisposed)
+    internal Http3TunnelStream(Http3QuicStream stream, long maxFramePayloadBytes, Func<ValueTask> onDisposed)
     {
         _stream = stream;
         _maxFramePayloadBytes = maxFramePayloadBytes;

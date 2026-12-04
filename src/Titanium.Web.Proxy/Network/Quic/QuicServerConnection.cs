@@ -183,15 +183,22 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     /// <summary>
     ///     Opens a new bidirectional HTTP/3 request stream on this QUIC connection.
     /// </summary>
-    internal System.Threading.Tasks.ValueTask<QuicStream> OpenRequestStreamAsync(
+    internal async System.Threading.Tasks.ValueTask<Http3QuicStream> OpenRequestStreamAsync(
         System.Threading.CancellationToken cancellationToken)
     {
+        LastAccess = DateTime.UtcNow;
         if (_managed is not null)
-            throw new NotSupportedException("HTTP/3 framing still uses the platform QUIC stream.");
+        {
+            ManagedQuicStream stream = await _managed.OpenOutboundStreamAsync(
+                QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+            return new Http3QuicStream(stream);
+        }
+
         if (Connection is null)
             throw new InvalidOperationException("Detached QuicServerConnection cannot open streams.");
-        LastAccess = DateTime.UtcNow;
-        return Connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+        QuicStream streamPlatform = await Connection.OpenOutboundStreamAsync(
+            QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+        return new Http3QuicStream(streamPlatform);
     }
 
     /// <summary>
@@ -216,8 +223,11 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     /// </summary>
     internal async Task StartHttp3ClientSessionAsync(CancellationToken cancellationToken)
     {
-        if (_managed is not null || Connection is null || _http3ClientSession != null) return;
-        _http3ClientSession = new Http3OriginClientSession(Connection, ProxyServer);
+        if (_http3ClientSession != null || (_managed is null && Connection is null)) return;
+        IHttp3QuicConnection transport = _managed is not null
+            ? new ManagedHttp3Connection(_managed)
+            : new PlatformHttp3Connection(Connection!);
+        _http3ClientSession = new Http3OriginClientSession(transport, ProxyServer);
         await _http3ClientSession.StartAsync(cancellationToken);
     }
 

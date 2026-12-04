@@ -27,7 +27,7 @@ namespace Titanium.Web.Proxy.Http3;
 
 /// <summary>Shared client, server, and callback state for one RFC 9220 extended CONNECT.</summary>
 internal readonly record struct TunnelScope(
-    QuicStream Stream,
+    Http3QuicStream Stream,
     SessionEventArgs SessionArgs,
     ProxyServer Server,
     ILogger Logger,

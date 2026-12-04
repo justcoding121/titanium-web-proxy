@@ -558,20 +558,36 @@ public partial class ProxyServer
             }
 
             endPoint.PendingManagedQuicAuthArgs.Remove(connection);
-            _ = CloseManagedQuicConnectionAsync(connection, authArgs, cancellationToken);
+            _ = HandleManagedQuicConnectionAsync(connection, endPoint, authArgs, cancellationToken);
         }
     }
 
-    private async Task CloseManagedQuicConnectionAsync(
+    private async Task HandleManagedQuicConnectionAsync(
         ManagedQuicConnection connection,
+        IQuicInboundEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
         CancellationToken cancellationToken)
     {
         await using (connection)
         {
             using var connectionCts = authArgs.TaskCancellationSource;
-            Logger.LogDebug("HTTP/3 framing still uses the platform QUIC stream.");
-            await connection.CloseAsync(0x100, cancellationToken);
+            try
+            {
+                await Http3Connection.RunAsync(
+                    new ManagedHttp3Connection(connection), endPoint.ProxyEndPoint, authArgs, this, Logger,
+                    cancellationToken,
+                    onBeforeRequest: OnBeforeRequest,
+                    onBeforeResponse: OnBeforeResponse,
+                    onAfterResponse: OnAfterResponse);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.LogDebug(ex, "QUIC connection closed with error");
+            }
+            finally
+            {
+                await connection.CloseAsync(0x100 /* H3_NO_ERROR */, cancellationToken);
+            }
         }
     }
 
@@ -590,7 +606,7 @@ public partial class ProxyServer
             try
             {
                 await Http3Connection.RunAsync(
-                    connection, endPoint.ProxyEndPoint, authArgs, this, Logger, cancellationToken,
+                    new PlatformHttp3Connection(connection), endPoint.ProxyEndPoint, authArgs, this, Logger, cancellationToken,
                     onBeforeRequest: OnBeforeRequest,
                     onBeforeResponse: OnBeforeResponse,
                     onAfterResponse: OnAfterResponse);
