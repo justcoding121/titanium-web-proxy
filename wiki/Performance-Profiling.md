@@ -487,6 +487,35 @@ So the regression is inside `bf2c2f919..ebf3f0bfa` and is **not** in the H2 pool
 
 Until this is fixed, macOS cannot produce platform-stack numbers for any bridged-origin row, which blocks the whole Family A/B measurement plan on that host.
 
+### Family C fix — recycling the body pipe (`89ab1324f`, kept)
+
+`BoundedBodyPipe` built a fresh `Pipe` per body, and a fresh pipe costs a `BufferSegment` chain. The fix pools the pipe by its pause/resume shape and reuses it. Lifetime is the real risk, not allocation: `Pipe.Reset()` hands the *same* segment chain to the next body, so the pipe is only returned to the pool once the last operation holding it releases a lease, and the pipe field is never re-rented. An earlier attempt without that lease returned empty bodies on the H3 UDP-blackhole integration test; H3 now passes 16/16 and H2 739/739.
+
+**Allocation, proxy child at c=32, 5 s window** (`RpsAllocTicks`, same shard on both sides):
+
+| | Total | `BufferSegment` | `WriteLargeAsync` boxes | ticks |
+| :--- | ---: | ---: | ---: | ---: |
+| before | 257.7 MB | **135.0 MB (52.4%)** | 39.1 MB | 2,422 |
+| after | **85.4 MB** | **gone from the profile** | 14.4 MB | **801** |
+
+**Paired A/B, 5 counterbalanced pairs, 8 s windows, 0 errors on every arm:**
+
+| Row | Host | Baseline | Candidate | Ratio | RSS | CPU/req |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 256 KiB `H3 → H2 TLS` | linuxmini | 1,819 | **2,659** | **1.46×** | — | — |
+| 256 KiB `H3 → H2 TLS` | Windows laptop | 1,079 | **1,414** | **1.31×** (c=64 1.12×) | **−11.5%** | 50% → 34% |
+| 256 KiB `H3 → H1` | linuxmini | 3,764 | 3,821 | 1.02× | — | — |
+| 256 KiB `H3 → H1` | Windows laptop | 2,952 | 2,895 | 0.98× peak / **1.07× at c=64** | +1.0% | — |
+| Slow consumer `H3 → H1` | linuxmini | 474 | 472 | 0.99× | — | — |
+| Slow consumer `H3 → H1` | Windows laptop | 242.5 | 235.3 | 0.97× mean, **0.991× median** | −0.2% | — |
+
+On linuxmini the target row moved from behind the peer to ahead: 1,804 vs 2,086 peer (0.86×) before, 2,683 vs 2,213 (1.21×) after.
+
+Two readings worth keeping honest:
+
+- **The target row is the only large win.** `H3 → H1` and slow consumer are flat. That is the expected shape: `H3 → H2 TLS` is the arm whose origin leg streams through the body pipe at 256 KiB, while `H3 → H1` already had a direct path. The fix removes a cost that only that topology paid.
+- **The Windows slow-consumer mean is dragged down by one sample.** Baseline was tightly clustered at 239.6–244.6; candidate was 239.6 / 240.9 / 242.6 / 245.0 plus a single 208.5. Four of five candidate samples overlap the entire baseline range, and the median ratio is 0.991×. This arm is documented above as bimodal, so it is read as noise rather than a regression — but it is the one arm where the mean does not clear the 1% control guard, so it is called out rather than smoothed over.
+
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
 The published Windows cells at `482f5984` put three arms under the 0.50 floor (`h3-h1tls-body256k` 0.443, `h3-h2tls-slow256k` 0.450, `h3-h1tls-slow256k` 0.464) and three more under parity. Re-measured on this 8-core Windows 11 laptop with the probe pinned to 4 logical CPUs (`RpsLoadProbe`, warmup 2 s, measure 8 s).
