@@ -174,6 +174,27 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     public ValueTask<ManagedQuicStream> AcceptInboundUnidirectionalStreamAsync(CancellationToken cancellationToken = default) =>
         AcceptRemoteAsync(QuicStreamType.Unidirectional, cancellationToken);
 
+    /// <summary>
+    /// Accepts the next stream the peer has opened, bidirectional or unidirectional, in arrival order.
+    /// Waits until a STREAM, RESET_STREAM, or STOP_SENDING frame opens one.
+    /// </summary>
+    /// <param name="cancellationToken">A token that cancels the wait.</param>
+    /// <returns>The accepted stream.</returns>
+    public async ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!HandshakeCompleted)
+        {
+            throw new QuicException(QuicError.InternalError, null, "The handshake is not complete.");
+        }
+
+        ulong id = await _session.WaitPeerStreamAsync(cancellationToken).ConfigureAwait(false);
+        var type = (id & 2) == 0 ? QuicStreamType.Bidirectional : QuicStreamType.Unidirectional;
+        var stream = new ManagedQuicStream(_session, (long)id, type);
+        _session.AddStream(stream);
+        return stream;
+    }
+
     private ValueTask<ManagedQuicStream> AcceptRemoteAsync(QuicStreamType type, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

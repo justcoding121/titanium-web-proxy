@@ -23,6 +23,7 @@ Titanium.Quic.ManagedQuicClientConnectionOptions.RemoteEndPoint.get -> System.Ne
 Titanium.Quic.ManagedQuicClientConnectionOptions.RemoteEndPoint.set -> void
 Titanium.Quic.ManagedQuicConnection
 Titanium.Quic.ManagedQuicConnection.AcceptInboundStreamAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Titanium.Quic.ManagedQuicStream!>
+Titanium.Quic.ManagedQuicConnection.AcceptPeerInitiatedStreamAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Titanium.Quic.ManagedQuicStream!>
 Titanium.Quic.ManagedQuicConnection.AcceptInboundUnidirectionalStreamAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Titanium.Quic.ManagedQuicStream!>
 Titanium.Quic.ManagedQuicConnection.CloseAsync(long errorCode, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicConnection.DisposeAsync() -> System.Threading.Tasks.ValueTask
@@ -52,6 +53,8 @@ Titanium.Quic.ManagedQuicServerConnectionOptions.ManagedQuicServerConnectionOpti
 Titanium.Quic.ManagedQuicServerConnectionOptions.ServerAuthenticationOptions.get -> System.Net.Security.SslServerAuthenticationOptions?
 Titanium.Quic.ManagedQuicServerConnectionOptions.ServerAuthenticationOptions.set -> void
 Titanium.Quic.ManagedQuicStream
+Titanium.Quic.ManagedQuicStream.Abort(System.Net.Quic.QuicAbortDirection direction, long errorCode) -> void
+Titanium.Quic.ManagedQuicStream.CompleteWrites() -> void
 Titanium.Quic.ManagedQuicStream.CompleteWritesAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicStream.Id.get -> long
 Titanium.Quic.ManagedQuicStream.Type.get -> System.Net.Quic.QuicStreamType

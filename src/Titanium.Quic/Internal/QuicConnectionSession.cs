@@ -34,6 +34,10 @@ internal sealed class QuicConnectionSession : IDisposable
 
     private readonly List<ManagedQuicStream> _streams = [];
 
+    private readonly Queue<ulong> _pendingPeer = new();
+
+    private TaskCompletionSource<ulong>? _peerAccept;
+
     private ManagedQuicStream[]? _notifyScratch;
 
     private Task? _loop;
@@ -167,6 +171,7 @@ internal sealed class QuicConnectionSession : IDisposable
 
             _core.HandleDatagram(now, datagram, path);
             ObserveHandshake();
+            PublishPeerStreams();
             if (!_pathProbeDone)
             {
                 _pathProbeBytes += datagram.Length;
@@ -314,6 +319,7 @@ internal sealed class QuicConnectionSession : IDisposable
         lock (_gate)
         {
             _core.Close(errorCode < 0 ? 0 : (ulong)errorCode);
+            FailPeerWaiter();
         }
     }
 
@@ -613,6 +619,7 @@ internal sealed class QuicConnectionSession : IDisposable
             }
 
             _disposed = true;
+            FailPeerWaiter();
         }
 
         _stop.Cancel();
@@ -916,6 +923,125 @@ internal sealed class QuicConnectionSession : IDisposable
         {
             _core.ResetStream(streamId, errorCode, finalSize);
         }
+    }
+
+    internal void StopSending(ulong streamId, long errorCode)
+    {
+        lock (_gate)
+        {
+            _core.StopSending(streamId, errorCode);
+        }
+    }
+
+    /// <summary>
+    /// Waits until the peer opens a stream. Returns streams in the order their first frame arrived,
+    /// bidirectional and unidirectional together. Does not allocate a stream the peer has not opened.
+    /// </summary>
+    internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        TaskCompletionSource<ulong> waiter;
+        lock (_gate)
+        {
+            if (_disposed || _core.IsClosed)
+            {
+                throw PeerClosed();
+            }
+
+            if (_pendingPeer.Count > 0)
+            {
+                return new ValueTask<ulong>(_pendingPeer.Dequeue());
+            }
+
+            if (_peerAccept is not null)
+            {
+                throw new InvalidOperationException("A peer stream is already being accepted.");
+            }
+
+            waiter = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _peerAccept = waiter;
+        }
+
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return new ValueTask<ulong>(waiter.Task);
+        }
+
+        return WaitPeerCancelledAsync(waiter, cancellationToken);
+    }
+
+    private async ValueTask<ulong> WaitPeerCancelledAsync(TaskCompletionSource<ulong> waiter, CancellationToken cancellationToken)
+    {
+        await using CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
+            static state =>
+            {
+                var pair = (Pair)state!;
+                pair.Session.CancelPeerAccept(pair.Waiter);
+            },
+            new Pair(this, waiter));
+        if (cancellationToken.IsCancellationRequested)
+        {
+            CancelPeerAccept(waiter);
+        }
+
+        return await waiter.Task.ConfigureAwait(false);
+    }
+
+    private void PublishPeerStreams()
+    {
+        while (_core.TryDequeuePeerOpened(out ulong id))
+        {
+            TaskCompletionSource<ulong>? waiter = _peerAccept;
+            if (waiter is not null && waiter.TrySetResult(id))
+            {
+                _peerAccept = null;
+                continue;
+            }
+
+            _pendingPeer.Enqueue(id);
+        }
+
+        if (_core.IsClosed)
+        {
+            FailPeerWaiter();
+        }
+    }
+
+    private void FailPeerWaiter()
+    {
+        TaskCompletionSource<ulong>? waiter = _peerAccept;
+        if (waiter is null)
+        {
+            return;
+        }
+
+        _peerAccept = null;
+        waiter.TrySetException(PeerClosed());
+    }
+
+    private void CancelPeerAccept(TaskCompletionSource<ulong> waiter)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_peerAccept, waiter))
+            {
+                return;
+            }
+
+            _peerAccept = null;
+        }
+
+        waiter.TrySetCanceled();
+    }
+
+    private QuicException PeerClosed() =>
+        new(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed.");
+
+    private sealed class Pair(QuicConnectionSession session, TaskCompletionSource<ulong> waiter)
+    {
+        internal QuicConnectionSession Session { get; } = session;
+
+        internal TaskCompletionSource<ulong> Waiter { get; } = waiter;
     }
 
     internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0)

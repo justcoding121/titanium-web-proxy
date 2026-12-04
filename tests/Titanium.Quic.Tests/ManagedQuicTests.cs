@@ -104,6 +104,102 @@ public sealed class ManagedQuicTests
     }
 
     [TestMethod]
+    public async Task PeerAcceptWaitsForTheStreamThePeerOpens()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+
+        using var stop = new CancellationTokenSource();
+        Task<ManagedQuicStream> cancelled = server.AcceptPeerInitiatedStreamAsync(stop.Token).AsTask();
+        await Task.Delay(30, cancel.Token);
+        Assert.IsFalse(cancelled.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await cancelled);
+
+        Task<ManagedQuicStream> waiting = server.AcceptPeerInitiatedStreamAsync(cancel.Token).AsTask();
+        await Task.Delay(30, cancel.Token);
+        Assert.IsFalse(waiting.IsCompleted);
+        ManagedQuicStream uni = await client.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cancel.Token);
+        await uni.WriteAsync("u"u8.ToArray(), cancel.Token);
+        await uni.CompleteWritesAsync(cancel.Token);
+        ManagedQuicStream inboundUni = await waiting;
+        Assert.AreEqual(QuicStreamType.Unidirectional, inboundUni.Type);
+        Assert.AreEqual(2L, inboundUni.Id);
+
+        ManagedQuicStream bidi = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await bidi.WriteAsync("b"u8.ToArray(), cancel.Token);
+        await bidi.CompleteWritesAsync(cancel.Token);
+        ManagedQuicStream inboundBidi = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        Assert.AreEqual(QuicStreamType.Bidirectional, inboundBidi.Type);
+        Assert.AreEqual(0L, inboundBidi.Id);
+        Assert.AreEqual("u", await ReadUntilEndAsync(inboundUni, cancel.Token));
+        Assert.AreEqual("b", await ReadUntilEndAsync(inboundBidi, cancel.Token));
+    }
+
+    [TestMethod]
+    public async Task AServerRepliesWhenTheClientAcceptsNoInboundBidirectionalStreams()
+    {
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            MaxInboundBidirectionalStreams = 0,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+        }, cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync("ping"u8.ToArray(), cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] request = new byte[4];
+        int read = 0;
+        while (read < request.Length)
+        {
+            int count = await inbound.ReadAsync(request.AsMemory(read), cancel.Token);
+            Assert.IsTrue(count > 0);
+            read += count;
+        }
+
+        Assert.AreEqual("ping", System.Text.Encoding.UTF8.GetString(request));
+        await inbound.WriteAsync("pong"u8.ToArray(), cancel.Token);
+        await inbound.CompleteWritesAsync(cancel.Token);
+        byte[] reply = new byte[4];
+        read = 0;
+        while (read < reply.Length)
+        {
+            int count = await outbound.ReadAsync(reply.AsMemory(read), cancel.Token);
+            Assert.IsTrue(count > 0);
+            read += count;
+        }
+
+        Assert.AreEqual("pong", System.Text.Encoding.UTF8.GetString(reply));
+    }
+
+    [TestMethod]
     public async Task AWriteLargerThanTheCongestionWindowIsDelivered()
     {
         using X509Certificate2 certificate = Certificate();

@@ -34,6 +34,10 @@ internal sealed class QuicFlow
 
     private readonly List<Outgoing> _readyScratch = [];
 
+    // Peer-initiated streams, in the order a STREAM, RESET_STREAM, or STOP_SENDING frame first opened them.
+    // Eager AcceptInboundStreamAsync does not use this queue.
+    private Queue<ulong>? _peerOpened;
+
     private ulong _nextLocalBidi;
 
     private ulong _nextLocalUni;
@@ -156,7 +160,7 @@ internal sealed class QuicFlow
     internal int Queue(ulong streamId, ReadOnlySpan<byte> data, out bool blocked)
     {
         blocked = false;
-        if (data.IsEmpty || !CanOpen(streamId, peer: true))
+        if (data.IsEmpty || !CanSend(streamId))
         {
             blocked = true;
             SendBlocked = true;
@@ -288,7 +292,9 @@ internal sealed class QuicFlow
             return false;
         }
 
-        if (!CanOpen(streamId, peer: false))
+        // The stream limit counts streams the peer opens. A frame on a stream this endpoint
+        // already opened (the HTTP/3 response on the client's request stream) is not a new stream.
+        if (!_streams.ContainsKey(streamId) && !CanOpen(streamId, peer: false))
         {
             error = StreamLimitError;
             return false;
@@ -301,7 +307,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        StreamFlow stream = Open(streamId);
+        StreamFlow stream = OpenObserved(streamId);
         if (fin && ((stream.PeerFinished && stream.FinalSize != end) || end < stream.ReceivedEnd))
         {
             error = FinalSizeError;
@@ -413,7 +419,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        StreamFlow stream = Open(streamId);
+        StreamFlow stream = OpenObserved(streamId);
         if (stream.Reset)
         {
             if (stream.FinalSize != finalSize)
@@ -445,7 +451,7 @@ internal sealed class QuicFlow
             return false;
         }
 
-        StreamFlow stream = Open(streamId);
+        StreamFlow stream = OpenObserved(streamId);
         if (stream.StopSending)
         {
             return true;
@@ -651,6 +657,19 @@ internal sealed class QuicFlow
         return true;
     }
 
+    // initial_max_streams_* limits streams this endpoint has not opened yet. A stream already
+    // in the map was opened by us or by the peer, and an HTTP/3 client advertises zero inbound
+    // bidirectional streams while still accepting the response on the request stream it opened.
+    private bool CanSend(ulong streamId)
+    {
+        if (_streams.ContainsKey(streamId))
+        {
+            return true;
+        }
+
+        return CanOpen(streamId, peer: true);
+    }
+
     private bool CanOpen(ulong streamId, bool peer)
     {
         int low = (int)(streamId & 3);
@@ -673,6 +692,31 @@ internal sealed class QuicFlow
         stream = new StreamFlow(LocalStreamLimit(streamId)) { SendLimit = PeerStreamLimit(streamId) };
         _streams.Add(streamId, stream);
         return stream;
+    }
+
+    // A remote stream is queued once, when the first frame opens it. Local allocation does not.
+    private StreamFlow OpenObserved(ulong streamId)
+    {
+        bool created = !_streams.ContainsKey(streamId);
+        StreamFlow stream = Open(streamId);
+        if (created && !LocallyInitiated(streamId))
+        {
+            (_peerOpened ??= new Queue<ulong>(4)).Enqueue(streamId);
+        }
+
+        return stream;
+    }
+
+    internal bool TryDequeuePeerOpened(out ulong streamId)
+    {
+        if (_peerOpened is null || _peerOpened.Count == 0)
+        {
+            streamId = 0;
+            return false;
+        }
+
+        streamId = _peerOpened.Dequeue();
+        return true;
     }
 
     private ulong LocalStreamLimit(ulong streamId)

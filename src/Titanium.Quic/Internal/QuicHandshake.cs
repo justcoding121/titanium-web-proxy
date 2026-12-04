@@ -353,6 +353,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination) => _flow.CopyDelivered(streamId, offset, destination);
 
+    internal bool TryDequeuePeerOpened(out ulong streamId) => _flow.TryDequeuePeerOpened(out streamId);
+
     internal bool IsStreamReadClosed(ulong streamId, long offset) => _flow.IsStreamReadClosed(streamId, offset);
 
     internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead) => _flow.FastForwardReceiveForTest(streamId, offset, ahead);
@@ -2015,6 +2017,27 @@ internal sealed partial class QuicConnectionCore : IDisposable
         };
         Span<byte> frame = stackalloc byte[32];
         int count = QuicFrameWriter.Write(in reset, default, frame);
+        if (count > 0)
+        {
+            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true);
+        }
+    }
+
+    internal void StopSending(ulong streamId, long errorCode)
+    {
+        if (IsClosed || _applicationSend is null || errorCode < 0)
+        {
+            return;
+        }
+
+        var stop = new QuicFrame
+        {
+            Kind = QuicFrameKind.StopSending,
+            StreamId = streamId,
+            ErrorCode = (ulong)errorCode,
+        };
+        Span<byte> frame = stackalloc byte[32];
+        int count = QuicFrameWriter.Write(in stop, default, frame);
         if (count > 0)
         {
             SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true);

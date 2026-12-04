@@ -1,3 +1,4 @@
+#pragma warning disable CA1416 // QuicException and QuicAbortDirection are the BCL stream types. This library does not start the platform QUIC stack.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -35,6 +36,12 @@ public sealed class ManagedQuicStream : Stream
 
     private bool _writesCompleted;
 
+    private int _readAborted;
+
+    private int _writeAborted;
+
+    private long _abortError;
+
     private bool _disposed;
 
     internal ManagedQuicStream(QuicConnectionSession session, long id, QuicStreamType type)
@@ -57,7 +64,7 @@ public sealed class ManagedQuicStream : Stream
     public override bool CanSeek => false;
 
     /// <inheritdoc />
-    public override bool CanWrite => true;
+    public override bool CanWrite => !_writesCompleted && Volatile.Read(ref _writeAborted) == 0;
 
     /// <inheritdoc />
     public override long Length => throw new NotSupportedException();
@@ -113,6 +120,11 @@ public sealed class ManagedQuicStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            throw new QuicException(QuicError.OperationAborted, _abortError, "The stream was aborted.");
+        }
+
         if (buffer.IsEmpty)
         {
             return;
@@ -138,9 +150,69 @@ public sealed class ManagedQuicStream : Stream
     public async ValueTask CompleteWritesAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            return;
+        }
+
         _writesCompleted = true;
         _session.Finish((ulong)Id);
         await _session.FlushAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Sends the end of the stream without waiting. A second call does nothing.</summary>
+    public void CompleteWrites()
+    {
+        if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
+        {
+            return;
+        }
+
+        _writesCompleted = true;
+        _session.Finish((ulong)Id);
+        Forget(_session.FlushAsync());
+    }
+
+    /// <summary>Aborts one or both directions. Names follow <see cref="QuicStream.Abort"/>.</summary>
+    /// <param name="direction">Which direction to abort.</param>
+    /// <param name="errorCode">The application error code.</param>
+    public void Abort(QuicAbortDirection direction, long errorCode)
+    {
+        if (errorCode < 0)
+        {
+            errorCode = 0;
+        }
+
+        _abortError = errorCode;
+        if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
+        {
+            Volatile.Write(ref _readAborted, 1);
+            _session.StopSending((ulong)Id, errorCode);
+            Notify();
+        }
+
+        if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both && !_writesCompleted)
+        {
+            Volatile.Write(ref _writeAborted, 1);
+            _writesCompleted = true;
+            _session.Reset((ulong)Id, errorCode, _written);
+        }
+
+        Forget(_session.FlushAsync());
+    }
+
+    private static void Forget(ValueTask flush)
+    {
+        if (flush.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        _ = flush.AsTask().ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     /// <inheritdoc />
@@ -342,6 +414,12 @@ public sealed class ManagedQuicStream : Stream
                         return StepResult.Done;
                     }
 
+                    if (owner.IsReadAborted)
+                    {
+                        error = new QuicException(QuicError.OperationAborted, owner.AbortError, "The stream was aborted.");
+                        return StepResult.Done;
+                    }
+
                     int generation = owner.Generation();
                     int count = owner._session.CopyDelivered((ulong)owner.Id, owner._offset, _buffer.Span);
                     if (count > 0)
@@ -461,5 +539,10 @@ public sealed class ManagedQuicStream : Stream
 
     private int Generation() => Volatile.Read(ref _generation);
 
+    private bool IsReadAborted => Volatile.Read(ref _readAborted) != 0;
+
+    private long AbortError => _abortError;
+
     private void Release(ReadOp operation) => Interlocked.CompareExchange(ref _spare, operation, null);
 }
+#pragma warning restore CA1416
