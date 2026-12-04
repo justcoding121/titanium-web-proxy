@@ -107,9 +107,21 @@ titanium-inspector --uninstall --purge-data # also remove settings and captured 
 
 This also clears the loopback system proxy and removes the Titanium root certificate from your browsers. Captured sessions live in `~/.cache/TitaniumInspector/session-cache` and survive reinstalling or updating. For a `.deb` / `.rpm` install, remove the package instead; the pre-remove script performs the same cleanup.
 
+**Help → Uninstall** exists in the app, but what it does depends on how Inspector was installed:
+
+| Install kind | Help → Uninstall |
+| --- | --- |
+| `.deb` / `.rpm` | Declines and shows the removal command. The package owns `/opt/titanium-inspector`, so deleting those files would desync `dpkg`/`rpm` and the next upgrade would restore them. The message gives `sudo apt remove titanium-inspector` (or `sudo dnf remove titanium-inspector`); you can also remove it from your software centre. |
+| AppImage / zip installed to your home folder | Runs the uninstall directly — no terminal needed. |
+| AppImage you never installed | Also runs the uninstall. It clears the system proxy and the menu entry the app registered on first launch, then asks you to delete the downloaded file yourself. |
+
+So the one case that needs a command is a `.deb` / `.rpm` install, and that is deliberate: the package manager, not the app, has to own that removal.
+
 ### Updates
 
 Help → Check for updates works for every install kind. An AppImage replaces itself in place when its folder is writable, a deb/rpm install goes through your package manager and may ask for your password, and a zip install unpacks over itself. The CLI behaves the same way through `titanium update`.
+
+No install kind requires a typed command to update: deb and rpm raise a graphical password prompt (`pkexec`) and finish on their own, and AppImage/zip need no prompt unless the AppImage's folder is read-only.
 
 ### Trust / publisher
 
