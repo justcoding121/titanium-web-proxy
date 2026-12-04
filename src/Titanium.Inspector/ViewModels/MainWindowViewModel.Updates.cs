@@ -101,8 +101,10 @@ public sealed partial class MainWindowViewModel
             }
 
             // Read before waiting: a full pipe buffer would deadlock WaitForExit on a long run.
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
+            // CancellationToken.None is deliberate: the child owns the uninstall, and abandoning the
+            // read on a cancelled token would lose the outcome line the result is parsed from.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
             var stdout = await stdoutTask.ConfigureAwait(true);
             _ = await stderrTask.ConfigureAwait(true);

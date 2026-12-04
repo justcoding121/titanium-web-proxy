@@ -12,10 +12,18 @@ namespace Titanium.Inspector.Services;
 internal static class ClipboardText
 {
     /// <summary>Puts <paramref name="text"/> on the clipboard as plain text.</summary>
-    public static Task SetAsync(IClipboard clipboard, string text)
+    public static Task SetAsync(IClipboard clipboard, string text) =>
+        clipboard.SetDataAsync(BuildTextTransfer(text));
+
+    /// <summary>
+    ///     The transfer a copy action hands to the clipboard: exactly one item, plain text, never a
+    ///     null body. Split out from <see cref="SetAsync"/> so the shape can be asserted without a
+    ///     platform clipboard (Avalonia seals both <c>IClipboard</c> and <c>IClipboardImpl</c>).
+    /// </summary>
+    internal static DataTransfer BuildTextTransfer(string? text)
     {
         var transfer = new DataTransfer();
         transfer.Add(DataTransferItem.CreateText(text ?? string.Empty));
-        return clipboard.SetDataAsync(transfer);
+        return transfer;
     }
 }
