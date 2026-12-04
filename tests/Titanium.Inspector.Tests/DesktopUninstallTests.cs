@@ -18,8 +18,9 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public class DesktopUninstallTests
 {
-    private static readonly string[] AllSteps = ["proxy", "root", "files"];
-    private static readonly string[] OnlyFiles = ["files"];
+    private static readonly string[] AllSteps = ["proxy", "root", "files", "launchers"];
+    private static readonly string[] OnlyFiles = ["files", "launchers"];
+    private static readonly string[] FilesThenLaunchers = ["files", "launchers"];
 
     private string _root = "";
     private string _home = "";
@@ -45,7 +46,7 @@ public class DesktopUninstallTests
     /// <summary>A recording set of steps, so the orchestration is asserted rather than the OS.</summary>
     private static (DesktopUninstall.Steps Steps, List<string> Calls) Recorder(
         bool rootRemoved = true, bool filesFinished = true, Exception? proxyThrows = null,
-        Exception? finishThrows = null)
+        Exception? finishThrows = null, bool launchersRemoved = true, Exception? launcherThrows = null)
     {
         var calls = new List<string>();
         var steps = new DesktopUninstall.Steps(
@@ -67,7 +68,14 @@ public class DesktopUninstallTests
                     throw finishThrows;
                 return filesFinished;
             },
-            FinishHint: "finish-hint");
+            FinishHint: "finish-hint",
+            RemoveLaunchers: () =>
+            {
+                calls.Add("launchers");
+                if (launcherThrows is not null)
+                    throw launcherThrows;
+                return launchersRemoved;
+            });
         return (steps, calls);
     }
 
@@ -101,7 +109,7 @@ public class DesktopUninstallTests
 
         _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
-        // Only the file hand-off runs; proxy and trust are refused.
+        // Only the file hand-off and the launchers run; proxy and trust are refused.
         CollectionAssert.AreEqual(OnlyFiles, calls);
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Skipped the system proxy (sandboxed home)");
@@ -109,10 +117,122 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
+    public void Launchers_AreRemovedAfterTheFilesAndAfterAFileFailure()
+    {
+        // The leftover Dock tile is most likely exactly when trashing the bundle failed, so the
+        // shortcut step still has to run.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder(filesFinished: false, finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
+
+        CollectionAssert.AreEqual(FilesThenLaunchers, calls, "launchers run last, even after a file failure");
+        StringAssert.Contains(string.Join(" | ", lines), "Could not finish removing the app files");
+        Assert.AreEqual(0, code, "the launcher was removed, so something was removed");
+    }
+
+    [TestMethod]
+    public void LauncherFailure_IsReportedAndDoesNotAbort()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder(
+            launchersRemoved: false, launcherThrows: new InvalidOperationException("defaults missing"));
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
+
+        CollectionAssert.AreEqual(FilesThenLaunchers, calls);
+        StringAssert.Contains(string.Join(" | ", lines), "Could not remove the app shortcuts");
+        Assert.AreEqual(0, code, "the bundle was trashed, so something was removed");
+    }
+
+    [TestMethod]
+    public void ALauncherThatRemovesNothing_IsStillSuccessWhenFilesWent()
+    {
+        // No stale Dock tile is the normal case; that must not read as a failed uninstall.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder(launchersRemoved: false);
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
+
+        CollectionAssert.AreEqual(FilesThenLaunchers, calls);
+        Assert.AreEqual(0, code);
+    }
+
+    [TestMethod]
+    public void Windows_HasNoLauncherStep()
+    {
+        // The MSI owns the Start menu shortcut, so there is nothing for the app to clean up.
+        Assert.IsNull(DesktopUninstall.CreateWindowsSteps().RemoveLaunchers);
+    }
+
+    [TestMethod]
+    public void Mac_TrashStepClearsTheShortcutOnlyAfterFinderMovedTheBundle()
+    {
+        // Finder's delete is asynchronous, so a cleanup that ran before the move would let the Dock
+        // record the just-trashed bundle again as a new "recent" tile.
+        var order = new List<string>();
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (file, args) =>
+            {
+                if (file.EndsWith("osascript", StringComparison.Ordinal))
+                    order.Add("trash");
+                return true;
+            };
+
+            _ = DesktopUninstall.TryTrashBundleForTests(
+                "/Applications/Titanium Inspector.app/Contents/MacOS/TitaniumInspector",
+                afterMoved: () => order.Add("cleanup"));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+
+        CollectionAssert.AreEqual(new[] { "trash", "cleanup" }, order,
+            "the shortcut cleanup runs after the trash move, not before");
+    }
+
+    [TestMethod]
+    public void Mac_TrashStepCleansNothingWhenTheBundleCannotBeLocated()
+    {
+        var cleaned = false;
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (_, _) => throw new AssertFailedException("must not run");
+            Assert.IsFalse(DesktopUninstall.TryTrashBundleForTests(
+                "/usr/local/bin/TitaniumInspector", afterMoved: () => cleaned = true));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+
+        Assert.IsFalse(cleaned, "outside a bundle there is nothing to clear the shortcut for");
+    }
+
+    [TestMethod]
+    public void Mac_ShortcutCleanupIsWiredIntoBothTheFileStepAndTheLauncherStep()
+    {
+        // The file step clears it after trashing; the launcher step clears it for the case where the
+        // bundle was already gone. Both have to be present.
+        var steps = DesktopUninstall.CreateMacSteps();
+        Assert.IsNotNull(steps.FinishFiles);
+        Assert.IsNotNull(steps.RemoveLaunchers);
+    }
+
+    [TestMethod]
     public void NothingRemoved_ReportsFailure()
     {
         DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
-        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false);
+        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false, launchersRemoved: false);
         DesktopUninstall.StepsForTests = steps;
         var lines = new List<string>();
 
@@ -219,6 +339,9 @@ public class DesktopUninstallTests
     {
         var steps = DesktopUninstall.CreateMacSteps();
         StringAssert.Contains(steps.FinishHint, "keychain");
+        // The Dock shortcut outlives the bundle, so the hint has to claim it and the step must exist.
+        StringAssert.Contains(steps.FinishHint, "Dock");
+        Assert.IsNotNull(steps.RemoveLaunchers, "macOS must clear the Dock tile that outlives the bundle");
         // The macOS hint must not point at Programs and Features.
         Assert.IsFalse(steps.FinishHint.Contains("Settings > Apps", StringComparison.Ordinal));
     }

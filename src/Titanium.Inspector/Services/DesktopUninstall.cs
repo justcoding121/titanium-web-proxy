@@ -33,7 +33,9 @@ internal sealed record DesktopUninstallOptions
 ///         <item>Windows ships an MSI, so Programs and Features owns the files; <c>--uninstall</c> only
 ///         clears the proxy and the CurrentUser root CA and points the user at the applet.</item>
 ///         <item>macOS ships a <c>.app</c> bundle, so the app can move itself aside and ask Finder to
-///         trash it. The Keychain root is removed here because no package manager will.</item>
+///         trash it. The Keychain root is removed here because no package manager will. The Dock
+///         tile and Launch Services record are removed too: they live outside the bundle, so
+///         trashing it alone leaves a shortcut that reports the app is in the Trash.</item>
 ///     </list>
 ///     Every native call is a seam, so the whole flow, both families and each platform step are
 ///     exercised by <c>DesktopUninstallTests</c> on one OS.
@@ -52,11 +54,16 @@ internal static class DesktopUninstall
     /// <param name="RemoveRootCa">Removes the root CA; false when none was found.</param>
     /// <param name="FinishFiles">Hands the app files to the platform; false when nothing was removed.</param>
     /// <param name="FinishHint">The line to print once the steps are done.</param>
+    /// <param name="RemoveLaunchers">
+    ///     Removes the shortcuts the platform keeps outside the bundle; false when none was found.
+    ///     Runs after <paramref name="FinishFiles"/> so it still runs when that step failed.
+    /// </param>
     internal sealed record Steps(
         Action ClearProxy,
         Func<bool> RemoveRootCa,
         Func<bool> FinishFiles,
-        string FinishHint);
+        string FinishHint,
+        Func<bool>? RemoveLaunchers = null);
 
     internal static Family? FamilyForTests { get; set; }
 
@@ -167,6 +174,21 @@ internal static class DesktopUninstall
             log("Could not finish removing the app files: " + ex.Message);
         }
 
+        // Launchers are removed even when trashing the bundle failed, because that is exactly the
+        // case that leaves a dead Dock tile behind.
+        if (steps.RemoveLaunchers is not null)
+        {
+            try
+            {
+                if (steps.RemoveLaunchers())
+                    removed = true;
+            }
+            catch (Exception ex)
+            {
+                log("Could not remove the app shortcuts: " + ex.Message);
+            }
+        }
+
         log(steps.FinishHint);
         return removed ? 0 : 1;
     }
@@ -177,14 +199,68 @@ internal static class DesktopUninstall
         // An MSI cannot delete its own files from inside the process; msiexec owns them.
         FinishFiles: static () => false,
         FinishHint: "To finish removing Titanium Inspector, open Settings > Apps > Installed apps and " +
-                    "uninstall it, or run: winget uninstall TitaniumInspector");
+                    "uninstall it, or run: winget uninstall TitaniumInspector",
+        // The Start menu shortcut and the uninstall key belong to the MSI, so it removes them when
+        // the user finishes the uninstall it was pointed at.
+        RemoveLaunchers: null);
 
     internal static Steps CreateMacSteps() => new(
         ClearProxy: ClearSystemProxy,
         RemoveRootCa: () => RemoveMacRootCertificate(RootFriendlyName),
-        FinishFiles: TryTrashBundle,
-        FinishHint: "Titanium Inspector has been removed. The login keychain entry and the system proxy " +
-                    "were cleared.");
+        // Finders' delete is asynchronous, so the shortcut cleanup runs from the trash step's
+        // completion callback: wait for the move, then clear. A tile cleared while Finder is still
+        // moving the bundle comes back as a fresh "recent" entry pointing into the Trash.
+        FinishFiles: TryTrashBundleAndCleanShortcuts,
+        FinishHint: "Titanium Inspector has been removed. The login keychain entry, the system proxy " +
+                    "and the Dock shortcut were cleared.",
+        // Also clear a tile even when the bundle was already gone before uninstall.
+        RemoveLaunchers: RemoveMacLaunchers);
+
+    /// <summary>
+    ///     Trashes the running bundle, then clears the Dock tile and Launch Services record. The
+    ///     cleanup runs from the move's completion callback so it cannot land before Finder has
+    ///     finished, which would let a fresh "recent" tile be written afterwards.
+    /// </summary>
+    internal static bool TryTrashBundleAndCleanShortcuts() =>
+        TryTrashBundleCore(() => _ = RemoveMacLaunchers());
+
+    /// <summary>
+    /// The trash move, with an optional callback that runs once Finder reports the bundle is gone.
+    /// </summary>
+    private static bool TryTrashBundleCore(Action? afterMoved = null)
+    {
+        var bundle = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(bundle))
+            return false;
+
+        // Resolve .../Titanium Inspector.app/Contents/MacOS/TitaniumInspector up to the bundle.
+        var dir = new DirectoryInfo(Path.GetDirectoryName(bundle)!);
+        while (dir is not null && !dir.Name.EndsWith(".app", StringComparison.Ordinal))
+            dir = dir.Parent;
+        if (dir is null)
+            return false;
+
+        var script = $"tell application \"Finder\" to delete POSIX file \"{dir.FullName}\"";
+        var trashed = RunQuietForTests("/usr/bin/osascript", ["-e", script]);
+
+        // Finder's delete is asynchronous; its AppleScript reply comes back when the move is done.
+        // Clean up afterwards so the Dock does not record the bundle in the Trash as a new tile.
+        afterMoved?.Invoke();
+        return trashed;
+    }
+
+    /// <summary>
+    ///     Removes the Dock tile and Launch Services record that outlive the bundle. The tile is
+    ///     the reason a "trashed" icon stays in the Dock after the app is gone.
+    /// </summary>
+    internal static bool RemoveMacLaunchers()
+    {
+        // Only the macOS family wires this step; there is nothing to clear on another OS.
+#pragma warning disable CA1416 // Reached only from CreateMacSteps.
+        var result = MacDockCleanup.RemoveAppShortcuts(MacDockCleanup.TryFindInstalledBundlePath());
+#pragma warning restore CA1416
+        return result.Anything;
+    }
 
     /// <summary>Clears the loopback system proxy. Best-effort and idempotent.</summary>
     private static void ClearSystemProxy() => InstalledProxyCleanup.ForceClear();
@@ -253,9 +329,16 @@ internal static class DesktopUninstall
     /// Ask Finder to move the running bundle to the Trash. A process cannot delete the bundle it is
     /// executing from, so this is the only way an in-app uninstall can finish the job.
     /// </summary>
-    internal static bool TryTrashBundle()
+    internal static bool TryTrashBundle() => TryTrashBundleCore(null);
+
+    /// <summary>
+    /// The trash move, with an optional callback that runs once Finder reports the bundle is gone.
+    /// </summary>
+    /// <param name="afterMoved">Runs after the move, so a cleanup cannot precede it.</param>
+    /// <param name="processPath">The running executable; defaults to <see cref="Environment.ProcessPath"/>.</param>
+    private static bool TryTrashBundleCore(Action? afterMoved, string? processPath = null)
     {
-        var bundle = Environment.ProcessPath;
+        var bundle = processPath ?? Environment.ProcessPath;
         if (string.IsNullOrEmpty(bundle))
             return false;
 
@@ -267,8 +350,17 @@ internal static class DesktopUninstall
             return false;
 
         var script = $"tell application \"Finder\" to delete POSIX file \"{dir.FullName}\"";
-        return RunQuietForTests("/usr/bin/osascript", ["-e", script]);
+        var trashed = RunQuietForTests("/usr/bin/osascript", ["-e", script]);
+
+        // Finder's delete is asynchronous; its AppleScript reply comes back when the move is done.
+        // Clean up afterwards so the Dock does not record the bundle in the Trash as a new tile.
+        afterMoved?.Invoke();
+        return trashed;
     }
+
+    /// <summary>Test hook: the same flow with the bundle path and cleanup supplied by the caller.</summary>
+    internal static bool TryTrashBundleForTests(string processPath, Action? afterMoved = null) =>
+        TryTrashBundleCore(afterMoved, processPath);
 
     private static void RemoveUserData(DesktopUninstallOptions options, Action<string> log)
     {
