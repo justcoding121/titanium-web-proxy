@@ -162,4 +162,55 @@ public sealed class SystemProxyWindowPaintGuardTests
             Assert.IsTrue(vm.SystemProxy, "a probe failure keeps the documented default");
         }
     }
+
+    [TestMethod]
+    public async Task StartReachesReady_WhenNothingInjectsTheFrameSeam()
+    {
+        // The tests above replace WaitForFirstFrameForTests, which skips the branch that runs in
+        // production. With the seam left alone and no Avalonia Application, the start path must take
+        // the no-Application arm (no window to paint, so the proxy is kept) and still finish at Ready.
+        // This is also the arm that must never touch Dispatcher.UIThread: a first read there creates a
+        // dispatcher owned by this thread and breaks any headless session started later.
+        var (vm, interception, recorder) = Create(autoSystemProxy: true);
+        using (interception)
+        {
+            Assert.IsNull(Avalonia.Application.Current, "this must run with no Avalonia Application");
+            vm.WaitForFirstFrameForTests = null;
+
+            vm.StartCaptureCommand.Execute(null);
+
+            await WaitUntil(() => interception.IsRunning && !vm.IsStatusBusy);
+            await WaitUntil(() => vm.StatusText.Contains("Ready", StringComparison.OrdinalIgnoreCase));
+
+            Assert.IsTrue(vm.SystemProxy, "the documented default keeps the proxy on");
+            Assert.IsTrue(vm.Capturing, "capture is reported as running");
+            Assert.IsNull(Avalonia.Application.Current, "starting capture must not create an Application");
+        }
+    }
+
+    [TestMethod]
+    public async Task StartDoesNotArmThePaintRollback_WhenSystemProxyWasNeverEnabled()
+    {
+        // AutoSystemProxy off means nothing was enabled, so the one-shot rollback must not be armed.
+        // The seam returns false to prove it is never consulted on this path.
+        var (vm, interception, recorder) = Create(autoSystemProxy: false);
+        using (interception)
+        {
+            var seamCalled = false;
+            vm.WaitForFirstFrameForTests = _ =>
+            {
+                seamCalled = true;
+                return Task.FromResult(false);
+            };
+
+            vm.StartCaptureCommand.Execute(null);
+
+            await WaitUntil(() => interception.IsRunning && !vm.IsStatusBusy);
+            await Task.Delay(100);
+
+            Assert.IsFalse(vm.SystemProxy, "the proxy was never enabled");
+            Assert.IsFalse(seamCalled, "no frame check should be armed when the proxy was not enabled");
+            Assert.AreEqual(0, recorder.SetCount, "the proxy controller must not be touched");
+        }
+    }
 }

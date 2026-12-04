@@ -1014,7 +1014,7 @@ jobs:
         dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI"
     - name: Inspector Headless + Visual + Plus Playwright
       run: |
-        dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI-Headless|TestCategory=E2E-UI-Visual|TestCategory=E2E-UI-Plus-Dashboard|TestCategory=E2E-UI-Manager"
+        dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/e2e --filter "TestCategory=E2E-UI-Headless|TestCategory=E2E-UI-Visual|TestCategory=E2E-UI-Plus-Dashboard|TestCategory=E2E-UI-Manager"
     - name: Inspector retention stress (spill + H3)
       env:
         TITANIUM_REQUIRE_QUIC: "1"
