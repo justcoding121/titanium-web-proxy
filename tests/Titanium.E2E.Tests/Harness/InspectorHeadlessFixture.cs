@@ -27,68 +27,59 @@ public sealed class InspectorHeadlessFixture : IAsyncDisposable
     public RecordingSystemProxyController Proxy { get; } = new();
     public InterceptionService Interception { get; private set; } = null!;
 
+    /// <remarks>
+    /// There is deliberately no retry loop here. The session runs at
+    /// <see cref="AvaloniaTestIsolationLevel.PerAssembly"/>, so the headless platform, dispatcher,
+    /// render loop and font manager are initialized once and stay initialized; the
+    /// IFontManagerImpl and "Collection was modified" races this used to swallow came from the
+    /// PerTest default re-running SetupUnsafe on every Dispatch. A failure now means a real bug,
+    /// and it fails the test instead of being retried up to eight times into a green run.
+    /// </remarks>
     public async Task StartAsync(bool visualSkia = false, bool useAvaloniaDialogs = false, double windowHeight = 800)
     {
         // visualSkia retained for call-site clarity; session always uses Skia.
         _ = visualSkia;
         _session = InspectorHeadlessSessionHost.Get();
 
-        // macOS CI: PinForTests + CreateMainWindow can race Headless dropping IFontManagerImpl.
-        const int maxAttempts = 8;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        await _session.Dispatch(() =>
         {
-            try
+            var settings = new SettingsService(_settingsPath);
+            settings.Current.AutoStartCapture = false;
+            settings.Current.AutoSystemProxyOnStart = false;
+            settings.Current.CheckForUpdatesOnStartup = false;
+            settings.Save();
+            // Disable update feed network in headless (empty string short-circuits UpdateService).
+            Environment.SetEnvironmentVariable("TITANIUM_UPDATE_FEED", "");
+
+            var registry = new SessionRegistry();
+            var buffer = new SessionStreamBuffer(registry);
+            var updates = new UpdateService(settings);
+            Interception = new InterceptionService(Proxy) { UseInMemoryTrustState = true };
+            IInspectorDialogs dialogs = useAvaloniaDialogs ? new AvaloniaInspectorDialogs() : Dialogs;
+            (ViewModel, Window) = InspectorAppFactory.CreateMainWindow(
+                new InspectorViewModelServices(
+                    buffer, registry, updates, settings, Interception, dialogs, PathPicker));
+            ViewModel.BindPort = 0;
+            ViewModel.BindAddress = "127.0.0.1";
+            ViewModel.AutoStartCapture = false;
+            ViewModel.AutoSystemProxyOnStart = false;
+
+            if (Avalonia.Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
-                await _session.Dispatch(() =>
-                {
-                    var settings = new SettingsService(_settingsPath);
-                    settings.Current.AutoStartCapture = false;
-                    settings.Current.AutoSystemProxyOnStart = false;
-                    settings.Current.CheckForUpdatesOnStartup = false;
-                    settings.Save();
-                    // Disable update feed network in headless (empty string short-circuits UpdateService).
-                    Environment.SetEnvironmentVariable("TITANIUM_UPDATE_FEED", "");
-
-                    var registry = new SessionRegistry();
-                    var buffer = new SessionStreamBuffer(registry);
-                    var updates = new UpdateService(settings);
-                    Interception = new InterceptionService(Proxy) { UseInMemoryTrustState = true };
-                    IInspectorDialogs dialogs = useAvaloniaDialogs ? new AvaloniaInspectorDialogs() : Dialogs;
-                    (ViewModel, Window) = InspectorAppFactory.CreateMainWindow(
-                        new InspectorViewModelServices(
-                            buffer, registry, updates, settings, Interception, dialogs, PathPicker));
-                    ViewModel.BindPort = 0;
-                    ViewModel.BindAddress = "127.0.0.1";
-                    ViewModel.AutoStartCapture = false;
-                    ViewModel.AutoSystemProxyOnStart = false;
-
-                    if (Avalonia.Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-                    {
-                        desktop.MainWindow = Window;
-                    }
-
-                    Window.Width = 1280;
-                    Window.Height = windowHeight;
-                    Window.Show();
-                    Robot = new InspectorUiRobot(Window);
-                    Dispatcher.UIThread.RunJobs();
-                }, CancellationToken.None);
-                return;
+                desktop.MainWindow = Window;
             }
-            catch (InvalidOperationException ex) when (
-                attempt < maxAttempts && IsTransientHeadlessFontRace(ex))
-            {
-                await Task.Delay(25 * attempt);
-            }
-        }
+
+            Window.Width = 1280;
+            Window.Height = windowHeight;
+            Window.Show();
+            Robot = new InspectorUiRobot(Window);
+            Dispatcher.UIThread.RunJobs();
+        }, CancellationToken.None);
     }
 
-    public async Task DispatchAsync(Action action)
+    public Task DispatchAsync(Action action)
     {
-        // macOS CI can drop IFontManagerImpl while ResetForUnitTests drains a queued layout.
-        // Pump once before the caller's action so a retry does not click the same control twice.
-        await PumpUntilFontsReadyAsync();
-        await _session!.Dispatch(() =>
+        return _session!.Dispatch(() =>
         {
             // After SetupUnsafe, before the caller's action. Export/import completion
             // stashes UI work so ResetForUnitTests does not show a toast with no clock.
@@ -98,10 +89,9 @@ public sealed class InspectorHeadlessFixture : IAsyncDisposable
         }, CancellationToken.None);
     }
 
-    public async Task DispatchAsync(Func<Task> action)
+    public Task DispatchAsync(Func<Task> action)
     {
-        await PumpUntilFontsReadyAsync();
-        await _session!.Dispatch(async () =>
+        return _session!.Dispatch(async () =>
         {
             ViewModel?.FlushDeferredInspectorUi();
             await action();
@@ -109,72 +99,29 @@ public sealed class InspectorHeadlessFixture : IAsyncDisposable
         }, CancellationToken.None);
     }
 
-    private async Task PumpUntilFontsReadyAsync()
-    {
-        const int maxAttempts = 8;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                await _session!.Dispatch(() =>
-                {
-                    ViewModel?.FlushDeferredInspectorUi();
-                    Dispatcher.UIThread.RunJobs();
-                }, CancellationToken.None);
-                return;
-            }
-            catch (InvalidOperationException ex) when (
-                attempt < maxAttempts && IsTransientHeadlessFontRace(ex))
-            {
-                await Task.Delay(25 * attempt);
-            }
-        }
-    }
-
     /// <summary>
     /// Wait until <paramref name="condition"/> is true, pumping the Avalonia dispatcher each poll so
     /// async RelayCommand continuations (StatusText after file I/O) can run in headless.
-    /// Condition is evaluated on the UI thread. Transient Headless <c>IFontManagerImpl</c> locator
-    /// races (seen on macOS CI during StatusText re-measure) are retried until timeout.
+    /// Condition is evaluated on the UI thread.
     /// </summary>
     public async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, int pollMs = 50)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
-            try
+            var met = false;
+            await DispatchAsync(() => { met = condition(); });
+            if (met)
             {
-                var met = false;
-                await DispatchAsync(() => { met = condition(); });
-                if (met)
-                {
-                    return;
-                }
-            }
-            catch (InvalidOperationException ex) when (IsTransientHeadlessFontRace(ex))
-            {
-                // Keep polling; shared Headless session can briefly drop font services mid-re-measure.
+                return;
             }
 
             await Task.Delay(pollMs);
         }
 
         // Final pump so callers assert against the latest UI state.
-        try
-        {
-            await DispatchAsync(() => { });
-        }
-        catch (InvalidOperationException ex) when (IsTransientHeadlessFontRace(ex))
-        {
-            // ignore — caller asserts StatusText next
-        }
+        await DispatchAsync(() => { });
     }
-
-    // "Collection was modified" is Avalonia enumerating its loaded-control set during
-    // ResetForUnitTests while a control is still attaching. Same retry as the font locator.
-    internal static bool IsTransientHeadlessFontRace(InvalidOperationException ex) =>
-        ex.Message.Contains("IFontManagerImpl", StringComparison.Ordinal)
-        || ex.Message.Contains("Collection was modified", StringComparison.Ordinal);
 
     public async ValueTask DisposeAsync()
     {
@@ -186,16 +133,9 @@ public sealed class InspectorHeadlessFixture : IAsyncDisposable
                 {
                     try { ViewModel.EnsureShutdown(); } catch { /* ignore */ }
                     try { Window.Close(); } catch { /* ignore */ }
-                    // Drain pending layout/render before Headless resets the locator (avoids IFontManagerImpl races).
-                    try
-                    {
-                        Dispatcher.UIThread.RunJobs();
-                        Dispatcher.UIThread.RunJobs();
-                    }
-                    catch (InvalidOperationException ex) when (IsTransientHeadlessFontRace(ex))
-                    {
-                        // ignore teardown font race
-                    }
+                    // Drain pending layout/render so the next test starts from a settled tree.
+                    Dispatcher.UIThread.RunJobs();
+                    Dispatcher.UIThread.RunJobs();
                 }, CancellationToken.None);
             }
             catch { /* ignore teardown */ }

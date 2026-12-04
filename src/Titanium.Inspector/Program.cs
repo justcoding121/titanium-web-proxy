@@ -167,20 +167,17 @@ internal static class Program
         // reachable it leaves the process running with no window and never opens an X11 connection,
         // so a plain X11 session or a direct monitor showed nothing at all. Probing for the socket
         // first keeps the Wayland win without that failure mode.
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && WaylandDisplayIsReachable())
         {
-            if (WaylandDisplayIsReachable())
-            {
-                builder = builder
-                    .UseWayland()
-                    .With(new WaylandPlatformOptions
-                    {
-                        // GNOME matches a Wayland window to its .desktop entry by app_id. Without this
-                        // the window has a title but no app_id, so the dock shows a generic gear.
-                        // StartupWMClass only covers X11.
-                        AppId = "titanium-inspector",
-                    });
-            }
+            builder = builder
+                .UseWayland()
+                .With(new WaylandPlatformOptions
+                {
+                    // GNOME matches a Wayland window to its .desktop entry by app_id. Without this
+                    // the window has a title but no app_id, so the dock shows a generic gear.
+                    // StartupWMClass only covers X11.
+                    AppId = "titanium-inspector",
+                });
         }
 
         builder = builder.WithInterFont();

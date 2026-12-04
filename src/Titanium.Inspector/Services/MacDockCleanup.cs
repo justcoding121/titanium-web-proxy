@@ -206,11 +206,21 @@ internal static class MacDockCleanup
     /// </summary>
     internal static string? UrlToPath(string url)
     {
-        var path = url.StartsWith('/')
-            ? url
-            : Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile ? uri.LocalPath : null;
+        string? path;
+        if (url.StartsWith('/'))
+        {
+            path = url;
+        }
+        else if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile)
+        {
+            path = uri.LocalPath;
+        }
+        else
+        {
+            return null;
+        }
 
-        return path?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     /// <summary>

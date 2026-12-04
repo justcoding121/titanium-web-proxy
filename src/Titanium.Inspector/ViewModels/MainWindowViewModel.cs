@@ -794,7 +794,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         try
         {
-            var dest = LinuxAppRelocation.InstallToLocalShare();
+            LinuxAppRelocation.InstallToLocalShare();
             _settings.Current.LinuxAppImageInstallPromptDismissed = false;
             _settings.Save();
 
@@ -933,17 +933,34 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     /// <summary>Test seam: replaces the frame wait so the rollback is testable without a display.</summary>
     internal Func<TimeSpan, Task<bool>>? WaitForFirstFrameForTests { get; set; }
 
-    private Task<bool> WaitForFirstFrameAsync(TimeSpan timeout) =>
-        WaitForFirstFrameForTests?.Invoke(timeout)
-        ?? (Dispatcher.UIThread.CheckAccess()
+    private Task<bool> WaitForFirstFrameAsync(TimeSpan timeout)
+    {
+        if (WaitForFirstFrameForTests is { } seam)
+        {
+            return seam(timeout);
+        }
+
+        // Never read Dispatcher.UIThread without an Application. Its first access creates a
+        // dispatcher owned by the calling thread and caches it in the process-wide static
+        // s_uiThread; any later headless session then fails "The calling thread cannot access
+        // this object because a different thread owns it" from DefaultRenderLoop.Add, which is
+        // exactly how the macOS UI leg crashed. With no Application there is no window to paint,
+        // and the core wait returns true without touching the dispatcher.
+        if (Application.Current is null)
+        {
+            return WaitForFirstFrameCoreAsync(timeout);
+        }
+
+        return Dispatcher.UIThread.CheckAccess()
             ? WaitForFirstFrameCoreAsync(timeout)
-            : Dispatcher.UIThread.InvokeAsync(() => WaitForFirstFrameCoreAsync(timeout)));
+            : Dispatcher.UIThread.InvokeAsync(() => WaitForFirstFrameCoreAsync(timeout));
+    }
 
     /// <summary>
     ///     Completes true when the main window presents a frame, false on timeout. Subscribes to the
     ///     compositor animation clock, which only ticks once a frame is actually being produced.
     /// </summary>
-    private async Task<bool> WaitForFirstFrameCoreAsync(TimeSpan timeout)
+    private static async Task<bool> WaitForFirstFrameCoreAsync(TimeSpan timeout)
     {
         var window = TryGetMainWindow();
         // No window at all is not the failure this guards against: that is a headless test host or
@@ -955,7 +972,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         var presented = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         window.RequestAnimationFrame(_ => presented.TrySetResult(true));
 
-        var finished = await Task.WhenAny(presented.Task, Task.Delay(timeout)).ConfigureAwait(true);
+        var finished = await Task.WhenAny(presented.Task, Task.Delay(timeout, CancellationToken.None))
+            .ConfigureAwait(true);
         return finished == presented.Task;
     }
 
@@ -4140,8 +4158,38 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             _ = ReverifyDecryptTrustInBackgroundAsync();
         }
 
+        var showedSystemProxyGuidance = EnableSystemProxyAfterStart();
+
+        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the current root
+        // is not SSL-trusted (stale Keychain generation or stub), force Decrypt off and warn — same
+        // mental model as a clean install. A false return means the start status is already final.
+        if (!await ApplyStartTrustStateAsync())
+        {
+            return;
+        }
+
+        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
+        // Also do not clobber a newer status if the user already acted during start
+        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
+        if (!showedSystemProxyGuidance && IsStatusBusyOrStartingProxy())
+        {
+            SetStartedStatus();
+        }
+    }
+
+    /// <summary>
+    ///     The default is system proxy ON, on every OS and every session, including a remote desktop.
+    ///     That default is only safe if the window actually reaches the screen: if it never paints,
+    ///     the user has a machine-wide proxy and no visible control to turn it off. So enable first
+    ///     (the documented behavior) and arm a one-shot check that backs the proxy out only when no
+    ///     frame was presented in time. See WatchFirstFrameAsync.
+    /// </summary>
+    /// <returns>True when the system proxy was enabled and its restart guidance must stay visible.</returns>
+    private bool EnableSystemProxyAfterStart()
+    {
         var wantSystemProxy = _reenableSystemProxyOnStart || AutoSystemProxyOnStart;
         _reenableSystemProxyOnStart = false;
+
         var showedSystemProxyGuidance = false;
         if (wantSystemProxy && !SystemProxy)
         {
@@ -4150,24 +4198,23 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             showedSystemProxyGuidance = SystemProxy;
         }
 
-        // The default is system proxy ON, on every OS and every session, including a remote
-        // desktop. That default is only safe if the window actually reaches the screen: if it
-        // never paints, the user has a machine-wide proxy and no visible control to turn it off.
-        // So enable first (the documented behavior) and arm a one-shot check that backs the proxy
-        // out only when no frame was presented in time. See WatchFirstFrameAsync.
         if (showedSystemProxyGuidance)
         {
             _ = VerifyWindowPaintedAfterProxyEnableAsync();
         }
 
-        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the
-        // current root is not SSL-trusted (stale Keychain generation or stub), force Decrypt
-        // off and warn — same mental model as a clean install.
+        return showedSystemProxyGuidance;
+    }
+
+    /// <summary>Reconciles Decrypt with the root store once StartAsync has read it.</summary>
+    /// <returns>False when Decrypt was forced off, so no steady status should replace the warning.</returns>
+    private async Task<bool> ApplyStartTrustStateAsync()
+    {
         if (_decryptHttps && !_interception.IsRootTrusted)
         {
             await ForceDecryptHttpsOffAsync();
             SetStatus(UntrustedRootStatus(), StatusSeverity.Warning);
-            return;
+            return false;
         }
 
         // Decrypt was bound while IsRootTrusted was still false. Refresh the pip now that
@@ -4177,25 +4224,28 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         // A later launch with Decrypt already on must still put the CA in Firefox profiles.
         // The enable click is not repeated, and Linux enterprise-roots does not see ~/.pki/nssdb.
         if (_decryptHttps && _interception.IsRootTrusted)
-            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
-
-        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
-        // Also do not clobber a newer status if the user already acted during start
-        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
-        if (!showedSystemProxyGuidance &&
-            (IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal)))
         {
-            if (_interception.IsRootCertificateExpiringSoon)
-            {
-                var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
-                SetStatus(
-                    $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
-                    StatusSeverity.Warning);
-            }
-            else
-            {
-                SetSteadyStatus(StatusReady);
-            }
+            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
+        }
+
+        return true;
+    }
+
+    private bool IsStatusBusyOrStartingProxy() =>
+        IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal);
+
+    private void SetStartedStatus()
+    {
+        if (_interception.IsRootCertificateExpiringSoon)
+        {
+            var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
+            SetStatus(
+                $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
+                StatusSeverity.Warning);
+        }
+        else
+        {
+            SetSteadyStatus(StatusReady);
         }
     }
 

@@ -49,7 +49,7 @@ public sealed class LinuxAppImagePromptGateTests
     }
 
     /// <summary>Installs a copy whose reported version equals the running one.</summary>
-    private void InstallCopyOfRunningVersion()
+    private static void InstallCopyOfRunningVersion()
     {
         var dir = LinuxAppRelocation.DefaultInstallDir();
         Directory.CreateDirectory(dir);

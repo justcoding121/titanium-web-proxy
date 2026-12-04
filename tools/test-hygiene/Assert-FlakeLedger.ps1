@@ -83,14 +83,30 @@ function Read-RetriedTests {
 }
 
 function Invoke-Check {
-    param([string] $ReportPath, [string] $LedgerPath, [datetime] $Date)
+    param([string] $ReportPath, [string] $LedgerPath, [datetime] $Date, [switch] $SelfTest)
 
+    # Self-test cases deliberately fail; emitting ::error::/::warning:: workflow commands for them
+    # attached three bogus failure annotations to every PR that ran lint-workflows.
+    $emitAnnotations = -not $SelfTest
     $ledger = Read-LedgerRows $LedgerPath
     $retried = Read-RetriedTests $ReportPath
     $errors = New-Object System.Collections.Generic.List[string]
     $warnings = New-Object System.Collections.Generic.List[string]
 
     foreach ($test in $retried) {
+        if ($test -eq '<whole-batch-retry>') {
+            # Invoke-DotnetTestRetry fell back to re-running the whole batch and that rerun passed.
+            # There is no single test name to fix, so this can never be ledgered: the point is that
+            # a batch failure must not be absorbed by a rerun.
+            $errors.Add(@(
+                    "A test run failed and only passed when the whole batch was re-run."
+                    "  The rerun hides which test was broken and why, so the job cannot be trusted."
+                    "  Split the failure under the per-test retry cap (MaxRetriedTests) so the retried test"
+                    "  is named, then fix it at the source - see Titanium.TestKit.Shared.Wait."
+                ) -join [Environment]::NewLine)
+            continue
+        }
+
         if (-not $ledger.ContainsKey($test)) {
             $errors.Add(@(
                     "Retried flaky test with no ledger entry: $test"
@@ -126,10 +142,15 @@ function Invoke-Check {
         }
     }
 
-    foreach ($w in $warnings) { Write-Host "::warning::$w" }
+    foreach ($w in $warnings) {
+        if ($emitAnnotations) { Write-Host "::warning::$w" } else { Write-Host "warning: $w" }
+    }
 
     if ($errors.Count -gt 0) {
-        foreach ($e in $errors) { Write-Host "::error::$($e -replace "`n", ' ')" }
+        foreach ($e in $errors) {
+            $text = $e -replace "`n", ' '
+            if ($emitAnnotations) { Write-Host "::error::$text" } else { Write-Host "error: $text" }
+        }
         Write-Host ''
         Write-Host "Flake ledger check FAILED ($($errors.Count) problem(s))."
         return 1
@@ -166,38 +187,51 @@ function Invoke-SelfTest {
 
         # 1. No retries at all -> pass.
         Write-Case @() '[]'
-        if ((Invoke-Check $report $ledger $today) -ne 0) { throw 'self-test: empty report should pass' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 0) { throw 'self-test: empty report should pass' }
 
         # 2. A retried test with no ledger row -> fail.
         Write-Case @() '[{"test":"A.B","attempt1":"Failed","attempt2":"Passed"}]'
-        if ((Invoke-Check $report $ledger $today) -ne 1) { throw 'self-test: unledgered retry should fail' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 1) { throw 'self-test: unledgered retry should fail' }
 
         # 3. Ledgered, live expiry, real root cause -> pass.
         Write-Case @('| A.B | alice | 2027-01-01 | polled counter, asserted histogram |') `
             '[{"test":"A.B","attempt1":"Failed","attempt2":"Passed"}]'
-        if ((Invoke-Check $report $ledger $today) -ne 0) { throw 'self-test: live ledger row should pass' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 0) { throw 'self-test: live ledger row should pass' }
 
         # 4. Ledgered but expired -> fail.
         Write-Case @('| A.B | alice | 2026-01-01 | polled counter, asserted histogram |') `
             '[{"test":"A.B","attempt1":"Failed","attempt2":"Passed"}]'
-        if ((Invoke-Check $report $ledger $today) -ne 1) { throw 'self-test: expired row should fail' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 1) { throw 'self-test: expired row should fail' }
 
         # 5. Ledgered but "flaky" as the root cause -> fail.
         Write-Case @('| A.B | alice | 2027-01-01 | flaky |') `
             '[{"test":"A.B","attempt1":"Failed","attempt2":"Passed"}]'
-        if ((Invoke-Check $report $ledger $today) -ne 1) { throw 'self-test: vague root cause should fail' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 1) { throw 'self-test: vague root cause should fail' }
 
         # 6. Retried twice and still failed -> ordinary failure, not a masked flake -> pass.
         Write-Case @() '[{"test":"A.B","attempt1":"Failed","attempt2":"Failed"}]'
-        if ((Invoke-Check $report $ledger $today) -ne 0) { throw 'self-test: still-failing retry should pass here' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 0) { throw 'self-test: still-failing retry should pass here' }
 
         # 7. Ledger row that no longer flakes -> warning only, still pass.
         Write-Case @('| X.Y | bob | 2027-01-01 | some real cause |') '[]'
-        if ((Invoke-Check $report $ledger $today) -ne 0) { throw 'self-test: stale row should only warn' }
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 0) { throw 'self-test: stale row should only warn' }
 
         # 8. Missing report file -> pass (no retries ran).
-        if ((Invoke-Check (Join-Path $tmp 'absent.json') $ledger $today) -ne 0) {
+        if ((Invoke-Check (Join-Path $tmp 'absent.json') $ledger $today -SelfTest) -ne 0) {
             throw 'self-test: missing report should pass'
+        }
+
+        # 9. Whole-batch retry that passed -> fail. This entry has no single test name, so it can
+        #    never be ledgered; a batch failure absorbed by a rerun must always fail the job.
+        Write-Case @() '[{"test":"<whole-batch-retry>","attempt1":"Failed","attempt2":"Passed"}]'
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 1) {
+            throw 'self-test: whole-batch retry that passed should fail'
+        }
+
+        # 10. Whole-batch retry that also failed -> ordinary failure, reported by the test job -> pass.
+        Write-Case @() '[{"test":"<whole-batch-retry>","attempt1":"Failed","attempt2":"Failed"}]'
+        if ((Invoke-Check $report $ledger $today -SelfTest) -ne 0) {
+            throw 'self-test: whole-batch retry that still failed should pass here'
         }
 
         Write-Host 'Assert-FlakeLedger self-test ok'

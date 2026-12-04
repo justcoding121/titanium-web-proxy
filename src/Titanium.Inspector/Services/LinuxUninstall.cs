@@ -322,7 +322,7 @@ internal static class LinuxUninstall
 
         var iconRoot = string.IsNullOrEmpty(IconRootOverrideForTests)
             ? Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor")
-            : IconRootOverrideForTests!;
+            : IconRootOverrideForTests;
         foreach (var path in IconPathsToRemove(iconRoot))
         {
             TryDelete(path, log);
@@ -339,35 +339,44 @@ internal static class LinuxUninstall
     /// <remarks>
     ///     Derived from the directory rather than a hardcoded size list: install copies whatever
     ///     sizes the AppImage ships, so a new size would otherwise be left behind in the icon theme
-    ///     after uninstall. The fixed </remarks>
+    ///     after uninstall. The fixed size list stays as a fallback for a pruned theme tree.</remarks>
     internal static IEnumerable<string> IconPathsToRemove(string iconRoot)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
-        if (Directory.Exists(iconRoot))
+        foreach (var icon in InstalledIconFiles(iconRoot).Where(seen.Add))
         {
-            foreach (var sizeDir in Directory.GetDirectories(iconRoot))
-            {
-                var appsDir = Path.Combine(sizeDir, "apps");
-                if (!Directory.Exists(appsDir))
-                    continue;
-
-                foreach (var icon in Directory.GetFiles(appsDir, IconIdForTests + ".*"))
-                {
-                    if (seen.Add(icon))
-                        yield return icon;
-                }
-            }
+            yield return icon;
         }
 
         // Keep the known sizes as a fallback for an install whose theme directory was pruned.
         foreach (var size in IconSizes)
         {
             var known = Path.Combine(iconRoot, size, "apps", IconIdForTests + ".png");
-            if (!seen.Contains(known))
+            if (seen.Add(known))
             {
-                seen.Add(known);
                 yield return known;
+            }
+        }
+    }
+
+    /// <summary>Every icon this app could have written into an existing hicolor theme tree.</summary>
+    private static IEnumerable<string> InstalledIconFiles(string iconRoot)
+    {
+        if (!Directory.Exists(iconRoot))
+        {
+            yield break;
+        }
+
+        foreach (var sizeDir in Directory.GetDirectories(iconRoot))
+        {
+            var appsDir = Path.Combine(sizeDir, "apps");
+            if (!Directory.Exists(appsDir))
+                continue;
+
+            foreach (var icon in Directory.GetFiles(appsDir, IconIdForTests + ".*"))
+            {
+                yield return icon;
             }
         }
     }

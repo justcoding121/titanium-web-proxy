@@ -17,6 +17,11 @@
     <IsPackable>false</IsPackable>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <!-- Bundle id: com.justcoding121.titaniuminspector -->
+    <!-- Avalonia 12 defaults this to true in Release. The compact generator then names the
+         compiled-XAML helper types with control bytes (App._\x01\x01\x01\x01 etc.), and those
+         names reach coverage XML as type_name="...". XML 1.0 forbids 0x01, so dotnet-coverage
+         aborts mid-attribute and still exits 0. Printable names keep the report valid. -->
+    <AvaloniaXamlIlCompactHelperNames>false</AvaloniaXamlIlCompactHelperNames>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Titanium.Inspector.Tests, PublicKey=0024000004800000940000000602000000240000525341310004000001000100e7368e0ccc717eeb4d57d35ad6a8305cbbed14faa222e13869405e92c83856266d400887d857005f1393ffca2b92de7f3ba0bdad35ec2d6057ee1846091b34be2abc3f97dc7e72c16fd4958c15126b12923df769647d84922c3f4f3b80ee0ae8e4cb40bc1973b782afb90bb00519fd16adf960f217e23696e7c3165401d0acd6" />

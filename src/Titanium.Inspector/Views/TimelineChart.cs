@@ -187,6 +187,6 @@ public sealed class TimelineChart : Control
     ///     compositor-free; SolidColorBrush.ToImmutable() returns a new instance and does not change
     ///     the one held here, which is why it did not fix this.
     /// </summary>
-    private static IImmutableSolidColorBrush Brush(string hex) =>
-        new ImmutableSolidColorBrush(Color.Parse(hex));
+    private static ImmutableSolidColorBrush Brush(string hex) =>
+        new(Color.Parse(hex));
 }
