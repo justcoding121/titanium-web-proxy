@@ -68,9 +68,12 @@ public sealed class LinuxAppImageRegistrationTests
         var text = File.ReadAllText(desktop);
         StringAssert.Contains(text, "Icon=titanium-inspector");
         // The entry must launch the AppImage, not a path inside a temporary mount that disappears.
+        // Desktop entries are XDG files, so the path is written with '/' on every OS; comparing
+        // against Path.Combine's native separator fails on the Windows CI legs.
+        var expectedExec = "Exec=\"" + appImage.Replace('\\', '/') + "\"";
         StringAssert.Contains(
             text,
-            "Exec=\"" + appImage + "\"",
+            expectedExec,
             "Exec must point at the AppImage file so the shortcut survives unmounting");
         StringAssert.Contains(text, "StartupWMClass=TitaniumInspector");
         // StartupNotify makes GNOME hold a busy cursor until an XDG startup-notification arrives.
@@ -92,6 +95,7 @@ public sealed class LinuxAppImageRegistrationTests
 
         var desktop = Path.Combine(_home, ".local", "share", "applications", "titanium-inspector.desktop");
         Assert.IsTrue(File.Exists(desktop));
-        StringAssert.Contains(File.ReadAllText(desktop), "Exec=\"" + exe + "\"");
+        // XDG entries always use '/', so normalise the Windows-native separator too.
+        StringAssert.Contains(File.ReadAllText(desktop), "Exec=\"" + exe.Replace('\\', '/') + "\"");
     }
 }
