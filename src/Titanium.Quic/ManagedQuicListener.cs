@@ -319,7 +319,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 #if QUIC_TRACE
                             QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
 #endif
-                            int queued = _transport.ReceiveQueued(MaxBatch - taken);
+                            // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
+                            // datagrams on this socket, so a short handshake flight does not take that path.
+                            int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
 #if QUIC_TRACE
                             QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
 #endif
@@ -408,6 +410,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
         return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
+    }
+
+    // A fake transport has no socket history. Linux decides inside ReceiveQueued. Windows and macOS drain only once
+    // the socket has taken a run of datagrams, so a handshake does not take that path.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool ShouldDrainQueued()
+    {
+        if (_transport is not UdpSocketTransport udp)
+        {
+            return true;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            return true;
+        }
+
+        return udp.PlainDrainArmed;
     }
 
     private static void NoteTouched(List<Tracked> touched, Tracked? tracked)

@@ -251,14 +251,43 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         return true;
     }
 
+    // Windows and macOS have no GRO batch. The non-blocking drain stays off until the socket has taken a sustained run of
+    // datagrams, of any size: a handshake has a handful on each socket, and a bulk connection's acknowledgements cross the
+    // run during warm-up. Once it is on, it stays on for the life of the socket. Linux GRO keeps its own full-size run.
+    private bool _plainDrain;
+
+    private int _plainRun;
+
+    internal bool PlainDrainArmed => _plainDrain;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NoteReceived(int length)
     {
-        if (_groState != 1 || _gro)
+        if (OperatingSystem.IsLinux())
+        {
+            if (_groState != 1 || _gro)
+            {
+                return;
+            }
+
+            NoteLarge(length);
+            return;
+        }
+
+        if (_plainDrain || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()))
         {
             return;
         }
 
+        if (++_plainRun >= BulkRun)
+        {
+            _plainDrain = true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteLarge(int length)
+    {
         if (length < BulkDatagramBytes)
         {
             _largeRun = 0;

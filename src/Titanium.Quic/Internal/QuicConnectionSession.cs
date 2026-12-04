@@ -751,18 +751,23 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    // Linux: only datagrams recvmmsg already buffered. The socket probe (FIONREAD / poll) stays on Windows and macOS,
-    // where there is no batch and that probe is what lets one wake acknowledge a burst. OperatingSystem.IsLinux is a
-    // constant for the JIT, so those two builds keep the DatagramPending call they had.
+    // Linux: only datagrams recvmmsg already buffered. Windows and macOS drain only after the socket has taken a run of
+    // datagrams, so a handshake never rents the batch or issues ReceiveFrom. A bulk connection crosses that run in warm-up.
+    // OperatingSystem.IsLinux is a constant for the JIT, so the Linux build keeps the batch handoff it had.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool MoreDatagramsBuffered()
     {
-        if (OperatingSystem.IsLinux())
+        if (_transport is not UdpSocketTransport udp)
         {
-            return _transport is UdpSocketTransport udp && udp.LinuxBatchPending;
+            return false;
         }
 
-        return _transport.DatagramPending;
+        if (OperatingSystem.IsLinux())
+        {
+            return udp.LinuxBatchPending;
+        }
+
+        return udp.PlainDrainArmed && udp.DatagramPending;
     }
 
     private async Task RunClientAsync(CancellationToken cancellationToken)
@@ -816,7 +821,8 @@ internal sealed class QuicConnectionSession : IDisposable
                     // Linux has already read the queue: ReceiveAsync's recvmmsg left the tail in the batch, and the next receive returns it
                     // with no syscall. Probing DatagramPending here is FIONREAD on every wake. That ioctl takes the UDP receive-queue lock
                     // and stalls the GRO softirq, which is a whole-cell tail on a path whose listener already batches. Windows and macOS
-                    // have no batch, so the non-blocking probe is the only signal they have, and an empty queue costs that one check.
+                    // drain only after a run of datagrams on that socket. A handshake never reaches it, so it does not rent a batch
+                    // or call ReceiveFrom. Linux GRO keeps its own full-size history and is not this check.
                     int taken = 1;
                     PathInfo path = CurrentPath();
                     try
