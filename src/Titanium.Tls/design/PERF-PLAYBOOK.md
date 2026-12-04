@@ -3300,3 +3300,81 @@ TLS 1.3 0-RTT and QUIC 0-RTT are opt-in. A connection that does not set `EnableE
 **Tests.** `EarlyDataTests` on TLS covers accept, clean fallback, a replayed ticket (second accept, third reject, bytes still delivered at 1-RTT), a hello that does not offer `early_data` when the caller did not ask, overflow alert 10, and HelloRetryRequest. The QUIC tests cover the same accept, fallback, replay, and not-offered cases, plus a fingerprint profile that suppresses the offer. Windows Release, excluding Slow and Perf: TLS 263 passed and 2 skipped (the two macOS key tests), QUIC 261 passed with `TITANIUM_UDP_OFFLOAD` unset and again with it set to 0.
 
 **Resumed handshake with 0-RTT not used.** `probe resume`, in-memory, 50 warm-up handshakes and 300 measured, Release, this PC, the pre-change tree and this tree alternated. Pre-change: 565.5, 549.3, and 570.7 µs, median **565.5 µs**. After: 555.8, 592.8, and 563.4 µs, median **563.4 µs**. The resumed path did not regress. An earlier isolated reading of 497.1 µs was a faster clock state; the pre-change tree in this session read 549 to 571 µs. `TlsBenchmarkConfig` was not touched.
+
+## Phase 0b Step 1: QUIC CPU attribution
+
+Measurement only. No product code changed, no `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` or `OperationsPerInvoke` changed, no Tier 2 BenchmarkDotNet run, no soak, and no 10k handshake sample. linuxmini only. macmini was not measured.
+
+**Method.** linuxmini (hostname `LinuxMini`, Ubuntu 26.04.1 LTS, 12 logical processors, .NET SDK 10.0.404). Release apphost of `Titanium.Managed.Benchmarks` in a detached worktree at `~/work/p0b-cpu-attr` pinned to `55a4f1287`, never in the shared `~/work/twp`. The shared checkout was not stashed, reset, checked out, or cleaned. `$HOME/.dotnet/dotnet` with `$HOME/.dotnet` on `PATH` and in `DOTNET_ROOT`. `TITANIUM_MANAGED_AESGCM` and `TITANIUM_UDP_OFFLOAD` unset, so the managed arm is the shipped Linux default (managed AES-GCM, not libcrypto). `TITANIUM_QUIC_PLATFORM_LISTENER=1` on the platform arm only, libmsquic 2.6.4 from `/usr/lib/x86_64-linux-gnu`. Both peers in one process, loopback ephemeral ports.
+
+The profiled command is `probe quic-cell <arm> 8 20 2500 0`: the fixed bulk cell, 16 back-to-back 64 KiB transfers on one warm connection, 8 s measured, 20 warm-up operations, a 2.5 s pause so `perf` attaches at `measure-start`, gap 0. The pause is outside the probe's CPU window. `sudo -n perf record -F 997 -e cycles -g -k 1 -p <pid>` for 7 s of that window, with `DOTNET_PerfMapEnabled=1` and `DOTNET_EnableWriteXorExecute=0` in the profiled process. Plain `sudo -n perf`. `-k 1` is the E2 requirement so managed frames in the perf map are sampled as call chains rather than raw addresses. Samples whose stack contains `sched_yield` or `LowLevelLifoSemaphore.Wait` are removed, and nothing else is. Microseconds are kept-or-excluded sample count times (the probe's own all-thread CPU per transfer, user plus kernel, divided by samples captured), so the excluded spin keeps its share of the total and the kept frames are not inflated. Governor `powersave` on all 12 CPUs before every window and never written. `perf_event_paranoid` was -1 before every window and never written. One-minute load before the managed window was **0.20** (after it, 1.00) and before the platform window **0.47** (after it, 1.09). No `RpsLoadProbe`, `dotnet-trace`, `dotnet-dump`, `dotnet-gcdump`, `twp-yarp`, or `BenchmarkDotNet` process was running before either window.
+
+**Samples, and the idle-spin headline.** Managed captured **38,970** samples and removed **16,503 (42.35%)**, leaving **22,467**. Platform captured **28,781** and removed **10,866 (37.75%)**, leaving **17,915**. That excluded share is the idle spinning: **336.0 µs** of the managed transfer and **188.4 µs** of the platform transfer. Active CPU is what remains: **457.4 µs** managed and **310.5 µs** platform.
+
+**Side by side, microseconds per transfer, with and without the idle spin.** Wall is the probe's timed transfer. Cores are that column's CPU divided by wall.
+
+| | Managed, all CPU | Managed, idle spin removed | Platform, all CPU | Platform, idle spin removed |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, µs/transfer | **793.4** | **457.4** | **498.9** | **310.5** |
+| of which user / kernel | 450.2 / 343.3 | | 264.4 / 234.4 | |
+| Wall, µs/transfer | 139.5 | 139.5 | 119.8 | 119.8 |
+| Cores busy (CPU / wall) | **5.69** | **3.28** | **4.16** | **2.59** |
+| Managed / platform | **1.59×** | **1.47×** | | |
+
+The cited 840 against 457 µs (1.84×, about 6.2 against 3.3 cores) is not this window. This window is **793.4 against 498.9 µs, 1.59×**, and **5.69 against 4.16 cores** before the exclusion, **457.4 against 310.5 µs, 1.47×**, and **3.28 against 2.59 cores** after it. The active gap is **147 µs**. Of the 294.5 µs total gap, the excluded spin is 147.6 µs and the active remainder is 146.9 µs. Half, not most.
+
+**Component split of the active samples.** Share is of samples kept after the exclusion. Microseconds are the E2 scaling above, so they sum to the active column, not to 100% of a rebased total. `libcoreclr.so` on this machine has no symbols, so a leaf the runtime did not name stays `[unknown]` and GC cannot be separated from the rest of that library. `libclrjit` is the JIT compiler and is named on its own. Managed libcrypto is **0**: the packet AEAD is `QuicManagedAesGcm`, and no sample on the managed arm has `libcrypto` anywhere in the stack.
+
+| Active CPU | Managed share | Managed µs | Platform share | Platform µs |
+| --- | ---: | ---: | ---: | ---: |
+| kernel | 34.14% | 156.2 | 42.18% | 131.0 |
+| `libcoreclr` (unnamed; GC not separable) | 30.52% | 139.6 | 16.43% | 51.0 |
+| Titanium managed leaves | 21.73% | 99.4 | 0.28% | 0.9 |
+| other managed JIT (CoreLib and friends) | 6.74% | 30.8 | 3.20% | 9.9 |
+| libc / native | 3.41% | 15.6 | 14.86% | 46.2 |
+| `libmsquic` | | | 8.57% | 26.6 |
+| `libcrypto` | 0 | 0 | 8.52% | 26.5 |
+| `libclrjit` | 0.55% | 2.5 | 0.50% | 1.6 |
+| other | 2.92% | 13.3 | 5.44% | 16.9 |
+
+Platform libc is mostly `__memset_avx512_unaligned_erms` (25.4 µs, 8.18% of active) and `__memmove_avx512_unaligned_erms` (13.2 µs, 4.25%). Platform `libcrypto.so.3` is stripped, so the 26.5 µs is the whole library. Perf's own leaves (`perf_ctx_unlock` and the PMU hooks) are 2.0% of managed active samples (9.3 µs) and 3.3% of platform (10.3 µs). They stay in the denominator. The mandated exclusion does not remove them.
+
+**One population the exclusion does not catch, same caveat as E2.** Of the kept `libcoreclr` `[unknown]` leaves, **4,819 managed samples (98.1 µs, 21.45% of active)** and **2,527 platform samples (43.8 µs, 14.11% of active)** are a depth-11 unnamed runtime stack with `start_thread` at the root and **no Titanium frame and no thread-pool frame**. That is the worker-loop spin E2 described, still inside "active" because the frames are not named `sched_yield` or `LowLevelLifoSemaphore.Wait`. It is not protocol time. The rest of the unnamed `libcoreclr` leaves sit under a Titanium frame (managed 38.7 µs, platform 2.6 µs) or a thread-pool frame (2.5 µs and 4.5 µs) and stay with the work that called them. Subtracting only the no-managed-frame stack leaves **359.3 µs managed against 266.7 µs platform, 1.35×, a 93 µs gap**.
+
+**Top Titanium managed leaves, managed arm** (share of the 22,467 kept samples; µs per transfer):
+
+| # | share | n | µs | frame |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 7.08% | 1591 | 32.4 | `QuicManagedAesGcm::Bulk` |
+| 2 | 1.40% | 315 | 6.4 | `QuicPacketProtector::Decrypt` |
+| 3 | 1.11% | 249 | 5.1 | `QuicManagedAesGcm::Crypt` |
+| 4 | 0.93% | 209 | 4.3 | `QuicConnectionSession::FlushAsync` |
+| 5 | 0.43% | 97 | 2.0 | `QuicConnectionCore::IndexOf` |
+| 6 | 0.42% | 94 | 1.9 | `ManagedQuicListener::AcceptDatagramAsync` |
+| 7 | 0.39% | 87 | 1.8 | `QuicFrameReader::TryNext` |
+| 8 | 0.36% | 80 | 1.6 | `QuicPacketProtector::OpenFrom` |
+| 9 | 0.33% | 75 | 1.5 | `QuicHeaderProtection::Apply` |
+| 10 | 0.30% | 68 | 1.4 | `QuicConnectionCore::TryStageSealed` |
+| 11 | 0.30% | 68 | 1.4 | `QuicPacketProtector::Seal` |
+| 12 | 0.30% | 67 | 1.4 | `QuicLossRecovery::ReleasePayload` |
+
+The next CoreLib leaves are `SpanHelpers::Memmove` at 3.9 µs (0.86%) and `ThreadPoolWorkQueue::Dispatch` at 3.3 µs (0.73%). The order matches E2: `Bulk`, then `Decrypt`, then `Crypt`, and no later frame above 5 µs. `Bulk` at 32.4 µs is real cipher work. It is 32 µs of the 147 µs active gap, not the gap.
+
+**Per-thread CPU, as `probe quic-cell` printed it on the profiled windows** (µs per transfer, the ten busiest threads still alive). These counters include each thread's yield and wait time, so a busy line is "this thread ran", not "this thread ran protocol code".
+
+Managed, nine threads sit in a band and a tenth drops: **81.5, 80.9, 79.7, 76.8, 76.2, 76.2, 75.2, 73.6, 71.3, 47.6**. Platform falls off after six: **112.6, 79.8, 72.9, 64.0, 61.4, 58.0, 17.8, 8.1, 5.7, 3.6**. About nine managed threads are actually executing per transfer, against about six on the platform arm. The managed arm is not one hot thread plus a crowd of threads that are merely awake.
+
+**Gapped burst, the number the plan cites.** Separate from the profile. `probe quic-cell <arm> 5 1 0 20` (5 s, 1 warm-up operation, no pause, 20 ms gap outside the timed transfer). Load before the managed window **0.26**, before the platform window **0.24**. Both arms `powersave`, paranoid -1, no competing probe.
+
+| linuxmini, `55a4f1287` | Platform | Managed |
+| --- | ---: | ---: |
+| Wall, µs/transfer | 278.4 | 285.7 |
+| CPU, all threads, µs/transfer | **924.3** | **1523.7** |
+| Thread-pool items per transfer | **10.7** | **29.6** |
+| Cited at `66121686a` | 10.4 items, 456.7 µs | 29.4 items, 839.8 µs |
+
+**The thread-pool counts are reproduced: 29.6 against 10.7, where the plan says 29.4 against 10.4.** The CPU totals are not. Both arms are higher than the citation, and the ratio is **1.65×** (1524 / 924) rather than 1.84×. The same probe's steady window, above, already queued 28.0 managed items against 13.3 platform, so the item count is a property of the transfer. The gapped CPU is higher because the probe's CPU counter includes the untimed 20 ms gap and the wall does not. Dividing that CPU by the timed wall prints 533% and 332% (5.33 and 3.32 cores). The platform 3.3 matches the citation's core figure; the absolute microseconds do not. Per-thread on this burst, managed's ten busiest are all still high (**161.7, 149.3, 146.1, 146.1, 139.9, 136.8, 133.7, 130.6, 115.0, 99.5**) and platform's drop after four heavy threads (**263.0, 176.4, 170.2, 145.4**, then 55.7, 43.3, 21.7, 18.6, 9.3, 3.1).
+
+A perf pass over that same gapped command was taken and is not the attribution above. It removed 37.11% of managed samples (1,669 of 4,497) and 35.45% of platform samples (1,222 of 3,447), the same band as the steady cell, but the window is mostly idle, so perf's own PMU sched-in hooks are a large share of the few samples and `libclrjit` is 9.6% of managed active with only one warm-up operation. Those component microseconds are not used.
+
+**Verdict.** The idle spin does **not** account for most of the gap, and it should not change what Step 3 does. On the profiled cell the managed arm spends 1.59× the platform's CPU (793.4 against 498.9 µs). Removing `sched_yield` and `LowLevelLifoSemaphore.Wait` — 42.35% of managed samples and 37.75% of platform samples — leaves 457.4 against 310.5 µs, still **1.47×**, a **147 µs** gap. That exclusion is half the microsecond gap and no more. The cycles that remain are real work: 99 µs of Titanium leaves, led by `QuicManagedAesGcm::Bulk` at 32 µs, against 27 µs of `libmsquic` and 27 µs of `libcrypto` on the platform arm, and 156 µs of kernel against 131 µs. The unnamed worker-loop stack E2 already separated is a further 98 µs against 44 µs inside the active set; taking it out as well still leaves 359 against 267 µs, **1.35×**. Even on that wider reading, spinning is the larger part of the original 294 µs difference and a real gap of about 93 µs is still there. The thread-pool fan-out is also real and is not the same fact as the spin: the gapped burst queues **29.6 items against 10.7**, and the steady cell has about nine managed threads in a 71–82 µs band against about six platform threads. Step 3 still has a CPU gap to isolate. It is not an artefact of idle threads.
