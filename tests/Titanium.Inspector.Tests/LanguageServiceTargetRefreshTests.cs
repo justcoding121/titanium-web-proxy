@@ -38,10 +38,9 @@ public sealed class LanguageServiceTargetRefreshTests
             LanguageService.Instance.Load(LanguageService.English);
 
             Assert.AreEqual(1, target.SetCalls, "a registered target must receive the new value");
-            Assert.IsTrue(
-                target.LastCaption?.Contains("Uninstall", StringComparison.OrdinalIgnoreCase) == true,
-                $"expected the English catalog text, got '{target.LastCaption}'");
             Assert.AreNotEqual(0, target.LastCaption?.Length ?? 0, "the target must receive catalog text");
+            StringAssert.Contains(target.LastCaption ?? string.Empty, "Uninstall",
+                "the target must receive the English catalog value");
             Assert.AreEqual(LanguageService.English, LanguageService.Instance.ActiveCulture);
         }
         finally
