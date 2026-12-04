@@ -42,6 +42,7 @@ public static class InspectorVisualAssert
         var repo = CliProcessHarness.FindRepoRoot();
         var path = Path.Combine(repo, "tests", "Titanium.E2E.Tests", "UiVisual", "Baselines", relativeUnderUiVisual);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        frame.Save(path);
+        // Avalonia 12 obsoleted Save(path, quality); baselines are PNG so keep the PNG encoder.
+        frame.Save(path, Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
     }
 }

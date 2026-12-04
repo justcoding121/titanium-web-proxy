@@ -155,11 +155,17 @@ rm -f \
 # On remove/purge/erase only (not upgrade): drop the MIME defaults postinst appended so
 # a leftover handler does not keep claiming .deb/.rpm after uninstall.
 if [[ "${REMOVING}" == 1 ]]; then
-  apps=/etc/xdg/mimeapps.list
+  apps="${TITANIUM_PRERM_MIMEAPPS:-/etc/xdg/mimeapps.list}"
   if [[ -f "${apps}" ]]; then
     tmp="$(mktemp)"
     grep -v 'titanium-inspector-package.desktop' "${apps}" > "${tmp}" 2>/dev/null || true
+    # mktemp creates 0600 and mv keeps that mode, which would leave the shared
+    # MIME defaults unreadable by users: xdg-mime then silently ignores our
+    # entries and falls back to App Center.
+    chmod 644 "${apps}" 2>/dev/null || true
     mv "${tmp}" "${apps}" 2>/dev/null || rm -f "${tmp}"
+    # Also normalise a file that was already unreadable before this run.
+    chmod 644 "${apps}" 2>/dev/null || true
   fi
 fi
 

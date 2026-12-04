@@ -19,9 +19,19 @@ public static class TwpStoreLeakGuard
     public static void RememberStoreCount(TestContext context)
     {
         _ = context;
+        // A UI test assembly opts out of Inspector's remote-session proxy guard by setting
+        // AssemblyInitializeHook below. It is a delegate rather than a direct call because this
+        // guard is compiled into every test assembly and most of them do not reference Inspector.
+        AssemblyInitializeHook?.Invoke();
         ScrubLeakedCertificates();
         _beforeTrust = CountTrustStoreCertificates();
     }
+
+    /// <summary>
+    ///     Extra work an assembly wants run before the store check. Set by that assembly's own
+    ///     initializer; MSTest permits only one <c>[AssemblyInitialize]</c>, which lives here.
+    /// </summary>
+    public static Action? AssemblyInitializeHook { get; set; }
 
     /// <summary>
     /// Extra work an assembly wants run before the store check, typically releasing process-global

@@ -60,7 +60,9 @@ internal static class MacOsNativeMenu
             CommandParameter = source.CommandParameter,
             IsEnabled = source.IsEnabled,
             IsVisible = source.IsVisible,
-            ToggleType = MapToggleType(source.ToggleType),
+            // Avalonia 12 dropped NativeMenuItemToggleType: NativeMenuItem.ToggleType now takes the
+            // same MenuItemToggleType as MenuItem, so no mapping layer is needed any more.
+            ToggleType = source.ToggleType,
             IsChecked = source.IsChecked,
             Gesture = source.InputGesture,
         };
@@ -108,11 +110,4 @@ internal static class MacOsNativeMenu
 
         return header.Replace("_", "", StringComparison.Ordinal);
     }
-
-    private static NativeMenuItemToggleType MapToggleType(MenuItemToggleType toggle) => toggle switch
-    {
-        MenuItemToggleType.CheckBox => NativeMenuItemToggleType.CheckBox,
-        MenuItemToggleType.Radio => NativeMenuItemToggleType.Radio,
-        _ => NativeMenuItemToggleType.None,
-    };
 }

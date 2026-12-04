@@ -108,7 +108,7 @@
       <Setter Property="(ScrollViewer.VerticalScrollBarVisibility)" Value="Auto" />
       <Setter Property="(ScrollViewer.AllowAutoHide)" Value="False" />
     </Style>
-    <Style Selector="TextBox.searchQuery /template/ TextBlock#PART_Watermark">
+    <Style Selector="TextBox.searchQuery /template/ TextBlock#PART_Placeholder">
       <Setter Property="VerticalAlignment" Value="Top" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>

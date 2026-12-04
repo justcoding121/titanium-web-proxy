@@ -35,6 +35,15 @@ public partial class App : Application
                 interception is { IsRunning: true, SystemProxyEnabled: true, DecryptHttps: true });
         PlusInspectorLoader.TryLoadPanels(out _);
 
+        // Register the Linux launcher before the window exists. Doing it later (from the window's
+        // Opened handler) meant the first launch had no .desktop entry and no theme icon for the
+        // compositor to resolve app_id "titanium-inspector" against, so the dock showed a gear
+        // until the second launch. Best-effort and idempotent.
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxAppRelocation.RegisterRunningAppImage();
+        }
+
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             // Headless / E2E fixtures build MainWindow via InspectorAppFactory.

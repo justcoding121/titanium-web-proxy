@@ -92,6 +92,14 @@ internal static class LinuxAppRelocation
     /// <summary>
     ///     Offer Install locally when running from AppImage (or re-offer when newer than install).
     /// </summary>
+    /// <remarks>
+    ///     The version comparison decides, not the dismissed flag. Consulting the flag first meant a
+    ///     completed install (which records <c>LinuxAppImageInstallPromptDismissed = false</c> so
+    ///     future upgrades stay offerable) re-armed the prompt immediately: the next AppImage launch
+    ///     found the copy just written, compared equal, and asked whether to open it instead.
+    ///     <see cref="DecideRelocateAction" /> already separates Install / Replace / OpenExisting, so
+    ///     only a fresh install (unacknowledged) or a newer build prompts.
+    /// </remarks>
     [SupportedOSPlatform("linux")]
     public static bool ShouldOfferInstall(InspectorSettings settings)
     {
@@ -103,11 +111,15 @@ internal static class LinuxAppRelocation
         if (IsPackageInstallPresent())
             return false;
 
-        if (!settings.LinuxAppImageInstallPromptDismissed)
-            return true;
-
-        var decision = DecideRelocateAction();
-        return decision is LinuxRelocateAction.Install or LinuxRelocateAction.Replace;
+        return DecideRelocateAction() switch
+        {
+            // A newer AppImage is always worth offering: that is the upgrade path.
+            LinuxRelocateAction.Replace => true,
+            // Nothing installed yet, so offer unless the user already said "Not now".
+            LinuxRelocateAction.Install => !settings.LinuxAppImageInstallPromptDismissed,
+            // Equal or older than what is installed: never prompt. This is the post-install launch.
+            _ => false,
+        };
     }
 
     [SupportedOSPlatform("linux")]
@@ -287,12 +299,34 @@ internal static class LinuxAppRelocation
         if (!File.Exists(exe))
             throw new FileNotFoundException("Installed TitaniumInspector not found", exe);
 
-        Process.Start(new ProcessStartInfo
+        Process.Start(CreateRelaunchStartInfo(exe, installDir));
+    }
+
+    /// <summary>
+    ///     Builds the start info for the installed copy. Exposed so a test can assert the AppImage
+    ///     markers are stripped without launching a process.
+    /// </summary>
+    /// <remarks>
+    ///     The child inherits this process' environment, including <c>APPIMAGE</c> (set by the
+    ///     AppImage runtime). Left in place, the installed copy still believes it is an AppImage, so
+    ///     it offers the install prompt again — and finds the copy that was just installed, producing
+    ///     "a same or newer copy is already installed" immediately after a successful install.
+    ///     Dropping the markers makes it behave as what it is: a home-folder install.
+    /// </remarks>
+    internal static ProcessStartInfo CreateRelaunchStartInfo(string exe, string installDir)
+    {
+        var info = new ProcessStartInfo
         {
             FileName = exe,
             WorkingDirectory = installDir,
             UseShellExecute = false,
-        });
+        };
+
+        info.Environment.Remove("APPIMAGE");
+        info.Environment.Remove("APPDIR");
+        info.Environment.Remove("ARGV0");
+        info.Environment.Remove("OWD");
+        return info;
     }
 
     internal static Version ReadRunningVersion()
@@ -381,6 +415,76 @@ internal static class LinuxAppRelocation
         }
     }
 
+    /// <summary>
+    ///     Registers the launcher pieces GNOME needs to draw the Inspector logo for a window that is
+    ///     running straight from the AppImage, i.e. before (or without) installing it.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         On Wayland the window carries <c>app_id = "titanium-inspector"</c>, but the dock can
+    ///         only resolve that to an icon if <c>~/.local/share/applications/titanium-inspector.desktop</c>
+    ///         exists and <c>titanium-inspector.png</c> is in the user's icon theme. A plain AppImage
+    ///         launch installs neither, so the window fell back to a generic gear.
+    ///     </para>
+    ///     <para>
+    ///         This writes only the launcher entry and icons, never a copy of the payload, so the
+    ///         AppImage keeps running from wherever it was downloaded. It is deliberately cheap and
+    ///         idempotent; the full <see cref="InstallToLocalShare" /> path still owns the real
+    ///         install, and uninstall removes these same files.
+    ///     </para>
+    /// </remarks>
+    [SupportedOSPlatform("linux")]
+    internal static void RegisterRunningAppImage() =>
+        RegisterRunningAppImageForTests(
+            Home,
+            Environment.ProcessPath,
+            Environment.GetEnvironmentVariable("APPIMAGE"));
+
+    /// <summary>Implementation with injectable inputs; production calls the parameterless overload.</summary>
+    [SupportedOSPlatform("linux")]
+    internal static void RegisterRunningAppImageForTests(
+        string home, string? exePath, string? appImagePath = null)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(appImagePath))
+                return;
+
+            // Point the launcher at the AppImage so it keeps working if the mount path changes,
+            // and fall back to the running executable when that file has since been moved.
+            var target = File.Exists(appImagePath) ? appImagePath : exePath;
+            WriteDesktopEntryFor(home, target);
+
+            var root = ResolveAppImageRoot();
+            if (Directory.Exists(root))
+                TryInstallIcons(root, home);
+        }
+        catch
+        {
+            // best-effort: a missing icon must never block startup
+        }
+    }
+
+    private static void WriteDesktopEntryFor(string home, string executable)
+    {
+        var apps = Path.Combine(home, UserLocalDirName, ShareDirName, "applications");
+        Directory.CreateDirectory(apps);
+        var desktop = Path.Combine(apps, IconId + ".desktop");
+        File.WriteAllText(desktop,
+            "[Desktop Entry]\n" +
+            "Type=Application\n" +
+            "Name=Titanium Inspector\n" +
+            "Comment=Desktop MITM traffic debugger\n" +
+            "Exec=" + EscapeDesktopExec(executable) + "\n" +
+            "TryExec=" + executable + "\n" +
+            "Icon=" + IconId + "\n" +
+            "Terminal=false\n" +
+            "Categories=Development;\n" +
+            "StartupWMClass=" + ExeName + "\n");
+        TryChmodFile(desktop, "644");
+        RunQuiet("", "update-desktop-database", apps);
+    }
+
     private static void TryWriteDesktopEntry(string installDir, string? registrationRoot = null)
     {
         try
@@ -400,7 +504,11 @@ internal static class LinuxAppRelocation
                 "Icon=" + IconId + "\n" +
                 "Terminal=false\n" +
                 "Categories=Development;\n" +
-                "StartupNotify=true\n");
+                // No StartupNotify: it tells the desktop to hold a busy cursor until the app
+                // sends an XDG startup-notification, which Avalonia never does. GNOME then waits
+                // out its ~10s timeout before showing the taskbar entry. StartupWMClass is what
+                // pairs the window to the icon and must stay.
+                "StartupWMClass=" + ExeName + "\n");
             TryChmodFile(desktop, "644");
             RunQuiet("", "update-desktop-database", apps);
         }

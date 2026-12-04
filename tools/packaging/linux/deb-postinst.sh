@@ -3,14 +3,18 @@ set -e
 # Make double-clicking a downloaded package offer Update for Titanium packages.
 # Other packages are forwarded to App Center by open-downloaded-package.sh.
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-apps=/etc/xdg/mimeapps.list
+apps="${TITANIUM_PRERM_MIMEAPPS:-/etc/xdg/mimeapps.list}"
 if ! grep -q 'titanium-inspector-package.desktop' "$apps" 2>/dev/null; then
-  mkdir -p /etc/xdg
+  mkdir -p "$(dirname "$apps")"
   if ! grep -q '\[Default Applications\]' "$apps" 2>/dev/null; then
     printf '\n[Default Applications]\n' >> "$apps"
   fi
   printf 'application/vnd.debian.binary-package=titanium-inspector-package.desktop\napplication/x-rpm=titanium-inspector-package.desktop\n' >> "$apps"
 fi
+# This file is read by every user's xdg-mime, which runs unprivileged. When it did
+# not exist, the shell's umask/root context can leave it 0600; xdg-mime then fails
+# to read it, silently ignores the handler and falls back to App Center.
+chmod 644 "$apps" 2>/dev/null || true
 # Enable the login cleanup for every user. It no-ops while Inspector is running.
 if command -v systemctl >/dev/null 2>&1; then
   systemctl enable --global titanium-inspector-clear-proxy.service >/dev/null 2>&1 || true

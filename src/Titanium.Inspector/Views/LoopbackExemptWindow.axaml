@@ -24,7 +24,7 @@
       </StackPanel>
       <TextBox x:Name="FilterBox"
                FlowDirection="LeftToRight"
-               Watermark="{loc:Loc loopback.filterWatermark}"
+               PlaceholderText="{loc:Loc loopback.filterWatermark}"
                AutomationProperties.AutomationId="LoopbackFilter" />
     </DockPanel>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,12,0,0">
@@ -54,7 +54,7 @@
             </DataTemplate>
           </DataGridTemplateColumn.CellTemplate>
         </DataGridTemplateColumn>
-        <DataGridTextColumn Header="{loc:Loc loopback.appName}" Binding="{Binding DisplayName}" Width="*" MinWidth="120" IsReadOnly="True" />
+        <DataGridTextColumn Header="{loc:Loc loopback.appName}" Binding="{Binding DisplayName, x:DataType=svc:AppContainerInfo}" Width="*" MinWidth="120" IsReadOnly="True" />
         <DataGridTemplateColumn Header="{loc:Loc loopback.packageId}" Width="2*" MinWidth="140" SortMemberPath="PackageFamilyName" IsReadOnly="True">
           <DataGridTemplateColumn.CellTemplate>
             <DataTemplate x:DataType="svc:AppContainerInfo">
