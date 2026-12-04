@@ -187,18 +187,11 @@ internal static class DesktopUninstall
         else
             log("Kept settings and captured sessions. Pass --purge-data to remove them.");
 
-        try
-        {
-            if (steps.FinishFiles())
-                removed = true;
-        }
-        catch (Exception ex)
-        {
-            log("Could not finish removing the app files: " + ex.Message);
-        }
-
-        // Launchers are removed even when trashing the bundle failed, because that is exactly the
-        // case that leaves a dead Dock tile behind.
+        // Shortcuts are cleared BEFORE the bundle is trashed. This is not cosmetic ordering: the
+        // cleanup runs managed code, and the runtime resolves framework assemblies (System.Xml.*,
+        // for the Dock plist) from the bundle directory. Once the bundle is gone those loads throw
+        // FileNotFoundException at JIT time, which is why trashing first produced "Could not finish
+        // removing the app files: Could not load file or assembly 'System.Xml.ReaderWriter'".
         if (steps.RemoveLaunchers is not null)
         {
             try
@@ -210,6 +203,17 @@ internal static class DesktopUninstall
             {
                 log("Could not remove the app shortcuts: " + ex.Message);
             }
+        }
+
+        // Trash last: it is the only step that destroys the assemblies the steps above depend on.
+        try
+        {
+            if (steps.FinishFiles())
+                removed = true;
+        }
+        catch (Exception ex)
+        {
+            log("Could not finish removing the app files: " + ex.Message);
         }
 
         log(steps.FinishHint);
@@ -230,20 +234,22 @@ internal static class DesktopUninstall
     internal static Steps CreateMacSteps() => new(
         ClearProxy: ClearSystemProxy,
         RemoveRootCa: () => RemoveMacRootCertificate(RootFriendlyName),
-        // Finders' delete is asynchronous, so the shortcut cleanup runs from the trash step's
-        // completion callback: wait for the move, then clear. A tile cleared while Finder is still
-        // moving the bundle comes back as a fresh "recent" entry pointing into the Trash.
-        FinishFiles: TryTrashBundleAndCleanShortcuts,
+        // Trash last, and only trash: the shortcut cleanup runs before this in RunCore because it
+        // needs the bundle's assemblies on disk.
+        FinishFiles: TryTrashBundle,
         FinishHint: "Titanium Inspector has been removed. The login keychain entry, the system proxy " +
                     "and the Dock shortcut were cleared.",
         // Also clear a tile even when the bundle was already gone before uninstall.
         RemoveLaunchers: RemoveMacLaunchers);
 
     /// <summary>
-    ///     Trashes the running bundle, then clears the Dock tile and Launch Services record. The
-    ///     cleanup runs from the move's completion callback so it cannot land before Finder has
-    ///     finished, which would let a fresh "recent" tile be written afterwards.
+    ///     Trashes the running bundle, then clears the Dock tile and Launch Services record.
     /// </summary>
+    /// <remarks>
+    ///     Never wired into <c>RunCore</c>: it cleans up after the bundle is gone, so the Dock plist
+    ///     step would fail to load <c>System.Xml.ReaderWriter</c> from the deleted directory. Kept
+    ///     for a caller that has already confirmed the assembly is loaded.
+    /// </remarks>
     internal static bool TryTrashBundleAndCleanShortcuts() =>
         TryTrashBundleCore(() => _ = RemoveMacLaunchers());
 

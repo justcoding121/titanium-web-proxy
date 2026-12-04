@@ -243,6 +243,41 @@ internal static class MacDockCleanup
             yield return Path.Combine(home, ".Trash", name);
             yield return Path.Combine("/Volumes/Titanium Inspector", name);
         }
+
+        // Finder renames a Trash move that collides with an earlier one ("Titanium Inspector
+        // 10.13.08 AM.app"), and each rename left its own Launch Services record. Those are stale
+        // entries for bundles that no longer exist, so withdraw them too.
+        var trash = Path.Combine(home, ".Trash");
+        foreach (var dir in TrashBundlesNamedAfterInspector(trash))
+            yield return dir;
+    }
+
+    /// <summary>
+    /// Trashed bundles whose name starts with an Inspector bundle name, including Finder's
+    /// timestamped renames. Missing or unreadable Trash yields nothing.
+    /// </summary>
+    internal static IEnumerable<string> TrashBundlesNamedAfterInspector(string trash)
+    {
+        string[] entries;
+        try
+        {
+            if (!Directory.Exists(trash))
+                return [];
+            entries = Directory.GetDirectories(trash);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A Trash we cannot read is not a reason to fail an uninstall.
+            return [];
+        }
+
+        return entries.Where(static dir =>
+        {
+            var name = Path.GetFileName(dir);
+            return name.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+                   && BundleFileNames.Any(bundle =>
+                       name.StartsWith(Path.GetFileNameWithoutExtension(bundle), StringComparison.OrdinalIgnoreCase));
+        });
     }
 
     /// <summary>The bundle this process runs from, if any. Also what <c>--remove-dock-shortcut</c> uses.</summary>

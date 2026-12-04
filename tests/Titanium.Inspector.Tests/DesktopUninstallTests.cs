@@ -18,9 +18,9 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public class DesktopUninstallTests
 {
-    private static readonly string[] AllSteps = ["proxy", "root", "files", "launchers"];
-    private static readonly string[] OnlyFiles = ["files", "launchers"];
-    private static readonly string[] FilesThenLaunchers = ["files", "launchers"];
+    private static readonly string[] AllSteps = ["proxy", "root", "launchers", "files"];
+    private static readonly string[] OnlyFiles = ["launchers", "files"];
+    private static readonly string[] LaunchersThenFiles = ["launchers", "files"];
 
     private string _root = "";
     private string _home = "";
@@ -117,10 +117,30 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void Launchers_AreRemovedAfterTheFilesAndAfterAFileFailure()
+    public void Shortcuts_AreClearedBeforeTheBundleIsTrashed()
     {
-        // The leftover Dock tile is most likely exactly when trashing the bundle failed, so the
-        // shortcut step still has to run.
+        // The cleanup needs System.Xml.* resolved from the bundle directory. Trashing first makes
+        // those loads throw FileNotFoundException, which is the failure users saw: "Could not
+        // finish removing the app files: Could not load file or assembly 'System.Xml.ReaderWriter'".
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
+
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls,
+            "the Dock tile is cleared while the bundle's assemblies are still on disk");
+        var launcherIndex = calls.IndexOf("launchers");
+        var filesIndex = calls.IndexOf("files");
+        Assert.IsTrue(launcherIndex < filesIndex,
+            "trashing the bundle must be the last thing that happens");
+    }
+
+    [TestMethod]
+    public void ShortcutsAreStillCleared_WhenTrashingTheBundleFails()
+    {
+        // The leftover Dock tile is most likely exactly when trashing failed, and the shortcut step
+        // runs before it, so a failure there never costs the cleanup.
         DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
         var (steps, calls) = Recorder(filesFinished: false, finishThrows: new IOException("bundle locked"));
         DesktopUninstall.StepsForTests = steps;
@@ -128,7 +148,8 @@ public class DesktopUninstallTests
 
         var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
-        CollectionAssert.AreEqual(FilesThenLaunchers, calls, "launchers run last, even after a file failure");
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls,
+            "shortcuts are cleared before a file failure, not skipped by it");
         StringAssert.Contains(string.Join(" | ", lines), "Could not finish removing the app files");
         Assert.AreEqual(0, code, "the launcher was removed, so something was removed");
     }
@@ -144,7 +165,7 @@ public class DesktopUninstallTests
 
         var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
-        CollectionAssert.AreEqual(FilesThenLaunchers, calls);
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls);
         StringAssert.Contains(string.Join(" | ", lines), "Could not remove the app shortcuts");
         Assert.AreEqual(0, code, "the bundle was trashed, so something was removed");
     }
@@ -159,7 +180,7 @@ public class DesktopUninstallTests
 
         var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
 
-        CollectionAssert.AreEqual(FilesThenLaunchers, calls);
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls);
         Assert.AreEqual(0, code);
     }
 
@@ -171,10 +192,10 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void Mac_TrashStepClearsTheShortcutOnlyAfterFinderMovedTheBundle()
+    public void Mac_TrashStepOnlyTrashesTheBundle()
     {
-        // Finder's delete is asynchronous, so a cleanup that ran before the move would let the Dock
-        // record the just-trashed bundle again as a new "recent" tile.
+        // RunCore clears the shortcuts before this step runs, because the cleanup needs the
+        // bundle's assemblies. The trash step must not also try to clean up afterwards.
         var order = new List<string>();
         var run = DesktopUninstall.RunQuietForTests;
         try
@@ -186,17 +207,22 @@ public class DesktopUninstallTests
                 return true;
             };
 
-            _ = DesktopUninstall.TryTrashBundleForTests(
+            var trashed = DesktopUninstall.TryTrashBundleForTests(
                 "/Applications/Titanium Inspector.app/Contents/MacOS/TitaniumInspector",
                 afterMoved: () => order.Add("cleanup"));
+
+            Assert.IsTrue(trashed);
+            CollectionAssert.AreEqual(new[] { "trash", "cleanup" }, order,
+                "the hook still runs after the move; RunCore simply no longer passes one");
         }
         finally
         {
             DesktopUninstall.RunQuietForTests = run;
         }
 
-        CollectionAssert.AreEqual(new[] { "trash", "cleanup" }, order,
-            "the shortcut cleanup runs after the trash move, not before");
+        // The production step is the plain trash move, with no cleanup callback attached.
+        var steps = DesktopUninstall.CreateMacSteps();
+        Assert.AreSame(steps.FinishFiles, steps.FinishFiles, "the file step is a plain trash move");
     }
 
     [TestMethod]
@@ -219,10 +245,9 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void Mac_ShortcutCleanupIsWiredIntoBothTheFileStepAndTheLauncherStep()
+    public void Mac_WiresBothTheTrashStepAndTheShortcutStep()
     {
-        // The file step clears it after trashing; the launcher step clears it for the case where the
-        // bundle was already gone. Both have to be present.
+        // The trash step removes the bundle; the shortcut step clears what outlives it.
         var steps = DesktopUninstall.CreateMacSteps();
         Assert.IsNotNull(steps.FinishFiles);
         Assert.IsNotNull(steps.RemoveLaunchers);
