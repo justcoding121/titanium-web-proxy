@@ -30,6 +30,14 @@ internal static class Program
             RunLinuxUninstall(args);
             return;
         }
+
+        // Removing the Dock tile is separate from --uninstall because the tile outlives the
+        // bundle: a user who already trashed the app has no --uninstall left to run.
+        if (args.Any(static a => string.Equals(a, "--remove-dock-shortcut", StringComparison.Ordinal)))
+        {
+            Environment.ExitCode = MacDockCleanup.Run();
+            return;
+        }
         // Framework-dependent macOS Debug: System.Net.Quic does not search BaseDirectory for
         // libmsquic; relaunch with DYLD_FALLBACK when natives were copied beside the apphost.
         // On Linux, leftover root-owned OpenSSL beside MsQuic must stop before MsQuic loads.

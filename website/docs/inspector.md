@@ -74,6 +74,12 @@ chmod +x install-app.sh uninstall-app.sh TitaniumInspector
 ./uninstall-app.sh    # also removes /Applications/Titanium Inspector.app
 ```
 
+To uninstall, use **Help → Uninstall** in the app. Deleting the `.app` alone leaves a Dock shortcut behind: the tile lives in the Dock's own preferences and points into `~/.Trash`, so clicking it reports the app is trashed. **Help → Uninstall** removes that tile and the Launch Services registration along with the bundle. If the app is already gone, the zip's `uninstall-app.sh` does the same:
+
+```shell
+./uninstall-app.sh
+```
+
 ## Updates
 
 **Help → Documentation** opens the Inspector guide, and **Help → Report an issue** opens a new GitHub issue. **Help → Keyboard shortcuts** lists the keys. F12 toggles capturing. Ctrl+F focuses search (Cmd on macOS). Ctrl+Shift+Delete clears sessions. R replays the selected session, and Delete removes the selected rows, only while the session list has focus and you are not typing in a text box. **Help → Update channel** — Stable (default) or Beta. **Help → Check for updates on startup** is on by default for new installs (toggle under Help to opt out). **Help → Check for updates…** offers install only when there is a real change (newer build or channel switch). Accept downloads the package, closes Inspector, replaces the install, and relaunches.

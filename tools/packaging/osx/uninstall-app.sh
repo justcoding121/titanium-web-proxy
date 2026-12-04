@@ -101,6 +101,44 @@ if pgrep -x TitaniumInspector >/dev/null 2>&1; then
   fi
 fi
 
+# The Dock tile and its Launch Services record live outside the bundle, so deleting the app does
+# not delete them. A tile left behind points into ~/.Trash and reports the app is trashed when
+# clicked. Run this before the payload is gone: the app knows its own paths, and the fallback
+# below edits the same `defaults` domain with the same rules.
+if [[ -n "${EXE}" && -x "${EXE}" ]]; then
+  "${EXE}" --remove-dock-shortcut || true
+else
+  python3 - ${BUNDLE_IDS} <<'PY' || true
+import plistlib, subprocess, sys
+ids = set(sys.argv[1:])
+names = ("Titanium Inspector.app", "TitaniumInspector.app")
+try:
+    raw = subprocess.run(["defaults", "export", "com.apple.dock", "-"],
+                         capture_output=True, check=True).stdout
+    dock = plistlib.loads(raw)
+except Exception:
+    sys.exit(0)
+removed = 0
+for key in ("persistent-apps", "recent-apps", "persistent-others"):
+    if key not in dock:
+        continue
+    kept = []
+    for tile in dock.get(key) or []:
+        data = tile.get("tile-data") or {}
+        url = (data.get("file-data") or {}).get("_CFURLString", "")
+        if data.get("bundle-identifier") in ids or url.rstrip("/").endswith(names):
+            removed += 1
+        else:
+            kept.append(tile)
+    dock[key] = kept
+if removed:
+    updated = plistlib.dumps(dock)
+    subprocess.run(["defaults", "import", "com.apple.dock", "-"], input=updated, check=False)
+    subprocess.run(["killall", "Dock"], check=False)
+    print("Removed %d Dock shortcut(s)." % removed)
+PY
+fi
+
 clear_loopback_proxies
 remove_app "${APP_PATH}"
 remove_app "${SYSTEM_APP}"
