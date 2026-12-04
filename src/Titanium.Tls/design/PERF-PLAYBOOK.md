@@ -3423,7 +3423,7 @@ A perf pass over that same gapped command was taken and is not the attribution a
 | macmini | unset | **6 / 6** | 1.93 | 21 s |
 | macmini | `0` | **6 / 6** | 1.40 | 24 s |
 
-Suites run, stated plainly: `Titanium.Quic.Tests` with the Slow and Perf categories excluded, the six-test `ManagedHttp3ProxyTests` class, the six-test `Http3UdpBlackholeRegressionTests` class, and one whole-`Http3` run per host per offload state that covers all 191 `Http3*` tests. The whole set is cheap enough to be worth running — about two minutes each — and it is what caught the failure on macmini with the offload unset, where the six-test class in the same state had already failed four times out of four.
+Suites run, stated plainly: `Titanium.Quic.Tests` with the Slow and Perf categories excluded, the six-test `ManagedHttp3ProxyTests` class, the six-test `Http3UdpBlackholeRegressionTests` class, and one whole-`Http3` run per host per offload state that covers all 191 `Http3*` tests. The whole set is cheap enough to be worth running — about two minutes each — and it is the clearest evidence that `LargeBody` is intermittent rather than broken by construction: on macmini with the offload unset the whole-`Http3` run passed **191 of 191, `LargeBody` included**, after the six-test class had already failed twice in that same state.
 
 ### The one failing test, and the re-runs
 
