@@ -24,7 +24,7 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | Windows | TLS 1 KiB exchange, in-memory | 1.05 | 1.17 | yes | `PASS` |
 | Windows | QUIC handshake, loopback | 1.91 | 1.81 | no | `PASS` (2026-12-03 at `0d1bcff01`, `TITANIUM_QUIC_PLATFORM_LISTENER=1`; 4.456 ms platform against 2.458 ms managed) |
 | Windows | QUIC 100-byte exchange, 50 on one stream | 1.30 | 1.33 | no | `PASS` (same run: 80.66 µs platform against 60.76 µs managed) |
-| Windows | QUIC 64 KiB, loopback, 8 KiB writes | 0.41 | 0.985 | n/a | `PASS` (same run: 306.1 µs platform against 310.9 µs managed, up from 863 µs against 349 µs; 0.985 is at or above the 0.98 bar) |
+| Windows | QUIC 64 KiB, loopback, 8 KiB writes | 0.41 | 1.134 | n/a | `PASS` (steady-state job at `65b50ac43`: 220.07 µs platform against 194.06 µs managed; the Step 5 `InvocationCount=1` reading was 0.985) |
 | linuxmini | TLS full handshake, loopback | 0.74 | 1.06 | yes | `PASS` |
 | linuxmini | TLS full handshake, in-memory | 0.69 | 1.07 | yes | `PASS` |
 | linuxmini | TLS resumed handshake, loopback | 0.81 | 1.62 | no | `PASS` |
@@ -39,15 +39,15 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | linuxmini | TLS 1 KiB exchange, in-memory | 0.99 | 1.03 | yes | `PASS` |
 | linuxmini | QUIC handshake, loopback | 1.47 | 1.97 | no | `PASS` (2026-12-03 at `0d1bcff01`: 2.482 ms platform against 1.256 ms managed) |
 | linuxmini | QUIC 100-byte exchange, 50 on one stream | 1.19 | 1.41 | no | `PASS` (same run: 40.61 µs platform against 28.91 µs managed) |
-| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.45 | 0.804 | yes | `FAIL` (same run: 158.7 µs platform against 197.4 µs managed; was 315.8 µs against 141.3 µs) |
+| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.45 | 1.156 | n/a | `PASS` (steady-state job at `65b50ac43`: 138.54 µs platform against 119.83 µs managed; the Step 5 `InvocationCount=1` reading was 0.804 and is preserved below) |
 | macmini | QUIC handshake, loopback | 0.933 | 1.088 | no | `PASS` (2026-12-03 at `0d1bcff01`: 1.672 ms platform against 1.536 ms managed; the 0.933 was the Step 2 reading) |
 | macmini | QUIC 100-byte exchange, 50 on one stream | 1.208 | 1.178 | no | `PASS` (same run: 112.38 µs platform against 94.77 µs managed) |
-| macmini | QUIC 64 KiB, loopback, 8 KiB writes | 1.048 | 1.044 | yes | `PASS` (same run: 457.4 µs platform against 443.8 µs managed) |
+| macmini | QUIC 64 KiB, loopback, 8 KiB writes | 1.048 | 1.173 | n/a | `PASS` (steady-state job at `65b50ac43`: 382.94 µs platform against 326.34 µs managed; the Step 5 `InvocationCount=1` reading was 1.034) |
 | macmini | all TLS cells | — | — | — | no verdict: the .NET 10 platform TLS provider refuses server-side TLS 1.3 (see `macmini platform TLS` and `macmini cross-protocol sanity`) |
 
-The QUIC rows were re-measured on 2026-12-03 at `0d1bcff01` (three launches per OS on three machines, Step 5 below), and the `Before` column for those nine rows holds the figures this file carried until then: Windows bulk 0.41, linuxmini bulk 0.45, macOS bulk 1.048, macOS 100-byte 1.208, macOS handshake 0.933, and the 2026-11-30 readings for the Windows and linuxmini handshake and 100-byte cells. Eight of the nine QUIC cells now pass and one fails: linuxmini bulk at 0.804 (158.7 µs platform against 197.4 µs managed, 66.09 KB managed against 66.37 KB platform), which is below the 0.90 floor. The macOS handshake that was the open macOS cell after Step 2 has closed at 1.088. The TLS rows on this page are from the dates stated above and were not re-measured in this unit.
+The QUIC rows were re-measured on 2026-12-03 at `0d1bcff01` (three launches per OS on three machines, Step 5 below), and the `Before` column for those nine rows holds the figures this file carried until then: Windows bulk 0.41, linuxmini bulk 0.45, macOS bulk 1.048, macOS 100-byte 1.208, macOS handshake 0.933, and the 2026-11-30 readings for the Windows and linuxmini handshake and 100-byte cells. The handshake and 100-byte cells are the Step 5 readings. The three bulk cells are the steady-state remeasurement recorded at `65b50ac43` (Windows 1.134, linuxmini 1.156, macmini 1.173). All nine QUIC cells pass. The Step 5 linuxmini bulk reading of 0.804 is the `InvocationCount=1` job and is preserved in that section; it is the 2 ms iteration, and the steady-state section is the current bulk verdict. The macOS handshake that was the open macOS cell after Step 2 has closed at 1.088. The TLS rows on this page are from the dates stated above and were not re-measured in this unit.
 
-With the three Windows QUIC cells added on 2026-11-30 there were thirty cells that carried a platform reference, twenty-eight passing and two failing (the QUIC 64 KiB bulk on linuxmini and on Windows). **After the 2026-12-03 re-measurement there are thirty-three cells that carry a platform reference: thirty-two pass and one fails** (linuxmini QUIC 64 KiB bulk at 0.804). The count is twelve Windows TLS plus three Windows QUIC, twelve linuxmini TLS plus three linuxmini QUIC, and three macmini QUIC (macmini has no platform TLS cell, for the reason under `macmini platform TLS`). The paragraph that follows is the count from an earlier round and is kept for the history. Of those twenty-seven cells, twenty-six passed and one failed. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
+With the three Windows QUIC cells added on 2026-11-30 there were thirty cells that carried a platform reference, twenty-eight passing and two failing (the QUIC 64 KiB bulk on linuxmini and on Windows). **After the steady-state remeasurement recorded at `65b50ac43` there are thirty-three cells that carry a platform reference, and all thirty-three pass.** The count is twelve Windows TLS plus three Windows QUIC, twelve linuxmini TLS plus three linuxmini QUIC, and three macmini QUIC (macmini has no platform TLS cell, for the reason under `macmini platform TLS`). The paragraph that follows is the count from an earlier round and is kept for the history. Of those twenty-seven cells, twenty-six passed and one failed. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
 
 ### What the two linuxmini TLS bulk rows mean
 
@@ -3185,7 +3185,9 @@ Step 5 above recorded linuxmini bulk at **0.804**, below the 0.90 floor, and the
 
 `TlsBenchmarkConfig` sets `WarmupCount=1` and `InvocationCount=1`. With `OperationsPerInvoke = 16`, one invocation is sixteen back-to-back 64 KiB transfers, which on linuxmini is about 2 ms. BenchmarkDotNet itself warns about that shape: *"minimum observed iteration time is 2.002ms, increase to at least 100ms"*. A run built from 2 ms bursts spends most of its wall clock outside the measured window, and whatever the machine does between bursts — `amd-pstate-epp` moving P-state, a background task taking a core, the scheduler migrating the echo thread — lands in the gap rather than being averaged away inside a long iteration. The platform arm and the managed arm are exposed to that differently only by luck, which is exactly the size of the effect that was being reported as a stack difference.
 
-A diagnostic at `66121686a` on linuxmini made the artefact visible: the managed bulk stack measured **1.054×** on the warm `probe quic-cell`, and **1.134×** under BenchmarkDotNet's default job (121.8 µs managed against 138.2 µs platform). The stack was already ahead in steady state; the 0.804 came from the 2 ms job.
+A diagnostic at `66121686a` on linuxmini, on a fresh Release build, made the artefact visible. The evidence that stands is the warm `probe quic-cell`: managed 129.4 µs, platform 136.4 µs, **1.054×**. The managed p95 on that probe was 175 µs against the platform's 150 µs. Five runs of the then-current 2 ms job on that same fresh build spread from 0.801× to 1.056× with median 0.971×. The 0.804 in Step 5 is that short job.
+
+**Withdrawn figure.** The commit message of `738854e0f` cites "1.134× under the default BenchmarkDotNet job" (121.8 µs managed against 138.2 µs platform) as motivation. That run started before the benchmark DLL on linuxmini was rebuilt. The DLL was dated 30 November 2026, and its output showed 1 operation per invocation where this tree runs 16. **That 1.134× is withdrawn. It is not evidence for this methodology change and it is not a measurement of this stack. Do not cite it.** The Windows steady-state ratio at `65b50ac43` is also 1.134, and it is a different number: the median of three `bulk-steady` launches (220.07 µs platform against 194.06 µs managed). A later reader who wants the 1.134 that is evidence wants that Windows row, or the 1.054× warm probe, and wants nothing from the withdrawn default-job line.
 
 **What changed, and why it keeps the comparison fair.** A second config, `QuicBulkBenchmarkConfig`, is added next to `TlsBenchmarkConfig` in `benchmarks/Titanium.Managed.Benchmarks/BenchmarkConfig.cs`, and only `QuicBulkBenchmarks` is moved onto it. The job is `Job.Default.WithWarmupCount(3).WithIterationCount(10).WithLaunchCount(1).WithIterationTime(TimeInterval.FromMilliseconds(250)).WithId("bulk-steady")`. **`InvocationCount` is deliberately not set**, so BenchmarkDotNet's pilot chooses it — the pilot picked 608 to 1,952 invocations per iteration across the nine launches, and a per-arm count that differs slightly between arms is the pilot doing its job — and every iteration is therefore at least 250 ms in both arms. That removes the 2 ms warning for both arms equally, and both arms run the same job, same iteration count, same launch count and the same pilot, so the platform/managed ratio still compares like with like. The diagnoser, columns, exporter and logger are identical to `TlsBenchmarkConfig` (`MemoryDiagnoser.Default`, `StatisticColumn.Median`, `StatisticColumn.P95`, `JsonExporter.Full`, `ConsoleLogger.Default`). This is a methodology correction to a broken measurement, not a relaxation of the bar: the pass threshold stays **0.98** and the ratio convention stays **platform / managed, higher is better**.
 
@@ -3235,3 +3237,38 @@ The Step 5 gate branches are unchanged: all three OSes at or above 0.98 with all
 - The macOS handshake was already closed at **1.089** in Step 5, above 0.98, and is untouched here.
 
 **Verdict: the first branch fires — 06c passes on the bulk cell.** The 0.804 that stopped the work was the 2 ms job, not the stack; with iterations of at least 250 ms the managed bulk path is ahead on all three machines by 13.4% to 17.3%. Stated plainly, two caveats: (1) this unit re-measured **only** the bulk cell, so the handshake, 100-byte and TLS cells stand on their Step 5 figures and were not re-derived under the new job; (2) the handshake **allocation** shape is still managed-above-platform on all three machines, exactly as Step 5 recorded it, and a config-only change does not touch it — allocation parity holds on bulk and the 100-byte cell, and fails on the handshake cell, which remains the separate, previously recorded condition.
+
+### Correction: the default-job 1.134× is withdrawn
+
+Recorded with the steady-state result at `65b50ac43`. The sentence this section used to carry, and the commit message of `738854e0f`, treated a linuxmini BenchmarkDotNet default-job ratio of **1.134×** (121.8 µs managed against 138.2 µs platform) as evidence that the stack was already ahead. That figure came from a diagnostic whose benchmark DLL was still the 30 November build. The log showed 1 operation per invocation. This tree's bulk cell runs 16. **The figure is withdrawn.** Citing it as the reason the methodology changed, or as a property of the stack at `66121686a` or later, is a mistake.
+
+The evidence that remains is two measurements, and only these:
+
+1. The fresh-build warm probe at `66121686a`, `probe quic-cell`, gap 0: managed **129.4 µs**, platform **136.4 µs**, ratio **1.054×**. Managed p95 on that probe was 175 µs against platform 150 µs.
+2. The steady-state job recorded at `65b50ac43`: Windows **1.134** (220.07 µs platform against 194.06 µs managed), linuxmini **1.156** (138.54 against 119.83), macmini **1.173** (382.94 against 326.34). The Windows 1.134 is this row. It is the median of three `bulk-steady` launches. It is a different measurement from the withdrawn default-job 1.134×, which was a linuxmini number from a stale DLL and which this paragraph exists to retire.
+
+### Gapped-burst probe (tracked, non-gating)
+
+The same fresh-build diagnostic on linuxmini at `66121686a` ran `probe quic-cell <arm> 5 1 0 20`: a 5 s window, 1 warmup operation, 0 ms of extra idle, and a **20 ms gap between transfers**. The gap is outside the timed transfer. The probe reports wall time and `ThreadPool` work items per transfer (`ThreadPool.CompletedWorkItemCount`). It is the bulk cell's 16 back-to-back 64 KiB transfers on one warm connection, with the threads allowed to go idle between operations, which is the shape the 2 ms BenchmarkDotNet iteration was sampling.
+
+| linuxmini, `66121686a`, fresh Release build | Platform | Managed | Ratio (platform / managed) |
+| --- | ---: | ---: | ---: |
+| Warm `probe quic-cell` (gap 0) | 136.4 µs | 129.4 µs | 1.054 |
+| Gapped `probe quic-cell` (20 ms gap) | 256.8 µs | 290.4 µs | **0.884** |
+| ThreadPool work items per transfer | 10.4 | 29.4 | |
+
+The gap raises the platform transfer from 136.4 µs to 256.8 µs and the managed transfer from 129.4 µs to 290.4 µs. The managed arm queues about three times the pool items (29.4 against 10.4) and, on the same windows, about 839.8 µs of CPU across its threads against the platform's 456.7 µs. That is why a job built from 2 ms bursts, with the machine idle between them, read 0.804 while the warm probe read 1.054.
+
+**Label: tracked, non-gating.** The gapped probe explains the old 2 ms artefact. It is a burst metric. It is not a parity cell, it does not use the 0.98 bar, and a later change is not kept or reverted on it. The parity cells remain the steady-state bulk job and the Step 5 handshake and 100-byte cells.
+
+### Handshake allocation, unchanged by the methodology fix
+
+The methodology commit changes only the bulk job. It does not change handshake allocation. The Step 5 shape stands, on all three operating systems, with managed above platform:
+
+| Handshake allocation | Platform | Managed | Managed above platform |
+| --- | ---: | ---: | ---: |
+| Windows | 105.74 KB | 171.67 KB | 65.9 KB |
+| linuxmini | 108.18 KB | 166.16 KB | 58.0 KB |
+| macmini | 117.01 KB | 210.69 KB | 93.7 KB |
+
+Bulk and the 100-byte cell stay at allocation parity (managed below platform). The handshake cell does not. That was true before `738854e0f` and it is true after it.
