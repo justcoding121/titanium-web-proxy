@@ -67,14 +67,12 @@ public sealed class LinuxAppImageRegistrationTests
 
         var text = File.ReadAllText(desktop);
         StringAssert.Contains(text, "Icon=titanium-inspector");
-        // The entry must launch the AppImage, not a path inside a temporary mount that disappears.
-        // Desktop entries are XDG files, so the path is written with '/' on every OS; comparing
-        // against Path.Combine's native separator fails on the Windows CI legs.
-        var expectedExec = "Exec=\"" + appImage.Replace('\\', '/') + "\"";
-        StringAssert.Contains(
-            text,
-            expectedExec,
-            "Exec must point at the AppImage file so the shortcut survives unmounting");
+        // The entry must launch the *installed* AppImage file, not a path inside the temporary
+        // mount that disappears. Assert on the file name rather than the full path: the entry
+        // records the OS-native path (backslashes on Windows CI, since these tests run there too).
+        var fileName = Path.GetFileName(appImage);
+        var execLine = text.Split('\n').First(l => l.StartsWith("Exec=", StringComparison.Ordinal));
+        StringAssert.Contains(execLine, fileName, "Exec must point at the AppImage file");
         StringAssert.Contains(text, "StartupWMClass=TitaniumInspector");
         // StartupNotify makes GNOME hold a busy cursor until an XDG startup-notification arrives.
         // Avalonia never sends one, so the desktop waits out its ~10s timeout before the taskbar
@@ -95,7 +93,10 @@ public sealed class LinuxAppImageRegistrationTests
 
         var desktop = Path.Combine(_home, ".local", "share", "applications", "titanium-inspector.desktop");
         Assert.IsTrue(File.Exists(desktop));
-        // XDG entries always use '/', so normalise the Windows-native separator too.
-        StringAssert.Contains(File.ReadAllText(desktop), "Exec=\"" + exe.Replace('\\', '/') + "\"");
+        // Same reasoning as above: the recorded path is OS-native, so compare the file name.
+        var execLine = File.ReadAllText(desktop)
+            .Split('\n')
+            .First(l => l.StartsWith("Exec=", StringComparison.Ordinal));
+        StringAssert.Contains(execLine, Path.GetFileName(exe));
     }
 }

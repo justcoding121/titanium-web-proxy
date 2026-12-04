@@ -240,10 +240,17 @@ internal static class MacDockCleanup
         foreach (var name in BundleFileNames)
         {
             // Uninstall moved the bundle here; the record outlives the move.
-            yield return Path.Combine(home, ".Trash", name);
-            yield return Path.Combine("/Volumes/Titanium Inspector", name);
+            // These are macOS paths, so they must use '/' regardless of the host that runs the
+            // logic: Path.Combine would emit a backslash on Windows and produce a path that macOS
+            // Launch Services can never match. The unit tests run on every CI OS.
+            yield return CombinePosix(home, ".Trash", name);
+            yield return $"/Volumes/Titanium Inspector/{name}";
         }
     }
+
+    /// <summary>Joins with '/' always; for paths that belong to a POSIX volume.</summary>
+    private static string CombinePosix(string first, string second, string third) =>
+        $"{first.TrimEnd('/')}/{second}/{third}";
 
     /// <summary>The bundle this process runs from, if any. Also what <c>--remove-dock-shortcut</c> uses.</summary>
     [SupportedOSPlatform("macos")]
