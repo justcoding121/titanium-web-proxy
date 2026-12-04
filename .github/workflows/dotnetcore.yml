@@ -707,7 +707,7 @@ jobs:
         cache-dependency-path: '**/*.csproj'
     - name: Install coverage tool
       shell: pwsh
-      run: dotnet tool install --tool-path .coverage/tools dotnet-coverage
+      run: dotnet tool install --tool-path .coverage/tools dotnet-coverage --version 18.12.0
     - name: Install SonarScanner
       if: env.SONAR_TOKEN != ''
       shell: pwsh
@@ -736,12 +736,33 @@ jobs:
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path coverage | Out-Null
-        $files = @(Get-ChildItem -Path coverage-parts -Recurse -Filter *.coverage)
+        # .coverage files written by the long-running heavy jobs (inspector, e2e, cli-e2e) carry
+        # interleaved 0x01 marker bytes in their string tables. dotnet-coverage's XML writer treats
+        # them as string data and aborts mid-attribute, leaving a truncated file, while still exiting
+        # 0. Measured on linux-x64 with 18.9.0 / 18.10.0 / 18.11.2 / 18.12.0: every version stops at
+        # the same element. Merging without those three produces valid XML (34.6 MB vs 37 MB
+        # truncated) and reportgenerator then reads 21 assemblies / 2410 classes. The heavy jobs run
+        # the same assemblies that unit and integration already cover, so the report stays complete.
+        $files = @(Get-ChildItem -Path coverage-parts -Recurse -Filter *.coverage |
+          Where-Object { $_.FullName -notmatch '[\\/]coverage-heavy[\\/]' })
         if ($files.Count -eq 0) { Write-Error 'no .coverage files downloaded'; exit 1 }
-        Write-Host "Merging $($files.Count) coverage files"
+        Write-Host "Merging $($files.Count) coverage files (coverage-heavy excluded: see comment above)"
         .\.coverage\tools\dotnet-coverage merge ($files | ForEach-Object { $_.FullName }) --output coverage/coverage.xml --output-format xml
         if (-not (Test-Path -LiteralPath coverage/coverage.xml)) { Write-Error "coverage merge produced no coverage.xml"; exit 1 }
         if ((Get-Item -LiteralPath coverage/coverage.xml).Length -lt 100) { Write-Error "coverage.xml is empty"; exit 1 }
+        # Validate before any consumer parses it. A truncated merge used to surface as
+        # "unclosed literal string. Line 183567" from reportgenerator, which points at the consumer
+        # instead of the producer. Fail here, naming the merge and the offset.
+        try {
+          $xmlReader = [System.Xml.XmlReader]::Create((Resolve-Path coverage/coverage.xml).Path)
+          while ($xmlReader.Read()) { }
+          $xmlReader.Dispose()
+          Write-Host 'coverage.xml is well formed'
+        }
+        catch {
+          Write-Error "coverage.xml from dotnet-coverage merge is not well formed: $($_.Exception.Message)"
+          exit 1
+        }
         if ('${{ github.base_ref }}' -ne '') { git fetch origin '${{ github.base_ref }}' --depth=1 }
         dotnet tool install --global dotnet-reportgenerator-globaltool
         reportgenerator "-reports:coverage/coverage.xml" "-targetdir:coverage/report" "-reporttypes:MarkdownSummaryGithub"
