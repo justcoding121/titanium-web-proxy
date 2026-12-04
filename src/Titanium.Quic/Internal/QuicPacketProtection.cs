@@ -1,6 +1,5 @@
 using System;
 using System.Runtime.CompilerServices;
-using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 using Titanium.Tls;
 
@@ -124,20 +123,37 @@ internal sealed class QuicHeaderProtection : IDisposable
             return false;
         }
 
-        // AES-NI / AESE: one block in a register, then five XOR bytes. The other eleven mask bytes are never stored.
-        if (_block is not null)
-        {
-            Vector128<byte> mask = _block.Encrypt(Vector128.Create(sample));
-            return ApplyMask(packet, packetNumberOffset, mask.GetElement(0), mask.GetElement(1), mask.GetElement(2), mask.GetElement(3), mask.GetElement(4), remove);
-        }
-
-        Span<byte> maskBytes = stackalloc byte[5];
-        if (!Mask(sample, maskBytes))
+        Span<byte> mask = stackalloc byte[5];
+        if (!Mask(sample, mask))
         {
             return false;
         }
 
-        return ApplyMask(packet, packetNumberOffset, maskBytes[0], maskBytes[1], maskBytes[2], maskBytes[3], maskBytes[4], remove);
+        bool longHeader = (packet[0] & 0x80) != 0;
+        byte first = (byte)(mask[0] & (longHeader ? 0x0f : 0x1f));
+        if (!remove)
+        {
+            int length = (packet[0] & 0x03) + 1;
+            if (packet.Length < packetNumberOffset + length)
+            {
+                return false;
+            }
+
+            packet[0] ^= first;
+            XorPacketNumber(packet, packetNumberOffset, mask, length);
+            return true;
+        }
+
+        packet[0] ^= first;
+        int revealed = (packet[0] & 0x03) + 1;
+        if (packet.Length < packetNumberOffset + revealed)
+        {
+            packet[0] ^= first;
+            return false;
+        }
+
+        XorPacketNumber(packet, packetNumberOffset, mask, revealed);
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -153,12 +169,20 @@ internal sealed class QuicHeaderProtection : IDisposable
             return true;
         }
 
-        // Platform AES, used when the CPU has no AES instructions. The block path above does not reach here.
         Span<byte> encrypted = stackalloc byte[16];
-        int written = _aes!.EncryptEcb(sample, encrypted, PaddingMode.None);
+        int written;
+        if (_block is not null)
+        {
+            _block.Encrypt(sample, encrypted);
+            written = 16;
+        }
+        else
+        {
+            written = _aes!.EncryptEcb(sample, encrypted, PaddingMode.None);
+        }
+
         if (written < 5)
         {
-            encrypted.Clear();
             return false;
         }
 
@@ -167,53 +191,12 @@ internal sealed class QuicHeaderProtection : IDisposable
         return true;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ApplyMask(Span<byte> packet, int packetNumberOffset, byte m0, byte m1, byte m2, byte m3, byte m4, bool remove)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void XorPacketNumber(Span<byte> packet, int packetNumberOffset, ReadOnlySpan<byte> mask, int length)
     {
-        bool longHeader = (packet[0] & 0x80) != 0;
-        byte first = (byte)(m0 & (longHeader ? 0x0f : 0x1f));
-        if (!remove)
+        for (int i = 0; i < length; i++)
         {
-            int length = (packet[0] & 0x03) + 1;
-            if (packet.Length < packetNumberOffset + length)
-            {
-                return false;
-            }
-
-            packet[0] ^= first;
-            XorPacketNumber(packet, packetNumberOffset, m1, m2, m3, m4, length);
-            return true;
-        }
-
-        packet[0] ^= first;
-        int revealed = (packet[0] & 0x03) + 1;
-        if (packet.Length < packetNumberOffset + revealed)
-        {
-            packet[0] ^= first;
-            return false;
-        }
-
-        XorPacketNumber(packet, packetNumberOffset, m1, m2, m3, m4, revealed);
-        return true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void XorPacketNumber(Span<byte> packet, int packetNumberOffset, byte m1, byte m2, byte m3, byte m4, int length)
-    {
-        packet[packetNumberOffset] ^= m1;
-        if (length > 1)
-        {
-            packet[packetNumberOffset + 1] ^= m2;
-        }
-
-        if (length > 2)
-        {
-            packet[packetNumberOffset + 2] ^= m3;
-        }
-
-        if (length > 3)
-        {
-            packet[packetNumberOffset + 3] ^= m4;
+            packet[packetNumberOffset + i] ^= mask[1 + i];
         }
     }
 }

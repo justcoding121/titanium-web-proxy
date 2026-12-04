@@ -14,8 +14,7 @@ internal sealed class QuicPacketProtector : IDisposable
     private readonly QuicManagedAesGcm? _managed;
     private readonly AesGcm? _aead;
     private readonly QuicHeaderProtection _header;
-    private uint _ivPrefix;
-    private ulong _ivTail;
+    private readonly byte[] _iv = new byte[12];
     private bool _disposed;
 
     private QuicPacketProtector(ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
@@ -26,13 +25,7 @@ internal sealed class QuicPacketProtector : IDisposable
             _aead = new AesGcm(key, 16);
         }
 
-        // The nonce is the 12-byte IV with the packet number XOR-ed into the last eight bytes, big endian.
-        // CopyTo into a 12-byte buffer is what a longer IV used to reject, and what a shorter one used to zero-pad.
-        Span<byte> ivBytes = stackalloc byte[12];
-        iv.CopyTo(ivBytes);
-        _ivPrefix = BinaryPrimitives.ReadUInt32BigEndian(ivBytes);
-        _ivTail = BinaryPrimitives.ReadUInt64BigEndian(ivBytes.Slice(4));
-        CryptographicOperations.ZeroMemory(ivBytes);
+        iv.CopyTo(_iv);
         _header = new QuicHeaderProtection(QuicHeaderCipher.Aes128, headerProtection);
     }
 
@@ -66,45 +59,40 @@ internal sealed class QuicPacketProtector : IDisposable
     internal int Seal(Span<byte> destination, int headerLength, ulong packetNumber, ReadOnlySpan<byte> plaintext)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        int payloadLength = plaintext.Length;
-        int total = headerLength + payloadLength + 16;
-        if (headerLength < 1 || destination.Length < total)
+        if (headerLength < 1 || destination.Length < headerLength + plaintext.Length + 16)
         {
             return 0;
         }
 
         int packetNumberLength = (destination[0] & 0x03) + 1;
         int packetNumberOffset = headerLength - packetNumberLength;
-        int sampleAt = packetNumberOffset + 4;
-        if (packetNumberOffset < 1 || sampleAt + 16 > total)
+        if (packetNumberOffset < 1 || packetNumberOffset + 4 + 16 > headerLength + plaintext.Length + 16)
         {
             return 0;
         }
 
-        Span<byte> packet = destination[..total];
         Span<byte> nonce = stackalloc byte[12];
         Nonce(packetNumber, nonce);
-        Span<byte> ciphertext = packet.Slice(headerLength, payloadLength);
-        Span<byte> tag = packet.Slice(headerLength + payloadLength, 16);
-        ReadOnlySpan<byte> associated = packet[..headerLength];
+        Span<byte> tag = destination.Slice(headerLength + plaintext.Length, 16);
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
         if (_managed is not null)
         {
-            _managed.Encrypt(nonce, plaintext, ciphertext, tag, associated);
+            _managed.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
         }
         else
         {
-            _aead!.Encrypt(nonce, plaintext, ciphertext, tag, associated);
+            _aead!.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
         }
 
         if (probe)
         {
-            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, payloadLength);
+            QuicPathCounters.AeadSeal(Stopwatch.GetTimestamp() - started, plaintext.Length);
         }
 
-        if (!_header.Protect(packet, packetNumberOffset, packet.Slice(sampleAt, 16)))
+        int total = headerLength + plaintext.Length + 16;
+        if (!_header.Protect(destination[..total], packetNumberOffset, destination.Slice(packetNumberOffset + 4, 16)))
         {
             return 0;
         }
@@ -118,14 +106,14 @@ internal sealed class QuicPacketProtector : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         packetNumber = 0;
         plaintextLength = 0;
-        // The sample starts four bytes after the packet number and is not written by header removal, so it is read in place.
-        int sampleAt = packetNumberOffset + 4;
-        if (packetNumberOffset < 1 || packet.Length < sampleAt + 16)
+        if (packetNumberOffset < 1 || packet.Length < packetNumberOffset + 4 + 16)
         {
             return false;
         }
 
-        if (!_header.Remove(packet, packetNumberOffset, packet.Slice(sampleAt, 16)))
+        Span<byte> sample = stackalloc byte[16];
+        packet.Slice(packetNumberOffset + 4, 16).CopyTo(sample);
+        if (!_header.Remove(packet, packetNumberOffset, sample))
         {
             return false;
         }
@@ -159,42 +147,37 @@ internal sealed class QuicPacketProtector : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// True when the packet authenticates. A packet that does not leaves <paramref name="plaintext"/> cleared.
-    /// The caller passes only the ciphertext-length prefix, which is the region a failed open clears.
-    /// </summary>
+    /// <summary>True when the packet authenticates. A packet that does not leaves the plaintext buffer cleared.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext, ReadOnlySpan<byte> header)
     {
         // PROBE-ONLY. Same counter as Seal: one AEAD open, timed around the cipher call only, off unless the probe enabled it.
-        // The platform cipher's tag mismatch is a throw. That handler lives in its own method so this one, the managed path, stays straight-line.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
-        bool ok = _managed is not null
-            ? _managed.Decrypt(nonce, ciphertext, tag, plaintext, header)
-            : DecryptWithPlatform(nonce, ciphertext, tag, plaintext, header);
+        bool ok;
+        if (_managed is not null)
+        {
+            ok = _managed.Decrypt(nonce, ciphertext, tag, plaintext, header);
+        }
+        else
+        {
+            try
+            {
+                _aead!.Decrypt(nonce, ciphertext, tag, plaintext, header);
+                ok = true;
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                ok = false;
+            }
+        }
+
         if (probe)
         {
             QuicPathCounters.AeadOpen(Stopwatch.GetTimestamp() - started, ciphertext.Length);
         }
 
         return ok;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool DecryptWithPlatform(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext, ReadOnlySpan<byte> header)
-    {
-        try
-        {
-            _aead!.Decrypt(nonce, ciphertext, tag, plaintext, header);
-            return true;
-        }
-        catch (AuthenticationTagMismatchException)
-        {
-            // The managed cipher clears this span itself. The platform cipher does not, so a failed open still wipes the same bytes.
-            CryptographicOperations.ZeroMemory(plaintext);
-            return false;
-        }
     }
 
     /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>
@@ -211,23 +194,16 @@ internal sealed class QuicPacketProtector : IDisposable
         packetNumber = 0;
         plaintextLength = 0;
         firstByte = 0;
-        // The sample starts four bytes after the packet number. Only the header up to that point is copied; the ciphertext stays in the caller's buffer.
-        int sampleAt = packetNumberOffset + 4;
-        if (packetNumberOffset < 1 || packet.Length < sampleAt + 16)
+        if (packetNumberOffset < 1 || packet.Length < packetNumberOffset + 4 + 16)
         {
             return false;
         }
 
-        int copyLength = sampleAt;
-        // A 1-RTT header with an 8-byte connection id is 13 bytes, so the bulk path zeros 32 bytes rather than 128.
-        Span<byte> header = copyLength <= 32
-            ? stackalloc byte[32]
-            : copyLength <= 128
-                ? stackalloc byte[128]
-                : new byte[copyLength];
+        int copyLength = packetNumberOffset + 4;
+        Span<byte> header = copyLength <= 128 ? stackalloc byte[128] : new byte[copyLength];
         header = header[..copyLength];
         packet[..copyLength].CopyTo(header);
-        if (!_header.Remove(header, packetNumberOffset, packet.Slice(sampleAt, 16)))
+        if (!_header.Remove(header, packetNumberOffset, packet.Slice(copyLength, 16)))
         {
             return false;
         }
@@ -273,15 +249,17 @@ internal sealed class QuicPacketProtector : IDisposable
         _aead?.Dispose();
         _managed?.Dispose();
         _header.Dispose();
-        _ivPrefix = 0;
-        _ivTail = 0;
+        CryptographicOperations.ZeroMemory(_iv);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Nonce(ulong packetNumber, Span<byte> nonce)
     {
-        BinaryPrimitives.WriteUInt32BigEndian(nonce, _ivPrefix);
-        BinaryPrimitives.WriteUInt64BigEndian(nonce.Slice(4), _ivTail ^ packetNumber);
+        _iv.AsSpan().CopyTo(nonce);
+        for (int i = 0; i < 8; i++)
+        {
+            nonce[11 - i] ^= (byte)(packetNumber >> (8 * i));
+        }
     }
 }
 
