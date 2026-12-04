@@ -32,14 +32,11 @@ public sealed class CapturePacingTests
     }
 
     [TestMethod]
-    public void InputQuietWindowIsBounded()
+    public void InputDefersTheNextFlush_ThenTheWindowCloses()
     {
-        // NoteUserInput opens the deferral window; the governor must close it again on its own, so
-        // the window has to be finite and no longer than the starve cap.
-        Assert.IsTrue(CaptureUiGovernor.InputQuietMs > 0, "a zero quiet window would defeat input deferral");
-        Assert.IsTrue(CaptureUiGovernor.InputQuietMs <= CaptureUiGovernor.MaxDeferralMs,
-            "the quiet window must not outlast the starvation cap");
-
+        // NoteUserInput opens the deferral window. The governor must close it again on its own, or a
+        // single click would starve the grid forever; this asserts the behaviour, not the constants
+        // (comparing two consts is a tautology the analyzer rightly flags).
         CaptureUiGovernor.NoteUserInput();
         Assert.IsTrue(CaptureUiGovernor.ShouldDeferForInput(),
             "a flush immediately after input should be deferred");
@@ -59,13 +56,17 @@ public sealed class CapturePacingTests
     }
 
     [TestMethod]
-    public void MeasureAfterFlush_WithoutApplication_DoesNotThrowOrLatchTheDispatcher()
+    public void MeasureAfterFlush_WithoutApplication_LeavesNoApplicationBehind()
     {
         // This calls the no-Application branch. If it touched Dispatcher.UIThread it would latch a
         // dispatcher onto this test thread and every later headless test in the process would fail
         // VerifyAccess - the macOS CI crash. Running it twice proves the call is idempotent.
         CaptureUiGovernor.MeasureAfterFlush(Environment.TickCount64);
         CaptureUiGovernor.MeasureAfterFlush(Environment.TickCount64);
+
+        Assert.IsNull(
+            Avalonia.Application.Current,
+            "measuring a flush must not create an Application on the calling thread");
     }
 
     [TestMethod]

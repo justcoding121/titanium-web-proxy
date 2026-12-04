@@ -736,11 +736,13 @@ jobs:
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path coverage | Out-Null
-        # Every part, including coverage-heavy. The heavy jobs (inspector, e2e, cli-e2e) are the only
-        # ones that execute the Inspector UI, so dropping them silently zeroed Titanium.Inspector and
-        # failed the SonarCloud coverage floor. The merge used to truncate on this path because
-        # Avalonia 12 Release builds named compiled-XAML helper types with 0x01 control bytes, which
-        # XML 1.0 forbids; Titanium.Inspector.csproj now sets AvaloniaXamlIlCompactHelperNames=false.
+        # Every part, including coverage-heavy and the Linux leg. The heavy jobs (inspector, e2e,
+        # cli-e2e) are the only Windows jobs that execute the Inspector UI, and coverage-ui-portable-linux
+        # is the only place the Linux-only Inspector code runs at all, so dropping either silently
+        # zeroed Titanium.Inspector and failed the SonarCloud coverage floor. The merge used to
+        # truncate on this path because Avalonia 12 Release builds named compiled-XAML helper types
+        # with 0x01 control bytes, which XML 1.0 forbids; Titanium.Inspector.csproj now sets
+        # AvaloniaXamlIlCompactHelperNames=false.
         $files = @(Get-ChildItem -Path coverage-parts -Recurse -Filter *.coverage)
         if ($files.Count -eq 0) { Write-Error 'no .coverage files downloaded'; exit 1 }
         Write-Host "Merging $($files.Count) coverage files"
@@ -1029,8 +1031,20 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         # These assert Linux-only paths and report Inconclusive anywhere else, so they only
-        # prove anything on this leg.
-        dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher"
+        # prove anything on this leg. Coverage is collected here because these are the only
+        # tests that execute the Linux-only Inspector code; the Windows-only coverage jobs
+        # cannot measure it, which is why SonarCloud scored those new lines at 0%.
+        dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --collect:"Code Coverage" --results-directory coverage/linux-extra --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher|FullyQualifiedName~LinuxSessionProbe|FullyQualifiedName~LinuxAppRelocation|FullyQualifiedName~LinuxAppImage|FullyQualifiedName~PackageUninstall|FullyQualifiedName~DesktopUninstall|FullyQualifiedName~MacDockCleanup"
+    # Inspector unit coverage from Linux. The coverage job downloads every coverage-* artifact
+    # and merges them, so this makes the Linux-only code measurable instead of reported at 0%.
+    - name: Upload Inspector Linux coverage
+      if: runner.os == 'Linux'
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-ui-portable-linux
+        path: coverage
+        if-no-files-found: error
+        retention-days: 1
     - name: Inspector E2E-UI macOS platform + publish smoke
       if: runner.os == 'macOS'
       run: |
