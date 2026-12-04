@@ -39,13 +39,10 @@ public sealed partial class MainWindowViewModel
         var owner = TryGetMainWindow();
 
         // A deb/rpm install owns /opt/titanium-inspector. Deleting files there would desync the
-        // package, and the next upgrade would put them back, so point at the package manager.
+        // package, and the next upgrade would put them back, so the package manager must do it.
         if (OperatingSystem.IsLinux() && IsPackageInstallPath(Environment.ProcessPath))
         {
-            SetOutcomeStatus(
-                LanguageService.Get("uninstall.usePackageManager"),
-                StatusSeverity.Warning,
-                toastImportant: true);
+            await UninstallPackageInstallAsync(owner).ConfigureAwait(true);
             return;
         }
 
@@ -112,6 +109,180 @@ public sealed partial class MainWindowViewModel
 
     /// <summary>Test hook: overrides the package-install decision.</summary>
     internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
+
+    /// <summary>
+    ///     Test hook: runs the package removal and reports the exit code, so the flow is testable
+    ///     without touching dpkg or raising a password prompt.
+    /// </summary>
+    internal Func<PackageRemoval, Task<int>>? RunPackageRemovalForTests { get; set; }
+
+    /// <summary>How to remove this install through its package manager.</summary>
+    internal sealed record PackageRemoval(string Tool, string[] Arguments, string CommandLine);
+
+    /// <summary>
+    ///     Removes a deb/rpm install through the package manager, behind a confirmation and the
+    ///     manager's own password prompt.
+    /// </summary>
+    /// <remarks>
+    ///     The app must not delete /opt/titanium-inspector itself: dpkg/rpm owns those files, and a
+    ///     later upgrade would restore them over a half-removed tree. Typing the command is also a
+    ///     poor answer for a user who just clicked Help -> Uninstall, so this runs it for them —
+    ///     <c>pkexec</c> supplies the graphical password dialog, and a non-interactive <c>sudo</c>
+    ///     is used when the session already authorized it (CI, a root shell).
+    /// </remarks>
+    /// <summary>
+    ///     Test hook: replaces the confirmation dialog, so the flow is drivable without a window.
+    /// </summary>
+    internal Func<Task<bool>>? ConfirmPackageRemovalForTests { get; set; }
+
+    private async Task UninstallPackageInstallAsync(Window? owner)
+    {
+        await UninstallPackageInstallCoreAsync(
+            owner,
+            PackageRemovalForThisInstall(),
+            RunPackageRemovalForTests is { } injected
+                ? injected
+                : RunPackageRemovalAsync).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    ///     The package-removal flow with its two side effects injected, so a test can drive the
+    ///     confirm / cancel / failure branches without dpkg or a password prompt.
+    /// </summary>
+    internal async Task UninstallPackageInstallCoreAsync(
+        Window? owner,
+        PackageRemoval? removal,
+        Func<PackageRemoval, Task<int>> runRemoval)
+    {
+        if (removal is null)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Warning,
+                toastImportant: true);
+            return;
+        }
+
+        var confirmed = ConfirmPackageRemovalForTests is { } confirm
+            ? await confirm().ConfigureAwait(true)
+            : await SimpleConfirmDialog.ShowAsync(
+                owner,
+                LanguageService.Get("menu.uninstall"),
+                LanguageService.Get("uninstall.packageConfirm"),
+                accept: LanguageService.Get("uninstall.accept"),
+                cancel: LanguageService.Get("common.cancel"),
+                height: 260).ConfigureAwait(true);
+        if (!confirmed)
+        {
+            // Declined the offer: leave the command for anyone who would rather run it themselves.
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Neutral);
+            return;
+        }
+
+        // Stop capture first: the package manager's removal script clears the system proxy, and a
+        // live proxy here would fight it and leave the desktop pointing at a dead port.
+        if (_interception.IsRunning)
+        {
+            await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
+        }
+
+        SetOutcomeStatus(LanguageService.Get("uninstall.packageRunning"), StatusSeverity.Busy);
+
+        var exitCode = await runRemoval(removal).ConfigureAwait(true);
+
+        if (exitCode == 0)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.packageDone"),
+                StatusSeverity.Success,
+                toastImportant: true);
+            return;
+        }
+
+        // 126/127 from pkexec mean "dismissed the prompt" or "not authorized"; both are a cancel,
+        // not an error the user needs to act on.
+        if (exitCode is 126 or 127)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.packageCancelled"),
+                StatusSeverity.Neutral);
+            return;
+        }
+
+        SetOutcomeStatus(
+            string.Format(
+                System.Globalization.CultureInfo.CurrentCulture,
+                LanguageService.Get("uninstall.packageFailed"),
+                exitCode),
+            StatusSeverity.Error,
+            toastImportant: true);
+    }
+
+    /// <summary>The deb/rpm removal for this install, or null when the manager cannot be identified.</summary>
+    internal static PackageRemoval? PackageRemovalForThisInstall()
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+
+        const string packageName = "titanium-inspector";
+
+        if (File.Exists("/usr/bin/dpkg-query"))
+            return new PackageRemoval(
+                "/usr/bin/apt-get",
+                ["remove", "-y", packageName],
+                $"sudo apt-get remove {packageName}");
+
+        if (File.Exists("/usr/bin/rpm"))
+            return new PackageRemoval(
+                "/usr/bin/dnf",
+                ["remove", "-y", packageName],
+                $"sudo dnf remove {packageName}");
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Runs the removal with the least intrusive privilege escalation available: an already
+    ///     authorized sudo, else pkexec's graphical prompt.
+    /// </summary>
+    private static async Task<int> RunPackageRemovalAsync(PackageRemoval removal)
+    {
+        try
+        {
+            if (File.Exists("/usr/bin/pkexec"))
+            {
+                return await Start(("/usr/bin/pkexec", [removal.Tool, .. removal.Arguments]))
+                    .ConfigureAwait(true);
+            }
+
+            return await Start(("/usr/bin/sudo", ["-n", removal.Tool, .. removal.Arguments]))
+                .ConfigureAwait(true);
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
+
+        static async Task<int> Start((string File, string[] Args) command)
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = command.File,
+                UseShellExecute = false,
+            };
+            foreach (var arg in command.Args)
+                info.ArgumentList.Add(arg);
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return -1;
+
+            await process.WaitForExitAsync().ConfigureAwait(true);
+            return process.ExitCode;
+        }
+    }
 
     /// <summary>True when this process runs from the deb/rpm install root.</summary>
     internal static bool IsPackageInstallPath(string? processPath) =>

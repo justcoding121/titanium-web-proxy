@@ -111,7 +111,7 @@ This also clears the loopback system proxy and removes the Titanium root certifi
 
 | Install kind | Help → Uninstall |
 | --- | --- |
-| `.deb` / `.rpm` | Declines and shows the removal command. The package owns `/opt/titanium-inspector`, so deleting those files would desync `dpkg`/`rpm` and the next upgrade would restore them. The message gives `sudo apt remove titanium-inspector` (or `sudo dnf remove titanium-inspector`); you can also remove it from your software centre. |
+| `.deb` / `.rpm` | Offers to remove the package for you behind a confirmation and a graphical password prompt. The package owns `/opt/titanium-inspector`, so deleting files directly would desync `dpkg`/`rpm` and the next upgrade would restore them — the package manager has to do it. Decline and it prints `sudo apt remove titanium-inspector` (or `sudo dnf remove titanium-inspector`) to run yourself. GNOME App Center does not list `.deb` packages, so it is not an alternative here. |
 | AppImage / zip installed to your home folder | Runs the uninstall directly — no terminal needed. |
 | AppImage you never installed | Also runs the uninstall. It clears the system proxy and the menu entry the app registered on first launch, then asks you to delete the downloaded file yourself. |
 
