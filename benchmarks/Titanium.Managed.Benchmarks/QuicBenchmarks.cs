@@ -84,7 +84,7 @@ public class QuicSmallFlowBenchmarks
     }
 }
 
-[Config(typeof(TlsBenchmarkConfig))]
+[Config(typeof(QuicBulkBenchmarkConfig))]
 public class QuicBulkBenchmarks
 {
     private X509Certificate2 _certificate = null!;
