@@ -3378,3 +3378,83 @@ Managed, nine threads sit in a band and a tenth drops: **81.5, 80.9, 79.7, 76.8,
 A perf pass over that same gapped command was taken and is not the attribution above. It removed 37.11% of managed samples (1,669 of 4,497) and 35.45% of platform samples (1,222 of 3,447), the same band as the steady cell, but the window is mostly idle, so perf's own PMU sched-in hooks are a large share of the few samples and `libclrjit` is 9.6% of managed active with only one warm-up operation. Those component microseconds are not used.
 
 **Verdict.** The idle spin does **not** account for most of the gap, and it should not change what Step 3 does. On the profiled cell the managed arm spends 1.59× the platform's CPU (793.4 against 498.9 µs). Removing `sched_yield` and `LowLevelLifoSemaphore.Wait` — 42.35% of managed samples and 37.75% of platform samples — leaves 457.4 against 310.5 µs, still **1.47×**, a **147 µs** gap. That exclusion is half the microsecond gap and no more. The cycles that remain are real work: 99 µs of Titanium leaves, led by `QuicManagedAesGcm::Bulk` at 32 µs, against 27 µs of `libmsquic` and 27 µs of `libcrypto` on the platform arm, and 156 µs of kernel against 131 µs. The unnamed worker-loop stack E2 already separated is a further 98 µs against 44 µs inside the active set; taking it out as well still leaves 359 against 267 µs, **1.35×**. Even on that wider reading, spinning is the larger part of the original 294 µs difference and a real gap of about 93 µs is still there. The thread-pool fan-out is also real and is not the same fact as the spin: the gapped burst queues **29.6 items against 10.7**, and the steady cell has about nine managed threads in a 71–82 µs band against about six platform threads. Step 3 still has a CPU gap to isolate. It is not an artefact of idle threads.
+
+## Managed HTTP/3 verification: Linux and macOS
+
+**Measurement and recording only.** The managed HTTP/3 wiring that landed in `494a6852d`, `0729343d2` and `fee6f7b8b` was already proven on Windows: `Titanium.Quic.Tests` 263 of 263, and the `Http3*` integration classes 191 of 191, both with `TITANIUM_UDP_OFFLOAD` unset and again with it set to `0`. This unit runs the same suites on linuxmini and macmini at `fee6f7b8b`, in Release, one `dotnet test` process at a time per host. No product source, no test, and no benchmark configuration was changed. No soak ran and the 10k handshake sample did not run; every socket is a loopback ephemeral port.
+
+**Verdict: the two machines do not reproduce Windows, and the difference is one test.** `Titanium.Quic.Tests` is at **263 of 263** on both hosts in both offload states. The whole-`Http3` integration set is clean on macmini with the offload unset, and linuxmini is clean in neither state; **`ManagedHttp3ProxyTests.LargeBody_256KiB_RoundTrips` fails intermittently on both linuxmini and macmini**, and it is the only test that failed anywhere in this unit. It is not the recorded port-contention shape (no `SocketException`, no `EADDRINUSE`) and it is not host load: in-class failures appear at one-minute loads of 0.27 and 0.75 on linuxmini and 1.00 to 1.71 on macmini, while eight consecutive isolated runs passed on each host at loads up to 5.31 on linuxmini and 4.46 on macmini. The signature is always the same, a `System.Net.Quic.QuicException: The connection timed out from inactivity` raised from `QuicStream.ReadAsync` inside `Http3Frame.ReadAsync`, i.e. the client waited the full 30 s client `IdleTimeout` for a response frame that never arrived.
+
+### Per-OS, per-offload counts
+
+`Titanium.Quic.Tests`, `--filter "TestCategory!=Slow&TestCategory!=Perf"`.
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Pass / total | Load1 before | Duration |
+| --- | --- | ---: | ---: | ---: |
+| linuxmini | unset | **263 / 263** | 1.30 | 9 s |
+| linuxmini | `0` | **263 / 263** | 1.21 | 9 s |
+| macmini | unset | **263 / 263** | 1.48 | 20 s |
+| macmini | `0` | **263 / 263** | 1.53 | 21 s |
+
+`Titanium.Web.Proxy.IntegrationTests`, `--filter "FullyQualifiedName~Http3"` (all 191 `Http3*` tests, including `Http3UdpBlackholeRegressionTests`).
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Pass / total | Failed | Load1 before | Duration |
+| --- | --- | ---: | --- | ---: | ---: |
+| linuxmini | unset | **190 / 191** | `LargeBody_256KiB_RoundTrips` | 1.12 | 1 m 41 s |
+| linuxmini | `0` | **190 / 191** | `LargeBody_256KiB_RoundTrips` | 1.12 | 1 m 39 s |
+| macmini | unset | **191 / 191** | — | 1.75 | 2 m 5 s |
+| macmini | `0` | **190 / 191** | `LargeBody_256KiB_RoundTrips` | 1.50 | 2 m 24 s |
+
+`Titanium.Web.Proxy.IntegrationTests`, `--filter "FullyQualifiedName~ManagedHttp3ProxyTests"` (the six managed-stack tests). Because a single run of six is a weak sample once a test is intermittent, this table gives every run taken, not one.
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Runs | Result of each run | Load1 before each |
+| --- | --- | ---: | --- | --- |
+| linuxmini | unset | 4 | 6/6, 6/6, 6/6, 6/6 | 0.92, 0.76, 1.31, 1.59 |
+| linuxmini | `0` | 3 | 5/6, 5/6, 5/6 | 0.75, 0.27, 0.69 |
+| macmini | unset | 5 | 5/6, 5/6, 5/6, 5/6, 5/6 | 1.33, 1.59, 1.21, 1.00, 1.21 |
+| macmini | `0` | 2 | 5/6, 5/6 | 1.18, 1.71 |
+
+`Titanium.Web.Proxy.IntegrationTests`, `--filter "FullyQualifiedName~Http3UdpBlackholeRegressionTests"` (the UDP blackhole class on its own, six tests).
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Pass / total | Load1 before | Duration |
+| --- | --- | ---: | ---: | ---: |
+| linuxmini | unset | **6 / 6** | 0.63 | 26 s |
+| linuxmini | `0` | **6 / 6** | 0.81 | 26 s |
+| macmini | unset | **6 / 6** | 1.93 | 21 s |
+| macmini | `0` | **6 / 6** | 1.40 | 24 s |
+
+Suites run, stated plainly: `Titanium.Quic.Tests` with the Slow and Perf categories excluded, the six-test `ManagedHttp3ProxyTests` class, the six-test `Http3UdpBlackholeRegressionTests` class, and one whole-`Http3` run per host per offload state that covers all 191 `Http3*` tests. The whole set is cheap enough to be worth running — about two minutes each — and it is what caught the failure on macmini with the offload unset, where the six-test class in the same state had already failed four times out of four.
+
+### The one failing test, and the re-runs
+
+Isolated re-runs of `ManagedHttp3ProxyTests.LargeBody_256KiB_RoundTrips`, one process per run, `--filter "FullyQualifiedName~ManagedHttp3ProxyTests.LargeBody_256KiB_RoundTrips"`.
+
+| Host | State | Isolated result | Load1 | Then repeated, isolated | Tally |
+| --- | --- | --- | ---: | --- | --- |
+| macmini | unset | **1 / 1 pass** (1 s) | 1.45 | 8 runs | **8 / 8 pass**, loads 4.46 down to 3.63 |
+| macmini | `0` | **1 / 1 pass** (1 s) | 1.15 | — | — |
+| linuxmini | `0` | **1 / 1 pass** (1 s) | 1.26 | 3 runs | **2 pass, 1 fail**, loads 0.59, 0.81, 1.08 |
+| linuxmini | unset | — | — | 8 runs | **8 / 8 pass**, loads 0.56 to 5.31 |
+
+So both results are on the record for the test that needed isolating: **in-class it fails (5 of 6, on five separate runs on macmini and three on linuxmini in the `0` state), and isolated it passes 1 of 1 and then 8 of 8 on both hosts** — with one isolated failure on linuxmini in a three-run sequence, which is the evidence that the intermittent is not purely a within-class ordering effect.
+
+A bisect on macmini narrowed the in-class dependency. Each line is a separate process, offload unset, filter naming only the tests listed.
+
+| Subset | Result |
+| --- | --- |
+| `Http3ToHttp3_GetRoundTrip` + `LargeBody` | `LargeBody` **fails** at 30 s |
+| `Inbound_ClientHttp3_SyntheticResponse_DoesNotOpenOrigin` + `LargeBody` | `LargeBody` **fails** at 30 s |
+| `Outbound_Http11Client_ToManagedHttp3Origin` + `LargeBody` | `LargeBody` **fails** at 30 s |
+| `GetRoundTrip` + `Inbound` + `Outbound` + `LargeBody` | **4 / 4 pass** (4 s) |
+| `LargeBody` alone | **1 / 1 pass** (2 s) |
+| `Streaming_RespondStreaming` + `LargeBody` | **2 / 2 pass** (2 s) |
+
+`LargeBody` fails when it follows any single one of the three short tests and passes when it follows three of them or one `Streaming` test. That is a scheduling-sensitive failure, not a fixed order, and it means the class cannot be made reliable by reordering. Nothing was changed to try: this unit is measurement only.
+
+### Host state
+
+linuxmini stayed on the `powersave` governor for every run, with `perf_event_paranoid` at `-1`, and `TITANIUM_UDP_OFFLOAD` explicitly unset or `0` per run. macmini used the native `~/.dotnet/dotnet` (SDK 10.0.404) with `DYLD_LIBRARY_PATH=/opt/homebrew/lib` set per launch only, and `libmsquic 2.6.4` present at `/opt/homebrew/lib`; linuxmini had `libmsquic.so.2` at `/usr/lib/x86_64-linux-gnu`. Before every run each host was checked for `RpsLoadProbe`, `dotnet-trace`, `dotnet-dump`, `dotnet-gcdump`, `twp-yarp` and `BenchmarkDotNet`, and `uptime` was recorded. **Any launch whose one-minute load was above 2.0 was refused and retried rather than measured** — that gate fired seven times on macmini across this unit (loads 3.05, 2.73, 2.51, 2.30, 6.26, 5.84 and one busy check) and those attempts produced no result and are not counted above. The load1 column in the tables is the reading taken immediately before the accepted run. The non-`RpsLoadProbe` load on macmini during this window was Spotlight (`mds_stores` at 290% CPU) and `mediaanalysisd`, and on linuxmini the unrelated `Titanium.Inspector.Tests` builds in the shared checkout; those were waited out, not worked around.
+
+### What is left open
+
+`LargeBody_256KiB_RoundTrips` is **not verified on linuxmini or on macmini**, and managed HTTP/3 is therefore **not verified on all three operating systems**. The other 190 `Http3*` tests and all 263 `Titanium.Quic.Tests` tests are. The failure is a 30 s stall on a 256 KiB request body against a managed-stack origin, it reproduces on both hosts, and it does not reproduce on Windows in 191 of 191. It is recorded here as an open defect for the 9.0.0 release decision; nothing in this unit attempted a fix, and the Windows figures still stand as previously recorded.
