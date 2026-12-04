@@ -50,17 +50,23 @@ internal sealed class QuicAesBlock
     }
 
     /// <summary>Encrypts one 16-byte block.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Encrypt(ReadOnlySpan<byte> input, Span<byte> output)
+    {
+        Encrypt(Vector128.Create(input)).CopyTo(output);
+    }
+
+    /// <summary>Encrypts one block already in a register. Header protection uses this so the mask is not stored and copied.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Vector128<byte> Encrypt(Vector128<byte> block)
     {
         // The feature check is constant for the process. Each side is a fixed instruction sequence.
         if (X86Aes.IsSupported)
         {
-            EncryptX86(input, output);
-            return;
+            return EncryptX86(block);
         }
 
-        EncryptArm(input, output);
+        return EncryptArm(block);
     }
 
     internal void Clear()
@@ -94,25 +100,30 @@ internal sealed class QuicAesBlock
         block._round[10] = current;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void EncryptX86(ReadOnlySpan<byte> input, Span<byte> output)
+    // Ten AESENC and one AESENCLAST, unrolled. A counted loop re-reads the round-key array bound on every packet.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Vector128<byte> EncryptX86(Vector128<byte> block)
     {
-        Vector128<byte> state = X86Sse2.Xor(Vector128.Create(input), _round[0]);
-        for (int i = 1; i < Rounds; i++)
-        {
-            state = X86Aes.Encrypt(state, _round[i]);
-        }
-
-        state = X86Aes.EncryptLast(state, _round[Rounds]);
-        state.CopyTo(output);
+        Vector128<byte>[] round = _round;
+        Vector128<byte> state = X86Sse2.Xor(block, round[0]);
+        state = X86Aes.Encrypt(state, round[1]);
+        state = X86Aes.Encrypt(state, round[2]);
+        state = X86Aes.Encrypt(state, round[3]);
+        state = X86Aes.Encrypt(state, round[4]);
+        state = X86Aes.Encrypt(state, round[5]);
+        state = X86Aes.Encrypt(state, round[6]);
+        state = X86Aes.Encrypt(state, round[7]);
+        state = X86Aes.Encrypt(state, round[8]);
+        state = X86Aes.Encrypt(state, round[9]);
+        return X86Aes.EncryptLast(state, round[10]);
     }
 
     /// <summary>Ten AESE, nine AESMC, one EOR. Unrolled so the sequence does not depend on the block.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void EncryptArm(ReadOnlySpan<byte> input, Span<byte> output)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Vector128<byte> EncryptArm(Vector128<byte> block)
     {
         Vector128<byte>[] round = _round;
-        Vector128<byte> state = ArmAes.Encrypt(Vector128.Create(input), round[0]);
+        Vector128<byte> state = ArmAes.Encrypt(block, round[0]);
         state = ArmAes.MixColumns(state);
         state = ArmAes.Encrypt(state, round[1]);
         state = ArmAes.MixColumns(state);
@@ -131,8 +142,7 @@ internal sealed class QuicAesBlock
         state = ArmAes.Encrypt(state, round[8]);
         state = ArmAes.MixColumns(state);
         state = ArmAes.Encrypt(state, round[9]);
-        state = ArmAdvSimd.Xor(state, round[10]);
-        state.CopyTo(output);
+        return ArmAdvSimd.Xor(state, round[10]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -37,6 +37,13 @@ public sealed class QuicPacketProtectorTests
         byte[] damaged = (byte[])exact.Clone();
         damaged[^1] ^= 0x01;
         Assert.IsFalse(protector.Open(damaged, offset, largest: 0, out _, plain, out _));
+
+        byte[] sealedPacket = new byte[written];
+        Assert.AreEqual(written, QuicPackets.SealShort(sealedPacket, DestinationId, 0x0201, Payload, protector));
+        sealedPacket[^1] ^= 0x01;
+        plain.AsSpan().Fill(0xA5);
+        Assert.IsFalse(protector.Open(sealedPacket, offset, largest: 0, out _, plain, out _));
+        CollectionAssert.AreEqual(new byte[plain.Length], plain);
         Assert.IsFalse(protector.Open(exact, packetNumberOffset: 0, largest: 0, out _, plain, out _));
         Assert.IsFalse(protector.Open(exact.AsSpan(0, offset + 19), offset, largest: 0, out _, plain, out _));
         Assert.IsFalse(protector.Open(exact, offset, QuicPacketNumber.MaxValue, out _, plain, out _));
@@ -85,6 +92,7 @@ public sealed class QuicPacketProtectorTests
         byte[] damaged = (byte[])packet.Clone();
         damaged[^1] ^= 0x01;
         Assert.IsFalse(protector.OpenFrom(damaged, offset, largest: 0, out _, plain, out _, out _));
+        CollectionAssert.AreEqual(new byte[plain.Length], plain);
         Assert.IsFalse(protector.OpenFrom(packet, packetNumberOffset: 0, largest: 0, out _, plain, out _, out _));
         Assert.IsFalse(protector.OpenFrom(packet.AsSpan(0, offset + 19), offset, largest: 0, out _, plain, out _, out _));
         Assert.IsFalse(protector.OpenFrom(packet, offset, QuicPacketNumber.MaxValue, out _, plain, out _, out _));
