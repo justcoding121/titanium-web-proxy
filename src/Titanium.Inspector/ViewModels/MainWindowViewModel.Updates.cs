@@ -61,7 +61,14 @@ public sealed partial class MainWindowViewModel
             var exe = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
             {
-                SetOutcomeStatus("Could not find the Titanium Inspector binary.", StatusSeverity.Error, toastImportant: true);
+                // Environment.ProcessPath is captured at startup, so it goes stale once the bundle
+                // is moved. A first attempt can trash the bundle while failing later, and the retry
+                // then reports "could not find the binary" about a path the app no longer occupies.
+                SetOutcomeStatus(
+                    "Could not find the Titanium Inspector binary. It was already moved, so quit the app " +
+                    "and delete Titanium Inspector.app yourself.",
+                    StatusSeverity.Error,
+                    toastImportant: true);
                 return;
             }
 

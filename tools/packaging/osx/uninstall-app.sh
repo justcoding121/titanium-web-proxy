@@ -103,12 +103,16 @@ fi
 
 # The Dock tile and its Launch Services record live outside the bundle, so deleting the app does
 # not delete them. A tile left behind points into ~/.Trash and reports the app is trashed when
-# clicked. Run this before the payload is gone: the app knows its own paths, and the fallback
-# below edits the same `defaults` domain with the same rules.
+# clicked.
+#
+# The in-app helper runs first because it knows the bundle's own path, but it is not trusted to
+# have worked: it is a managed process, and if it cannot load its assemblies (or the bundle was
+# moved by an earlier attempt) it exits non-zero having cleaned nothing. The Python pass therefore
+# runs unconditionally and is safe to repeat, so a failed helper still leaves no tile behind.
 if [[ -n "${EXE}" && -x "${EXE}" ]]; then
   "${EXE}" --remove-dock-shortcut || true
-else
-  python3 - ${BUNDLE_IDS} <<'PY' || true
+fi
+python3 - ${BUNDLE_IDS} <<'PY' || true
 import plistlib, subprocess, sys
 ids = set(sys.argv[1:])
 names = ("Titanium Inspector.app", "TitaniumInspector.app")
@@ -137,7 +141,6 @@ if removed:
     subprocess.run(["killall", "Dock"], check=False)
     print("Removed %d Dock shortcut(s)." % removed)
 PY
-fi
 
 clear_loopback_proxies
 remove_app "${APP_PATH}"
