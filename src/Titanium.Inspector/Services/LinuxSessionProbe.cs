@@ -57,7 +57,7 @@ internal static class LinuxSessionProbe
     /// </summary>
     internal static bool HasGraphicalSession()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsLinux() && !TreatAsLinuxForTests)
             return true;
 
         var snapshot = SnapshotForTests?.Invoke() ?? ReadSnapshot();
@@ -78,10 +78,17 @@ internal static class LinuxSessionProbe
     /// </summary>
     internal static bool SuppressionDisabled { get; set; }
 
+    /// <summary>
+    ///     Lets a test drive the classification on any host. The probe is Linux-only, but the
+    ///     decision logic is pure and worth covering on every CI OS; without this the injected
+    ///     snapshot is ignored off Linux and the tests assert Unknown.
+    /// </summary>
+    internal static bool TreatAsLinuxForTests { get; set; }
+
     /// <summary>Classifies the current process' session.</summary>
     internal static LinuxSessionKind Classify()
     {
-        if (!OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsLinux() && !TreatAsLinuxForTests)
             return LinuxSessionKind.Unknown;
 
         var snapshot = SnapshotForTests?.Invoke() ?? ReadSnapshot();

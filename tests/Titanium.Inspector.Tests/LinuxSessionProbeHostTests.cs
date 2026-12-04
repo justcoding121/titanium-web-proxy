@@ -12,9 +12,13 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public sealed class LinuxSessionProbeHostTests
 {
+    [TestInitialize]
+    public void Setup() => LinuxSessionProbe.TreatAsLinuxForTests = true;
+
     [TestCleanup]
     public void Cleanup()
     {
+        LinuxSessionProbe.TreatAsLinuxForTests = false;
         LinuxSessionProbe.SnapshotForTests = null;
         LinuxSessionProbe.HasPhysicalOutputForTests = null;
     }
