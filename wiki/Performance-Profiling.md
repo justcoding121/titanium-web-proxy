@@ -412,6 +412,81 @@ The three HTTP/3 commits were then re-measured at 20 pairs ([37092196808](https:
 
 The shell-pool profile finding is recorded here because it supersedes the `ConcurrentBag` note in the 2026-10-01 table: `ConcurrentBag.Count` freezes every per-thread list under a `Monitor`, and Rent and Release run on different thread-pool workers, so the bag was a contention point (Release 7.1% inclusive, Rent 2.0% before the change). The replacement keeps the same single-owner semantics (a shell is dequeued by `Rent` and enqueued only by `Release`), is covered by `H1TerminateLiteClientPoolTests`, and the pool cap (256) is unchanged in effect. A first CI run with 8 s windows ([37039755308](https://github.com/justcoding121/titanium-web-proxy/actions/runs/37039755308), 6 pairs) was too noisy to decide (RPS CI about ±15%). The 20 s × 10-pair re-measure above is what the keep decision rests on: plain passes the gate on CPU/request, TLS is flat, and nothing regressed.
 
+## Cross-OS YARP parity profiles (2026-12-04)
+
+Phase 0 captures for the cross-OS parity work, taken on the three lab hosts (this Windows 11 laptop, `linuxmini`, `macmini`) with the probe built from `develop` @ `ebf3f0bfa`. **These are diagnosis captures, not published rows**: they use short windows, and the macOS host was not idle for part of the session (see the macOS section). Re-measure on an idle host before quoting any ratio.
+
+### Family C — 256 KiB `H3 → H2 TLS` is a pipe-churn problem, not a transport limit
+
+The row that trails YARP on all three OSes. Shape first, from the ramp (warmup 2 s, measure 8 s):
+
+| Host | TWP at c=8/16/32/64 | YARP at c=8/16/32/64 |
+| :--- | :--- | :--- |
+| Windows laptop | **1356 / – / 989 / 989** (peaks at c=8, then *falls*) | 1941 / – / 1773 / 1572 (flat) |
+| linuxmini (12 vCPU) | 1542 / 1842 / 1847 / 1914 | 1801 / 2104 / 2112 / 2218 |
+
+Titanium peaking at the lowest concurrency and declining after it is the "serialization point" shape from [Technique 1](#user-content-technique-1-concurrency-sweep-as-a-shape-test), not a per-request cost problem.
+
+The allocation profile says where it serializes. GC allocation ticks over the c=32 measure window, same shard (`h3-h2tls-body256k`), `RpsAllocTicks --top 30`:
+
+| Host | Total | `System.IO.Pipelines.BufferSegment` | `Http3Frame+<WriteLargeAsync>` box |
+| :--- | ---: | ---: | ---: |
+| Windows laptop | 686 MB / 6,441 ticks | **323 MB (47.1%)** | **119 MB (17.4%)** |
+| linuxmini | 1,748 MB / 16,409 ticks | **1,166 MB (66.7%)** | **165 MB (9.4%)** |
+
+Two thirds of all allocation is pipe segments, and the second line is an async state machine box allocated per DATA frame. That is `BoundedBodyPipe.CopyToAsync` (`src/Titanium.Web.Proxy/Network/Streams/BoundedBodyPipe.cs`): it awaits `PipeReader.ReadAsync`, then loops `foreach (var segment in buffer) await destination.WriteAsync(segment, …)`. Every segment boundary is one `QuicStream.WriteAsync` and every await is one `WriteLargeAsync` box, so a 256 KiB body costs dozens of pipe segment allocations plus dozens of async boxes and QUIC writes.
+
+`WriteLargeAsync` also issues the 16-byte VarInt header as a **separate** `stream.WriteAsync` before the payload. A single coalesced header+payload write for that path was tried on Windows in 2026-10-09 and not kept because it *hurt* the slow-consumer arm (see the note above), so the fix here cannot be "copy into one buffer" alone: the segment boundary has to disappear, not be copied across.
+
+**Direction for Phase 2:** drain the pipe with `ReadOnlySequence` awareness so one `WriteAsync` covers the whole contiguous run instead of one per segment, and keep the header write out of the per-segment path. Gate on allocation ticks per request dropping and RSS not regressing.
+
+### Family D — `Early response H2 TLS → H1` (Windows)
+
+`compare-arch` / `h2tls-h1c-early64k`, c=8→64, warmup 2 s, measure 8 s, this laptop:
+
+| Arm | c=8 | c=16 | c=32 | c=64 | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Titanium | 7,762 | 7,914 | 7,275 | **8,381** | **320.8 MB** |
+| YARP | 8,461 | 9,689 | 10,270 | **11,090** | 162.6 MB |
+
+0.76× on RPS and **1.97× on RSS**. YARP scales monotonically with concurrency here while Titanium plateaus near 8k, and Titanium's RSS climbs at every step (127 → 174 → 214 → 321 MB) where YARP's stays under 163 MB. Both parts matter: the RSS growth across the ramp is the signature of holding per-stream response state, so this belongs with the Family D window-update work rather than with the early-response handler alone.
+
+### Family A/B — macOS: bridged-origin arms hang (blocking, found on GitHub's own runner)
+
+On `macOS 26.6.2` (arm64, .NET 11) **every Titanium arm whose inbound leg terminates TLS and whose origin leg is bridged to H2 or H3 returns 0 RPS with 0 errors** — the client hangs rather than failing. Cleartext inbound with the same bridged origin is fine, and TLS inbound to a cleartext H1 origin is fine:
+
+| Shard | Titanium | YARP |
+| :--- | ---: | ---: |
+| `h1tls-h2c` | **0** (hang) | 4,040 |
+| `h1tls-h2tls` | **0** (hang) | 1,647 |
+| `h2tls-h2tls` | **0** (hang) | — |
+| `h1tls-h3` | **0** (hang) | — |
+| `h1c-h2c` | 6,628 | — |
+| `h2c-h2c` | 6,345 | — |
+| `h1c-h3` | 6,519 | — |
+| `h1tls-h1c` | 3,148 | 4,713 |
+
+**This is not a lab artifact.** GitHub Actions [`47382893893`](https://github.com/justcoding121/titanium-web-proxy/actions/runs/47382893893) on `macos-15` reproduced it on the same shard: Titanium `median_peak_rps=0.0` with `inconclusive window c=8 (0 completed, 0 errors)`, while YARP reached 585 and HAProxy 2,329 in the same job.
+
+Diagnosis so far:
+
+- `dotnet-stack report` on the hung proxy child shows the accept loop alive, thread pool idle, no managed work — i.e. the request task is waiting on I/O, not spinning.
+- `dumpasync --stats` (`.NET 11` warns its async stacks are incomplete under runtime-async) attributes the waits to `ProxyServer+<HandleClient>`, `<HandleAcceptedClientAsync>` and `HttpStream+<ReadAsyncSlow>` — consistent with a response that is never written, rather than a crash.
+- **The hang leaves its `--serve-origin` children alive on every iteration**; a dozen orphaned origins accumulated across the session and had to be killed by PID. Any macOS profiling session must clean those up or the next run measures a loaded host.
+
+Bisecting the range with a per-SHA probe build (worst-case row `h1tls-h2c`, c=1, because it hangs in seconds):
+
+| SHA | Result |
+| :--- | :--- |
+| `7952c40b1` (reverse-proxy roadmap merge) | WORKS — 5,583 RPS |
+| `c6f8ae76f` | WORKS — 6,632 RPS |
+| `bf2c2f919` | WORKS — 6,528 RPS |
+| `ebf3f0bfa` (`develop` HEAD) | HANGS |
+
+So the regression is inside `bf2c2f919..ebf3f0bfa` and is **not** in the H2 pool, the H3 bridge, or the TLS terminate handler code reached before this bisect point. The remaining range is dominated by packaging/Inspector commits plus two harness commits (`659d42408`, `cfcfcd6af`) that pin the probe's TLS hops to TLS 1.3 — the next bisect step was interrupted when `macmini` became busy (Spotlight plus a managed-stack benchmark), so **the introducing commit is not yet identified.** Resume on an idle macmini.
+
+Until this is fixed, macOS cannot produce platform-stack numbers for any bridged-origin row, which blocks the whole Family A/B measurement plan on that host.
+
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
 The published Windows cells at `482f5984` put three arms under the 0.50 floor (`h3-h1tls-body256k` 0.443, `h3-h2tls-slow256k` 0.450, `h3-h1tls-slow256k` 0.464) and three more under parity. Re-measured on this 8-core Windows 11 laptop with the probe pinned to 4 logical CPUs (`RpsLoadProbe`, warmup 2 s, measure 8 s).
