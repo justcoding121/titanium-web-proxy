@@ -36,13 +36,16 @@ const picks = {
     '#stable-inspector',
   ),
   macIntelCli: fileOr(stable.cli['osx-x64'], '#stable-cli'),
+  // .deb first: it is the only Linux format a browser download can install by
+  // double-click (it opens the system package manager). AppImage needs chmod +x,
+  // so it stays as the fallback rather than the primary pick.
   linuxInspector: fileOr(
-    stable.inspector.appimage?.['linux-x64'] ?? stable.inspector['linux-x64'],
+    stable.inspector.deb?.['linux-x64'] ?? stable.inspector.appimage?.['linux-x64'] ?? stable.inspector['linux-x64'],
     '#stable-inspector',
   ),
   linuxCli: fileOr(stable.cli['linux-x64'], '#stable-cli'),
   linuxArmInspector: fileOr(
-    stable.inspector.appimage?.['linux-arm64'] ?? stable.inspector['linux-arm64'],
+    stable.inspector.deb?.['linux-arm64'] ?? stable.inspector.appimage?.['linux-arm64'] ?? stable.inspector['linux-arm64'],
     '#stable-inspector',
   ),
   linuxArmCli: fileOr(stable.cli['linux-arm64'], '#stable-cli'),
@@ -75,17 +78,18 @@ const pickGroups = [
   {
     label: 'Linux (64-bit):',
     links: [
-      { text: 'Inspector AppImage', href: picks.linuxInspector },
+      // Order matches the chooser dialog's priority: .deb first, then rpm, AppImage.
+      { text: 'Inspector .deb', href: picks.linuxInspector },
       { text: 'CLI zip', href: picks.linuxCli },
     ],
     alt: {
-      links: [{ text: 'deb, rpm, ARM, and Alpine', href: '#stable' }],
+      links: [{ text: 'rpm, AppImage, ARM, and Alpine', href: '#stable' }],
     },
   },
 ]
 
 const linuxNote =
-  'Fastest: run the installer command below. Or pick a package: .deb / .rpm for Debian, Ubuntu, Fedora or openSUSE; AppImage for any other glibc distro or a system where you cannot install packages; musl zip for Alpine.'
+  'Pick the package for your distribution: .deb opens your software centre and installs in one click; .rpm is for Fedora, RHEL and openSUSE; AppImage runs on any glibc distro but needs chmod +x first; musl zip for Alpine.'
 
 const pickTargets = {
   windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
@@ -161,7 +165,7 @@ const detectedRow = computed(() => {
 })
 </script>
 
-Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Prefer the primary installer when available: **Windows MSI**, **macOS DMG**, **Linux AppImage / deb / rpm**. Portable zips work everywhere and are what `titanium update` uses.
+Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Prefer the primary installer when available: **Windows MSI**, **macOS DMG**, **Linux .deb (one click) / .rpm / AppImage**. Portable zips work everywhere and are what `titanium update` uses.
 
 Pick **Stable** for production or **Beta** for the newest builds. Then choose Inspector or CLI below.
 
