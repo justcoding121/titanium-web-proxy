@@ -3174,3 +3174,64 @@ Applied exactly as written, evaluated per machine, worst machine sets the branch
 - linuxmini: handshake 1.976, 100-byte 1.492, **bulk 0.804**. Bulk is **below 0.90** on all three launches (0.738, 0.780, 0.822).
 
 **Verdict: the third branch fires. 06c does not pass.** The macOS handshake cell that was open after Step 2 is closed (0.933 → 1.089, disjoint intervals), Windows bulk is at 0.985 and macOS bulk at 1.034, so two of the three machines are closed on every cell. linuxmini bulk is 0.804, which is **below the 0.90 floor**, so the work **stops here for the user's decision** and no redesign is started. Under the plan's stricter wording a Windows bulk of 0.985 would sit in the 0.98-to-1.00 band and need overlapping 99.9% intervals to be called parity; the per-launch ratios there are 1.146, 0.985 and 1.007, so two of three launches are at or above 0.985 and the cell is not the blocker either way. Allocation parity holds on bulk and the 100-byte cell on all three machines and fails on the handshake cell on all three, which is a separate, previously recorded shape.
+
+## Bulk steady-state remeasurement (methodology fix, user-authorized 2026-12-04)
+
+**Measurement and recording only, plus one authorized benchmark-configuration change.** No product source, no `Bulk64KiB()`, no `OperationsPerInvoke`, no benchmark body, and no test changed. The tree measured here is `738854e0f` on `feat/managed-tls-quic-stack`, which is `66121686a` plus the config-only commit described below. No soak ran, no 10k sample ran, and every socket is a loopback ephemeral port.
+
+### The diagnosis, and why this change is legitimate
+
+Step 5 above recorded linuxmini bulk at **0.804**, below the 0.90 floor, and the third branch of the decision gate fired on it. That number was a **measurement artefact of the job, not a property of the stack.**
+
+`TlsBenchmarkConfig` sets `WarmupCount=1` and `InvocationCount=1`. With `OperationsPerInvoke = 16`, one invocation is sixteen back-to-back 64 KiB transfers, which on linuxmini is about 2 ms. BenchmarkDotNet itself warns about that shape: *"minimum observed iteration time is 2.002ms, increase to at least 100ms"*. A run built from 2 ms bursts spends most of its wall clock outside the measured window, and whatever the machine does between bursts — `amd-pstate-epp` moving P-state, a background task taking a core, the scheduler migrating the echo thread — lands in the gap rather than being averaged away inside a long iteration. The platform arm and the managed arm are exposed to that differently only by luck, which is exactly the size of the effect that was being reported as a stack difference.
+
+A diagnostic at `66121686a` on linuxmini made the artefact visible: the managed bulk stack measured **1.054×** on the warm `probe quic-cell`, and **1.134×** under BenchmarkDotNet's default job (121.8 µs managed against 138.2 µs platform). The stack was already ahead in steady state; the 0.804 came from the 2 ms job.
+
+**What changed, and why it keeps the comparison fair.** A second config, `QuicBulkBenchmarkConfig`, is added next to `TlsBenchmarkConfig` in `benchmarks/Titanium.Managed.Benchmarks/BenchmarkConfig.cs`, and only `QuicBulkBenchmarks` is moved onto it. The job is `Job.Default.WithWarmupCount(3).WithIterationCount(10).WithLaunchCount(1).WithIterationTime(TimeInterval.FromMilliseconds(250)).WithId("bulk-steady")`. **`InvocationCount` is deliberately not set**, so BenchmarkDotNet's pilot chooses it — the pilot picked 608 to 1,952 invocations per iteration across the nine launches, and a per-arm count that differs slightly between arms is the pilot doing its job — and every iteration is therefore at least 250 ms in both arms. That removes the 2 ms warning for both arms equally, and both arms run the same job, same iteration count, same launch count and the same pilot, so the platform/managed ratio still compares like with like. The diagnoser, columns, exporter and logger are identical to `TlsBenchmarkConfig` (`MemoryDiagnoser.Default`, `StatisticColumn.Median`, `StatisticColumn.P95`, `JsonExporter.Full`, `ConsoleLogger.Default`). This is a methodology correction to a broken measurement, not a relaxation of the bar: the pass threshold stays **0.98** and the ratio convention stays **platform / managed, higher is better**.
+
+`TlsBenchmarkConfig` itself is **unchanged** — 1 warm-up, 10 iterations, `InvocationCount=1`, `UnrollFactor=1`, `LaunchCount=1`. `QuicHandshakeBenchmarks`, `QuicSmallFlowBenchmarks` and every TLS cell stay on it. The official handshake, 100-byte and all TLS cells were **not** part of this fix, were **not** re-measured in this unit, and their Step 5 figures stand unaltered.
+
+**The 2 ms warning is gone.** It appears zero times in all nine new logs (three per machine, `grep -c "minimum observed iteration"` returns 0 in every one). In its place every log prints `Job=bulk-steady  IterationCount=10  IterationTime=250ms  LaunchCount=1  WarmupCount=3`.
+
+### Method
+
+Three separate Release BenchmarkDotNet process launches per machine of `--filter "*QuicBulkBenchmarks*"`, both arms in every launch, and every reported figure is the **median of the three launch medians**. `TITANIUM_QUIC_PLATFORM_LISTENER=1` was set for every launch on all three machines. `TITANIUM_MANAGED_AESGCM`, `TITANIUM_UDP_OFFLOAD`, `TITANIUM_SOAK_SECONDS` and `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` were unset, so each managed arm carries its shipped per-OS default. Nine launches in total, all exited 0.
+
+- **Windows** (this PC): AMD Ryzen 5 7640HS, 6 cores and 12 logical processors, .NET 10.0.15 on SDK 10.0.404, `X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI`. Apphost `benchmarks\Titanium.Managed.Benchmarks\bin\Release\net10.0\Titanium.Managed.Benchmarks.exe`. Both inbound UDP allow rules of group `Titanium managed stack` were confirmed present and enabled before the first launch and were still present and enabled after the last. Host load before the three reported launches was 8.9%, 4.6% and 6.7% of total processor time, with the CPU reported at 4301, 3430 and 4301 MHz. The first two attempts at this triple are not reported and were discarded: the agent doing this work was polling the same box, one arm ran at 10% host load, and platform-arm launch medians drifted monotonically 231 → 290 → 332 µs while within-launch spread stayed at 0.18% to 0.68% stddev, which is a sustained clock state rather than noise. The reported triple is the third set, taken after a seven-minute idle cooldown, and its launch medians agree within 5% on both arms.
+- **linuxmini**: AMD Ryzen 5 7640HS, 12 logical and 6 physical cores, Ubuntu 26.04.1 LTS, .NET 10.0.15 on SDK 10.0.404, `$HOME/.dotnet/dotnet` with `$HOME/.dotnet` on `PATH` and in `DOTNET_ROOT`. A **separate clean detached worktree** at `738854e0f` (`git worktree add --detach`); the shared checkout was never stashed, reset, checked out, or cleaned. **All 12 CPUs read `powersave`** before the builds, before each launch, and again after the last (`12 powersave`, `not_powersave=0` every time). One-minute load before the three launches was 0.42, 1.46 and 1.90, and after them 1.46, 1.90 and 3.08.
+- **macmini**: Apple M1, 8 cores, macOS 26.6.2, arm64, native `~/.dotnet/dotnet` (Mach-O, SDK 10.0.404, runtime 10.0.15), never the Homebrew bash wrapper. **`DYLD_LIBRARY_PATH=/opt/homebrew/lib` on each measured launch only**, never in a profile, never in the product. Verified in that exact shape before any cell was trusted: `QuicListener.IsSupported=True`, `QuicConnection.IsSupported=True`, `MsQuicApi.Version=2.6.4.0`, `MsQuicApi.MsQuicLibraryVersion=libmsquic.dylib 2.6.4.0 (Unknown)`, `NotSupportedReason=<null>`, `UsesSChannelBackend=False`, and Homebrew `libmsquic 2.6.4`; the same binary without the variable printed `IsSupported=False` with `NotSupportedReason=Unable to load MsQuic library version '2'`. Also a separate clean detached worktree at `738854e0f`. The driver **waited for the 1-minute load to fall below 2.5** before each launch — the starting reading was 3.16, so no cell was taken at that point, because an earlier macmini run was invalidated at load 14 to 21. Load before the three launches was 2.05, 2.45 and 2.18, and after them 2.73, 2.60 and 3.02.
+
+### Steady-state results, all three OSes
+
+Latency in µs per 64 KiB transfer as BenchmarkDotNet printed it; allocation is MemoryDiagnoser bytes per operation on the benchmark thread. Median and p95 are each the **median of the three launch values**. Ratio is **platform / managed**, so higher is better. Pass is **≥ 0.98**.
+
+| OS | Platform median | Managed median | **Ratio** | Pass at 0.98 | Platform mean | Managed mean | Platform p95 | Managed p95 | Allocated, platform | Allocated, managed | Alloc managed/platform |
+| --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows | 220.07 µs | 194.06 µs | **1.134** | **pass** | 221.60 µs | 196.16 µs | 236.16 µs | 202.90 µs | 66.29 KB | 64.79 KB | 0.9775 |
+| linuxmini | 138.54 µs | 119.83 µs | **1.156** | **pass** | 136.00 µs | 119.99 µs | 140.23 µs | 121.52 µs | 65.22 KB | 64.66 KB | 0.9914 |
+| macmini | 382.94 µs | 326.34 µs | **1.173** | **pass** | 385.00 µs | 332.17 µs | 392.25 µs | 347.24 µs | 66.07 KB | 64.65 KB | 0.9785 |
+
+Per-launch platform/managed ratios, so the median can be checked against its parts: Windows **1.134, 1.080, 1.100** (platform medians 220.07 / 208.32 / 220.49 µs, managed 194.06 / 192.94 / 200.49 µs); linuxmini **1.134, 1.125, 1.167** (platform 135.93 / 139.29 / 138.54 µs, managed 119.83 / 123.83 / 118.74 µs); macmini **1.180, 1.165, 1.173** (platform 382.12 / 391.34 / 382.94 µs, managed 323.81 / 335.81 / 326.34 µs). **Every one of the nine launches is above 0.98 on its own**, so no cell depends on the median-of-three to clear the bar.
+
+Allocation parity holds on this cell on all three machines: managed is **below** platform everywhere, by 1.52 KB on Windows, 0.56 KB on linuxmini and 1.42 KB on macmini.
+
+### The previous Step 5 numbers, preserved
+
+These are the `InvocationCount=1` figures from the section above, at **`66121686a`** on **2026-12-03**, kept here unchanged and unedited so nothing is overwritten by the correction. Same ratio convention, same pass bar.
+
+| OS | Platform median | Managed median | Ratio | Pass at 0.98 | Platform p95 | Managed p95 | Allocated, platform | Allocated, managed |
+| --- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| Windows | 306.1 µs | 310.9 µs | 0.985 | pass | 318.1 µs | 316.2 µs | 66.28 KB | 64.83 KB |
+| linuxmini | 158.7 µs | 197.4 µs | **0.804** | **fail** | 201.7 µs | 245.2 µs | 66.37 KB | 66.09 KB |
+| macmini | 458.9 µs | 443.8 µs | 1.034 | pass | 514.5 µs | 449.5 µs | 66.24 KB | 64.85 KB |
+
+These are the numbers the 2 ms job produced. The linuxmini 0.804 that drove the Step 5 verdict is in the middle row, and it is the one this unit explains rather than disputes: on a job whose iterations are ≥ 250 ms, the same commit and the same arms give 1.156.
+
+### Decision Gate
+
+The Step 5 gate branches are unchanged: all three OSes at or above 0.98 with allocation parity → 06c **passes**; any cell in 0.90 to 0.98 → record it and a cheap follow-up is allowed, no redesign; any cell below 0.90 → record it and the work stops for the user's decision.
+
+- Windows bulk **1.134**, linuxmini bulk **1.156**, macmini bulk **1.173**. All three clear 0.98, on the median and in every individual launch, with allocation parity on all three. **No bulk cell sits in the 0.90-to-0.98 band and none is below 0.90**, so neither the second nor the third branch fires on this cell.
+- The macOS handshake was already closed at **1.089** in Step 5, above 0.98, and is untouched here.
+
+**Verdict: the first branch fires — 06c passes on the bulk cell.** The 0.804 that stopped the work was the 2 ms job, not the stack; with iterations of at least 250 ms the managed bulk path is ahead on all three machines by 13.4% to 17.3%. Stated plainly, two caveats: (1) this unit re-measured **only** the bulk cell, so the handshake, 100-byte and TLS cells stand on their Step 5 figures and were not re-derived under the new job; (2) the handshake **allocation** shape is still managed-above-platform on all three machines, exactly as Step 5 recorded it, and a config-only change does not touch it — allocation parity holds on bulk and the 100-byte cell, and fails on the handshake cell, which remains the separate, previously recorded condition.
