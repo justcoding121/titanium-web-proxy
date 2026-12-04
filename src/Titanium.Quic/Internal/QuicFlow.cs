@@ -503,6 +503,20 @@ internal sealed class QuicFlow
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool HasReady()
+    {
+        foreach (KeyValuePair<ulong, StreamFlow> pair in _streams)
+        {
+            if (pair.Value.Send.Ready > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal IReadOnlyList<Outgoing> TakeReady()
     {
         // One list per flow, cleared on each call: the result is valid until the next call, and the one caller

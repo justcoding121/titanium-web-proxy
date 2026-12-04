@@ -432,31 +432,52 @@ internal sealed class QuicConnectionSession : IDisposable
     // builds an async state machine, and the state machine only starts once there is a datagram to send.
     internal ValueTask FlushAsync()
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
-        ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+        byte[]? buffer = null;
+        ReadOnlyMemory<byte>[]? slices = null;
         int count;
         bool more;
-        try
+        bool flightHeld = false;
+        lock (_gate)
         {
-            count = Drain(buffer, slices, out more);
-        }
-        catch
-        {
-            ReturnDrainBuffers(buffer, slices);
-            throw;
+            if (_disposed || !_core.HasPendingTransmit())
+            {
+                return default;
+            }
+
+            slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+            try
+            {
+                count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+            }
+            catch
+            {
+                ReturnDrainBuffers(buffer, slices, slices.Length);
+                if (flightHeld)
+                {
+                    _core.EndFlightSend();
+                }
+
+                throw;
+            }
+
+            if (count == 0)
+            {
+                ReturnDrainBuffers(buffer, slices, 0);
+                if (flightHeld)
+                {
+                    _core.EndFlightSend();
+                }
+
+                return default;
+            }
         }
 
-        if (count == 0)
-        {
-            ReturnDrainBuffers(buffer, slices);
-            return default;
-        }
-
-        return FlushQueuedAsync(buffer, slices, count, more);
+        return FlushQueuedAsync(buffer, slices, count, more, flightHeld);
     }
 
-    private async ValueTask FlushQueuedAsync(byte[] buffer, ReadOnlyMemory<byte>[] slices, int count, bool more)
+    private async ValueTask FlushQueuedAsync(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count, bool more, bool flightHeld)
     {
+        int high = count;
         try
         {
             while (true)
@@ -482,7 +503,12 @@ internal sealed class QuicConnectionSession : IDisposable
                     return;
                 }
 
-                count = Drain(buffer, slices, out more);
+                count = Drain(ref buffer, slices, out more, ref flightHeld);
+                if (count > high)
+                {
+                    high = count;
+                }
+
                 if (count == 0)
                 {
                     return;
@@ -491,15 +517,35 @@ internal sealed class QuicConnectionSession : IDisposable
         }
         finally
         {
-            ReturnDrainBuffers(buffer, slices);
+            ReturnDrainBuffers(buffer, slices, high);
+            if (flightHeld)
+            {
+                lock (_gate)
+                {
+                    _core.EndFlightSend();
+                }
+            }
         }
     }
 
-    private static void ReturnDrainBuffers(byte[] buffer, ReadOnlyMemory<byte>[] slices)
+    private static void ReturnDrainBuffers(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count)
     {
-        // Datagrams are ciphertext. The slices hold references to the buffer, so they are cleared for the collector.
-        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices, clearArray: true);
-        ArrayPool<byte>.Shared.Return(buffer);
+        // Datagrams are ciphertext. Only the slots this flush wrote keep a reference, so only those are cleared.
+        if ((uint)count > (uint)slices.Length)
+        {
+            count = slices.Length;
+        }
+
+        if (count > 0)
+        {
+            slices.AsSpan(0, count).Clear();
+        }
+
+        ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(slices);
+        if (buffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     internal void AddStream(ManagedQuicStream stream)
@@ -618,40 +664,78 @@ internal sealed class QuicConnectionSession : IDisposable
     // The most datagrams one wake of the client loop handles. The same bound as the listener batch and the Linux batch read.
     private const int MaxReceiveBatch = 32;
 
-    /// <summary>Polls datagrams into one buffer and records one slice per datagram. <paramref name="more"/> is true when the batch stopped for space.</summary>
+    /// <summary>Polls datagrams into slices. <paramref name="more"/> is true when the batch stopped for space.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int Drain(byte[] buffer, ReadOnlyMemory<byte>[] slices, out bool more)
+    private int Drain(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, out bool more, ref bool flightHeld)
     {
-        more = false;
         lock (_gate)
         {
-            if (_disposed)
-            {
-                return 0;
-            }
-
-            int count = 0;
-            int offset = 0;
-            while (true)
-            {
-                if (count == slices.Length || buffer.Length - offset < DrainRoom)
-                {
-                    more = true;
-                    break;
-                }
-
-                int written = _core.PollTransmit(TimeProvider.System.GetUtcNow(), buffer.AsSpan(offset), out _);
-                if (written <= 0)
-                {
-                    break;
-                }
-
-                slices[count++] = buffer.AsMemory(offset, written);
-                offset += written;
-            }
-
-            return count;
+            return DrainHeld(ref buffer, slices, out more, ref flightHeld);
         }
+    }
+
+    // The caller holds _gate. One clock reading and one StageReady cover the whole batch.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int DrainHeld(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, out bool more, ref bool flightHeld)
+    {
+        more = false;
+        if (_disposed)
+        {
+            return 0;
+        }
+
+        DateTimeOffset now = TimeProvider.System.GetUtcNow();
+        _core.PrepareTransmit(now);
+        int count = 0;
+        int budgetUsed = 0;
+        int copyAt = 0;
+        while (true)
+        {
+            int budget = DrainBufferBytes - budgetUsed;
+            if (count == slices.Length || budget < DrainRoom)
+            {
+                more = true;
+                break;
+            }
+
+            if (!_core.PreviewTransmit(budget, out bool shared, out _))
+            {
+                break;
+            }
+
+            Span<byte> copyDest = Span<byte>.Empty;
+            if (!shared)
+            {
+                buffer ??= ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
+                copyDest = buffer.AsSpan(copyAt);
+            }
+
+            int written = _core.DrainOne(budget, copyDest, out _, out ReadOnlyMemory<byte> slice, out bool aliased);
+            if (written <= 0)
+            {
+                break;
+            }
+
+            if (aliased)
+            {
+                slices[count] = slice;
+                if (!flightHeld)
+                {
+                    _core.HoldFlight();
+                    flightHeld = true;
+                }
+            }
+            else
+            {
+                slices[count] = buffer!.AsMemory(copyAt, written);
+                copyAt += written;
+            }
+
+            count++;
+            budgetUsed += written;
+        }
+
+        return count;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -94,6 +94,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     private int _remoteNext;
 
+    // The peer a connection just heard from. The next datagram is almost always the same IPv4 source, so that one is compared without the cache lock.
+    private IPEndPoint? _lastV4;
+
     private readonly object _gate = new();
 
     private readonly SemaphoreSlim _send = new(1, 1);
@@ -948,6 +951,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
     {
+        if (address.Length == 4)
+        {
+            IPEndPoint? last = Volatile.Read(ref _lastV4);
+            if (last is not null && SameV4(last, address, port))
+            {
+                return last;
+            }
+        }
+
         Span<byte> known = stackalloc byte[16];
         lock (_gate)
         {
@@ -961,12 +973,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                     && written == address.Length
                     && known.Slice(0, written).SequenceEqual(address))
                 {
+                    if (address.Length == 4)
+                    {
+                        Volatile.Write(ref _lastV4, candidate);
+                    }
+
                     return candidate;
                 }
             }
         }
 
         var created = new IPEndPoint(new IPAddress(address), port);
+        if (address.Length == 4)
+        {
+            Volatile.Write(ref _lastV4, created);
+        }
+
         lock (_gate)
         {
             _remotes[_remoteNext] = created;
@@ -974,6 +996,20 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
 
         return created;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SameV4(IPEndPoint endpoint, ReadOnlySpan<byte> address, int port)
+    {
+        if (endpoint.Port != port)
+        {
+            return false;
+        }
+
+        Span<byte> known = stackalloc byte[4];
+        return endpoint.Address.TryWriteBytes(known, out int written)
+            && written == 4
+            && known.SequenceEqual(address);
     }
 
     // One idle receive operation, kept for the next receive. A transport has one reader, so one is nearly always enough; a second reader at the

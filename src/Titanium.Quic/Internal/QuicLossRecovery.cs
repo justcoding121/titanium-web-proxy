@@ -203,7 +203,7 @@ internal sealed class QuicLossRecovery
             return true;
         }
 
-        newly.Sort(static (left, right) => left.Number.CompareTo(right.Number));
+        // RemoveAcked walks the flight forward. The flight is already in packet-number order, so newly is too.
         if (newly[^1].Number == largest)
         {
             _latest = now - newly[^1].Sent;
@@ -722,38 +722,57 @@ internal sealed class QuicLossRecovery
         int count = 0;
         if (!Remember(largest, ranges, rangeCount, wanted, ref count))
         {
-            CollectAcked(space, largest, ranges, rangeCount, newly);
+            CompactAcked(space, largest, ranges, rangeCount, wanted, 0, byRange: true, newly);
             return;
         }
 
-        for (int i = _flight[space].Count - 1; i >= 0; i--)
-        {
-            ulong number = _flight[space][i].Number;
-            for (int n = 0; n < count; n++)
-            {
-                if (wanted[n] != number)
-                {
-                    continue;
-                }
+        CompactAcked(space, largest, ranges, rangeCount, wanted, count, byRange: false, newly);
+    }
 
-                newly.Add(_flight[space][i]);
-                _flight[space].RemoveAt(i);
-                break;
+    // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void CompactAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ReadOnlySpan<ulong> wanted, int wantedCount, bool byRange, List<Flight> newly)
+    {
+        List<Flight> flight = _flight[space];
+        int write = 0;
+        for (int read = 0; read < flight.Count; read++)
+        {
+            Flight packet = flight[read];
+            bool acked = byRange
+                ? Covers(largest, ranges, rangeCount, packet.Number)
+                : Wanted(wanted, wantedCount, packet.Number);
+            if (acked)
+            {
+                newly.Add(packet);
+                continue;
             }
+
+            if (write != read)
+            {
+                flight[write] = packet;
+            }
+
+            write++;
+        }
+
+        if (write < flight.Count)
+        {
+            flight.RemoveRange(write, flight.Count - write);
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void CollectAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Wanted(ReadOnlySpan<ulong> wanted, int count, ulong number)
     {
-        for (int i = _flight[space].Count - 1; i >= 0; i--)
+        for (int n = 0; n < count; n++)
         {
-            if (Covers(largest, ranges, rangeCount, _flight[space][i].Number))
+            if (wanted[n] == number)
             {
-                newly.Add(_flight[space][i]);
-                _flight[space].RemoveAt(i);
+                return true;
             }
         }
+
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -219,6 +219,25 @@ internal sealed partial class QuicConnectionCore
 
     private readonly List<Staged> _staged = [];
 
+    // Dead prefix of _staged. Removing the front packet advances this instead of shifting the tail, which was quadratic over a flight.
+    private int _stagedHead;
+
+    // Ciphertext of steady-state 1-RTT STREAM packets, sealed once and handed to the socket by slice. Null until the first packet that is worth it.
+    private byte[]? _flight;
+
+    private int _flightUsed;
+
+    // Flushes that still have slices of _flight in a send. New seals fall back to their own buffers until the count returns to zero.
+    private int _flightHolds;
+
+    // Index PreviewTransmit selected. DrainOne consumes it so the packet is not chosen twice.
+    private int _prepared = -1;
+
+    private const int FlightCapacity = 128 * 1024;
+
+    // Below this, a 1-RTT payload stays on the per-packet buffer. Handshake and 100-byte packets never rent the flight buffer.
+    private const int DirectPayloadMinimum = 512;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal DateTimeOffset? NextTimeout()
     {
@@ -355,7 +374,7 @@ internal sealed partial class QuicConnectionCore
 
         byte[] rented = ArrayPool<byte>.Shared.Rent(datagram.Length);
         datagram.CopyTo(rented);
-        _staged.Add(new Staged
+        AddStaged(new Staged
         {
             Buffer = rented,
             Length = datagram.Length,
@@ -388,16 +407,19 @@ internal sealed partial class QuicConnectionCore
         bool payloadPooled,
         bool probe,
         bool pmtu,
-        bool exempt)
+        bool exempt,
+        int offset = 0,
+        bool shared = false)
     {
-        if (length <= 0 || length > 65535 || length > sealedBuffer.Length)
+        if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
         {
             return false;
         }
 
-        _staged.Add(new Staged
+        AddStaged(new Staged
         {
             Buffer = sealedBuffer,
+            Offset = offset,
             Length = length,
             Path = path,
             Track = true,
@@ -409,6 +431,7 @@ internal sealed partial class QuicConnectionCore
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
+            Shared = shared,
         });
         return true;
     }
@@ -416,14 +439,22 @@ internal sealed partial class QuicConnectionCore
     /// <summary>Returns every staged, unsent packet's buffers to the pool.</summary>
     private void ReleaseStaged()
     {
-        for (int i = 0; i < _staged.Count; i++)
+        for (int i = _stagedHead; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
-            ArrayPool<byte>.Shared.Return(staged.Buffer);
+            if (!staged.Shared && staged.Buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(staged.Buffer);
+            }
+
             QuicPayloadCopies.Release(staged.Payload, staged.PayloadLength, staged.PayloadPooled);
         }
 
         _staged.Clear();
+        _stagedHead = 0;
+        _flightUsed = 0;
+        _flightHolds = 0;
+        _prepared = -1;
     }
 
     internal void Migrate(in PathInfo path)
@@ -470,27 +501,115 @@ internal sealed partial class QuicConnectionCore
 
         // Stream bytes refused by the congestion window stay queued until a later poll.
         StageReady();
+        if (!PreviewTransmit(destination.Length, out _, out _))
+        {
+            return 0;
+        }
 
-        int chosen = SelectStaged(destination.Length, data: true);
+        return EmitPrepared(destination.Length, destination, allowAlias: false, out path, out _, out _);
+    }
+
+    /// <summary>True when a drain would have a datagram to send. Called before any buffer is rented.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool HasPendingTransmit()
+    {
+        return _stagedHead < _staged.Count || _flow.HasReady();
+    }
+
+    /// <summary>One clock reading and one pass over ready stream bytes for a whole drain.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void PrepareTransmit(DateTimeOffset now)
+    {
+        _now = now;
+        if (ClosedByStatelessReset || IdleTimedOut)
+        {
+            return;
+        }
+
+        StageReady();
+    }
+
+    /// <summary>Selects the packet the drain will emit. False when this drain should stop.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool PreviewTransmit(int budget, out bool shared, out int length)
+    {
+        shared = false;
+        length = 0;
+        _prepared = -1;
+        if (ClosedByStatelessReset || IdleTimedOut)
+        {
+            return false;
+        }
+
+        int chosen = SelectStaged(budget, data: true);
         if (chosen < 0)
         {
-            chosen = SelectStaged(destination.Length, data: false);
+            chosen = SelectStaged(budget, data: false);
         }
 
         if (chosen < 0)
+        {
+            return false;
+        }
+
+        Staged staged = _staged[chosen];
+        if (!Fits(staged.Path, staged.Length, out _))
+        {
+            return false;
+        }
+
+        _prepared = chosen;
+        shared = staged.Shared;
+        length = staged.Length;
+        return true;
+    }
+
+    /// <summary>Emits the packet <see cref="PreviewTransmit"/> selected. A shared packet is returned as a slice of the flight buffer.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int DrainOne(int budget, Span<byte> copyDest, out PathInfo path, out ReadOnlyMemory<byte> slice, out bool aliased)
+    {
+        return EmitPrepared(budget, copyDest, allowAlias: true, out path, out slice, out aliased);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int EmitPrepared(int budget, Span<byte> copyDest, bool allowAlias, out PathInfo path, out ReadOnlyMemory<byte> slice, out bool aliased)
+    {
+        path = default;
+        slice = default;
+        aliased = false;
+        int chosen = _prepared;
+        _prepared = -1;
+        if (chosen < _stagedHead || chosen >= _staged.Count)
         {
             return 0;
         }
 
         Staged staged = _staged[chosen];
-        if (!Fits(staged.Path, staged.Length, out int pathIndex))
+        if (staged.Length > budget || !Fits(staged.Path, staged.Length, out int pathIndex))
         {
             return 0;
         }
 
-        staged.Buffer.AsSpan(0, staged.Length).CopyTo(destination);
-        ArrayPool<byte>.Shared.Return(staged.Buffer);
-        _staged.RemoveAt(chosen);
+        if (allowAlias && staged.Shared)
+        {
+            slice = staged.Buffer.AsMemory(staged.Offset, staged.Length);
+            aliased = true;
+        }
+        else
+        {
+            if (copyDest.Length < staged.Length)
+            {
+                return 0;
+            }
+
+            staged.Buffer.AsSpan(staged.Offset, staged.Length).CopyTo(copyDest);
+            if (!staged.Shared)
+            {
+                ArrayPool<byte>.Shared.Return(staged.Buffer);
+            }
+        }
+
+        RetireStaged(chosen);
         PathState state = _paths[pathIndex];
         state.Sent += staged.Length;
         _paths[pathIndex] = state;
@@ -504,7 +623,7 @@ internal sealed partial class QuicConnectionCore
         if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, now, staged.Payload, staged.Pmtu, staged.PayloadLength, staged.PayloadPooled);
+            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, staged.Pmtu, staged.PayloadLength, staged.PayloadPooled);
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;
@@ -519,11 +638,85 @@ internal sealed partial class QuicConnectionCore
         return staged.Length;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void HoldFlight() => _flightHolds++;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void EndFlightSend()
+    {
+        if (_flightHolds > 0)
+        {
+            _flightHolds--;
+        }
+
+        if (_flightHolds == 0 && !FlightInStaged())
+        {
+            _flightUsed = 0;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool FlightInStaged()
+    {
+        for (int i = _stagedHead; i < _staged.Count; i++)
+        {
+            if (_staged[i].Shared)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>True when this 1-RTT payload can be sealed into the flight buffer. Small packets stay on the per-packet buffer.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanSealDirect(QuicPacketKind kind, int payloadLength, int minimumDatagram, bool probe, PathInfo? path, bool pmtu, bool countCongestion)
+    {
+        return kind == QuicPacketKind.OneRtt
+            && payloadLength >= DirectPayloadMinimum
+            && minimumDatagram == 0
+            && !probe
+            && !pmtu
+            && countCongestion
+            && path is null
+            && _flightHolds == 0;
+    }
+
+    /// <summary>Reserves the tail of the flight buffer. The used cursor moves only after the seal succeeds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryReserveFlight(int payloadLength, out byte[] buffer, out int offset)
+    {
+        buffer = _flight!;
+        offset = 0;
+        int maxWritten = 1 + DestinationId().Length + 2 + payloadLength + 16;
+        if (maxWritten > FlightCapacity)
+        {
+            return false;
+        }
+
+        _flight ??= ArrayPool<byte>.Shared.Rent(FlightCapacity);
+        buffer = _flight;
+        if (_flightUsed > buffer.Length - maxWritten)
+        {
+            return false;
+        }
+
+        offset = _flightUsed;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CommitFlight(int offset, int written) => _flightUsed = offset + written;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RewindFlight(int offset) => _flightUsed = offset;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SelectStaged(int destinationLength, bool data)
     {
         bool deferData = false;
-        for (int i = 0; i < _staged.Count; i++)
+        for (int i = _stagedHead; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
             if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
@@ -571,7 +764,7 @@ internal sealed partial class QuicConnectionCore
     private long StagedCountedBytes()
     {
         long bytes = 0;
-        for (int i = 0; i < _staged.Count; i++)
+        for (int i = _stagedHead; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
             if (staged.Track && !staged.Probe && !staged.Exempt && !staged.Pmtu)
@@ -586,7 +779,7 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private DateTimeOffset? PaceDeadline()
     {
-        for (int i = 0; i < _staged.Count; i++)
+        for (int i = _stagedHead; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
             if (staged.Track && !staged.Probe && !_loss.Allows(staged.Length, staged.Kind))
@@ -647,7 +840,14 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int IndexOf(in PathInfo path)
     {
-        for (int i = 0; i < _paths.Count; i++)
+        // Steady state is one validated path. The search is that one comparison.
+        int count = _paths.Count;
+        if (count == 1)
+        {
+            return _paths[0].Path.Equals(path) ? 0 : -1;
+        }
+
+        for (int i = 0; i < count; i++)
         {
             if (_paths[i].Path.Equals(path))
             {
@@ -656,6 +856,37 @@ internal sealed partial class QuicConnectionCore
         }
 
         return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void AddStaged(Staged staged)
+    {
+        if (_stagedHead > 0 && _stagedHead == _staged.Count)
+        {
+            _staged.Clear();
+            _stagedHead = 0;
+        }
+
+        _staged.Add(staged);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void RetireStaged(int chosen)
+    {
+        if (chosen == _stagedHead)
+        {
+            _staged[chosen] = default;
+            _stagedHead++;
+            if (_stagedHead == _staged.Count)
+            {
+                _staged.Clear();
+                _stagedHead = 0;
+            }
+
+            return;
+        }
+
+        _staged.RemoveAt(chosen);
     }
 
     private struct PathState
@@ -672,6 +903,8 @@ internal sealed partial class QuicConnectionCore
     private struct Staged
     {
         internal byte[] Buffer;
+
+        internal int Offset;
 
         internal int Length;
 
@@ -694,5 +927,7 @@ internal sealed partial class QuicConnectionCore
         internal bool Pmtu;
 
         internal bool Exempt;
+
+        internal bool Shared;
     }
 }
