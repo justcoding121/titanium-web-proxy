@@ -127,6 +127,12 @@ public sealed class TlsAlgorithmPolicyTests
         engine.Advance([], out _, output);
         Assert.IsTrue(HandshakeFraming.TryUnwrapHandshakeRecord(output.Bytes, out ReadOnlySpan<byte> payload, out _, out _));
         Assert.IsTrue(HandshakeMessages.TryReadClientHello(payload, out ClientHelloView hello, out _));
+        ReadOnlySpan<byte> groups = Extension(hello.Extensions, ExtensionType.SupportedGroups);
+        Assert.IsTrue(groups.SequenceEqual(new byte[] { 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17 }));
+        ReadOnlySpan<byte> share = Extension(hello.Extensions, ExtensionType.KeyShare);
+        Assert.IsTrue(share.Length > 6);
+        Assert.AreEqual(0x001D, (share[2] << 8) | share[3]);
+        Assert.AreEqual(32, (share[4] << 8) | share[5]);
         ReadOnlySpan<byte> signatures = Extension(hello.Extensions, ExtensionType.SignatureAlgorithms);
         Assert.IsTrue(ContainsPair(signatures, 0x0403));
         Assert.IsTrue(ContainsPair(signatures, 0x0503));

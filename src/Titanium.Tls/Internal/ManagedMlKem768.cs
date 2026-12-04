@@ -121,7 +121,11 @@ internal sealed class ManagedMlKem768 : IMlKem768
         ReadOnlySpan<byte> expectedHash = decapsulationKey.Slice((K * PolyBytes12) + EncapsulationKeyLength, 32);
         Span<byte> hash = stackalloc byte[32];
         _keccak.Sha3_256(encryptionKey, hash);
-        if (!hash.SequenceEqual(expectedHash) || !ModulusCheck(encryptionKey))
+        // Both checks run. The hash and the modulus are properties of the public encapsulation
+        // key; failing either one aborts before the secret polynomial is touched.
+        bool hashMatches = CryptographicOperations.FixedTimeEquals(hash, expectedHash);
+        bool modulusOk = ModulusCheck(encryptionKey);
+        if (!hashMatches | !modulusOk)
         {
             CryptographicOperations.ZeroMemory(hash);
             return false;
@@ -143,18 +147,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
             decapsulationKey[^32..].CopyTo(rejectionInput);
             ciphertext.CopyTo(rejectionInput[32..]);
             _keccak.Shake256(rejectionInput, rejection);
-            uint different = 0;
-            for (int i = 0; i < CiphertextLength; i++)
-            {
-                different |= (uint)(ciphertext[i] ^ candidate[i]);
-            }
-
-            uint mask = (uint)((int)-different >> 31);
-            for (int i = 0; i < 32; i++)
-            {
-                sharedSecret[i] = (byte)(coins[i] ^ ((coins[i] ^ rejection[i]) & mask));
-            }
-
+            SelectSharedSecret(coins[..32], rejection, ciphertext, candidate, sharedSecret);
             return true;
         }
         finally
@@ -229,50 +222,56 @@ internal sealed class ManagedMlKem768 : IMlKem768
         Span<short> vector = stackalloc short[K * N];
         Span<short> error = stackalloc short[K * N];
         Span<short> extra = stackalloc short[N];
-        ReadOnlySpan<byte> rho = encryptionKey[^32..];
-        ExpandMatrix(rho, matrix);
-        byte nonce = 0;
-        for (int i = 0; i < K; i++)
-        {
-            ByteDecode(encryptionKey.Slice(i * PolyBytes12, PolyBytes12), 12, target.Slice(i * N, N));
-            SamplePolyCbd(randomness, nonce++, vector.Slice(i * N, N));
-            Ntt(vector.Slice(i * N, N));
-        }
-
-        for (int i = 0; i < K; i++)
-        {
-            SamplePolyCbd(randomness, nonce++, error.Slice(i * N, N));
-        }
-
-        SamplePolyCbd(randomness, nonce, extra);
         Span<short> accumulated = stackalloc short[N];
-        for (int i = 0; i < K; i++)
+        try
         {
+            ReadOnlySpan<byte> rho = encryptionKey[^32..];
+            ExpandMatrix(rho, matrix);
+            byte nonce = 0;
+            for (int i = 0; i < K; i++)
+            {
+                ByteDecode(encryptionKey.Slice(i * PolyBytes12, PolyBytes12), 12, target.Slice(i * N, N));
+                SamplePolyCbd(randomness, nonce++, vector.Slice(i * N, N));
+                Ntt(vector.Slice(i * N, N));
+            }
+
+            for (int i = 0; i < K; i++)
+            {
+                SamplePolyCbd(randomness, nonce++, error.Slice(i * N, N));
+            }
+
+            SamplePolyCbd(randomness, nonce, extra);
+            for (int i = 0; i < K; i++)
+            {
+                accumulated.Clear();
+                for (int j = 0; j < K; j++)
+                {
+                    Accumulate(matrix.Slice(((j * K) + i) * N, N), vector.Slice(j * N, N), accumulated);
+                }
+
+                InverseNtt(accumulated);
+                Add(accumulated, error.Slice(i * N, N));
+                CompressEncode(accumulated, Du, ciphertext.Slice(i * EncodedU, EncodedU));
+            }
+
             accumulated.Clear();
             for (int j = 0; j < K; j++)
             {
-                Accumulate(matrix.Slice(((j * K) + i) * N, N), vector.Slice(j * N, N), accumulated);
+                Accumulate(target.Slice(j * N, N), vector.Slice(j * N, N), accumulated);
             }
 
             InverseNtt(accumulated);
-            Add(accumulated, error.Slice(i * N, N));
-            CompressEncode(accumulated, Du, ciphertext.Slice(i * EncodedU, EncodedU));
+            Add(accumulated, extra);
+            AddMessage(accumulated, message);
+            CompressEncode(accumulated, Dv, ciphertext[(K * EncodedU)..]);
         }
-
-        accumulated.Clear();
-        for (int j = 0; j < K; j++)
+        finally
         {
-            Accumulate(target.Slice(j * N, N), vector.Slice(j * N, N), accumulated);
+            Zero(vector);
+            Zero(error);
+            Zero(extra);
+            Zero(accumulated);
         }
-
-        InverseNtt(accumulated);
-        Add(accumulated, extra);
-        AddMessage(accumulated, message);
-        CompressEncode(accumulated, Dv, ciphertext[(K * EncodedU)..]);
-        Zero(vector);
-        Zero(error);
-        Zero(extra);
-        Zero(accumulated);
     }
 
     private void PkeDecrypt(ReadOnlySpan<byte> decryptionKey, ReadOnlySpan<byte> ciphertext, Span<byte> message)
@@ -280,27 +279,33 @@ internal sealed class ManagedMlKem768 : IMlKem768
         Span<short> secret = stackalloc short[K * N];
         Span<short> u = stackalloc short[K * N];
         Span<short> v = stackalloc short[N];
-        for (int i = 0; i < K; i++)
-        {
-            ByteDecode(decryptionKey.Slice(i * PolyBytes12, PolyBytes12), 12, secret.Slice(i * N, N));
-            DecompressDecode(ciphertext.Slice(i * EncodedU, EncodedU), Du, u.Slice(i * N, N));
-            Ntt(u.Slice(i * N, N));
-        }
-
-        DecompressDecode(ciphertext[(K * EncodedU)..], Dv, v);
         Span<short> accumulated = stackalloc short[N];
-        for (int j = 0; j < K; j++)
+        try
         {
-            Accumulate(secret.Slice(j * N, N), u.Slice(j * N, N), accumulated);
-        }
+            for (int i = 0; i < K; i++)
+            {
+                ByteDecode(decryptionKey.Slice(i * PolyBytes12, PolyBytes12), 12, secret.Slice(i * N, N));
+                DecompressDecode(ciphertext.Slice(i * EncodedU, EncodedU), Du, u.Slice(i * N, N));
+                Ntt(u.Slice(i * N, N));
+            }
 
-        InverseNtt(accumulated);
-        Sub(v, accumulated);
-        CompressEncodeMessage(v, message);
-        Zero(secret);
-        Zero(u);
-        Zero(v);
-        Zero(accumulated);
+            DecompressDecode(ciphertext[(K * EncodedU)..], Dv, v);
+            for (int j = 0; j < K; j++)
+            {
+                Accumulate(secret.Slice(j * N, N), u.Slice(j * N, N), accumulated);
+            }
+
+            InverseNtt(accumulated);
+            Sub(v, accumulated);
+            CompressEncodeMessage(v, message);
+        }
+        finally
+        {
+            Zero(secret);
+            Zero(u);
+            Zero(v);
+            Zero(accumulated);
+        }
     }
 
     private void ExpandMatrix(ReadOnlySpan<byte> rho, Span<short> matrix)
@@ -461,30 +466,48 @@ internal sealed class ManagedMlKem768 : IMlKem768
     {
         Span<short> polynomial = stackalloc short[N];
         Span<byte> encoded = stackalloc byte[PolyBytes12];
+        byte bad = 0;
         for (int i = 0; i < K; i++)
         {
             ReadOnlySpan<byte> slice = encapsulationKey.Slice(i * PolyBytes12, PolyBytes12);
             ByteDecode(slice, 12, polynomial);
             ByteEncode(polynomial, 12, encoded);
-            if (!encoded.SequenceEqual(slice))
-            {
-                return false;
-            }
+            bool equal = CryptographicOperations.FixedTimeEquals(encoded, slice);
+            bad |= (byte)(Unsafe.As<bool, byte>(ref equal) ^ 1);
         }
 
-        return true;
+        return bad == 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void CompressEncode(ReadOnlySpan<short> polynomial, int bits, Span<byte> destination)
     {
         Span<short> compressed = stackalloc short[N];
-        for (int i = 0; i < N; i++)
+        try
         {
-            compressed[i] = (short)((((long)polynomial[i] << (bits + 1)) + Q) / (2 * Q) & ((1 << bits) - 1));
-        }
+            // The shift is a public parameter (du = 10 or dv = 4). Splitting the loops keeps that
+            // shift a constant, and the quotient is a multiply-shift rather than a division.
+            if (bits == Du)
+            {
+                for (int i = 0; i < N; i++)
+                {
+                    compressed[i] = (short)(Div2Q(((long)polynomial[i] << 11) + Q) & ((1 << Du) - 1));
+                }
+            }
+            else
+            {
+                for (int i = 0; i < N; i++)
+                {
+                    compressed[i] = (short)(Div2Q(((long)polynomial[i] << 5) + Q) & ((1 << Dv) - 1));
+                }
+            }
 
-        ByteEncode(compressed, bits, destination);
+            ByteEncode(compressed, bits, destination);
+        }
+        finally
+        {
+            Zero(compressed);
+        }
     }
 
     private static void DecompressDecode(ReadOnlySpan<byte> source, int bits, Span<short> polynomial)
@@ -503,7 +526,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         message.Clear();
         for (int i = 0; i < N; i++)
         {
-            int bit = (int)((((long)polynomial[i] << 2) + Q) / (2 * Q) & 1);
+            int bit = Div2Q(((long)polynomial[i] << 2) + Q) & 1;
             message[i >> 3] |= (byte)(bit << (i & 7));
         }
     }
@@ -543,7 +566,9 @@ internal sealed class ManagedMlKem768 : IMlKem768
             }
 
             int value = acc & mask;
-            polynomial[i] = (short)(bits == 12 ? value % Q : value);
+            // bits is the public coefficient width. A 12-bit coefficient is at most 4095, so one
+            // subtraction brings it into the field. Narrower coefficients are already below q.
+            polynomial[i] = (short)(bits == 12 ? Reduce12(value) : value);
             acc >>= bits;
             filled -= bits;
         }
@@ -564,11 +589,61 @@ internal sealed class ManagedMlKem768 : IMlKem768
         return Mod((long)left * right);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    /// <summary>
+    /// Coefficient in [0, q). Callers pass a value in [1 - q, 2 * (q - 1)^2]. Adding q maps that
+    /// interval onto [1, 2 * (q - 1)^2 + q], and Barrett reduction of the biased value is the
+    /// residue. floor(2^32 / q) is 1290167. The residual for this range is in [0, 3335], so one
+    /// arithmetic correction is enough. The correction is a shift and a mask, not a branch.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     private static int Mod(long value)
     {
-        int reduced = (int)(value % Q);
-        return reduced + ((reduced >> 31) & Q);
+        const long mu = 1290167;
+        long biased = value + Q;
+        long quotient = (biased * mu) >> 32;
+        int residual = (int)(biased - (quotient * Q));
+        int adjusted = residual - Q;
+        return adjusted + (Q & (adjusted >> 31));
+    }
+
+    /// <summary>floor(n / (2 * q)) for n in [0, ((q - 1) &lt;&lt; 11) + q]. ceil(2^40 / (2 * q)) is the multiplier.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int Div2Q(long n)
+    {
+        const long magic = 165141429;
+        return (int)((magic * n) >> 40);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int Reduce12(int value)
+    {
+        int reduced = value - Q;
+        return reduced + (Q & (reduced >> 31));
+    }
+
+    /// <summary>
+    /// Copies <paramref name="preferred"/> when <paramref name="left"/> equals <paramref name="right"/>,
+    /// and <paramref name="fallback"/> otherwise. The comparison is <see cref="CryptographicOperations.FixedTimeEquals"/>
+    /// folded into an all-ones mask with the byte-wise difference, so a ciphertext mismatch selects
+    /// the implicit-rejection secret without a branch.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SelectSharedSecret(ReadOnlySpan<byte> preferred, ReadOnlySpan<byte> fallback, ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, Span<byte> destination)
+    {
+        bool equal = CryptographicOperations.FixedTimeEquals(left, right);
+        uint different = (uint)(Unsafe.As<bool, byte>(ref equal) ^ 1);
+        for (int i = 0; i < left.Length; i++)
+        {
+            different |= (uint)(left[i] ^ right[i]);
+        }
+
+        // 0 stays 0. Any other value in 0..255 becomes 0xFFFFFFFF. The arithmetic shift is the select.
+        uint mask = (uint)((int)unchecked(0u - different) >> 31);
+        for (int i = 0; i < destination.Length; i++)
+        {
+            uint mixed = ((uint)preferred[i] ^ (uint)fallback[i]) & mask;
+            destination[i] = (byte)((uint)preferred[i] ^ mixed);
+        }
     }
 
     private static short[] BuildZetas()
