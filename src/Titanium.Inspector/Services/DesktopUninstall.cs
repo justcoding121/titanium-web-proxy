@@ -14,7 +14,12 @@ internal sealed record DesktopUninstallOptions
     public string? HomeOverride { get; init; }
 
     /// <summary>Root CA friendly name, matching what the trust install wrote.</summary>
-    public string FriendlyName { get; init; } = "Titanium Inspector Root Certificate Authority";
+    /// <remarks>
+    ///     This is <c>CertificateManager.DefaultRootRootCertificateName</c>, the subject Inspector
+    ///     actually creates and trusts. It must not be reworded here: a mismatch leaves the CA
+    ///     trusted after uninstall, which is worse than a leftover file.
+    /// </remarks>
+    public string FriendlyName { get; init; } = DesktopUninstall.DefaultRootName;
 
     /// <summary>
     /// True when <see cref="HomeOverride"/> is set: nothing outside that folder is touched, so a
@@ -73,11 +78,29 @@ internal static class DesktopUninstall
     /// <summary>Test hook: runs a command and reports whether it exited 0.</summary>
     internal static Func<string, string[], bool> RunQuietForTests { get; set; } = RunQuiet;
 
+    /// <summary>
+    ///     The root CA subject Inspector creates. Kept in step with
+    ///     <c>CertificateManager.RootCertificateName</c>; <c>UnixCertificateTrust</c> lists the same
+    ///     value for its macOS/Linux hash lookups.
+    /// </summary>
+    internal const string DefaultRootName = "Titanium Root Certificate Authority";
+
+    /// <summary>
+    ///     Names older builds wrote for the same CA. Every one is tried, because the trust store
+    ///     entry is what uninstall must remove and the exact label depends on the build.
+    /// </summary>
+    internal static IReadOnlyList<string> RootNames { get; } =
+    [
+        DefaultRootName,
+        "Titanium Inspector Root Certificate Authority",
+        "Titanium Inspector Root Certificate",
+    ];
+
     /// <summary>The production command runner, restorable by a test cleanup.</summary>
     internal static Func<string, string[], bool> DefaultRunQuiet => RunQuiet;
 
     /// <summary>The friendly name the Windows store lookup and the macOS delete both use.</summary>
-    internal static string RootFriendlyName { get; set; } = "Titanium Inspector Root Certificate Authority";
+    internal static string RootFriendlyName { get; set; } = DefaultRootName;
 
     /// <summary>Runs the platform uninstall. Never throws; every step is best-effort.</summary>
     /// <param name="options">What to remove.</param>
@@ -283,10 +306,17 @@ internal static class DesktopUninstall
 
     internal static bool RemoveWindowsRootCertificate(StoreLocation location, string friendlyName)
     {
-        if (!WindowsStoreHasCertificate(friendlyName))
+        var names = new List<string> { friendlyName };
+        names.AddRange(RootNames.Where(n => !names.Contains(n, StringComparer.Ordinal)));
+
+        // Any matching name means the CA is present; remove every variant that is.
+        var found = names.Where(WindowsStoreHasCertificate).ToList();
+        if (found.Count == 0)
             return false;
 
-        WindowsStoreRemoveCertificate(friendlyName);
+        foreach (var name in found)
+            WindowsStoreRemoveCertificate(name);
+
         return true;
     }
 
@@ -321,8 +351,30 @@ internal static class DesktopUninstall
         var loginKeychain = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Library", "Keychains", "login.keychain-db");
-        return RunQuietForTests("/usr/bin/security",
-            ["delete-certificate", "-c", friendlyName, loginKeychain]);
+
+        return RemoveMacRootCertificate(friendlyName, loginKeychain);
+    }
+
+    /// <summary>
+    /// Deletes the CA under each known name, because the label depends on the build that trusted it.
+    /// </summary>
+    /// <remarks>
+    /// A wrong name here fails silently: `security` just reports "not found", the uninstall still
+    /// looks successful, and the CA stays trusted. That is why every historical name is tried
+    /// instead of trusting one literal.
+    /// </remarks>
+    internal static bool RemoveMacRootCertificate(string friendlyName, string loginKeychain)
+    {
+        var names = new List<string> { friendlyName };
+        names.AddRange(RootNames.Where(n => !names.Contains(n, StringComparer.Ordinal)));
+
+        // Every name is attempted: a stored variant must not be skipped just because an earlier
+        // one already succeeded, or a machine that trusted two builds keeps one CA behind.
+        var removed = false;
+        foreach (var name in names)
+            removed |= RunQuietForTests("/usr/bin/security", ["delete-certificate", "-c", name, loginKeychain]);
+
+        return removed;
     }
 
     /// <summary>
