@@ -134,18 +134,96 @@ internal static class DesktopUninstall
     {
         if (family is null)
         {
-            // Linux has its own uninstaller; callers should route there instead.
+            // Linux has its own uninstaller; callers should route there instead. This is a real
+            // failure to route, not a "nothing to remove", so it stays non-zero.
             log("This uninstaller runs on Windows and macOS. On Linux use the package manager.");
+            LastOutcome = new Outcome(Completed: false, RemovedSomething: false, FailedSteps: ["unsupported-platform"]);
             return 1;
         }
 
         return RunCore(options, steps, log);
     }
 
-    /// <summary>The platform-neutral flow: proxy, trust, data, then hand the files to the platform.</summary>
+    /// <summary>The platform-neutral flow: proxy, trust, data, shortcuts, then hand the files to the platform.</summary>
+    /// <returns>
+    ///     0 when the flow completed, including when there was nothing left to remove. One or more
+    ///     steps failing does not change that: they are reported on the log and through
+    ///     <see cref="Outcome"/>.
+    /// </returns>
+    /// <remarks>
+    ///     A "nothing to remove" run used to exit 1. That is not a failure, and callers treated it as
+    ///     one: on Windows nothing except the root CA ever sets <c>removed</c>, so a user who never
+    ///     enabled HTTPS capture saw "Uninstall failed" and the app never quit.
+    /// </remarks>
     internal static int RunCore(DesktopUninstallOptions options, Steps steps, Action<string> log)
     {
+        LastOutcome = RunCoreDetailed(options, steps, log);
+        // The parent process parses this line; it cannot see LastOutcome across the process boundary.
+        log(FormatResultLine(LastOutcome));
+        return LastOutcome.Completed ? 0 : 1;
+    }
+
+    /// <summary>What <see cref="RunCore"/> actually managed to do, for a caller that must report it.</summary>
+    /// <param name="Completed">Every step that applied to this platform finished without throwing.</param>
+    /// <param name="RemovedSomething">At least one thing was actually removed.</param>
+    /// <param name="FailedSteps">The steps that threw, in order.</param>
+    internal sealed record Outcome(bool Completed, bool RemovedSomething, IReadOnlyList<string> FailedSteps);
+
+    /// <summary>The most recent <see cref="Run"/> outcome. Read by the in-app caller for its toast.</summary>
+    internal static Outcome? LastOutcome { get; private set; }
+
+    /// <summary>
+    ///     Prefix of the single summary line the uninstaller writes to stdout. The in-app caller runs
+    ///     <c>--uninstall</c> as a child process, so it cannot read <see cref="LastOutcome"/>; it
+    ///     parses this line instead of guessing from an exit code.
+    /// </summary>
+    internal const string ResultMarker = "titanium-uninstall-result:";
+
+    /// <summary>Renders the summary line the parent parses. One line, no spaces in the step list.</summary>
+    internal static string FormatResultLine(Outcome outcome) =>
+        $"{ResultMarker} completed={outcome.Completed} removed={outcome.RemovedSomething} " +
+        $"failed={string.Join(",", outcome.FailedSteps)}";
+
+    /// <summary>
+    /// Reads the summary line out of the child's stdout, or null when it is absent (an older build,
+    /// or a crash before the line was written). Only the last marker line counts.
+    /// </summary>
+    internal static Outcome? ParseResultLine(string? stdout)
+    {
+        if (string.IsNullOrEmpty(stdout))
+            return null;
+
+        var line = stdout
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .LastOrDefault(static l => l.StartsWith(ResultMarker, StringComparison.Ordinal));
+        if (line is null)
+            return null;
+
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var token in line[ResultMarker.Length..]
+                     .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var split = token.Split('=', 2);
+            if (split.Length == 2)
+                fields[split[0]] = split[1];
+        }
+
+        var completed = fields.TryGetValue("completed", out var c)
+                        && string.Equals(c, "True", StringComparison.OrdinalIgnoreCase);
+        var removed = fields.TryGetValue("removed", out var r)
+                      && string.Equals(r, "True", StringComparison.OrdinalIgnoreCase);
+        var failed = fields.TryGetValue("failed", out var f) && !string.IsNullOrWhiteSpace(f)
+            ? f.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
+
+        return new Outcome(completed, removed, failed);
+    }
+
+    private static Outcome RunCoreDetailed(
+        DesktopUninstallOptions options, Steps steps, Action<string> log)
+    {
         var removed = false;
+        var failed = new List<string>();
 
         if (options.IsSandboxed)
         {
@@ -161,6 +239,7 @@ internal static class DesktopUninstall
             }
             catch (Exception ex)
             {
+                failed.Add("proxy");
                 log("Could not clear the system proxy: " + ex.Message);
             }
 
@@ -178,6 +257,7 @@ internal static class DesktopUninstall
             }
             catch (Exception ex)
             {
+                failed.Add("root");
                 log("Could not remove the root CA: " + ex.Message);
             }
         }
@@ -201,6 +281,7 @@ internal static class DesktopUninstall
             }
             catch (Exception ex)
             {
+                failed.Add("shortcuts");
                 log("Could not remove the app shortcuts: " + ex.Message);
             }
         }
@@ -213,11 +294,15 @@ internal static class DesktopUninstall
         }
         catch (Exception ex)
         {
+            failed.Add("files");
             log("Could not finish removing the app files: " + ex.Message);
         }
 
         log(steps.FinishHint);
-        return removed ? 0 : 1;
+
+        // Completing is not the same as having removed something: a machine that was already clean
+        // is a success, and only a step that actually failed is a failure.
+        return new Outcome(Completed: failed.Count == 0, RemovedSomething: removed, FailedSteps: failed);
     }
 
     internal static Steps CreateWindowsSteps() => new(

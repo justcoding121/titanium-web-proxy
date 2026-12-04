@@ -19,5 +19,8 @@
     <TextBlock x:Name="MessageText" TextWrapping="Wrap" VerticalAlignment="Center"
                AutomationProperties.AutomationId="ConfirmMessage" />
     </ScrollViewer>
+    <!-- Hidden unless the caller supplies a label. Unticked by default: only destructive choices use it. -->
+    <CheckBox x:Name="OptionBox" DockPanel.Dock="Bottom" IsVisible="False" Margin="0,12,0,0"
+              AutomationProperties.AutomationId="ConfirmOption" />
   </DockPanel>
 </Window>
