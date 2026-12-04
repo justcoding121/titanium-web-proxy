@@ -78,6 +78,11 @@ internal sealed class QuicFlow
 
     internal int StopsDelivered { get; private set; }
 
+    // Bumps when a read can make progress: new bytes became readable, a stream finished, or a stream reset.
+    private int _readerEpoch;
+
+    internal int ReaderEpoch => _readerEpoch;
+
     internal byte? FirstDelivered { get; private set; }
 
     internal int ReceivedCount
@@ -315,6 +320,7 @@ internal sealed class QuicFlow
         }
 
         long deliveredBefore = stream.Receive.End;
+        bool finishedBefore = stream.PeerFinished;
         if (!stream.Incoming.Push(offset, data, FlowControlError, stream.Receive, out error))
         {
             return false;
@@ -335,6 +341,11 @@ internal sealed class QuicFlow
         {
             stream.PeerFinished = true;
             stream.FinalSize = end;
+        }
+
+        if (stream.Receive.End > deliveredBefore || (fin && !finishedBefore))
+        {
+            _readerEpoch++;
         }
 
         return true;
@@ -433,6 +444,7 @@ internal sealed class QuicFlow
         stream.Reset = true;
         stream.FinalSize = finalSize;
         ResetsDelivered++;
+        _readerEpoch++;
         return true;
     }
 

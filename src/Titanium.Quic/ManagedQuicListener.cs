@@ -334,9 +334,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                                 try
                                 {
-                                    for (int i = 0; i < queued; i++)
+                                    int index = 0;
+                                    while (index < queued)
                                     {
-                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+                                        if (TryBatchable(_transport.QueuedDatagram(index), out Tracked? candidate) && candidate is Tracked batch)
+                                        {
+                                            int end = index + 1;
+                                            while (end < queued && SameSession(batch, _transport.QueuedDatagram(end)))
+                                            {
+                                                end++;
+                                            }
+
+                                            PathInfo path = batch.Session.CurrentPath();
+                                            batch.Session.HandleQueued(_transport, index, end - index, path, TimeProvider.System.GetUtcNow());
+                                            NoteTouched(touched, batch);
+                                            index = end;
+                                            continue;
+                                        }
+
+                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(index), _transport.QueuedRemote(index), cancellationToken).ConfigureAwait(false));
+                                        index++;
                                     }
                                 }
                                 finally
@@ -428,6 +445,25 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
 
         return udp.PlainDrainArmed;
+    }
+
+    // A short-header datagram for a live session can share the session gate with the datagrams behind it. Anything else
+    // (a new connection, a hello, a version reply) still goes through one datagram at a time, because that path can wait.
+    private bool TryBatchable(ReadOnlySpan<byte> datagram, out Tracked? tracked)
+    {
+        tracked = null;
+        if (!TryDestination(datagram, out _, out Tracked? known, out _) || known is null || known.Session.IsDisposed)
+        {
+            return false;
+        }
+
+        tracked = known;
+        return true;
+    }
+
+    private bool SameSession(Tracked tracked, ReadOnlySpan<byte> datagram)
+    {
+        return TryDestination(datagram, out _, out Tracked? known, out _) && ReferenceEquals(known, tracked);
     }
 
     private static void NoteTouched(List<Tracked> touched, Tracked? tracked)
@@ -543,7 +579,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     {
         tracked.Session.ReleaseAcknowledgement();
         await tracked.Session.FlushAsync().ConfigureAwait(false);
-        tracked.Session.NotifyStreams();
+        tracked.Session.NotifyStreamsIfNeeded();
         if (Expire(tracked))
         {
             await tracked.Session.FlushAsync().ConfigureAwait(false);
@@ -611,7 +647,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
             tracked[i].Session.Timeout(now);
             await tracked[i].Session.FlushAsync().ConfigureAwait(false);
-            tracked[i].Session.NotifyStreams();
+            tracked[i].Session.NotifyStreamsIfNeeded();
             if (Expire(tracked[i]))
             {
                 await tracked[i].Session.FlushAsync().ConfigureAwait(false);

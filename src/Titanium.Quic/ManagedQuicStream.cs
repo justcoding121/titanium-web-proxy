@@ -110,12 +110,12 @@ public sealed class ManagedQuicStream : Stream
     /// <param name="buffer">The bytes to send.</param>
     /// <param name="cancellationToken">A token that cancels the write.</param>
     /// <returns>A task that completes when the datagram has been sent.</returns>
-    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty)
         {
-            return;
+            return default;
         }
 
 #if QUIC_TRACE
@@ -126,9 +126,26 @@ public sealed class ManagedQuicStream : Stream
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
 #endif
-        await _session.FlushAsync().ConfigureAwait(false);
+        ValueTask flush = _session.FlushAsync();
+        if (flush.IsCompletedSuccessfully)
+        {
 #if QUIC_TRACE
-        QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
+            QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
+#endif
+            return default;
+        }
+
+        return WriteAwaitAsync(flush, buffer.Length);
+    }
+
+    private async ValueTask WriteAwaitAsync(ValueTask flush, int length)
+    {
+        await flush.ConfigureAwait(false);
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, length);
+#else
+        _ = _session;
+        _ = length;
 #endif
     }
 
@@ -299,7 +316,7 @@ public sealed class ManagedQuicStream : Stream
             return error is null ? new ValueTask<int>(result) : ValueTask.FromException<int>(error);
         }
 
-        internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        internal void Wake() => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
 
         void IThreadPoolWorkItem.Execute()
         {

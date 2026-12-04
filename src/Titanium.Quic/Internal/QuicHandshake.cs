@@ -335,6 +335,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int ResetsDelivered => _flow.ResetsDelivered;
 
+    internal int ReaderEpoch => _flow.ReaderEpoch;
+
     internal int StopsDelivered => _flow.StopsDelivered;
 
     public void Dispose()
