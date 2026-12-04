@@ -46,7 +46,8 @@ public class DesktopUninstallTests
     /// <summary>A recording set of steps, so the orchestration is asserted rather than the OS.</summary>
     private static (DesktopUninstall.Steps Steps, List<string> Calls) Recorder(
         bool rootRemoved = true, bool filesFinished = true, Exception? proxyThrows = null,
-        Exception? finishThrows = null, bool launchersRemoved = true, Exception? launcherThrows = null)
+        Exception? finishThrows = null, bool launchersRemoved = true, Exception? launcherThrows = null,
+        bool withLaunchers = true)
     {
         var calls = new List<string>();
         var steps = new DesktopUninstall.Steps(
@@ -69,13 +70,16 @@ public class DesktopUninstallTests
                 return filesFinished;
             },
             FinishHint: "finish-hint",
-            RemoveLaunchers: () =>
-            {
-                calls.Add("launchers");
-                if (launcherThrows is not null)
-                    throw launcherThrows;
-                return launchersRemoved;
-            });
+            // withLaunchers: false models the Windows flow, which has no launcher step at all.
+            RemoveLaunchers: withLaunchers
+                ? () =>
+                {
+                    calls.Add("launchers");
+                    if (launcherThrows is not null)
+                        throw launcherThrows;
+                    return launchersRemoved;
+                }
+                : null);
         return (steps, calls);
     }
 
@@ -151,7 +155,8 @@ public class DesktopUninstallTests
         CollectionAssert.AreEqual(LaunchersThenFiles, calls,
             "shortcuts are cleared before a file failure, not skipped by it");
         StringAssert.Contains(string.Join(" | ", lines), "Could not finish removing the app files");
-        Assert.AreEqual(0, code, "the launcher was removed, so something was removed");
+        Assert.AreEqual(1, code, "trashing failed, so the uninstall is not complete");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
     }
 
     [TestMethod]
@@ -167,7 +172,8 @@ public class DesktopUninstallTests
 
         CollectionAssert.AreEqual(LaunchersThenFiles, calls);
         StringAssert.Contains(string.Join(" | ", lines), "Could not remove the app shortcuts");
-        Assert.AreEqual(0, code, "the bundle was trashed, so something was removed");
+        Assert.AreEqual(1, code, "a throwing shortcut step means the flow did not complete");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "shortcuts");
     }
 
     [TestMethod]
@@ -254,8 +260,11 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void NothingRemoved_ReportsFailure()
+    public void NothingRemoved_IsSuccessBecauseNothingFailed()
     {
+        // Reporting failure for a clean machine was the Windows bug: nothing but the root CA ever
+        // set "removed", so a user who never enabled capture saw "Uninstall failed" and the app
+        // stayed open. Completing the flow is success; only a throwing step is a failure.
         DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
         var (steps, _) = Recorder(rootRemoved: false, filesFinished: false, launchersRemoved: false);
         DesktopUninstall.StepsForTests = steps;
@@ -263,8 +272,109 @@ public class DesktopUninstallTests
 
         var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
 
-        Assert.AreEqual(1, code, "nothing was removed, so the exit code must say so");
+        Assert.AreEqual(0, code, "nothing to remove is not a failure");
         StringAssert.Contains(string.Join(" | ", lines), "No Titanium root CA was found");
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.RemovedSomething);
+        Assert.IsTrue(DesktopUninstall.LastOutcome!.Completed);
+    }
+
+    [TestMethod]
+    public void Windows_CleanMachine_CompletesWithoutRemovingAnything()
+    {
+        // The exact Windows shape: the MSI owns the files, there is no launcher step, and with no
+        // root CA nothing sets "removed". This used to exit 1 and never reach ExitAsync.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false, withLaunchers: false);
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        Assert.AreEqual(0, code, "a clean Windows machine must not report a failed uninstall");
+        Assert.IsTrue(DesktopUninstall.LastOutcome!.Completed);
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.RemovedSomething);
+    }
+
+    [TestMethod]
+    public void AFailingStep_IsNonZero_EvenWhenSomethingElseWasRemoved()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder(finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        Assert.AreEqual(1, code, "a step that actually failed must be a failure");
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.Completed);
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
+    }
+
+    [TestMethod]
+    public void Outcome_NamesTheStepsThatFailed()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder(
+            proxyThrows: new InvalidOperationException("no proxy backend"),
+            finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        var failed = DesktopUninstall.LastOutcome!.FailedSteps.ToList();
+        CollectionAssert.Contains(failed, "proxy");
+        CollectionAssert.Contains(failed, "files");
+    }
+
+    [TestMethod]
+    public void ResultLine_RoundTripsThroughTheParser()
+    {
+        // The in-app caller cannot read LastOutcome across the process boundary, so it parses this.
+        var outcome = new DesktopUninstall.Outcome(
+            Completed: false, RemovedSomething: true, FailedSteps: ["proxy", "files"]);
+        var line = DesktopUninstall.FormatResultLine(outcome);
+
+        var parsed = DesktopUninstall.ParseResultLine("noise\n" + line + "\nmore noise");
+
+        Assert.IsNotNull(parsed);
+        Assert.IsFalse(parsed!.Completed);
+        Assert.IsTrue(parsed.RemovedSomething);
+        CollectionAssert.AreEqual(new[] { "proxy", "files" }, parsed.FailedSteps.ToArray());
+    }
+
+    [TestMethod]
+    public void ResultLine_NoFailedSteps_IsStillParseable()
+    {
+        var line = DesktopUninstall.FormatResultLine(
+            new DesktopUninstall.Outcome(Completed: true, RemovedSomething: false, FailedSteps: []));
+
+        var parsed = DesktopUninstall.ParseResultLine(line);
+
+        Assert.IsNotNull(parsed);
+        Assert.IsTrue(parsed!.Completed);
+        Assert.IsFalse(parsed.RemovedSomething);
+        Assert.AreEqual(0, parsed.FailedSteps.Count);
+    }
+
+    [TestMethod]
+    public void ResultLine_MissingOrEmpty_IsNull()
+    {
+        Assert.IsNull(DesktopUninstall.ParseResultLine(null));
+        Assert.IsNull(DesktopUninstall.ParseResultLine(""));
+        Assert.IsNull(DesktopUninstall.ParseResultLine("just some log output"));
+    }
+
+    [TestMethod]
+    public void Run_WritesTheResultLine()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
+
+        Assert.IsNotNull(
+            DesktopUninstall.ParseResultLine(string.Join('\n', lines)),
+            "the summary line must reach stdout for the parent to parse");
     }
 
     [TestMethod]
@@ -284,7 +394,9 @@ public class DesktopUninstallTests
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Could not clear the system proxy");
         StringAssert.Contains(text, "Could not finish removing the app files");
-        Assert.AreEqual(0, code, "the root was removed, so something was removed");
+        Assert.AreEqual(1, code, "two steps failed, so the run is not a success");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "proxy");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
     }
 
     [TestMethod]

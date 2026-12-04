@@ -46,13 +46,14 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        var confirmed = await SimpleConfirmDialog.ShowAsync(
+        var (confirmed, purgeData) = await SimpleConfirmDialog.ShowWithOptionAsync(
             owner,
             LanguageService.Get("menu.uninstall"),
             LanguageService.Get("uninstall.confirm"),
             accept: LanguageService.Get("uninstall.accept"),
             cancel: LanguageService.Get("common.cancel"),
-            height: 240).ConfigureAwait(true);
+            optionLabel: LanguageService.Get("uninstall.purgeOption"),
+            height: 280).ConfigureAwait(true);
         if (!confirmed)
             return;
 
@@ -79,31 +80,51 @@ public sealed partial class MainWindowViewModel
                 await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
             }
 
-            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exe,
-                ArgumentList = { "--uninstall" },
                 UseShellExecute = false,
-            });
+                // The uninstaller reports what it did on stdout; an exit code alone cannot say
+                // whether a clean machine or a failed step produced it.
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("--uninstall");
+            if (purgeData)
+                psi.ArgumentList.Add("--purge-data");
+
+            using var process = System.Diagnostics.Process.Start(psi);
             if (process is null)
             {
                 SetOutcomeStatus("Could not start the uninstaller.", StatusSeverity.Error, toastImportant: true);
                 return;
             }
 
-            // Wait for it, or the app reports success while the uninstall may still have failed.
+            // Read before waiting: a full pipe buffer would deadlock WaitForExit on a long run.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
-            if (process.ExitCode != 0)
+            var stdout = await stdoutTask.ConfigureAwait(true);
+            _ = await stderrTask.ConfigureAwait(true);
+
+            // LastOutcome belongs to the child process, so the outcome is parsed from its output.
+            var outcome = DesktopUninstall.ParseResultLine(stdout);
+            if (process.ExitCode != 0 || outcome is { Completed: false })
             {
+                // Report what failed, not an exit code: the code means nothing to a user, and the
+                // step name is what tells them whether anything is left to do by hand.
+                var failedSteps = outcome is { FailedSteps.Count: > 0 }
+                    ? string.Join(", ", outcome.FailedSteps)
+                    : "unknown";
                 SetOutcomeStatus(
-                    LanguageService.Format("uninstall.failed", process.ExitCode),
+                    LanguageService.Format("uninstall.partial", failedSteps),
                     StatusSeverity.Error,
                     toastImportant: true);
                 return;
             }
 
             SetOutcomeStatus(
-                LanguageService.Get("uninstall.ok"),
+                LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
                 StatusSeverity.Success,
                 toastImportant: true);
             await ExitAsync().ConfigureAwait(true);

@@ -33,6 +33,25 @@ public partial class SimpleConfirmDialog : Window
         string cancel,
         double height)
     {
+        var (accepted, _) = await ShowWithOptionAsync(
+            owner, title, message, accept, cancel, optionLabel: null, height).ConfigureAwait(false);
+        return accepted;
+    }
+
+    /// <summary>
+    /// Confirm dialog with one optional checkbox. The checkbox stays unticked, so a destructive
+    /// choice is always an explicit one.
+    /// </summary>
+    /// <returns>Whether the user accepted, and whether they ticked the checkbox.</returns>
+    public static async Task<(bool Accepted, bool OptionChecked)> ShowWithOptionAsync(
+        Window? owner,
+        string title,
+        string message,
+        string accept,
+        string cancel,
+        string? optionLabel,
+        double height = 240)
+    {
         var dialog = new SimpleConfirmDialog
         {
             Title = title,
@@ -42,14 +61,24 @@ public partial class SimpleConfirmDialog : Window
         dialog.AcceptButton.Content = accept;
         dialog.CancelButton.Content = cancel;
 
+        if (string.IsNullOrWhiteSpace(optionLabel))
+        {
+            dialog.OptionBox.IsVisible = false;
+        }
+        else
+        {
+            dialog.OptionBox.Content = optionLabel;
+            dialog.OptionBox.IsChecked = false;
+        }
+
         if (owner is null)
         {
             // Headless / no owner — treat as cancel (production always has a main window).
-            return false;
+            return (false, false);
         }
 
         await dialog.ShowDialog(owner);
-        return dialog._accepted;
+        return (dialog._accepted, dialog._accepted && dialog.OptionBox.IsChecked == true);
     }
 
     private void OnAccept(object? sender, RoutedEventArgs e)
