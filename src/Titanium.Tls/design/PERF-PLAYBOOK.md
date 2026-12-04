@@ -3272,3 +3272,7 @@ The methodology commit changes only the bulk job. It does not change handshake a
 | macmini | 117.01 KB | 210.69 KB | 93.7 KB |
 
 Bulk and the 100-byte cell stay at allocation parity (managed below platform). The handshake cell does not. That was true before `738854e0f` and it is true after it.
+
+### QUIC key update (RFC 9001 section 6)
+
+Key update is wire-visible protocol behaviour required by RFC 9001 sections 6.1 to 6.3, with the section 6.5 packet-number rule and the section 6.6 AEAD confidentiality limit. It is not a datapath optimisation. A 1-RTT packet whose Key Phase matches the current keys still opens with one `OpenFrom` on the current protector; the next keys are derived ahead of time and used only when that open fails. Header protection is not updated. The change does not alter transport parameters, connection-ID length, or Initial sizing, and it does not touch the benchmark job. It ships on every connection because a peer can initiate it. The AES-GCM confidentiality limit is 2^23 packets per key. When a further update is not possible, the connection closes with `AEAD_LIMIT_REACHED` (0x0f). The handshake, 100-byte, and bulk cells are unchanged by this record: the steady-state ratios above stand, and this unit did not re-run BenchmarkDotNet.

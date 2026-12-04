@@ -103,6 +103,8 @@ internal sealed class QuicLossRecovery
 
     internal bool HandshakeConfirmed { get; set; }
 
+    internal ulong? LargestAcked(QuicPacketKind kind) => _largestAcked[Space(kind)];
+
     internal int DeclaredLost { get; private set; }
 
     internal int InFlight

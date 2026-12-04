@@ -45,6 +45,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private QuicPacketProtector? _applicationRecv;
 
+    private QuicKeyUpdate? _keys;
+
+    private bool _aeadLimitClosed;
+
+    private ulong? _testConfidentialityLimit;
+
+    private ulong? _testIntegrityLimit;
+
     private readonly QuicIdentity _ids = new();
 
     private readonly QuicFlow _flow = new();
@@ -351,6 +359,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _initialRecv?.Dispose();
         _handshakeSend?.Dispose();
         _handshakeRecv?.Dispose();
+        _keys?.Dispose();
+        _keys = null;
         _applicationSend?.Dispose();
         _applicationRecv?.Dispose();
         CryptographicOperations.ZeroMemory(_secretScratch);
@@ -630,7 +640,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _openError = 0;
         QuicPacketProtector? protector = Protector(kind, send: false);
         byte firstByte = 0;
-        if (protector is null
+        if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
+        {
+            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, out packetNumber, out plaintextLength, out firstByte, _now, _loss.CurrentProbeTimeout(), out _openError))
+            {
+                packetNumber = 0;
+                plaintextLength = 0;
+                return false;
+            }
+
+            _applicationSend = _keys.Send;
+            _applicationRecv = _keys.Recv;
+        }
+        else if (protector is null
             || !protector.OpenFrom(packet, packetNumberOffset, Largest(kind), out packetNumber, plaintext, out plaintextLength, out firstByte))
         {
             packetNumber = 0;
@@ -706,6 +728,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 {
                     MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
                     return false;
+                }
+
+                if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
+                {
+                    _keys.ObserveAcknowledgement(_now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.CurrentProbeTimeout());
                 }
 
                 ObservePathMtu();
@@ -1103,9 +1130,41 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 QuicPacketKind.OneRtt => _pnApplication,
                 _ => _pnInitial,
             };
+            bool keyPhase = false;
+            if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
+            {
+                if (!IsClosed)
+                {
+                    if (!_keys.PrepareSend(number, _now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.HandshakeConfirmed, _loss.CurrentProbeTimeout(), out ulong limitError))
+                    {
+                        _aeadLimitClosed = true;
+                        if (shared)
+                        {
+                            RewindFlight(flightAt);
+                        }
+
+                        MarkClosed(limitError, send: false);
+                        return 0;
+                    }
+                }
+                else if (!_keys.CanSealOneMore())
+                {
+                    if (shared)
+                    {
+                        RewindFlight(flightAt);
+                    }
+
+                    return 0;
+                }
+
+                protector = _keys.Send;
+                _applicationSend = protector;
+                keyPhase = _keys.SendPhase;
+            }
+
             Span<byte> sealDest = shared ? packet.AsSpan(flightAt) : packet;
             int written = kind == QuicPacketKind.OneRtt
-                ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector)
+                ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector, keyPhase)
                 : QuicPackets.SealLong(sealDest, kind, DestinationId(), _localId, number, payload, protector, minimumDatagram, _initialToken);
             if (written == 0)
             {
@@ -1148,6 +1207,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
             else if (kind == QuicPacketKind.OneRtt)
             {
+                if (_keys is { Ready: true })
+                {
+                    _keys.NoteSealed(number);
+                }
+
                 _pnApplication++;
             }
             else
@@ -1168,6 +1232,41 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    internal bool SendKeyPhase => _keys is not null && _keys.SendPhase;
+
+    internal void SetAeadLimitsForTests(ulong confidentiality, ulong integrity)
+    {
+        _testConfidentialityLimit = confidentiality;
+        _testIntegrityLimit = integrity;
+        ApplyTestLimits();
+    }
+
+    /// <summary>RFC 9001 section 6.1. False until the handshake is confirmed and the current phase has been acknowledged, and three probe timeouts have passed since that acknowledgement when this is not the first update.</summary>
+    internal bool TryInitiateKeyUpdate()
+    {
+        if (_keys is not { Ready: true } || IsClosed || _aeadLimitClosed)
+        {
+            return false;
+        }
+
+        if (!_keys.TryInitiate(_now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.HandshakeConfirmed, _loss.CurrentProbeTimeout(), _pnApplication))
+        {
+            return false;
+        }
+
+        _applicationSend = _keys.Send;
+        _applicationRecv = _keys.Recv;
+        return true;
+    }
+
+    private void ApplyTestLimits()
+    {
+        if (_keys is not null && _testConfidentialityLimit is ulong confidentiality && _testIntegrityLimit is ulong integrity)
+        {
+            _keys.SetLimits(confidentiality, integrity);
+        }
+    }
+
     private void InstallSecrets()
     {
         Span<byte> secret = _secretScratch;
@@ -1183,12 +1282,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (_applicationSend is null && Copy(application: true, client: _client, secret))
         {
-            _applicationSend = QuicPacketProtector.FromSecret(secret);
+            _keys ??= new QuicKeyUpdate();
+            ApplyTestLimits();
+            _keys.InstallSend(secret);
+            _applicationSend = _keys.Send;
         }
 
         if (_applicationRecv is null && Copy(application: true, client: !_client, secret))
         {
-            _applicationRecv = QuicPacketProtector.FromSecret(secret);
+            _keys ??= new QuicKeyUpdate();
+            ApplyTestLimits();
+            _keys.InstallRecv(secret);
+            _applicationRecv = _keys.Recv;
         }
 
         CryptographicOperations.ZeroMemory(secret);

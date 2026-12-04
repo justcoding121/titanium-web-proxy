@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using Titanium.Tls;
 
 namespace Titanium.Quic;
 
@@ -52,6 +53,18 @@ internal sealed class QuicPacketProtector : IDisposable
         var protector = new QuicPacketProtector(key, iv, header);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(header);
+        return protector;
+    }
+
+    /// <summary>Key and IV from a traffic secret, with the header-protection key supplied. RFC 9001 section 6.1 keeps that key across an update.</summary>
+    internal static QuicPacketProtector FromTraffic(ReadOnlySpan<byte> trafficSecret, ReadOnlySpan<byte> headerProtection)
+    {
+        Span<byte> key = stackalloc byte[16];
+        Span<byte> iv = stackalloc byte[12];
+        TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, trafficSecret, "quic key"u8, ReadOnlySpan<byte>.Empty, key);
+        TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, trafficSecret, "quic iv"u8, ReadOnlySpan<byte>.Empty, iv);
+        var protector = new QuicPacketProtector(key, iv, headerProtection);
+        CryptographicOperations.ZeroMemory(key);
         return protector;
     }
 
@@ -238,6 +251,75 @@ internal sealed class QuicPacketProtector : IDisposable
         return true;
     }
 
+    /// <summary>Removes header protection and recovers the packet number. The packet bytes are left unchanged.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool ReadShortHeader(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, Span<byte> unprotectedHeader, out int headerLength, out ulong packetNumber, out bool keyPhase)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        headerLength = 0;
+        packetNumber = 0;
+        keyPhase = false;
+        if (packetNumberOffset < 1 || packet.Length < packetNumberOffset + 4 + 16)
+        {
+            return false;
+        }
+
+        int copyLength = packetNumberOffset + 4;
+        if (unprotectedHeader.Length < copyLength)
+        {
+            return false;
+        }
+
+        packet[..copyLength].CopyTo(unprotectedHeader);
+        if (!_header.Remove(unprotectedHeader[..copyLength], packetNumberOffset, packet.Slice(copyLength, 16)))
+        {
+            return false;
+        }
+
+        int packetNumberLength = (unprotectedHeader[0] & 0x03) + 1;
+        if (packet.Length < packetNumberOffset + packetNumberLength + 16)
+        {
+            return false;
+        }
+
+        if (!QuicPacketNumber.TryDecode(largest, unprotectedHeader.Slice(packetNumberOffset, packetNumberLength), out packetNumber))
+        {
+            return false;
+        }
+
+        headerLength = packetNumberOffset + packetNumberLength;
+        keyPhase = (unprotectedHeader[0] & 0x04) != 0;
+        return true;
+    }
+
+    /// <summary>Decrypts the body under this protector's key. The header span is the unprotected header, which is the AEAD additional data.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool DecryptBody(ReadOnlySpan<byte> packet, ReadOnlySpan<byte> unprotectedHeader, int headerLength, ulong packetNumber, Span<byte> plaintext, out int plaintextLength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        plaintextLength = 0;
+        if (headerLength < 1 || packet.Length < headerLength + 16)
+        {
+            return false;
+        }
+
+        int cipherLength = packet.Length - headerLength - 16;
+        if (cipherLength < 0 || plaintext.Length < cipherLength || unprotectedHeader.Length < headerLength)
+        {
+            return false;
+        }
+
+        Span<byte> nonce = stackalloc byte[12];
+        Nonce(packetNumber, nonce);
+        if (!Decrypt(nonce, packet.Slice(headerLength, cipherLength), packet[^16..], plaintext[..cipherLength], unprotectedHeader[..headerLength]))
+        {
+            return false;
+        }
+
+        plaintextLength = cipherLength;
+        return true;
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -359,7 +441,8 @@ internal static class QuicPackets
         ReadOnlySpan<byte> destinationId,
         ulong packetNumber,
         ReadOnlySpan<byte> payload,
-        QuicPacketProtector protector)
+        QuicPacketProtector protector,
+        bool keyPhase = false)
     {
         const int packetNumberLength = 2;
         int headerLength = 1 + destinationId.Length + packetNumberLength;
@@ -369,6 +452,10 @@ internal static class QuicPackets
         }
 
         destination[0] = (byte)(0x40 | (packetNumberLength - 1));
+        if (keyPhase)
+        {
+            destination[0] |= 0x04;
+        }
         destinationId.CopyTo(destination[1..]);
         int at = 1 + destinationId.Length;
         for (int i = 0; i < packetNumberLength; i++)
