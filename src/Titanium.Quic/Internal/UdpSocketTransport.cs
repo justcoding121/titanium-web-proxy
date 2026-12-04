@@ -305,80 +305,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
     private const int CoalescedMessages = 16;
 
-    public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+    public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         if (datagram.Length > MaximumDatagramSize)
         {
             throw new ArgumentOutOfRangeException(nameof(datagram));
         }
 
-        // A non-blocking SendTo that the buffer accepts finishes here. The async machine is only for a full buffer or a socket that is not the Windows one.
-        if (_windowsSend && _send.Wait(0, cancellationToken))
-        {
-            bool release = true;
-            try
-            {
-                SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
-                    ? kept
-                    : _sendAddress = new SocketAddress(destination.AddressFamily);
-                Write(address, destination);
-                if (QuicPathCounters.Enabled)
-                {
-                    QuicPathCounters.Send(1);
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                ClearSegmentFor(datagram.Length);
-                if (TrySendNow(datagram.Span, address, out int sentNow))
-                {
-                    return new ValueTask<int>(sentNow);
-                }
-
-                release = false;
-                return SendAfterWouldBlockAsync(datagram, address, cancellationToken);
-            }
-            catch (SocketException e) when (_macSearch && datagram.Length is > QuicPathMtu.Base and <= ProbeCeiling && e.SocketErrorCode == SocketError.MessageSize)
-            {
-                return new ValueTask<int>(0);
-            }
-            catch (NullReferenceException)
-            {
-                return new ValueTask<int>(0);
-            }
-            finally
-            {
-                if (release)
-                {
-                    _send.Release();
-                }
-            }
-        }
-
-        return SendSlowAsync(datagram, destination, cancellationToken);
-    }
-
-    private async ValueTask<int> SendAfterWouldBlockAsync(ReadOnlyMemory<byte> datagram, SocketAddress address, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await _socket.SendToAsync(datagram, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
-        }
-        catch (SocketException e) when (_macSearch && datagram.Length is > QuicPathMtu.Base and <= ProbeCeiling && e.SocketErrorCode == SocketError.MessageSize)
-        {
-            return 0;
-        }
-        catch (NullReferenceException)
-        {
-            return 0;
-        }
-        finally
-        {
-            _send.Release();
-        }
-    }
-
-    private async ValueTask<int> SendSlowAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
-    {
         if (!(_windowsSend && _send.Wait(0, cancellationToken)))
         {
             await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -426,11 +359,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    public async ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
         if (_windowsSend && datagrams.Length > 1)
         {
-            return SendBatchWindowsAsync(datagrams, destination, cancellationToken);
+            return await SendBatchWindowsAsync(datagrams, destination, cancellationToken).ConfigureAwait(false);
         }
 
         if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int bytes))
@@ -440,29 +373,14 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                 QuicPathCounters.Send(datagramsSent);
             }
 
-            if (datagramsSent == datagrams.Length)
+            for (int i = datagramsSent; i < datagrams.Length; i++)
             {
-                return new ValueTask<int>(bytes);
+                bytes += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
             }
 
-            return SendBatchRemainderAsync(datagrams, datagramsSent, bytes, destination, cancellationToken);
+            return bytes;
         }
 
-        return SendEachAsync(datagrams, destination, cancellationToken);
-    }
-
-    private async ValueTask<int> SendBatchRemainderAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int sentDatagrams, int bytes, IPEndPoint destination, CancellationToken cancellationToken)
-    {
-        for (int i = sentDatagrams; i < datagrams.Length; i++)
-        {
-            bytes += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
-        }
-
-        return bytes;
-    }
-
-    private async ValueTask<int> SendEachAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
-    {
         int sent = 0;
         for (int i = 0; i < datagrams.Length; i++)
         {

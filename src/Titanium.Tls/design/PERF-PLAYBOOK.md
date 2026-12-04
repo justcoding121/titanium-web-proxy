@@ -3052,4 +3052,37 @@ Platform allocation stayed 117.03 KB on every launch. The published 1.008 at `cb
 
 **Bulk did not regress.** Windows, this PC, `probe quic-cell managed 8 20 0 0`, three windows, the patched tree and a clean `bd5fabeba` worktree alternating. Operation median 268.2, 270.5, 274.9 against 272.2, 274.2, 272.4. The medians are 270.5 and 272.4. `receive-from` is 40.6 against 40.5 to 40.6, and client wakes are 6.5 against 6.5, so the drain still runs and the client still batches. macmini, same probe, load 3.5 to 3.8 with the wallpaper extension on the CPU: `receive-from` 44.8, 45.0, 45.0 against 44.9, 45.4, 45.3, client wakes 2.5 against 2.5, listener datagrams 48.2 against 48.3. The wall times on that machine scattered by more than the effect (operation median 422.2, 393.0, 431.6 against 437.9, 345.8, 339.6) while the wire counts matched, so the quiet Windows cell is the regression check.
 
-**Unit gate, this tree, before the commit.** Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini and macmini follow in the pushed tree, because the three files are shared. Named and inside the Windows run: `ADroppedPacketIsRetransmitted`, `ADroppedDatagramIsRetransmittedAndTheHandshakeCompletes`, `TwoPeersSendingAtOnceKeepTheirOwnBytes`, `OneBusyPeerDoesNotStarveAnotherOnTheSameListener`, `TheHandshakeTimerStillFiresWhileAnotherPeerKeepsTheSocketBusy`, `APeerThatRebindsItsSourceAddressKeepsItsConnection`, `TheLossTimerAdvancesPastNow`, `TheProbeTimerAdvancesPastNow`, `TheIdleTimerClearsOnceTheConnectionTimesOut`, and `TheAckPacedTimerAdvancesPastNow`.
+**Unit gate.** `Titanium.Quic.Tests` Release, `TestCategory!=Slow&TestCategory!=Perf`, one run at a time. Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini, on the tree that contains this gate, the same 251 and 251. macmini, detached at this commit, native `dotnet`, `DYLD_LIBRARY_PATH=/opt/homebrew/lib`, the same 251 and 251. The shared checkouts were not checked out, reset, or cleaned. Named and inside those runs: `ADroppedPacketIsRetransmitted`, `ADroppedDatagramIsRetransmittedAndTheHandshakeCompletes`, `TwoPeersSendingAtOnceKeepTheirOwnBytes`, `OneBusyPeerDoesNotStarveAnotherOnTheSameListener`, `TheHandshakeTimerStillFiresWhileAnotherPeerKeepsTheSocketBusy`, `APeerThatRebindsItsSourceAddressKeepsItsConnection`, `TheLossTimerAdvancesPastNow`, `TheProbeTimerAdvancesPastNow`, `TheIdleTimerClearsOnceTheConnectionTimesOut`, and `TheAckPacedTimerAdvancesPastNow`.
+
+## Step 4b, part 2: ThreadPool wake and lock trim (reverted)
+
+**Label: datapath, fingerprint-neutral. Reverted.** No transport parameter, connection id, Initial size, or acknowledgement-threshold change. The acknowledgement threshold stays 2. `QuicManagedAesGcm` was not touched. `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount`, and `OperationsPerInvoke` were not touched. The attempt is `cb26e2305`. This section's commit reverts it. The bar is the operation median of `probe quic-cell` improving at least 3% against the Step 4a figure of 123.5 µs, with the 100-byte cell and the handshake inside 1% and allocation not rising. The plan priced the addressable part at about 1.7 µs. A result under 3% is a revert.
+
+**What the four changes were.** The client loop notifies streams once, and only when bytes became readable or the stream or connection closed or reset. `ManagedQuicStream.ReadOp.Wake` queues with `preferLocal: true` and stays on the ThreadPool. Consecutive queued datagrams for one established session are handled under one session-gate acquisition, including the acknowledgement release. `WriteAsync`, `FlushAsync`, and `SendBatchAsync` return a completed task when `sendmmsg` or a non-blocking `SendTo` finishes immediately, so that path does not build the three async state machines.
+
+**linuxmini Tier 1.** All 12 CPUs on `powersave` (`not_powersave=0`) before the run and again after it. Load was recorded before every window. It started at 0.46 and climbed to 3.99; it did not enter the 14-to-21 band. Both arms are detached worktrees of the drain-gate commit. The after tree has the patch. The shared checkout stayed at `bd5fabeba` and was not checked out, reset, or cleaned. `TITANIUM_UDP_OFFLOAD`, `TITANIUM_MANAGED_AESGCM`, and `TITANIUM_QUIC_PLATFORM_LISTENER` were unset. The arms alternated, before then after, three windows.
+
+`probe quic-cell managed 8 20 0 0`. Listener datagrams stayed 48.2. `receive-from` stayed 0. Reader notifies fell from 17.0 to 6.1, which is the dirty-only wake. Acknowledgement-only datagrams rose from 5.2 to 8.6 on every window, and sent datagrams rose from 53.5 to 56.9. The threshold constant did not change. Releasing the hold at the end of each same-session group is what sent the extra acknowledgements.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Wall, µs | 150.7, 140.1, 133.0 | 141.1, 136.7, 136.1 |
+| Operation median, µs | 138.4, 136.6, 128.9 | 136.0, 132.4, 131.6 |
+| **Median of medians** | **136.6** | **132.4** |
+| Against 123.5 µs |  | **+7.2%** |
+| Operation p95, µs | 218.0, 174.8, 166.6 | 180.8, 172.4, 170.8 |
+| **Median p95** | **174.8** | **172.4** |
+| Allocation, bytes | 66,286, 66,245, 66,264 | 66,600, 66,580, 66,580 |
+| Thread-pool items | 30.0, 30.3, 30.0 | 30.6, 30.3, 30.4 |
+
+This session's parent arm measured 136.6 µs, not the historical 123.5 µs. The paired change is −3.1% (136.6 to 132.4). Against the stated 123.5 µs the after median is 132.4 µs, which is 7.2% slower, not 3% faster. The p95 median moved 174.8 µs to 172.4 µs, against the historical 161.1 µs. Allocation rose on every window (66,264 to 66,580 bytes). Thread-pool items stayed at 30.4 against 30.3. The 1.7 µs the plan priced is the size of the result, and it is under the bar.
+
+`probe quic-loop managed bulk 5`. Median 151.5 µs to 155.6 µs. The windows are 146.3, 155.2, 151.5 against 155.6, 342.3, 153.2. The 342.3 µs window ran at load 3.77 and completed half as many operations. Bytes per op 66,318, 66,340, 66,345 against 66,619, 66,674, 66,652.
+
+`probe quic-loop managed small 5`. Median 26.0 µs to 26.3 µs (**+1.2%**). The windows are 26.0, 26.2, 26.0 against 26.3, 26.3, 25.9. Allocation stayed 66,130 bytes. Thread-pool items stayed 6.0 to 6.1.
+
+`probe quic-handshake managed 5`. Median 1,125.2 µs to 1,098.5 µs (−2.4%, a gain). The windows are 1,109.2, 1,125.2, 1,131.3 against 1,091.4, 1,111.0, 1,098.5. Allocation 159,138, 159,389, 161,387 against 159,368, 159,818, 159,686.
+
+**Unit gate, the attempt, before the revert.** Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini, in the detached after worktree, the same 251 and 251. Named and inside that run: `ADroppedPacketIsRetransmitted`, `ADroppedDatagramIsRetransmittedAndTheHandshakeCompletes`, `TwoPeersSendingAtOnceKeepTheirOwnBytes`, `OneBusyPeerDoesNotStarveAnotherOnTheSameListener`, `TheHandshakeTimerStillFiresWhileAnotherPeerKeepsTheSocketBusy`, `APeerThatRebindsItsSourceAddressKeepsItsConnection`, `TheLossTimerAdvancesPastNow`, `TheProbeTimerAdvancesPastNow`, `TheIdleTimerClearsOnceTheConnectionTimesOut`, and `TheAckPacedTimerAdvancesPastNow`.
+
+**Decision.** Reverted. The cell median is 132.4 µs against the required 123.5 µs (+7.2%, and the same-session pair is only −3.1%). The 100-byte cell moved 26.0 µs to 26.3 µs (+1.2%). Allocation rose by about 300 bytes on every bulk window. Thread-pool items stayed at 30.4. The extra acknowledgement datagrams are the wire change that came with the grouped release. The priced 1.7 µs did not clear 3%.

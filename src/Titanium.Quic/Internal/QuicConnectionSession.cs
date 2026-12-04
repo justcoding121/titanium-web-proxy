@@ -175,43 +175,6 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
-    /// <summary>
-    /// Hands consecutive datagrams of one session to the core under a single gate acquisition, then releases the acknowledgement hold once.
-    /// </summary>
-    internal void HandleQueued(IUdpPacketTransport transport, int start, int count, in PathInfo path, DateTimeOffset now)
-    {
-        lock (_gate)
-        {
-            if (_disposed || count <= 0)
-            {
-                return;
-            }
-
-            _core.HoldAcknowledgement();
-            for (int i = 0; i < count; i++)
-            {
-                if (_disposed)
-                {
-                    break;
-                }
-
-                ReadOnlySpan<byte> datagram = transport.QueuedDatagram(start + i);
-                _core.HandleDatagram(now, datagram, path);
-                ObserveHandshake();
-                if (!_pathProbeDone)
-                {
-                    _pathProbeBytes += datagram.Length;
-                    AdvancePathMtu();
-                }
-            }
-
-            if (!_disposed)
-            {
-                _core.ReleaseAcknowledgement();
-            }
-        }
-    }
-
     // The search for a larger datagram starts when the handshake is done and runs on the acknowledgements that come back, one probe at a time. The
     // transport names the largest size it may try (zero for none), so a path that cannot take more than the base size is never probed.
     private int _pathProbeLimit = -1;
@@ -512,11 +475,9 @@ internal sealed class QuicConnectionSession : IDisposable
         return FlushQueuedAsync(buffer, slices, count, more, flightHeld);
     }
 
-    // A send that the socket accepts immediately must not build the async state machine. The machine starts only when a send waits.
-    private ValueTask FlushQueuedAsync(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count, bool more, bool flightHeld)
+    private async ValueTask FlushQueuedAsync(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count, bool more, bool flightHeld)
     {
         int high = count;
-        bool handed = false;
         try
         {
             while (true)
@@ -524,55 +485,19 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
                 QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
 #endif
-                ValueTask<int> send = count == 1
-                    ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
-                    : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);
-                if (!send.IsCompletedSuccessfully)
+                if (count == 1)
                 {
-                    handed = true;
-                    return FlushQueuedAwaitAsync(send, buffer, slices, count, high, more, flightHeld);
+                    await _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token).ConfigureAwait(false);
                 }
 
-                send.GetAwaiter().GetResult();
 #if QUIC_TRACE
                 QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, count);
 #endif
-                if (!more)
-                {
-                    return default;
-                }
 
-                count = Drain(ref buffer, slices, out more, ref flightHeld);
-                if (count > high)
-                {
-                    high = count;
-                }
-
-                if (count == 0)
-                {
-                    return default;
-                }
-            }
-        }
-        finally
-        {
-            if (!handed)
-            {
-                FinishFlush(buffer, slices, high, flightHeld);
-            }
-        }
-    }
-
-    private async ValueTask FlushQueuedAwaitAsync(ValueTask<int> send, byte[]? buffer, ReadOnlyMemory<byte>[] slices, int count, int high, bool more, bool flightHeld)
-    {
-        try
-        {
-            while (true)
-            {
-                await send.ConfigureAwait(false);
-#if QUIC_TRACE
-                QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, count);
-#endif
                 if (!more)
                 {
                     return;
@@ -588,29 +513,17 @@ internal sealed class QuicConnectionSession : IDisposable
                 {
                     return;
                 }
-
-#if QUIC_TRACE
-                QuicTrace.Record(QuicTrace.TraceKind.SendBegin, LocalEndPoint.Port, count);
-#endif
-                send = count == 1
-                    ? _transport.SendAsync(slices[0], RemoteEndPoint, _stop.Token)
-                    : _transport.SendBatchAsync(slices.AsMemory(0, count), RemoteEndPoint, _stop.Token);
             }
         }
         finally
         {
-            FinishFlush(buffer, slices, high, flightHeld);
-        }
-    }
-
-    private void FinishFlush(byte[]? buffer, ReadOnlyMemory<byte>[] slices, int high, bool flightHeld)
-    {
-        ReturnDrainBuffers(buffer, slices, high);
-        if (flightHeld)
-        {
-            lock (_gate)
+            ReturnDrainBuffers(buffer, slices, high);
+            if (flightHeld)
             {
-                _core.EndFlightSend();
+                lock (_gate)
+                {
+                    _core.EndFlightSend();
+                }
             }
         }
     }
@@ -669,31 +582,6 @@ internal sealed class QuicConnectionSession : IDisposable
         // The array must not keep a closed stream alive.
         Array.Clear(streams, 0, count);
         Volatile.Write(ref _notifyScratch, streams);
-    }
-
-    private int _notifiedEpoch;
-
-    private bool _notifiedClosed;
-
-    // A datagram that delivered nothing must not wake a parked reader. The epoch moves when bytes, a finish, or a reset arrive.
-    internal void NotifyStreamsIfNeeded()
-    {
-        int epoch;
-        bool closed;
-        lock (_gate)
-        {
-            epoch = _core.ReaderEpoch;
-            closed = _core.IsClosed;
-            if (epoch == _notifiedEpoch && closed == _notifiedClosed)
-            {
-                return;
-            }
-
-            _notifiedEpoch = epoch;
-            _notifiedClosed = closed;
-        }
-
-        NotifyStreams();
     }
 
     internal void SignalClosedHandshake()
@@ -892,6 +780,7 @@ internal sealed class QuicConnectionSession : IDisposable
             await FlushAsync().ConfigureAwait(false);
             while (!cancellationToken.IsCancellationRequested)
             {
+                NotifyStreams();
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 DateTimeOffset? due = NextTimeout();
                 TimeSpan? armed = null;
@@ -908,7 +797,6 @@ internal sealed class QuicConnectionSession : IDisposable
                         // The core moves its next deadline past now, so the next pass reads a future one.
                         immediate++;
                         Timeout(now);
-                        NotifyStreamsIfNeeded();
                         await FlushAsync().ConfigureAwait(false);
                         continue;
                     }
@@ -973,7 +861,7 @@ internal sealed class QuicConnectionSession : IDisposable
                         QuicPathCounters.ClientPass(taken);
                     }
 
-                    NotifyStreamsIfNeeded();
+                    NotifyStreams();
                     await FlushAsync().ConfigureAwait(false);
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
@@ -982,7 +870,6 @@ internal sealed class QuicConnectionSession : IDisposable
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
                     Timeout(TimeProvider.System.GetUtcNow());
-                    NotifyStreamsIfNeeded();
                     await FlushAsync().ConfigureAwait(false);
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
