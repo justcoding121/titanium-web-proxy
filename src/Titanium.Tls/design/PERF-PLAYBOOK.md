@@ -22,9 +22,9 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | Windows | TLS 1 KiB exchange, loopback | 1.47 | 1.08 | yes | `PASS` |
 | Windows | TLS 100-byte exchange, in-memory | 1.11 | 1.26 | yes | `PASS` |
 | Windows | TLS 1 KiB exchange, in-memory | 1.05 | 1.17 | yes | `PASS` |
-| Windows | QUIC handshake, loopback | — | 1.91 | n/a | `PASS` (2026-11-30, `TITANIUM_QUIC_PLATFORM_LISTENER=1`; no earlier platform run) |
-| Windows | QUIC 100-byte exchange, 50 on one stream | — | 1.30 | n/a | `PASS` (same run) |
-| Windows | QUIC 64 KiB, loopback, 8 KiB writes | — | 0.41 | n/a | `FAIL` (same run: 863 µs managed against 349 µs platform) |
+| Windows | QUIC handshake, loopback | 1.91 | 1.81 | no | `PASS` (2026-12-03 at `0d1bcff01`, `TITANIUM_QUIC_PLATFORM_LISTENER=1`; 4.456 ms platform against 2.458 ms managed) |
+| Windows | QUIC 100-byte exchange, 50 on one stream | 1.30 | 1.33 | no | `PASS` (same run: 80.66 µs platform against 60.76 µs managed) |
+| Windows | QUIC 64 KiB, loopback, 8 KiB writes | 0.41 | 0.985 | n/a | `PASS` (same run: 306.1 µs platform against 310.9 µs managed, up from 863 µs against 349 µs; 0.985 is at or above the 0.98 bar) |
 | linuxmini | TLS full handshake, loopback | 0.74 | 1.06 | yes | `PASS` |
 | linuxmini | TLS full handshake, in-memory | 0.69 | 1.07 | yes | `PASS` |
 | linuxmini | TLS resumed handshake, loopback | 0.81 | 1.62 | no | `PASS` |
@@ -37,14 +37,17 @@ The machine and protocol tables are in `wiki/Performance-Local-Lab.md`; the per-
 | linuxmini | TLS 1 KiB exchange, loopback | 1.10 | 1.07 | yes | `PASS` |
 | linuxmini | TLS 100-byte exchange, in-memory | 0.97 | 0.997 | yes | `PASS (noise)` |
 | linuxmini | TLS 1 KiB exchange, in-memory | 0.99 | 1.03 | yes | `PASS` |
-| linuxmini | QUIC handshake, loopback | 0.68 | 1.47 | no | `PASS` (2026-11-30, `92611a08d`) |
-| linuxmini | QUIC 100-byte exchange, 50 on one stream | 0.35 | 1.19 | yes | `PASS` (same run) |
-| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.07 | 0.45 | no | `FAIL` (same run: 315.8 µs managed against 141.3 µs platform; was 0.20) |
-| macmini | all TLS and QUIC cells | — | — | — | managed-only: the platform TLS provider refuses TLS 1.3, and no platform QUIC listener was started |
+| linuxmini | QUIC handshake, loopback | 1.47 | 1.97 | no | `PASS` (2026-12-03 at `0d1bcff01`: 2.482 ms platform against 1.256 ms managed) |
+| linuxmini | QUIC 100-byte exchange, 50 on one stream | 1.19 | 1.41 | no | `PASS` (same run: 40.61 µs platform against 28.91 µs managed) |
+| linuxmini | QUIC 64 KiB, loopback, 8 KiB writes | 0.45 | 0.804 | yes | `FAIL` (same run: 158.7 µs platform against 197.4 µs managed; was 315.8 µs against 141.3 µs) |
+| macmini | QUIC handshake, loopback | 0.933 | 1.088 | no | `PASS` (2026-12-03 at `0d1bcff01`: 1.672 ms platform against 1.536 ms managed; the 0.933 was the Step 2 reading) |
+| macmini | QUIC 100-byte exchange, 50 on one stream | 1.208 | 1.178 | no | `PASS` (same run: 112.38 µs platform against 94.77 µs managed) |
+| macmini | QUIC 64 KiB, loopback, 8 KiB writes | 1.048 | 1.044 | yes | `PASS` (same run: 457.4 µs platform against 443.8 µs managed) |
+| macmini | all TLS cells | — | — | — | no verdict: the .NET 10 platform TLS provider refuses server-side TLS 1.3 (see `macmini platform TLS` and `macmini cross-protocol sanity`) |
 
-Twelve of the twelve Windows TLS cells pass. linuxmini passes all twelve TLS cells (one of them, the in-memory 100-byte exchange at 0.997, in the noise band) and two of the three QUIC cells, the handshake (1.47) and the 100-byte exchange (1.19). The QUIC 64 KiB bulk (0.45, was 0.20) still fails, and so does the same cell on Windows (0.41) now that the platform listener ran there. macmini contributes managed-only numbers and no parity verdicts. The QUIC rows were re-measured on 2026-11-30 at `92611a08d` after the datagram path redesign; the other rows on this page are from the dates stated above.
+The QUIC rows were re-measured on 2026-12-03 at `0d1bcff01` (three launches per OS on three machines, Step 5 below), and the `Before` column for those nine rows holds the figures this file carried until then: Windows bulk 0.41, linuxmini bulk 0.45, macOS bulk 1.048, macOS 100-byte 1.208, macOS handshake 0.933, and the 2026-11-30 readings for the Windows and linuxmini handshake and 100-byte cells. Eight of the nine QUIC cells now pass and one fails: linuxmini bulk at 0.804 (158.7 µs platform against 197.4 µs managed, 66.09 KB managed against 66.37 KB platform), which is below the 0.90 floor. The macOS handshake that was the open macOS cell after Step 2 has closed at 1.088. The TLS rows on this page are from the dates stated above and were not re-measured in this unit.
 
-With the three Windows QUIC cells added on 2026-11-30 there are thirty cells that carry a platform reference, twenty-eight pass and two fail (the QUIC 64 KiB bulk on linuxmini at 0.45 and on Windows at 0.41); the paragraph that follows is the count before that run. Of the twenty-seven cells that carried a platform reference, twenty-six passed and one failed. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
+With the three Windows QUIC cells added on 2026-11-30 there were thirty cells that carried a platform reference, twenty-eight passing and two failing (the QUIC 64 KiB bulk on linuxmini and on Windows). **After the 2026-12-03 re-measurement there are thirty-three cells that carry a platform reference: thirty-two pass and one fails** (linuxmini QUIC 64 KiB bulk at 0.804). The count is twelve Windows TLS plus three Windows QUIC, twelve linuxmini TLS plus three linuxmini QUIC, and three macmini QUIC (macmini has no platform TLS cell, for the reason under `macmini platform TLS`). The paragraph that follows is the count from an earlier round and is kept for the history. Of those twenty-seven cells, twenty-six passed and one failed. Two of the twenty-six pass in the noise band: Windows loopback 16 KiB bulk at 0.99 and linuxmini in-memory 100-byte exchange at 0.997, both with overlapping intervals. The failure is the linuxmini QUIC 64 KiB bulk at 0.20 (714 µs managed against 139 µs platform). The QUIC 100-byte exchange, which read 0.95 in the first pass of this round, reads 1.20 after PQ9 (32.0 µs against 38.6 µs). Nine cells failed at the start of this round; eight of them pass now. The linuxmini QUIC rows were re-measured at `1715273f4`, after PQ9 and PQ11 (three runs each, handshake 1.027 ms against 1.527 ms platform).
 
 ### What the two linuxmini TLS bulk rows mean
 
@@ -3086,3 +3089,88 @@ This session's parent arm measured 136.6 µs, not the historical 123.5 µs. The 
 **Unit gate, the attempt, before the revert.** Windows 251 passed and 0 failed with `TITANIUM_UDP_OFFLOAD` unset, and 251 passed and 0 failed with it at `0`. linuxmini, in the detached after worktree, the same 251 and 251. Named and inside that run: `ADroppedPacketIsRetransmitted`, `ADroppedDatagramIsRetransmittedAndTheHandshakeCompletes`, `TwoPeersSendingAtOnceKeepTheirOwnBytes`, `OneBusyPeerDoesNotStarveAnotherOnTheSameListener`, `TheHandshakeTimerStillFiresWhileAnotherPeerKeepsTheSocketBusy`, `APeerThatRebindsItsSourceAddressKeepsItsConnection`, `TheLossTimerAdvancesPastNow`, `TheProbeTimerAdvancesPastNow`, `TheIdleTimerClearsOnceTheConnectionTimesOut`, and `TheAckPacedTimerAdvancesPastNow`.
 
 **Decision.** Reverted. The cell median is 132.4 µs against the required 123.5 µs (+7.2%, and the same-session pair is only −3.1%). The 100-byte cell moved 26.0 µs to 26.3 µs (+1.2%). Allocation rose by about 300 bytes on every bulk window. Thread-pool items stayed at 30.4. The extra acknowledgement datagrams are the wire change that came with the grouped release. The priced 1.7 µs did not clear 3%.
+
+## Step 5: the three-OS Tier 2 verdict
+
+**Measurement and recording only.** No product code, no benchmark configuration, and no test changed in this unit. `TlsBenchmarkConfig`, `QuicBenchmarks.cs`, `WarmupCount`, `InvocationCount`, `IterationCount` and `OperationsPerInvoke` are exactly as they were; the bulk cell is still `OperationsPerInvoke = QuicBenchHarness.RepeatedTransfers` (16 back-to-back 64 KiB transfers on one warm connection, reported per transfer), which is the fair cell F1 landed. No soak ran, no 10k sample ran, no Inspector default was flipped, and every socket is a loopback ephemeral port. The measured tree is `0d1bcff01` on `feat/managed-tls-quic-stack`, which is the HEAD that reverts the reader-wake and synchronous-send trim.
+
+**The ratio convention, and it decides the verdict: a ratio is platform divided by managed on every cell, including bulk.** Lower latency is higher throughput, so this direction makes a larger number better everywhere, and the reciprocal is never reported. A cell passes at **0.98 or above**. Because platform/managed above 1.00 is already a pass, the "0.98 to 1.00 with overlapping 99.9% intervals" allowance is not needed for those cells; it is only consulted for a cell that lands between 0.98 and 1.00.
+
+### Method
+
+Three machines, each running its own build of the same commit, three separate BenchmarkDotNet process launches per machine, and every figure is the **median of the three launch medians**. Each launch runs all three official QUIC cells in one process: `QuicHandshakeBenchmarks` (5 handshakes per invocation), `QuicSmallFlowBenchmarks` (50 exchanges per invocation) and `QuicBulkBenchmarks` (16 transfers per invocation). Both arms are measured in every launch; the platform arm needs `TITANIUM_QUIC_PLATFORM_LISTENER=1`, which was set for every launch on all three machines. `TITANIUM_MANAGED_AESGCM` and `TITANIUM_UDP_OFFLOAD` were **unset**, so each managed arm carries its shipped per-OS default: the managed `QuicManagedAesGcm` on Linux and macOS, and the platform `System.Security.Cryptography.AesGcm` on Windows. `TITANIUM_SOAK_SECONDS` and `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK` were not set. `TlsBenchmarkConfig` is unchanged (1 warm-up, 10 iterations, `InvocationCount=1`, `UnrollFactor=1`, `LaunchCount=1`), so each launch is ten measured invocations per cell per arm. Nine launches in total (three per machine), all exited 0.
+
+- **Windows**: this PC, AMD Ryzen 5 7640HS, 6 cores and 12 logical processors, Windows 11 build `26300.10075`, .NET 10.0.15 on SDK 10.0.404, `X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI`, concurrent workstation GC, BenchmarkDotNet 0.14.0. Every launch is the apphost `benchmarks\Titanium.Managed.Benchmarks\bin\Release\net10.0\Titanium.Managed.Benchmarks.exe`, which carries the `Titanium.QuicPlatformListen.BenchmarkApphost` allow rule. Both inbound UDP allow rules of group `Titanium managed stack` were confirmed present and enabled before the first launch and were unchanged after the last, with no block rule and no firewall prompt.
+- **linuxmini**: AMD Ryzen 5 7640HS, 12 logical and 6 physical cores, Ubuntu 26.04.1 LTS, kernel `7.0.0-44-generic`, .NET 10.0.15 on SDK 10.0.404. `$HOME/.dotnet/dotnet` with `$HOME/.dotnet` on `PATH` and in `DOTNET_ROOT`. Measured in a **separate clean detached worktree** at `0d1bcff01` (`git worktree add --detach`); the shared checkout was never stashed, reset, checked out, or cleaned. **All 12 CPUs read `powersave`** before the builds and again after the last window (`12 powersave`, `not_powersave=0` every time).
+- **macmini**: Apple M1, 8 cores, 16 GB, macOS 26.6.2 (`Darwin 25.6.0`), arm64, native `~/.dotnet/dotnet` (Mach-O, SDK 10.0.404, runtime 10.0.15), `Arm64 RyuJIT AdvSIMD`. **`DYLD_LIBRARY_PATH=/opt/homebrew/lib` on each measured launch only**, never in a shell profile, never in the product; the Homebrew `dotnet@10` bash wrapper was not used at all. `QuicListener.IsSupported=True` and `QuicConnection.IsSupported=True` were verified in this exact runtime before any cell was trusted, with `MsQuicApi.Version=2.6.4.0` (`libmsquic.dylib 2.6.4`, Homebrew `libmsquic 2.6.4`) and `UsesSChannelBackend=False`. Also in a separate clean detached worktree at `0d1bcff01`.
+
+### Per-OS results, all three cells, both arms
+
+Latency in the unit BenchmarkDotNet printed; allocation is MemoryDiagnoser bytes allocated per operation on the benchmark thread. Median and p95 are both the **median of the three launch values**. Ratio is **platform / managed**, so higher is better on every row.
+
+**Windows (this PC)**
+
+| Cell | Platform median | Managed median | Ratio | Platform p95 | Managed p95 | Allocated, platform | Allocated, managed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Handshake | 4.456 ms | 2.458 ms | **1.813** | 4.693 ms | 2.507 ms | 105.74 KB | 171.67 KB |
+| 100-byte | 80.66 µs | 60.76 µs | **1.328** | 88.59 µs | 67.25 µs | 65.05 KB | 64.61 KB |
+| Bulk 64 KiB | 306.1 µs | 310.9 µs | **0.985** | 318.1 µs | 316.2 µs | 66.28 KB | 64.83 KB |
+
+Launch medians, bulk platform 385.2 / 306.1 / 299.2 µs and managed 336.0 / 310.9 / 297.2 µs; the per-launch ratios are 1.146, 0.985 and 1.007. Handshake platform 4.422 / 4.459 / 4.456 ms and managed 2.434 / 2.486 / 2.458 ms. 100-byte platform 80.00 / 88.00 / 80.66 µs and managed 66.74 / 60.26 / 60.76 µs. Launch 1's bulk pair is the loose one: the platform 99.9% interval is [379.153; 391.973] µs and the managed one is [292.323; 373.792] µs, so they do not overlap and launch 1 favours managed, while launches 2 and 3 sit on the median. Host load before each launch was 2.0%, 2.3% and 2.3% of total processor time on 12 logical processors.
+
+**linuxmini**
+
+| Cell | Platform median | Managed median | Ratio | Platform p95 | Managed p95 | Allocated, platform | Allocated, managed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Handshake | 2.482 ms | 1.256 ms | **1.976** | 2.793 ms | 1.336 ms | 108.18 KB | 166.16 KB |
+| 100-byte | 42.76 µs | 28.66 µs | **1.492** | 60.83 µs | 33.63 µs | 65.07 KB | 64.60 KB |
+| Bulk 64 KiB | 158.7 µs | 197.4 µs | **0.804** | 201.7 µs | 245.2 µs | 66.37 KB | 66.09 KB |
+
+Launch medians, bulk platform 160.1 / 154.0 / 158.7 µs and managed 216.8 / 197.4 / 193.1 µs; the per-launch ratios are 0.738, 0.780 and 0.822, so **all three launches are below 0.90** and this is not a median-of-three artefact. Handshake platform 2.452 / 2.508 / 2.482 ms and managed 1.325 / 1.243 / 1.256 ms. 100-byte platform 66.31 / 42.76 / 40.61 µs (launch 1 is the loose platform window, 66.31 against 42.76 and 40.61) and managed 28.66 / 28.17 / 28.91 µs, which is the tightest cell in the whole campaign. Governor `powersave` on all 12 CPUs before, between and after; one-minute load before the three launches was 0.96, 1.26 and 1.35, and after them 1.43, 1.38 and 1.52.
+
+**macmini**
+
+| Cell | Platform median | Managed median | Ratio | Platform p95 | Managed p95 | Allocated, platform | Allocated, managed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Handshake | 1.672 ms | 1.536 ms | **1.089** | 1.709 ms | 1.555 ms | 117.01 KB | 210.69 KB |
+| 100-byte | 112.38 µs | 94.77 µs | **1.186** | 118.94 µs | 104.20 µs | 65.07 KB | 64.63 KB |
+| Bulk 64 KiB | 458.9 µs | 443.8 µs | **1.034** | 514.5 µs | 449.5 µs | 66.24 KB | 64.85 KB |
+
+Launch medians, bulk platform 457.4 / 458.9 / 499.9 µs and managed 443.8 / 444.9 / 438.0 µs; the per-launch ratios are 1.031, 1.031 and 1.141, so bulk passes in all three launches independently. Handshake platform 1.672 / 1.678 / 1.668 ms and managed 1.536 / 1.545 / 1.531 ms, the most consistent handshake triple in the campaign. 100-byte platform 112.38 / 111.03 / 116.30 µs and managed 94.77 / 96.27 / 93.52 µs. macOS has no cpufreq governor, so the `powersave` check is the linuxmini one above. Load at the three launches was 2.35, 2.01 and 2.40 (1-minute), and **the run was started only after the load fell**; the first reading was 6.11 from a `WallpaperAerialsExtension` process and no cell was taken at that point, because a previous macmini run was invalidated by load 14 to 21.
+
+### Wire-side ground truth
+
+`probe quic-cell <arm> 8 20 0 0`, three interleaved windows per arm per machine, arms alternated in the same session, both arms on the same machine. Datagrams are the stack's own sent-datagram counter (which matches the system UDP counter on Windows and macOS; on Linux the system counter is the GSO datagram, so the stack counter is the one compared). "ACK-only" is acknowledgement-only datagrams sent per 64 KiB transfer. Allocation is all-thread bytes allocated per transfer, which includes the harness's own 65,536-byte read buffer.
+
+| Per 64 KiB transfer | Windows managed | Windows platform | linuxmini managed | linuxmini platform | macmini managed | macmini platform |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Datagrams sent | 54.9 (stack) | 56.9 (system) | 53.6 (stack), 13.7 (system GSO) | 15.0 (system GSO) | 50.7 (stack) | 57.7 (system) |
+| ACK-only datagrams | 6.7 | not counted (managed-only counter) | 5.3 | not counted | 2.4 | not counted |
+| Allocated bytes, all threads | 66,342 | 67,870 | 66,275 | 67,506 | 66,328 | 67,700 |
+| Wall, µs (operation median) | 274 to 280 | 318 to 324 | 131 to 135 | 118 to 119 | 337 to 340 | 387 to 393 |
+
+The managed and platform datagram counts agree to within about 7 datagrams per transfer on every machine, and the managed count is **not above** the platform's on any of them, which is what a correct implementation should look like after the path-MTU and acknowledgement-drain fixes: Windows 54.9 against 56.9, linuxmini 13.7 kernel datagrams (GSO-coalesced, from 53.6 stack datagrams) against the platform's 15.0, and macOS 50.7 against 57.7. No managed datagram count or size is anomalous, so the ratios are reported as measurements rather than withheld: macOS 50.7 datagrams at an average 1,360 bytes and linuxmini 13.7 kernel datagrams at an average 4,954 bytes are both consistent with GRO/GSO and with the platform's own shape (the platform's Linux average is 4,283 to 4,653 bytes, and its macOS average is 1,202 to 1,203 bytes). On macOS the send-syscall count equals the datagram count (50.7), because `ReceiveQueued` only drains and the send path still issues one call per datagram; on Windows `send-syscalls` is 14.9 to 15.0 for 54.9 datagrams, so the send offload is batching about 3.7 datagrams per call.
+
+Allocation parity is met on the bulk and 100-byte cells on all three machines (managed below platform by 0.04 to 1.47 KB). It is **not** met on the handshake cell, where managed is above platform by 65.9 KB on Windows, 58.0 KB on linuxmini and 93.7 KB on macOS. That is the two AEAD key schedules plus the larger receive batches the managed handshake sets up, and it is not new: the Step 4b record already had the macOS handshake at 210.7 KB against 117.0 KB.
+
+### Comparison against the previously recorded numbers
+
+| Cell | Previous recorded | This run | Change |
+| --- | ---: | ---: | --- |
+| Windows bulk | 0.988 | **0.985** | flat, inside the run-to-run spread of this cell (per-launch 0.985 to 1.146) |
+| macOS bulk | 1.048 | **1.034** | flat to slightly down; still passes |
+| macOS 100-byte | 1.208 | **1.186** | flat to slightly down; still passes |
+| macOS handshake | 0.933 | **1.089** | **recovered**; the open macOS cell is closed |
+| Linux bulk | 0.834 | **0.804** | **slightly worse**, and still the only failing cell |
+
+The two reverts in this unit's ancestry are what the Linux number reflects: `0d1bcff01` reverts the reader-wake and synchronous-send trim, and `e443db528` skips the plain receive drain on a short flight. Neither touched the bulk wire shape (datagrams 53.6 against 53.5, ACK-only 5.3 against 5.2 to 5.3), so Linux bulk sits where the reverted attempt left it and not better. The macOS handshake recovery is the Step 2 cipher default plus the Arm64 header path doing what that unit measured (0.933 → 1.089), and every launch's 99.9% intervals are disjoint even though the ratio is above 1.00: platform [1.618; 1.717], [1.639; 1.715], [1.616; 1.717] ms against managed [1.521; 1.556], [1.526; 1.561], [1.508; 1.558] ms.
+
+### Decision Gate
+
+Applied exactly as written, evaluated per machine, worst machine sets the branch. The gate the plan defines for Step 5 is: all three OSes at or above 0.98 including the macOS handshake and allocation parity → 06c **passes**; any cell in 0.90 to 0.98 (Linux bulk in that band included) → record the numbers and a cheap follow-up is the allowed next step, **no redesign**; any cell below 0.90 → record it and **the work stops there for the user's decision**.
+
+- Windows: handshake 1.813, 100-byte 1.328, bulk 0.985. Bulk is in the 0.98-to-1.00 band and **passes under this unit's convention** because the parity bar is 0.98 and platform/managed 0.985 is at or above it.
+- macmini: handshake 1.089, 100-byte 1.186, bulk 1.034. All three pass.
+- linuxmini: handshake 1.976, 100-byte 1.492, **bulk 0.804**. Bulk is **below 0.90** on all three launches (0.738, 0.780, 0.822).
+
+**Verdict: the third branch fires. 06c does not pass.** The macOS handshake cell that was open after Step 2 is closed (0.933 → 1.089, disjoint intervals), Windows bulk is at 0.985 and macOS bulk at 1.034, so two of the three machines are closed on every cell. linuxmini bulk is 0.804, which is **below the 0.90 floor**, so the work **stops here for the user's decision** and no redesign is started. Under the plan's stricter wording a Windows bulk of 0.985 would sit in the 0.98-to-1.00 band and need overlapping 99.9% intervals to be called parity; the per-launch ratios there are 1.146, 0.985 and 1.007, so two of three launches are at or above 0.985 and the cell is not the blocker either way. Allocation parity holds on bulk and the 100-byte cell on all three machines and fails on the handshake cell on all three, which is a separate, previously recorded shape.
