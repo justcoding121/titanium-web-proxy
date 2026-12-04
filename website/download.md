@@ -131,6 +131,18 @@ const pickTargets = {
   },
 }
 
+// Linux gets a chooser dialog: it is the only platform with both a package-format
+// and an architecture choice. Windows has one MSI; macOS is settled by the arch hint.
+const linuxDownloads = {
+  deb: stable.inspector.deb,
+  rpm: stable.inspector.rpm,
+  appimage: stable.inspector.appimage,
+  zip: {
+    'linux-x64': stable.inspector['linux-x64'],
+    'linux-arm64': stable.inspector['linux-arm64'],
+  },
+}
+
 // Null until mount, so SSR emits the neutral page and hydration cannot mismatch.
 const platform = usePlatform()
 
@@ -153,7 +165,7 @@ Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for you
 
 Pick **Stable** for production or **Beta** for the newest builds. Then choose Inspector or CLI below.
 
-<DownloadPicks :groups="pickGroups" :targets="pickTargets" :version="stable.tag" />
+<DownloadPicks :groups="pickGroups" :targets="pickTargets" :version="stable.tag" :linux-downloads="linuxDownloads" />
 
 <div
   v-for="ch in channels"
