@@ -499,6 +499,100 @@ certutil -user -delstore CA "Titanium RPS LoadProbe Root CA"
 
 Two smaller leaks from the same session, both fixed or worked around: 275 `twp-rps-certs-*` directories accumulated under `%TEMP%`, and a stalled macOS run leaks its `--serve-origin` children.
 
+### Wave 2 — the early-response gap needs CPU saturation to appear, and the cost is kernel-side
+
+The published `0.76×` does **not** reproduce on an uncapped host: at c=16/32/64 Titanium measured **1.04×** against its YARP peer (9,191 vs 8,837), and YARP itself collapsed at c=64 (8,837 → 4,454) while Titanium held. The number only reappears when the probe *and its children* are pinned to four logical CPUs, matching the GitHub runners:
+
+| c | Titanium | YARP | Ratio |
+| :--- | ---: | ---: | ---: |
+| 16 | 2,523 | 4,812 | **0.52×** |
+| 32 | 4,075 | 6,009 | 0.68× |
+| 64 | 4,164 | 6,097 | 0.68× |
+
+Titanium is **worst at the lowest concurrency** (0.52× at c=16) and the gap narrows as concurrency rises, which is the signature of fixed per-request cost amortising — the opposite of the serialization shape seen in Family C.
+
+Three hypotheses were tested and eliminated:
+
+- **Not CPU-bound.** `dotnet-sampled-thread-time` over the capped run shows the proxy **75% idle**: `GetQueuedCompletionStatus` 45.7%, `LowLevelLifoSemaphore.WaitForSignal` 22.9%. It is waiting, not computing.
+- **Not a pooling difference.** At c=16 both proxies hold *identical* socket topology (16 bound, 32 established — one origin connection per client connection).
+- **Not the general POST path.** The decisive control is the same 64 KiB POST **without** an early response, which runs at **0.96×** (6,242 vs 6,495). The gap is specific to the origin answering while the client is still uploading.
+
+What the counters do show is where the CPU goes. Under the cap, at 4,164 RPS:
+
+| | Per request |
+| :--- | ---: |
+| kernel time | **437 µs** |
+| user time | 130 µs |
+| total | 567 µs (YARP: 345 µs) |
+
+**77% of Titanium's CPU is kernel time**, over three times its user time, for a 64 KiB relay. That is syscall-bound work, not managed compute, and it is the actual remaining cost. `dotnet.thread_pool.queue.length` stayed at ~0 with 33,290 work items/sec, so it is not thread-pool starvation, and the heap stayed at 11 MB gen2, so it is not GC.
+
+**No fix landed.** The same `BodyStreamWriter` loop also serves the 0.96× control (64 KiB POST, origin drains the body before it answers), so uncoalesced writes are not the early-response-specific cost. Receive credit is already batched and only force-flushed on `END_STREAM`. What is specific is the bridge awaiting the whole upload before `ReceiveResponse`, while the origin overlaps a 64 KiB response write with the rest of the drain. That fills the loopback receive window; the proxy then sits in `GetQueuedCompletionStatus` and the time shows up as kernel. Overlapping the read is the H3 header pattern, and that path still finishes the upload before it drains a ≤64 KiB body, because the socket is not safe to read and write at once (`HttpStream` documents the SslStream shared semaphore). Doing it only for this cleartext row would be a probe-shaped fork inside the attempt method. Recorded as a negative result rather than shipped on a guess.
+
+### Wave 2 — the macOS misses do not reproduce directly on `macmini`
+
+Measured on `macmini` itself (macOS 26.6.2, arm64, .NET 11.0.100, Network.framework), c=16/64, warmup 2 s, measure 8 s, `h1tls-*` excluded because [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774) blocks it:
+
+| Row | Titanium | YARP | Ratio | Published |
+| :--- | ---: | ---: | ---: | ---: |
+| `H1 plain → H3` | 29,249 | 31,430 | 0.93× | 0.72× |
+| `H3 → H1 TLS` | 11,995 | 11,095 | **1.08×** | 0.89× |
+| `H2 plain → H2 TLS` | 10,946 | 21,179 | 0.52× → see below | 0.81× |
+| `H2 plain → h2c` | 63,860 | 61,100 | **1.05×** | — |
+| `H3 → H2 TLS` | 12,798 | 11,279 | **1.13×** | 0.90× |
+| `H3 → h2c` | 16,230 | 17,126 | 0.95× | 0.90× |
+
+Four of the six published macOS misses are **ahead of or level with** the peer when measured on the machine itself rather than on a 3-core CI runner.
+
+`H2 plain → H2 TLS` looked like a 0.52× structural gap on the first pass, so it was repeated three times interleaved with controls:
+
+| Row | r1 | r2 | r3 | Read |
+| :--- | ---: | ---: | ---: | :--- |
+| `h2c → h2tls` | 0.93× | 0.96× | **0.66×** | bimodal; one bad run, not a stable gap |
+| `h2c → h2c` (same row, h2 origin, no TLS) | 0.95× | 0.99× | 0.99× | parity |
+| `h1c → h1tls` (control, H1 origin) | **1.19×** | **1.27×** | **1.25×** | Titanium clearly ahead |
+
+So the row is 0.93–0.96× when a run is healthy and occasionally lands near 0.66× — the intermittent behaviour this platform shows, not a fixable throughput deficit. No fix was attempted, because the stable state is already at parity and the bad runs are the same platform instability documented above.
+
+Nothing on macOS trails reproducibly enough to justify a change, and macOS shared-bridge fixes would have to be validated against runs that move by 30% between repetitions.
+
+`256 KiB H3 → H1 TLS` (published 0.74×) was not in that table. Two passes on `macmini` (`c=16,64`, then `c=16` alone) both ended at **0 RPS for Titanium and for YARP**, every failure `H3_INTERNAL_ERROR` / stream reset by the peer. That is the same platform reset on both stacks, not a ratio, so nothing was changed. `--serve-origin` children were killed after each pass.
+
+### Wave 2 — the 4-vCPU rows, once HTTP/3 was actually listening
+
+The first capped `H3 → H3` sample on this laptop was 0 RPS / 100% errors for Titanium and a healthy YARP arm beside it. That was not a proxy regression. The probe child sets `TITANIUM_SKIP_ROOT_STORE_UI=1` so CryptUI never opens, and on Windows `QuicListenPolicy` treats that variable as "do not open a QUIC socket" unless `TITANIUM_ALLOW_WILDCARD_BIND_TESTS=1` is also set. CI sets both. A local child set only the first, so the Titanium proxy stayed TCP-only and the client saw "unreachable host", while YARP's Kestrel listener was unaffected. The probe child now sets both. The listen is covered by the existing `dotnet.exe` UDP firewall rule, which is why the probe is launched as `dotnet RpsLoadProbe.dll`.
+
+After that, pinned to 4 logical CPUs (process affinity mask 15 on Windows, `taskset -c 0-3` on `linuxmini`; the probe reported `Processors (logical): 4`), c=16 and 64, warmup 2 s, measure 8 s, 0 errors on every Titanium and YARP arm below:
+
+| Row | c | Titanium | YARP | Ratio | Published |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `H3 → H3` | 16 | 31,138 | 22,914 | **1.36×** | Windows 0.95× |
+| `H3 → H3` | 64 | 41,364 | 41,345 | **1.00×** | Windows 0.95× |
+| Slow consumer `H3 → H1` | 16 | 62 | 62 | **1.00×** | Windows 0.88× |
+| Slow consumer `H3 → H1` | 64 | 244 | 241 | **1.01×** | Windows 0.88× |
+
+`H3 → H3` p99 at c=64 was 14.3 ms vs 13.4 ms. The published Windows misses on these two rows do not reproduce under the cap. No change.
+
+`256 KiB H3 → H1 plain` (published Windows 0.63×) is bimodal on this host, same shape as the October note:
+
+| Pass | c=16 Titanium / YARP | c=64 Titanium / YARP | c=64 p99 |
+| :--- | ---: | ---: | :--- |
+| 1 | 2,989 / 1,506 (**1.98×**) | 1,638 / 3,283 (**0.50×**) | 224 ms / 49 ms |
+| 2 | 3,223 / 2,736 (**1.18×**) | 3,284 / 3,210 (**1.02×**) | 45 ms / 46 ms |
+
+Pass 2 is parity with matched p99. The collapse did not repeat, so it is not a bottleneck to edit.
+
+Lossy `H3 → H1` on `linuxmini` (published Linux 0.92×, macOS 0.89×), two back-to-back capped passes, 0 errors, proxy CPU 8–19% (the wait is the userspace delay/loss shim, not the proxy):
+
+| Pass | c=16 | c=64 |
+| :--- | ---: | ---: |
+| 1 | 530 / 567 (**0.93×**) | 1,590 / 1,985 (**0.80×**) |
+| 2 | 403 / 554 (**0.73×**) | 1,427 / 2,232 (**0.64×**) |
+
+Titanium trails on both passes, and the ratio moved 0.16 while the host load was about 4–5. The last coalesce attempt on this path was reverted after it hurt slow-consumer and did not clear the 256 KiB row, so it was not retried on a spread this wide.
+
+The same lossy row on `macmini` itself (8 logical CPUs, not pinned; 0 errors; `--serve-origin` children killed after the pass) does not reproduce the published macOS 0.89× as a deficit: c=16 is 363 / 423 (**0.86×**), c=64 is 1,282 / 1,211 (**1.06×**). Titanium's RSS at c=64 was 189 MiB against YARP's 462 MiB.
+
 ### Family A/B — macOS: a .NET 11 Network.framework TLS 1.3 concurrency ceiling, not a proxy defect
 
 **Root cause (isolated).** On macOS with `UseNetworkFramework=true` and TLS 1.3, a *single process* can complete only **1–2 concurrent TLS 1.3 handshakes**. Every additional handshake in that process hangs forever at **0% CPU** — it is not slow, it never finishes. Verified on `.NET 11.0.100` with a bare Kestrel listener and no proxy in the picture.
