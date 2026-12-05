@@ -251,11 +251,34 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 TimeSpan waitFor = NextDelay(now);
                 TimeSpan? armed = null;
-                if (waitFor <= TimeSpan.Zero)
+
+                // A carried receive whose token already fired is dead. Drop it before the source is replaced.
+                if (hasCarried && wait.Token.IsCancellationRequested && !carried.IsCompletedSuccessfully)
+                {
+                    carried = default;
+                    hasCarried = false;
+                }
+
+                // Disarm first, then post. Arming a short timer before the receive is posted lets that timer cancel
+                // the read while datagrams are already queued, and the loop then waits out the timer to see them.
+                wait.Arm(null);
+                if (!hasCarried)
+                {
+                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                    hasCarried = true;
+                }
+
+                if (carried.IsCompleted)
+                {
+                    // The socket already held a datagram, or the read already failed. Take it. A timer must not win that race.
+                    immediate = 0;
+                }
+                else if (waitFor <= TimeSpan.Zero)
                 {
                     if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
                     {
                         // Each session moves its next deadline past now, so the next pass reads a future one.
+                        // The receive stays posted, so a datagram that arrives during the timeout is taken next.
                         immediate++;
                         await OnTimeoutAsync(now).ConfigureAwait(false);
                         continue;
@@ -263,27 +286,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                     // A deadline that never advances would spin here. A datagram still wakes this wait.
                     armed = QuicConnectionSession.StuckTimerRetry;
+                    wait.Arm(armed);
                 }
                 else if (waitFor < TimeSpan.MaxValue)
                 {
                     immediate = 0;
                     armed = waitFor;
+                    wait.Arm(armed);
                 }
 
-                wait.Arm(armed);
                 try
                 {
-                    ValueTask<UdpReceived> next;
-                    if (hasCarried)
-                    {
-                        next = carried;
-                        carried = default;
-                        hasCarried = false;
-                    }
-                    else
-                    {
-                        next = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
-                    }
+                    ValueTask<UdpReceived> next = carried;
+                    carried = default;
+                    hasCarried = false;
 
                     // A receive that finished before it was awaited found a datagram already queued, so more are probably queued behind it.
                     // That is the only case worth a batch read. A loop that was idle takes its one datagram and waits again without the extra call.

@@ -52,6 +52,13 @@ public sealed class QuicIdleTests
         }
 
         DateTimeOffset sent = Now + TimeSpan.FromSeconds(2);
+        // The keepalive is built at the time it is sent. Building it earlier would seal a pending acknowledgement
+        // with a stale delay, and the peer would sample the time the packet sat staged as round-trip time.
+        client.HandleTimeout(sent);
+        while (client.PollTransmit(sent, buffer, out _) > 0)
+        {
+        }
+
         client.SendKeepAlive();
         int count = client.PollTransmit(sent, buffer, out PathInfo path);
         Assert.IsTrue(count > 0);

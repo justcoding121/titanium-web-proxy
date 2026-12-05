@@ -791,6 +791,8 @@ internal sealed class QuicConnectionSession : IDisposable
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         using var wait = new QuicReceiveWait(cancellationToken);
         int immediate = 0;
+        ValueTask<UdpReceived> carried = default;
+        bool hasCarried = false;
         try
         {
             await FlushAsync().ConfigureAwait(false);
@@ -800,6 +802,7 @@ internal sealed class QuicConnectionSession : IDisposable
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 DateTimeOffset? due = NextTimeout();
                 TimeSpan? armed = null;
+                bool timerDue = false;
                 if (due is DateTimeOffset deadline)
                 {
                     TimeSpan delay = deadline - now;
@@ -808,25 +811,58 @@ internal sealed class QuicConnectionSession : IDisposable
                         immediate = 0;
                         armed = delay;
                     }
-                    else if (immediate < MaxImmediateTimeouts)
+                    else
+                    {
+                        timerDue = true;
+                    }
+                }
+
+                if (hasCarried && wait.Token.IsCancellationRequested && !carried.IsCompletedSuccessfully)
+                {
+                    carried = default;
+                    hasCarried = false;
+                }
+
+                // Post the receive before the timer. A short deadline must not cancel a read that already has datagrams queued.
+                wait.Arm(null);
+                if (!hasCarried)
+                {
+                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                    hasCarried = true;
+                }
+
+                if (carried.IsCompleted)
+                {
+                    // The socket already held a datagram, or the read already failed. Take it before any timer.
+                    immediate = 0;
+                }
+                else if (timerDue)
+                {
+                    if (immediate < MaxImmediateTimeouts)
                     {
                         // The core moves its next deadline past now, so the next pass reads a future one.
+                        // The receive stays posted, so a datagram that arrives during the timeout is taken next.
                         immediate++;
                         Timeout(now);
                         await FlushAsync().ConfigureAwait(false);
                         continue;
                     }
-                    else
-                    {
-                        // A deadline that never advances would spin here. A datagram still wakes this wait.
-                        armed = StuckTimerRetry;
-                    }
+
+                    // A deadline that never advances would spin here. A datagram still wakes this wait.
+                    armed = StuckTimerRetry;
+                    wait.Arm(armed);
+                }
+                else if (armed is not null)
+                {
+                    wait.Arm(armed);
                 }
 
-                wait.Arm(armed);
                 try
                 {
-                    UdpReceived received = await _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token).ConfigureAwait(false);
+                    ValueTask<UdpReceived> pending = carried;
+                    carried = default;
+                    hasCarried = false;
+                    UdpReceived received = await pending.ConfigureAwait(false);
                     immediate = 0;
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
@@ -904,7 +940,12 @@ internal sealed class QuicConnectionSession : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            // A receive still in flight owns the buffer. Returning it now would let the next renter observe that read.
+            if (!hasCarried)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
             SignalClosedHandshake();
         }
     }

@@ -42,6 +42,31 @@ public sealed class QuicAckDelayTests
     }
 
     [TestMethod]
+    public void APendingAcknowledgementRidesInTheNextPacket()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            // One in-order packet is below the threshold of two, so nothing is acknowledged yet and the delay is armed.
+            Deliver(client, server, Now, Send(client));
+            Assert.AreEqual(0, Poll(server, Now).Count, "the first packet waits for a ride or for the delay");
+            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline);
+            Assert.AreNotEqual(0, client.BytesInFlight);
+
+            // The next packet this connection sends is not a stream write. The pending acknowledgement rides in it.
+            // Waiting out MaxAckDelay here would hold the peer for 25 ms even though a packet is already going out.
+            server.SendKeepAlive();
+            List<byte[]> sent = Poll(server, Now);
+            Assert.AreEqual(1, sent.Count, "the keepalive is one packet");
+            Assert.IsNull(server.AckDeadline, "riding clears the delay");
+            Handle(client, Now, sent[0]);
+            Assert.AreEqual(0, client.BytesInFlight, "the peer was acknowledged by the packet that was already being sent");
+        }
+    }
+
+    [TestMethod]
     public void TheEveryFourthExperimentIsOffByDefaultAndAConnectionAcknowledgesEverySecondPacket()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();

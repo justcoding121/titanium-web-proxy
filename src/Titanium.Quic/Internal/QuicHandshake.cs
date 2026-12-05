@@ -188,7 +188,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         AcknowledgeEveryFourthInOrderPacket = requested && !fingerprintProfileConfigured;
 
     // Application-space acknowledgements are held back: the first packets wait for the threshold above, for
-    // the next STREAM packet this endpoint sends, or for the delay below, whichever comes first.
+    // the next 1-RTT packet this endpoint sends, or for the delay below, whichever comes first.
     private int _applicationUnacked;
 
     // In-order ack-eliciting 1-RTT packets since the last gap. A new connection starts at the restore count, so it starts at the full threshold.
@@ -436,6 +436,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         _flow.Grant(streamId, streamLimit, connectionLimit);
+
         Span<byte> frame = stackalloc byte[32];
         var maxData = new QuicFrame { Kind = QuicFrameKind.MaxData, Limit = connectionLimit };
         int count = QuicFrameWriter.Write(in maxData, default, frame);
@@ -1418,8 +1419,47 @@ internal sealed partial class QuicConnectionCore : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true)
+    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false)
     {
+        // An in-order acknowledgement waits for the delay or for a packet to ride in. Every 1-RTT packet is that ride,
+        // including a finish or a keepalive, so the peer is not held for MaxAckDelay while a packet is already going out.
+        // A path-MTU probe stays the size it was built at. A payload that already starts with an ACK is left alone.
+        if (!riding
+            && kind == QuicPacketKind.OneRtt
+            && !pmtu
+            && _applicationUnacked > 0
+            && (payload.Length == 0 || (payload[0] != 0x02 && payload[0] != 0x03)))
+        {
+            Span<byte> ack = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
+            int ackLength = WriteApplicationAck(ack);
+            if (ackLength > 0)
+            {
+                int total = ackLength + payload.Length;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(total);
+                try
+                {
+                    ack[..ackLength].CopyTo(rented);
+                    payload.CopyTo(rented.AsSpan(ackLength));
+                    int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, probe, path, pmtu: false, countCongestion, riding: true);
+                    if (ridden > 0)
+                    {
+                        AcknowledgementSent(QuicPacketKind.OneRtt);
+                        return ridden;
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(rented.AsSpan(0, total));
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                if (IsClosed)
+                {
+                    return 0;
+                }
+            }
+        }
+
         bool shared = false;
         int flightAt = 0;
         byte[]? packet;
@@ -2548,7 +2588,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void SendDueAcknowledgement(DateTimeOffset now)
     {
         if (_applicationAckDeadline is DateTimeOffset due && now >= due)

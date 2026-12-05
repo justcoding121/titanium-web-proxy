@@ -2,6 +2,7 @@
 #pragma warning disable TWP001
 
 using System;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Quic;
@@ -58,6 +59,47 @@ public class ManagedHttp3ProxyTests
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return proxy;
+    }
+
+    [TestMethod]
+    public async Task SequentialSyntheticGets_AreNotSerializedBehindAckDelay()
+    {
+        RequireQuic();
+
+        var originHits = 0;
+        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleRequest(_ =>
+        {
+            Interlocked.Increment(ref originHits);
+            return Task.FromResult(new QuicHttp3Response(200, "should-not-run"));
+        });
+
+        var quicEp = new TransparentQuicProxyEndPoint(IPAddress.Loopback, 0)
+        {
+            ForwardHost = "localhost",
+            ForwardPort = origin.Port
+        };
+        using var proxy = CreateManagedProxy(quicEp, forceHttp3Upstream: true);
+        proxy.BeforeRequest += (_, args) =>
+        {
+            args.Ok("ok");
+            return Task.CompletedTask;
+        };
+
+        await using var client = await QuicHttp3Client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, quicEp.Port), "localhost");
+        const int requests = 30;
+        var clock = Stopwatch.StartNew();
+        for (var i = 0; i < requests; i++)
+        {
+            var response = await client.SendAsync("GET", $"localhost:{origin.Port}", "/seq");
+            Assert.AreEqual(200, response.StatusCode);
+        }
+
+        var elapsed = clock.Elapsed.TotalMilliseconds;
+        Assert.AreEqual(0, originHits);
+        // One request per MaxAckDelay would be 30 * 25 ms. The connection must not serialize behind that timer.
+        Assert.IsTrue(elapsed < requests * 10, $"sequential HTTP/3 took {elapsed:0.00} ms");
     }
 
     [TestMethod]
