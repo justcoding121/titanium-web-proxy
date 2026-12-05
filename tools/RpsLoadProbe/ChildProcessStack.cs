@@ -285,6 +285,14 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         {
             [LoopbackCertificateAuthority.CertDirEnvironmentVariable] = certDir
         };
+        // The probe is a test host: it must never add or remove a root through Windows CryptUI, and
+        // suppressing the interactive root-store mutations is also what enables
+        // CertificateManager's post-run scrub of CurrentUser\My and \CA. Without this every proxy
+        // child leaves a `CN=Titanium RPS LoadProbe Root CA` copy behind; after enough runs the
+        // store holds dozens of same-subject roots and X509Chain.Build starts throwing
+        // "An unknown chain building error", which fails every TLS arm for the measured proxy and
+        // its peer alike. CI and GITHUB_ACTIONS already imply this; a local run does not.
+        env["TITANIUM_SKIP_ROOT_STORE_UI"] = "1";
         if (enableHttpInterception || mutateHttpInterception
             || string.Equals(Environment.GetEnvironmentVariable("TWP_RPS_HTTP_INTERCEPTION"), "1",
                 StringComparison.Ordinal))
