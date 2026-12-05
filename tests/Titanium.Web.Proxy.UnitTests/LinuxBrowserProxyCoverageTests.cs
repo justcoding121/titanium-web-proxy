@@ -15,11 +15,46 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class LinuxBrowserProxyCoverageTests
 {
+    /// <summary>
+    ///     Scratch home every test in this class writes into. These tests exercise proxy helpers
+    ///     that rewrite real browser configuration, so pointing them at the developer's profile
+    ///     would edit the live Chrome/Firefox/Edge settings and leave launcher entries behind.
+    ///     The sandbox makes that impossible even if a test forgets to clean up.
+    /// </summary>
+    private string _home = "";
+    private string? _savedHome;
+    private bool _savedLinux;
+
+    [TestInitialize]
+    public void SandboxTheHomeDirectory()
+    {
+        _home = Path.Combine(Path.GetTempPath(), "twp-browser-cov-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_home);
+        _savedHome = CoverageOs.HomeForTests;
+        _savedLinux = CoverageOs.TreatAsLinuxForTests;
+        CoverageOs.HomeForTests = _home;
+    }
+
+    [TestCleanup]
+    public void RestoreTheHomeDirectory()
+    {
+        CoverageOs.HomeForTests = _savedHome;
+        CoverageOs.TreatAsLinuxForTests = _savedLinux;
+        try
+        {
+            Directory.Delete(_home, recursive: true);
+        }
+        catch
+        {
+            // best-effort scratch cleanup
+        }
+    }
+
     [TestMethod]
     public async Task ChromeProfile_ApplyClearAndWatcherReassert_OnAnyOs()
     {
         LiveProxySessionGuard.InconclusiveIfDesktopDependsOnInspector();
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var chromeRoot = Path.Combine(home, ".config", "google-chrome");
         var createdRoot = !Directory.Exists(chromeRoot);
         var profileDir = Path.Combine(chromeRoot, "Profile TWP-COV");
@@ -68,7 +103,7 @@ public class LinuxBrowserProxyCoverageTests
     public void BrowserLaunch_ApplyClearWritePoliciesAndDesktopHelpers()
     {
         LiveProxySessionGuard.InconclusiveIfDesktopDependsOnInspector();
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var policyDir = Path.Combine(home, ".config", "google-chrome", "policies", "managed");
         var desktopDir = Path.Combine(home, ".local", "share", "applications");
         Directory.CreateDirectory(desktopDir);
@@ -229,7 +264,7 @@ public class LinuxBrowserProxyCoverageTests
         Assert.IsFalse(LinuxBrowserLaunchProxy.TryValidatePolicyJson(
             """{"ProxyMode":"fixed_servers"}""", "127.0.0.1", 8866, out _));
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var roots = ((IEnumerable<string>)InvokeOn(
             typeof(LinuxChromeProfileProxy), "BrowserConfigRoots", [typeof(string)], home)!).ToList();
         Assert.IsTrue(roots.Count >= 8);
@@ -268,7 +303,9 @@ public class LinuxBrowserProxyCoverageTests
         var root = Path.Combine(Path.GetTempPath(), "twp-linux-cov-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var tool = FakeOsExecutable.Ensure("twp-sonar-fake-tool-proxy.exe");
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // _home points at the sandbox, so UserXfceHelpersRcPath / UserXfceChromeHelperPath below
+        // resolve inside scratch instead of the developer's real ~/.config/xfce4.
+        var home = _home;
         var rcPath = (string)Invoke("UserXfceHelpersRcPath", Type.EmptyTypes)!;
         var helperPath = (string)Invoke("UserXfceChromeHelperPath", Type.EmptyTypes)!;
         string? rcBackup = File.Exists(rcPath) ? File.ReadAllText(rcPath) : null;

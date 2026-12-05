@@ -42,7 +42,7 @@ internal static partial class UnixCertificateTrust
 
     private static readonly string[] MacBrewCandidates =
     [
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Path.Combine(CoverageOs.Home,
             ".homebrew", "bin", "brew"),
         "/opt/homebrew/bin/brew",
         "/usr/local/bin/brew",
@@ -996,7 +996,7 @@ internal static partial class UnixCertificateTrust
     private static IEnumerable<string> MacTrustSettingsPlistCandidates()
     {
         yield return "/Library/Security/Trust Settings/Admin.plist";
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = CoverageOs.Home;
         if (string.IsNullOrEmpty(home))
             yield break;
         var dir = Path.Combine(home, "Library", "Security", "Trust Settings");
@@ -1383,7 +1383,7 @@ internal static partial class UnixCertificateTrust
 
     internal static IEnumerable<string> LinuxNssDatabaseDirectories()
     {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = CoverageOs.Home;
         yield return Path.Combine(home, ".pki", NssDbDirName);
         yield return Path.Combine(home, "snap", "chromium", "common", ".pki", NssDbDirName);
         yield return Path.Combine(home, "snap", "chromium", "current", ".pki", NssDbDirName);
@@ -1465,17 +1465,17 @@ internal static partial class UnixCertificateTrust
 
     private static string UserLoginKeychainDbPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            CoverageOs.Home,
             LibraryDirName, KeychainsDirName, LoginKeychainDbFile);
 
     private static string UserLoginKeychainPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            CoverageOs.Home,
             LibraryDirName, KeychainsDirName, LoginKeychainFile);
 
     private static string UserPkiNssDbPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pki", NssDbDirName);
+            CoverageOs.Home, ".pki", NssDbDirName);
 
     private static string Escape(string value) => value.Replace("\"", "\\\"");
 

@@ -190,4 +190,12 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl disable --global titanium-inspector-clear-proxy.service >/dev/null 2>&1 || true
 fi
 
+# The package owns /etc/xdg/autostart/titanium-inspector-clear-proxy.desktop, but dpkg and rpm
+# treat anything under /etc as a config file and keep it on remove. That left a login entry whose
+# Exec pointed at the deleted helper, so it failed at every login after the package was gone.
+# Delete it explicitly on a real removal (never on upgrade, where the new package re-installs it).
+if [[ "${REMOVING}" == 1 ]]; then
+  rm -f /etc/xdg/autostart/titanium-inspector-clear-proxy.desktop
+fi
+
 exit 0

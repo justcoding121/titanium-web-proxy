@@ -2374,6 +2374,49 @@ public sealed class CertificateManager : IDisposable
     }
 
     /// <summary>
+    ///     Removes the Chromium-family managed CA policy file that Linux trust installs write.
+    /// </summary>
+    /// <remarks>
+    ///     Uninstall needs this on its own: <see cref="RemoveTrustedRootCertificate" /> only clears
+    ///     the policy when the NSS untrust reported success, so a CA that was installed into browser
+    ///     policy but never into an NSS database would keep a removed install trusted. A browser that
+    ///     still trusts the CA after the private key is gone is the exact state uninstall must not
+    ///     leave behind.
+    /// </remarks>
+    /// <param name="home">
+    ///     Home whose browser policy directories are cleared. A test passes its scratch home so it
+    ///     cannot reach the developer's real browser configuration.
+    /// </param>
+    /// <returns>True when a policy file was removed.</returns>
+    public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
+    {
+        if (!RunTime.IsLinux)
+            return false;
+
+        // Resolve policy directories against the supplied home. Uninstall runs this for the user
+        // whose home it is cleaning; a test passes its scratch home so it cannot touch the real one.
+        var previous = Helpers.CoverageOs.HomeForTests;
+        if (!string.IsNullOrWhiteSpace(home))
+            Helpers.CoverageOs.HomeForTests = home;
+        try
+        {
+            return Helpers.LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy();
+        }
+        catch (Exception e)
+        {
+            OnRemoveLinuxBrowserCaPolicyException?.Invoke(e);
+            return false;
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(home))
+                Helpers.CoverageOs.HomeForTests = previous;
+        }
+    }
+
+    /// <summary>Test seam: observes a failure from <see cref="RemoveLinuxBrowserCaPolicy" />.</summary>
+    internal static Action<Exception>? OnRemoveLinuxBrowserCaPolicyException { get; set; }
+    /// <summary>
     ///     Removes the trusted certificates from user store, optionally also from machine store
     /// </summary>
     /// <returns>Should also remove from machine store?</returns>

@@ -515,11 +515,13 @@ internal static class LinuxBrowserLaunchProxy
 
     /// <summary>Removes <see cref="CaPolicyFileName"/> from user and, when requested, machine policy directories.</summary>
     /// <param name="machinePolicy">When true, also remove the <c>/etc</c> copy.</param>
-    internal static void RemoveCaCertificatesPolicy(bool machinePolicy = false)
+    /// <returns>True when at least one policy file was actually deleted.</returns>
+    internal static bool RemoveCaCertificatesPolicy(bool machinePolicy = false)
     {
         if (!CoverageOs.IsLinux)
-            return;
+            return false;
 
+        var removed = false;
         foreach (var dir in PolicyDirectories())
         {
             if (!machinePolicy && dir.StartsWith("/etc/", StringComparison.Ordinal))
@@ -527,7 +529,12 @@ internal static class LinuxBrowserLaunchProxy
 
             try
             {
-                File.Delete(Path.Combine(dir, CaPolicyFileName));
+                var path = Path.Combine(dir, CaPolicyFileName);
+                if (!File.Exists(path))
+                    continue;
+
+                File.Delete(path);
+                removed = true;
             }
             catch
             {
@@ -537,6 +544,8 @@ internal static class LinuxBrowserLaunchProxy
 
         if (machinePolicy)
             SyncMachinePolicyFile(CaPolicyFileName, null);
+
+        return removed;
     }
 
     /// <summary>
