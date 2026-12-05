@@ -110,8 +110,7 @@ internal sealed class BodyStreamWriter : Stream
     }
 
     /// <summary>Formats <c>[hex]\r\n[payload]\r\n</c> into one pooled buffer and writes it once; the hex digits come from <see cref="Utf8Formatter" /> so no string is allocated.</summary>
-    private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> buffer, bool includeTerminator,
-        CancellationToken cancellationToken)
+    private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> buffer, bool includeTerminator, CancellationToken cancellationToken)
     {
         var terminatorLength = includeTerminator ? TerminatingChunk.Length : 0;
         var rented = ArrayPool<byte>.Shared.Rent(MaxChunkHeaderBytes + buffer.Length + terminatorLength);
@@ -127,11 +126,7 @@ internal sealed class BodyStreamWriter : Stream
             rented[trailerOffset] = (byte)'\r';
             rented[trailerOffset + 1] = (byte)'\n';
             var total = trailerOffset + 2;
-            if (terminatorLength > 0)
-            {
-                TerminatingChunk.AsSpan().CopyTo(rented.AsSpan(total));
-                total += terminatorLength;
-            }
+            if (terminatorLength > 0) { TerminatingChunk.AsSpan().CopyTo(rented.AsSpan(total)); total += terminatorLength; }
 
             await writer.WriteAsync(rented, 0, total, cancellationToken);
         }
