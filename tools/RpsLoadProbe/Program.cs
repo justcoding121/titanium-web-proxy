@@ -6,10 +6,23 @@ using Titanium.Web.Proxy.RpsLoadProbe;
 // a client and for a server that has a certificate, when the protocol list is the
 // default or TLS 1.2+1.3. The RPS rows already use that list, so they negotiate
 // TLS 1.3 on Mac the same way Windows and Linux do. Children inherit the variable.
+//
+// An explicit DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK is honoured rather than
+// overwritten, so a run can deliberately select Secure Transport (=0) for diagnosis.
+// Overwriting it here made every "=0" experiment silently run as =1.
 if (OperatingSystem.IsMacOS())
 {
-    AppContext.SetSwitch("System.Net.Security.UseNetworkFramework", true);
-    Environment.SetEnvironmentVariable("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1");
+    var requested = Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK");
+    if (string.IsNullOrEmpty(requested))
+    {
+        AppContext.SetSwitch("System.Net.Security.UseNetworkFramework", true);
+        Environment.SetEnvironmentVariable("DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1");
+    }
+    else
+    {
+        AppContext.SetSwitch("System.Net.Security.UseNetworkFramework",
+            requested.Trim() is "1" or "true" or "True");
+    }
 }
 
 // Framework-dependent macOS: make app-local libmsquic visible to QuicListener
