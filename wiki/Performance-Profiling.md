@@ -503,6 +503,8 @@ Two smaller leaks from the same session, both fixed or worked around: 275 `twp-r
 
 **Root cause (isolated).** On macOS with `UseNetworkFramework=true` and TLS 1.3, a *single process* can complete only **1–2 concurrent TLS 1.3 handshakes**. Every additional handshake in that process hangs forever at **0% CPU** — it is not slow, it never finishes. Verified on `.NET 11.0.100` with a bare Kestrel listener and no proxy in the picture.
 
+This is tracked upstream: [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774) and [dotnet/runtime#136439](https://github.com/dotnet/runtime/issues/136439#issuecomment-7436688580).
+
 That is fatal for any TLS proxy, and it is why the symptom looked like a Titanium bug while hitting YARP identically: a reverse proxy holds a **server** handshake (client leg) and a **client** handshake (origin leg) in the *same process* at the same time. Two concurrent handshakes is exactly the ceiling, so a TLS-terminating reverse proxy sits right at the edge and any overlap — a second connection, or the origin leg opening while the client leg is still negotiating — falls over the cliff and hangs.
 
 It also explains the throughput shape on the bare listener: TLS 1.3 through Network.framework drops to **~20–24k RPS against ~62–64k on TLS 1.2**, roughly 3×, because the listener serialises on that handshake ceiling instead of running them concurrently.
