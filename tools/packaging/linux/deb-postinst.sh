@@ -1,5 +1,12 @@
 #!/bin/sh
 set -e
+# $1 is "configure" for a first install and "configure" with a previous version for an upgrade;
+# dpkg passes the previously-configured version as $2. An upgrade therefore has a non-empty $2.
+FRESH_INSTALL=0
+if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
+  FRESH_INSTALL=1
+fi
+
 # Make double-clicking a downloaded package offer Update for Titanium packages.
 # Other packages are forwarded to App Center by open-downloaded-package.sh.
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
@@ -58,5 +65,24 @@ if [ -n "$user" ] && [ "$user" != root ]; then
       env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
       "$clear_bin" >/dev/null 2>&1 || true
+  fi
+
+  # Offer to start the app after a fresh install, matching the Windows MSI's "Launch Titanium
+  # Inspector" checkbox (checked by default) and the macOS convention of opening the app you just
+  # installed. Never on an upgrade: the user was already running it, and a second window would
+  # appear under an install they did not ask to restart.
+  #
+  # A package script cannot show a dialog, so this defers to the desktop with xdg-open, which asks
+  # the session to launch the entry. Only when a user session bus exists, because there is no
+  # desktop to open it on otherwise. TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 lets automated installs opt
+  # out (the install smoke test does).
+  if [ "${FRESH_INSTALL}" = "1" ] &&
+     [ "${TITANIUM_SKIP_POSTINSTALL_LAUNCH:-}" != "1" ] &&
+     [ -S "/run/user/$uid/bus" ] &&
+     [ -x /usr/bin/xdg-open ]; then
+    sudo -u "$user" -H \
+      env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      xdg-open /usr/share/applications/titanium-inspector.desktop >/dev/null 2>&1 || true
   fi
 fi

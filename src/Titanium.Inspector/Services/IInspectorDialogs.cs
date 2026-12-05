@@ -14,6 +14,11 @@ public interface IInspectorDialogs
     /// <summary>Ask to remove the root CA from the current-user store. Returns true if confirmed.</summary>
     Task<bool> ConfirmRemoveRootCaAsync(Window? owner);
 
+    /// <summary>
+    /// First launch: show the license terms once and require agreement. Returns true when accepted.
+    /// </summary>
+    Task<bool> ShowLicenseTermsAsync(Window? owner);
+
     /// <summary>Ask to retry CA install with an OS admin prompt. Returns true if confirmed.</summary>
     Task<bool> ConfirmElevateRootCaAsync(Window? owner);
 
@@ -113,6 +118,23 @@ public sealed class AvaloniaInspectorDialogs : IInspectorDialogs
             OsTrustUxCopy.ConfirmElevateRootCaBody(),
             accept: "Continue",
             cancel: CancelLabel);
+
+    /// <summary>
+    ///     First-launch license gate. Shown once per accepted terms version on every platform.
+    /// </summary>
+    /// <remarks>
+    ///     A tall dialog because the body carries the noncommercial restriction, which the user has to
+    ///     be able to read before agreeing. Declining closes the app rather than continuing without
+    ///     agreement, because the license makes agreement a condition of use.
+    /// </remarks>
+    public Task<bool> ShowLicenseTermsAsync(Window? owner) =>
+        SimpleConfirmDialog.ShowAsync(
+            owner,
+            LanguageService.Get(LicenseTerms.TitleKey),
+            LanguageService.Get(LicenseTerms.BodyKey),
+            accept: LanguageService.Get(LicenseTerms.AcceptKey),
+            cancel: LanguageService.Get(LicenseTerms.DeclineKey),
+            height: 340);
 
     public Task<TrustRecoveryChoice> ShowTrustRecoveryAsync(Window? owner, CertificateOsTrustResult? result)
     {
@@ -312,6 +334,10 @@ public sealed class ScriptedInspectorDialogs : IInspectorDialogs
     public bool InstallRootCaResult { get; set; } = true;
     public bool RemoveRootCaResult { get; set; } = true;
     public bool ElevateRootCaResult { get; set; } = true;
+
+    /// <summary>First-launch license gate; tests default to accepting.</summary>
+    public bool LicenseTermsResult { get; set; } = true;
+    public int LicenseTermsCalls { get; private set; }
     public TrustRecoveryChoice TrustRecoveryResult { get; set; } = TrustRecoveryChoice.Primary;
     public MacSslTrustWaitResult MacSslTrustWaitResult { get; set; } = MacSslTrustWaitResult.Trusted;
     public bool InstallRootCaBeforeFirefoxResult { get; set; } = true;
@@ -358,6 +384,12 @@ public sealed class ScriptedInspectorDialogs : IInspectorDialogs
     {
         ElevateRootCaCalls++;
         return Task.FromResult(ElevateRootCaResult);
+    }
+
+    public Task<bool> ShowLicenseTermsAsync(Window? owner)
+    {
+        LicenseTermsCalls++;
+        return Task.FromResult(LicenseTermsResult);
     }
 
     public Task<TrustRecoveryChoice> ShowTrustRecoveryAsync(Window? owner, CertificateOsTrustResult? result)

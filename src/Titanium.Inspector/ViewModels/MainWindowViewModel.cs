@@ -824,6 +824,31 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public async Task TryAutoStartAsync()
     {
         InspectorUxTrace.Event("Session.Open", $"uxTrace={InspectorUxTrace.LogFilePath}");
+
+        // License gate first, before capture or a system-proxy takeover: a user who has not accepted
+        // the terms must not have the machine routed through the proxy, and declining has to stop the
+        // process rather than leave a half-started session running.
+        //
+        // Skipped when there is no window to attach the dialog to (headless host, unit tests): the
+        // gate is a user-facing consent step, and blocking startup with no way to answer would leave
+        // the app unusable rather than merely unconsented.
+        if (!LicenseTerms.IsAccepted(_settings.Current) && TryGetMainWindow() is { } licenseOwner)
+        {
+            var accepted = await AwaitDialogAsync(_dialogs.ShowLicenseTermsAsync(licenseOwner))
+                .ConfigureAwait(true);
+            InspectorUxTrace.Event("License.Accept", $"accepted={accepted}");
+            if (!accepted)
+            {
+                // The license makes agreement a condition of use, so declining exits instead of
+                // continuing in a restricted mode.
+                await ExitAsync().ConfigureAwait(true);
+                return;
+            }
+
+            _settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
+            _settings.Save();
+        }
+
         // MenuItem CheckBox TwoWay bindings can write false during init and PersistSettings.
         // Prefer the disk snapshot from LoadFromSettings for this first-start decision.
         RestoreLaunchPreferencesIfClobbered();

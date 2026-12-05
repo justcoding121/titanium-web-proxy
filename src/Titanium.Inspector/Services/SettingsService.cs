@@ -198,6 +198,16 @@ public sealed class InspectorSettings
     /// </summary>
     public bool PendingPostUpdateTrustCheck { get; set; }
 
+    /// <summary>
+    ///     Version of the license terms the user accepted, or null when they have not accepted any.
+    /// </summary>
+    /// <remarks>
+    ///     Stored as the terms version rather than a bool so raising the terms later (a new major
+    ///     version) can re-prompt without a second flag. Inspector is PolyForm Noncommercial, which
+    ///     requires accepting the terms, and every platform must ask exactly once.
+    /// </remarks>
+    public string? AcceptedLicenseVersion { get; set; }
+
     /// <summary>Optional FileDescriptorSet path for protobuf decode on inspect.</summary>
     public string? ProtobufDescriptorSetPath { get; set; }
 

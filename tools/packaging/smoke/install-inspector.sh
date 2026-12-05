@@ -36,7 +36,9 @@ verify_checksum
 
 case "$base" in
   *.deb)
-    sudo dpkg -i "$pkg" >&2 || sudo apt-get install -y -f >&2
+    # The postinst offers to launch the app on a fresh install; this harness drives the binary
+    # itself and must not have a second window appear.
+    sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "$pkg" >&2 || sudo apt-get install -y -f >&2
     test -x /opt/titanium-inspector/TitaniumInspector
     echo /opt/titanium-inspector/TitaniumInspector >&3
     ;;

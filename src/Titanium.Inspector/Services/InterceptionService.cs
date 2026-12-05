@@ -2442,6 +2442,10 @@ public sealed class InterceptionService : IDisposable
             IsMultipart = req.ContentType?.Contains("multipart/", StringComparison.OrdinalIgnoreCase) == true,
             IsServerSentEvents =
                 (req.Headers.GetFirstHeader("Accept")?.Value?.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase) == true),
+            IsInternalProbe = string.Equals(
+                req.Headers.GetFirstHeader(DecryptHttpsProbe.ProbeHeaderName)?.Value,
+                DecryptHttpsProbe.ProbeHeaderValue,
+                StringComparison.Ordinal),
         };
 
         ApplyRequestBodyCapture(snap, req, originalBody);

@@ -67,6 +67,16 @@ public sealed class SessionSnapshot : INotifyPropertyChanged
     public bool IsGrpc { get; set; }
     public bool IsTranscoded { get; set; }
     public bool IsTunnel { get; set; }
+
+    /// <summary>
+    ///     True for traffic Inspector generates itself (the Decrypt verification request).
+    /// </summary>
+    /// <remarks>
+    ///     Kept out of the session grid so a background health check never looks like user traffic,
+    ///     the way Fiddler hides its own checks. The session is still captured internally, because
+    ///     the verify step needs to observe that the proxy really decrypted the connection.
+    /// </remarks>
+    public bool IsInternalProbe { get; set; }
     public OpaqueTunnelReason OpaqueReason
     {
         get => _opaqueReason;

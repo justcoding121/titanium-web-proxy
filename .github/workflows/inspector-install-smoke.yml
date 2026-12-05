@@ -239,6 +239,9 @@ jobs:
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job drives installs headlessly. The postinst offers to launch the app after a fresh
+          # install, which would start a GUI under xvfb and change what the test observes.
+          TITANIUM_SKIP_POSTINSTALL_LAUNCH: '1'
         run: |
           set -euo pipefail
           if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
