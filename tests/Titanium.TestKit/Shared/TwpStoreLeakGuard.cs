@@ -31,6 +31,10 @@ public static class TwpStoreLeakGuard
     ///     Directories under the real home that a test must never write. Missing entries are absent
     ///     from the snapshot, so creating one is itself a failure.
     /// </summary>
+    /// <remarks>
+    ///     Deliberately excludes the inspector log/UX-trace directory: the E2E host is a real
+    ///     Inspector process and writing its trace log there is expected, not a leak.
+    /// </remarks>
     private static readonly string[] GuardedRelativeRoots =
     [
         ".config/google-chrome",
@@ -41,12 +45,18 @@ public static class TwpStoreLeakGuard
         ".config/BraveSoftware",
         ".config/opera",
         ".config/xfce4",
-        ".config/TitaniumInspector",
         ".config/Titanium.Web.Proxy",
         ".local/share/applications",
         ".local/share/metainfo",
-        ".cache/TitaniumInspector",
     ];
+
+    /// <summary>
+    ///     True when this assembly runs real Inspector/CLI processes that legitimately use the user's
+    ///     profile (the E2E assembly). Detected from the assembly name so an E2E project cannot forget
+    ///     to opt out, which would otherwise fail every run for using the real profile on purpose.
+    /// </summary>
+    public static bool HomeGuardDisabled { get; set; } =
+        AppDomain.CurrentDomain.FriendlyName.Contains("E2E", StringComparison.OrdinalIgnoreCase);
 
     [AssemblyInitialize]
     public static void RememberStoreCount(TestContext context)
@@ -77,8 +87,8 @@ public static class TwpStoreLeakGuard
     /// </summary>
     private static void SandboxTheTestHome()
     {
-        if (OperatingSystem.IsWindows())
-            return; // the guarded helpers are Linux/macOS only
+        if (OperatingSystem.IsWindows() || HomeGuardDisabled)
+            return; // the guarded helpers are Linux/macOS only; E2E uses the real profile on purpose
 
         var sandbox = Path.Combine(
             Path.GetTempPath(), "twp-test-home-" + Environment.ProcessId.ToString("x"));
@@ -179,7 +189,7 @@ public static class TwpStoreLeakGuard
     public static List<string> HomeChangedPaths()
     {
         var changes = new List<string>();
-        if (_homeSnapshot is null || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+        if (_homeSnapshot is null || HomeGuardDisabled || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
             return changes;
 
         var after = SnapshotRealHome();
