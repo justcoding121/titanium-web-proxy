@@ -499,13 +499,26 @@ certutil -user -delstore CA "Titanium RPS LoadProbe Root CA"
 
 Two smaller leaks from the same session, both fixed or worked around: 275 `twp-rps-certs-*` directories accumulated under `%TEMP%`, and a stalled macOS run leaks its `--serve-origin` children.
 
-## Windows heavier arms, 2026-10-09 (laptop-only)
+### Family A/B — macOS: a .NET 11 Network.framework TLS 1.3 concurrency ceiling, not a proxy defect
 
-### Family A/B — macOS: the stall is the platform's HTTP/1.1-over-TLS path, not the proxy
+**Root cause (isolated).** On macOS with `UseNetworkFramework=true` and TLS 1.3, a *single process* can complete only **1–2 concurrent TLS 1.3 handshakes**. Every additional handshake in that process hangs forever at **0% CPU** — it is not slow, it never finishes. Verified on `.NET 11.0.100` with a bare Kestrel listener and no proxy in the picture.
 
-**Symptom.** On `macOS 26.6.2` (arm64, .NET 11) arms whose inbound leg is **HTTP/1.1 over TLS** often return 0 RPS with 0 errors: roughly 40–50% of rounds, with the client connect established and the proxy's thread pool idle. `dotnet-stack` shows no request task running, `.NET Sockets` parked in `__read_nocancel`, and 24 threads in `__psynch_cvwait`. `lsof` during a stalled round shows the TCP connections ESTABLISHED — the client connects and nothing progresses.
+That is fatal for any TLS proxy, and it is why the symptom looked like a Titanium bug while hitting YARP identically: a reverse proxy holds a **server** handshake (client leg) and a **client** handshake (origin leg) in the *same process* at the same time. Two concurrent handshakes is exactly the ceiling, so a TLS-terminating reverse proxy sits right at the edge and any overlap — a second connection, or the origin leg opening while the client leg is still negotiating — falls over the cliff and hangs.
 
-**It is not Titanium.** Four independent controls, all on the same binary:
+It also explains the throughput shape on the bare listener: TLS 1.3 through Network.framework drops to **~20–24k RPS against ~62–64k on TLS 1.2**, roughly 3×, because the listener serialises on that handshake ceiling instead of running them concurrently.
+
+| Configuration | Behaviour |
+| :--- | :--- |
+| `UseNetworkFramework=true`, TLS 1.3 | **Broken** — ceiling of 1–2 concurrent handshakes per process, rest hang at 0% CPU |
+| `UseNetworkFramework=true`, TLS 1.2 | Clean |
+| Secure Transport (`UseNetworkFramework=false`), TLS 1.2 | Clean |
+| Secure Transport, TLS 1.3 | Cannot negotiate TLS 1.3 at all on macOS |
+
+So the failure is specifically the *combination* of Network.framework and TLS 1.3. Either downgrade is clean; the platform has no working concurrent TLS 1.3 path on this host.
+
+**What this looks like from the harness.** Arms whose inbound leg is HTTP/1.1 over TLS return 0 RPS with 0 errors in roughly 40–50% of rounds. The client connect is ESTABLISHED and the proxy's thread pool is idle: `dotnet-stack` shows no request task running, `.NET Sockets` parked in `__read_nocancel`, and ~24 threads in `__psynch_cvwait`. That is the platform's hung handshake, surfaced as a dead proxy.
+
+**Controls that ruled out Titanium.** All on the same binary:
 
 | Control | Result |
 | :--- | :--- |
@@ -514,21 +527,13 @@ Two smaller leaks from the same session, both fixed or worked around: 275 `twp-r
 | Origin-direct, **HTTP/1.1 over TLS** | **5,532 / 14,913 / 4,687 / 5,764 / 7,594** — 3× spread, no proxy involved |
 | Origin-direct, HTTP/2 over TLS | 16,665 / 16,257 / 16,250 — stable |
 
-The third row is the one that settles it: a plain Kestrel listener with no proxy in the picture is just as unstable as the proxy arms. HTTP/2 over TLS on the same listener is stable. **HTTP/1.1 over TLS on macOS .NET 11 is the failing path.**
+A plain Kestrel listener with no proxy is as unstable as the proxy arms on h1-over-TLS, while h2-over-TLS on the same listener is stable — consistent with h2 keeping fewer handshakes in flight per process.
 
-**It is not the Network.framework switch — and the earlier run that "proved" both backends stall was invalid.** 5 rounds each on `h1tls-h2c`, c=1, alternating the backend:
+**An earlier backend comparison in this section was invalid.** It compared `USENETWORKFRAMEWORK=1` against `0` and reported both stalling, but `tools/RpsLoadProbe/Program.cs` was setting the value *and* the `UseNetworkFramework` switch unconditionally on macOS, so a run asking for `0` silently ran `1`. Both arms were Network.framework and the 2/5-versus-3/5 difference was the stall's own randomness. `Program.cs` now honours a non-empty value (commit `5d6efdc76`), which is what made this root cause checkable at all.
 
-| Arm | Pass |
-| :--- | ---: |
-| .NET 11, `USENETWORKFRAMEWORK=1` (Network.framework) | 2/5 |
-| .NET 11, `USENETWORKFRAMEWORK=0` (Secure Transport) | 3/5 |
-| .NET 10, either flag | 0/5 — **invalid control**: that runtime cannot negotiate TLS 1.3 on macOS at all, so it fails for an unrelated reason |
+Nor was it ever commit-determined: repeating one SHA gave 6,553 RPS once and 0 three times, and the narrowest bisect window contained only docs/tests/smoke commits with no product change.
 
-That comparison could not have distinguished the backends, because `tools/RpsLoadProbe/Program.cs` set `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1` **and** the `UseNetworkFramework` switch unconditionally on macOS, so a run asking for `0` silently ran `1`. Both arms above were Network.framework; the 2/5 versus 3/5 difference is the stall's own randomness. `Program.cs` now honours a non-empty value and only defaults when the variable is unset, so the experiment can be re-run meaningfully.
-
-Nor is it commit-determined: repeating one SHA gave 6,553 RPS once and 0 three times, and the narrowest bisect window contained only docs/tests/smoke commits with no product change. The one control that does isolate it is the origin-direct row: a plain Kestrel listener over HTTP/1.1+TLS varies 4,687–14,913 RPS on this host, while HTTP/2+TLS on the same listener is stable at ~16.2–16.7k.
-
-**Consequence for this page.** No family can be measured on macOS through an HTTP/1.1-over-TLS inbound leg until the platform path is stable. That covers `h1tls-*` and the WS dual-TLS rows, which is most of Family A. Rows with a cleartext or h2-inbound leg (`h1c-*`, `h2c-*`) are usable, and HTTP/2-over-TLS origin legs are usable. macOS numbers for any h1-TLS-inbound row are **not** publishable from this lab, and the earlier reading in this section that called it a product regression is withdrawn.
+**Consequence for this page.** No family can be measured on macOS through an HTTP/1.1-over-TLS inbound leg, and that is a platform limitation rather than anything to fix here. It covers `h1tls-*` and the WS dual-TLS rows, which is most of Family A. Rows with a cleartext or h2-inbound leg (`h1c-*`, `h2c-*`) are usable, and HTTP/2-over-TLS origin legs are usable. macOS numbers for any h1-TLS-inbound row are **not** publishable from this lab.
 
 **Also worth fixing regardless:** a stalled run leaks its `--serve-origin` children — a dozen accumulated across one session and inflated every later measurement. All macOS scripts here now kill them by pattern after each round.
 
@@ -589,8 +594,6 @@ Two different baselines appear in this section and they are **not interchangeabl
 - The Family D A/B compares the branch against a baseline that **already contains** the pipe fix, so it isolates only the eager-body change. Measured that way the 256 KiB `H3 → H2 TLS` row reads 1.033× over 5 pairs (intervals overlap) and 0.856× over 3 pairs — high variance on a noisy row, and in both cases the baseline already has the pipe win baked in.
 
 Do not add the Family C and Family D ratios together, and do not read the post-D ratio as evidence the pipe fix regressed. Each was measured against its own control.
-
-## Windows heavier arms, 2026-10-09 (laptop-only)
 
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
