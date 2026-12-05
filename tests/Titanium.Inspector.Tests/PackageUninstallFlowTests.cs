@@ -1,0 +1,147 @@
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Inspector.Services;
+using Titanium.Inspector.ViewModels;
+
+namespace Titanium.Inspector.Tests;
+
+/// <summary>
+///     A deb/rpm install cannot be removed by deleting files: dpkg/rpm owns /opt and a later
+///     upgrade would restore them over a half-removed tree. Help → Uninstall therefore offers to
+///     run the package manager, rather than printing a command the user has to copy.
+///     These drive <c>UninstallPackageInstallCoreAsync</c> with the removal injected.
+/// </summary>
+[TestClass]
+public sealed class PackageUninstallFlowTests
+{
+    private string _settingsPath = "";
+
+    [TestInitialize]
+    public void Setup() =>
+        _settingsPath = Path.Combine(Path.GetTempPath(), "twp-pkgun-" + Guid.NewGuid().ToString("N") + ".json");
+
+    [TestCleanup]
+    public void Cleanup()
+    {
+        MainWindowViewModel.IsPackageInstallPathForTests = null;
+        try { File.Delete(_settingsPath); } catch { /* best-effort */ }
+    }
+
+    private MainWindowViewModel Create()
+    {
+        var settings = new SettingsService(_settingsPath);
+        settings.Current.AutoStartCapture = false;
+        settings.Current.AutoSystemProxyOnStart = false;
+        settings.Save();
+
+        var recorder = new RecordingSystemProxyController();
+        var interception = new InterceptionService(recorder) { UseInMemoryTrustState = true };
+        var registry = new SessionRegistry();
+        var vm = new MainWindowViewModel(
+            new SessionStreamBuffer(registry),
+            registry,
+            new UpdateService(settings),
+            settings,
+            interception);
+        vm.BindPort = 0;
+        return vm;
+    }
+
+    private static MainWindowViewModel.PackageRemoval Removal() =>
+        new("/usr/bin/apt-get", ["remove", "-y", "titanium-inspector"], "sudo apt-get remove titanium-inspector");
+
+    [TestMethod]
+    public void PackageRemovalForThisInstall_PicksAptOnDpkgHosts()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Linux package managers only.");
+
+        var removal = MainWindowViewModel.PackageRemovalForThisInstall();
+
+        if (File.Exists("/usr/bin/dpkg-query"))
+        {
+            Assert.IsNotNull(removal);
+            Assert.AreEqual("/usr/bin/apt-get", removal.Tool);
+            CollectionAssert.Contains(removal.Arguments, "titanium-inspector");
+            StringAssert.Contains(removal.CommandLine, "apt-get remove");
+        }
+    }
+
+    [TestMethod]
+    public async Task UnknownPackageManager_ShowsTheManualCommandInsteadOfRunningIt()
+    {
+        var vm = Create();
+        var ran = false;
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: null,
+            runRemoval: _ => { ran = true; return Task.FromResult(0); });
+
+        Assert.IsFalse(ran, "nothing to run when the manager cannot be identified");
+        StringAssert.Contains(vm.StatusText, "apt remove", "the command is offered instead");
+    }
+
+    [TestMethod]
+    public async Task CancellingThePrompt_RunsNothing()
+    {
+        var vm = Create();
+        var ran = false;
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(false);
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => { ran = true; return Task.FromResult(0); });
+
+        Assert.IsFalse(ran, "a declined prompt must not remove anything");
+        StringAssert.Contains(vm.StatusText, "apt remove", "the manual command is offered instead");
+    }
+
+    [TestMethod]
+    public async Task Confirming_RunsTheRemovalAndReportsSuccess()
+    {
+        var vm = Create();
+        MainWindowViewModel.PackageRemoval? seen = null;
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: r => { seen = r; return Task.FromResult(0); });
+
+        Assert.IsNotNull(seen, "the removal must actually run once confirmed");
+        Assert.AreEqual("/usr/bin/apt-get", seen.Tool);
+        StringAssert.Contains(vm.StatusText, "removed");
+    }
+
+    [TestMethod]
+    public async Task DismissedPasswordPrompt_IsReportedAsCancelledNotFailed()
+    {
+        var vm = Create();
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => Task.FromResult(126)); // pkexec: dismissed / not authorized
+
+        StringAssert.Contains(vm.StatusText, "cancelled");
+    }
+
+    [TestMethod]
+    public async Task RealFailure_IsReportedAsAnError()
+    {
+        var vm = Create();
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => Task.FromResult(100)); // dpkg: failed
+
+        StringAssert.Contains(vm.StatusText, "failed");
+    }
+}

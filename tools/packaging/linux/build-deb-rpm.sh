@@ -92,6 +92,18 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
   fi
   sed -e "s|@EXEC@|/opt/${NAME}/${EXE}|g" -e "s|@ICON@|titanium-inspector|g" \
     "${DESKTOP_IN}" > "${STAGE}/usr/share/applications/titanium-inspector.desktop"
+
+  # AppStream metadata: this is what makes the app visible in GNOME App Center and
+  # other software centres. A .desktop file alone only reaches the application menu.
+  # The component <id> and <launchable> name the desktop file above, so both must
+  # stay in step if that filename ever changes.
+  METAINFO_SRC="${HERE_PKG}/titanium-inspector.metainfo.xml"
+  if [[ ! -f "${METAINFO_SRC}" ]]; then
+    echo "error: titanium-inspector.metainfo.xml missing under ${HERE_PKG}" >&2
+    exit 1
+  fi
+  mkdir -p "${STAGE}/usr/share/metainfo"
+  cp "${METAINFO_SRC}" "${STAGE}/usr/share/metainfo/titanium-inspector.metainfo.xml"
   # Double-clicking a newer .deb opens App Center, which shows a disabled
   # "Installed" button even when the file version is higher. This handler asks
   # to update Titanium packages and forwards every other package to App Center.

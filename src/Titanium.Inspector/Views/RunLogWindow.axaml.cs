@@ -93,7 +93,7 @@ public partial class RunLogWindow : Window
     {
         if (Clipboard is { } clipboard)
         {
-            await clipboard.SetTextAsync(_model.CopyText());
+            await Services.ClipboardText.SetAsync(clipboard, _model.CopyText());
         }
     }
 

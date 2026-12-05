@@ -70,6 +70,9 @@ Name=${DESKTOP_NAME}
 Exec=${EXE_NAME}
 Icon=${ICON_ID}
 Categories=Development;
+# Match the WM_CLASS the Avalonia window presents so the dock shows the bundled icon
+# instead of a generic gear when the app runs from the AppImage.
+StartupWMClass=TitaniumInspector
 Terminal=$([ "${PRODUCT}" = "cli" ] && echo true || echo false)
 EOF
 cp "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" "${APPDIR}/${ICON_ID}.desktop"

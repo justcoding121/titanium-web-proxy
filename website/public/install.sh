@@ -186,7 +186,7 @@ TryExec=$exe
 Icon=titanium-inspector
 Terminal=false
 Categories=Development;
-StartupNotify=true
+StartupWMClass=TitaniumInspector
 EOF
     chmod 644 "$entry"
     if command -v update-desktop-database >/dev/null 2>&1; then

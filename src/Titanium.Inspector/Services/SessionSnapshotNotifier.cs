@@ -19,7 +19,17 @@ internal static class SessionSnapshotNotifier
     private static int _scheduled;
     private static long _lastFlushTick;
 
-    internal static bool ShouldDefer => CaptureUiGovernor.IsPacingActive && !Dispatcher.UIThread.CheckAccess();
+    /// <summary>
+    /// True when publishing has to wait for a later UI turn. Both halves need the dispatcher:
+    /// reading <see cref="Dispatcher.UIThread"/> with no Application creates a dispatcher owned by
+    /// the current thread and caches it process-wide, which breaks a headless session started later
+    /// with "The calling thread cannot access this object...". Pacing only exists inside a desktop
+    /// lifetime, so there is nothing to defer without an Application.
+    /// </summary>
+    internal static bool ShouldDefer =>
+        CaptureUiGovernor.IsPacingActive
+        && Application.Current is not null
+        && !Dispatcher.UIThread.CheckAccess();
 
     internal static void Enqueue(SessionSnapshot snapshot)
     {
@@ -44,7 +54,18 @@ internal static class SessionSnapshotNotifier
         _ = Task.Delay((int)wait, CancellationToken.None).ContinueWith(static _ => Post(), TaskScheduler.Default);
     }
 
-    private static void Post() => Dispatcher.UIThread.Post(Flush, DispatcherPriority.Background);
+    private static void Post()
+    {
+        // No Application means no UI turn will ever pump this post, and reading Dispatcher.UIThread
+        // would latch the dispatcher to this thread process-wide. Flush inline instead.
+        if (Application.Current is null)
+        {
+            Flush();
+            return;
+        }
+
+        Dispatcher.UIThread.Post(Flush, DispatcherPriority.Background);
+    }
 
     private static void Flush()
     {

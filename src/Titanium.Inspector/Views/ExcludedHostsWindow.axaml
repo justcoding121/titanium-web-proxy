@@ -22,7 +22,7 @@
         <TextBlock Opacity="0.75" TextWrapping="Wrap"
                    Text="{loc:Loc excluded.bypassHelp}" />
         <TextBox x:Name="BypassHostsBox" FlowDirection="LeftToRight" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="120"
-                 Watermark="*.microsoftonline.com&#x0a;login.live.com"
+                 PlaceholderText="*.microsoftonline.com&#x0a;login.live.com"
                  FontFamily="Consolas,Courier New,monospace"
                  AutomationProperties.AutomationId="ExcludedBypassHosts" />
 
@@ -30,7 +30,7 @@
         <TextBlock Opacity="0.75" TextWrapping="Wrap"
                    Text="{loc:Loc excluded.notDecryptedHelp}" />
         <TextBox x:Name="SkipHostsBox" FlowDirection="LeftToRight" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72"
-                 Watermark="dropbox.com&#x0a;webex.com"
+                 PlaceholderText="dropbox.com&#x0a;webex.com"
                  FontFamily="Consolas,Courier New,monospace"
                  AutomationProperties.AutomationId="ExcludedSkipHosts" />
 

@@ -48,6 +48,15 @@ internal static class LinuxUninstall
 
     private static readonly string[] IconSizes = ["16x16", "32x32", "48x48", "128x128", "256x256", "512x512"];
 
+    /// <summary>Icon id installed by <see cref="LinuxAppRelocation.TryInstallIcons" />.</summary>
+    internal static string IconIdForTests { get; set; } = LinuxAppRelocation.IconId;
+
+    /// <summary>
+    ///     Test seam: the user hicolor directory the launcher icons were written into. Empty means
+    ///     the real <c>~/.local/share/icons/hicolor</c>.
+    /// </summary>
+    internal static string? IconRootOverrideForTests { get; set; }
+
     /// <summary>Runs the uninstall. Never throws; every step is best-effort.</summary>
     /// <param name="options">What to remove.</param>
     /// <param name="write">Receives one line per action; defaults to stdout.</param>
@@ -311,17 +320,65 @@ internal static class LinuxUninstall
             TryDelete(Path.Combine(home, relative), log);
         }
 
-        foreach (var size in IconSizes)
+        var iconRoot = string.IsNullOrEmpty(IconRootOverrideForTests)
+            ? Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor")
+            : IconRootOverrideForTests;
+        foreach (var path in IconPathsToRemove(iconRoot))
         {
-            TryDelete(
-                Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor", size, "apps",
-                    LinuxAppRelocation.IconId + ".png"),
-                log);
+            TryDelete(path, log);
         }
 
         var apps = Path.Combine(home, LocalDirName, ShareDirName, "applications");
         Run("update-desktop-database", apps);
-        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor"));
+        Run("gtk-update-icon-cache", "-f", "-t", iconRoot);
+    }
+
+    /// <summary>
+    ///     Every launcher icon <see cref="LinuxAppRelocation.TryInstallIcons" /> could have written.
+    /// </summary>
+    /// <remarks>
+    ///     Derived from the directory rather than a hardcoded size list: install copies whatever
+    ///     sizes the AppImage ships, so a new size would otherwise be left behind in the icon theme
+    ///     after uninstall. The fixed size list stays as a fallback for a pruned theme tree.</remarks>
+    internal static IEnumerable<string> IconPathsToRemove(string iconRoot)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var icon in InstalledIconFiles(iconRoot).Where(seen.Add))
+        {
+            yield return icon;
+        }
+
+        // Keep the known sizes as a fallback for an install whose theme directory was pruned.
+        foreach (var size in IconSizes)
+        {
+            var known = Path.Combine(iconRoot, size, "apps", IconIdForTests + ".png");
+            if (seen.Add(known))
+            {
+                yield return known;
+            }
+        }
+    }
+
+    /// <summary>Every icon this app could have written into an existing hicolor theme tree.</summary>
+    private static IEnumerable<string> InstalledIconFiles(string iconRoot)
+    {
+        if (!Directory.Exists(iconRoot))
+        {
+            yield break;
+        }
+
+        foreach (var sizeDir in Directory.GetDirectories(iconRoot))
+        {
+            var appsDir = Path.Combine(sizeDir, "apps");
+            if (!Directory.Exists(appsDir))
+                continue;
+
+            foreach (var icon in Directory.GetFiles(appsDir, IconIdForTests + ".*"))
+            {
+                yield return icon;
+            }
+        }
     }
 
     private static void RemoveInstallDirectory(string home, Action<string> log)

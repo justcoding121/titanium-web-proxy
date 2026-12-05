@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AppStream metadata. Software centres (GNOME App Center / snap-store) list an
+  installed app from this file, not from its .desktop entry: without it the app
+  appears in the application menu but is invisible to App Center.
+
+  <id> and <launchable> must match the installed .desktop filename exactly,
+  otherwise the software centre still cannot pair the two.
+
+  Validate with: appstreamcli validate titanium-inspector.metainfo.xml
+-->
+<component type="desktop-application">
+  <id>titanium-inspector.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <!-- PolyForm Noncommercial is not an SPDX id; LicenseRef- keeps validation quiet. -->
+  <project_license>LicenseRef-PolyForm-Noncommercial-1.0.0</project_license>
+  <name>Titanium Inspector</name>
+  <summary>Desktop HTTPS and HTTP traffic debugger</summary>
+
+  <description>
+    <p>
+      Titanium Inspector captures and inspects HTTP and HTTPS traffic from a desktop
+      session. Start the built-in proxy, point the system or an application at it, and
+      every request and response appears in a live session grid.
+    </p>
+    <p>
+      Inspect headers, bodies and timings, decrypt HTTPS with a locally generated root
+      certificate, and use breakpoints, auto-responder rules, map-remote, throttling and
+      HAR import or export while debugging your own machines and applications.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">titanium-inspector.desktop</launchable>
+  <provides>
+    <binary>TitaniumInspector</binary>
+  </provides>
+
+  <url type="homepage">https://titaniumproxy.com</url>
+  <url type="bugtracker">https://github.com/justcoding121/titanium-web-proxy/issues</url>
+  <url type="vcs-browser">https://github.com/justcoding121/titanium-web-proxy</url>
+
+  <developer id="com.justcoding121">
+    <name>Jehonathan Thomas</name>
+  </developer>
+
+  <categories>
+    <category>Development</category>
+    <category>Network</category>
+  </categories>
+
+  <keywords>
+    <keyword>proxy</keyword>
+    <keyword>mitm</keyword>
+    <keyword>http</keyword>
+    <keyword>https</keyword>
+    <keyword>debug</keyword>
+    <keyword>network</keyword>
+    <keyword>inspector</keyword>
+  </keywords>
+
+  <screenshots>
+    <screenshot type="default">
+      <image type="source">https://titaniumproxy.com/images/inspector-screenshot.jpg</image>
+      <caption>Session grid, HTTPS decryption and header inspectors</caption>
+    </screenshot>
+  </screenshots>
+
+  <releases>
+    <release version="8.0.11" date="2026-12-02"/>
+  </releases>
+
+  <content_rating type="oars-1.1"/>
+</component>

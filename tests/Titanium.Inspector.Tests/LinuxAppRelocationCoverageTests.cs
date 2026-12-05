@@ -92,8 +92,13 @@ public class LinuxAppRelocationCoverageTests
             File.WriteAllText(image, "image");
             Environment.SetEnvironmentVariable("APPIMAGE", image);
             Assert.IsTrue(LinuxAppRelocation.IsRunningFromAppImage());
+
+            // "Not now" must be respected: dismissed with nothing installed means do not ask again.
             var dismissed = new InspectorSettings { LinuxAppImageInstallPromptDismissed = true };
-            Assert.IsTrue(LinuxAppRelocation.ShouldOfferInstall(dismissed));
+            Assert.IsFalse(LinuxAppRelocation.ShouldOfferInstall(dismissed));
+
+            // A first-time install (not yet dismissed) is still offered.
+            Assert.IsTrue(LinuxAppRelocation.ShouldOfferInstall(new InspectorSettings()));
 
             Environment.SetEnvironmentVariable("APPIMAGE", null);
             var missingImage = Path.Combine(home, "missing-twp-cov-appimage");

@@ -41,7 +41,7 @@ public class LinuxLauncherTests
     }
 
     [TestMethod]
-    public void DesktopEntry_HasIconTryExecSingleCategoryAndStartupNotify()
+    public void DesktopEntry_HasIconTryExecSingleCategoryAndNoStartupNotify()
     {
         _ = Install();
 
@@ -52,8 +52,16 @@ public class LinuxLauncherTests
         StringAssert.Contains(text, "Icon=titanium-inspector");
         StringAssert.Contains(text, "TryExec=" + Path.Combine(_root, ".local", "share", LinuxAppRelocation.AppDirName, LinuxAppRelocation.ExeName));
         StringAssert.Contains(text, "Categories=Development;");
-        StringAssert.Contains(text, "StartupNotify=true");
         StringAssert.Contains(text, "Comment=Desktop MITM traffic debugger");
+        StringAssert.Contains(text, "StartupWMClass=TitaniumInspector");
+
+        // StartupNotify must NOT be declared. It tells the desktop to hold a busy cursor until the
+        // app sends an XDG startup-notification; Avalonia never sends one, so GNOME waits out its
+        // ~10s timeout before the taskbar entry shows. StartupWMClass is what pairs the window to
+        // its icon, and that stays.
+        Assert.IsFalse(
+            text.Contains("StartupNotify", StringComparison.Ordinal),
+            "StartupNotify must not be declared: Avalonia cannot complete the handshake");
 
         // One main category only; two makes the menu list the app twice.
         Assert.IsFalse(text.Contains("Categories=Network;", StringComparison.Ordinal));
