@@ -451,45 +451,34 @@ Two thirds of all allocation is pipe segments, and the second line is an async s
 
 0.76× on RPS and **1.97× on RSS**. YARP scales monotonically with concurrency here while Titanium plateaus near 8k, and Titanium's RSS climbs at every step (127 → 174 → 214 → 321 MB) where YARP's stays under 163 MB. Both parts matter: the RSS growth across the ramp is the signature of holding per-stream response state, so this belongs with the Family D window-update work rather than with the early-response handler alone.
 
-### Family A/B — macOS: bridged-origin arms stall intermittently, and the bisect did not converge
+### Family A/B — macOS: the stall is the platform's HTTP/1.1-over-TLS path, not the proxy
 
-On `macOS 26.6.2` (arm64, .NET 11) Titanium arms whose inbound leg terminates TLS and whose origin leg is bridged to H2 or H3 often return 0 RPS with 0 errors — the client stalls rather than failing. Cleartext inbound with the same bridged origin is fine, and TLS inbound to a cleartext H1 origin is fine:
+**Symptom.** On `macOS 26.6.2` (arm64, .NET 11) arms whose inbound leg is **HTTP/1.1 over TLS** often return 0 RPS with 0 errors: roughly 40–50% of rounds, with the client connect established and the proxy's thread pool idle. `dotnet-stack` shows no request task running, `.NET Sockets` parked in `__read_nocancel`, and 24 threads in `__psynch_cvwait`. `lsof` during a stalled round shows the TCP connections ESTABLISHED — the client connects and nothing progresses.
 
-| Shard | Titanium | YARP |
-| :--- | ---: | ---: |
-| `h1tls-h2c` | **0 / stall** (sometimes 5–6k) | 4,040 |
-| `h1tls-h2tls` | **0 / stall** | 1,647 |
-| `h2tls-h2tls` | **0 / stall** | — |
-| `h1tls-h3` | **0 / stall** | — |
-| `h1c-h2c` | 6,628 | — |
-| `h2c-h2c` | 6,345 | — |
-| `h1c-h3` | 6,519 | — |
-| `h1tls-h1c` | 3,148 | 4,713 |
+**It is not Titanium.** Four independent controls, all on the same binary:
 
-It also reproduces on GitHub Actions [`47382893893`](https://github.com/justcoding121/titanium-web-proxy/actions/runs/47382893893) on `macos-15`: Titanium `median_peak_rps=0.0` with `inconclusive window c=8 (0 completed, 0 errors)`, while YARP reached 585 and HAProxy 2,329 in the same job.
+| Control | Result |
+| :--- | :--- |
+| YARP peer, same shard `h1tls-h2c` | 2,429 / **0** / 2,526 — stalls identically |
+| Origin-direct, cleartext h2c | 15,167–16,557 on 9/9 rounds — never stalls |
+| Origin-direct, **HTTP/1.1 over TLS** | **5,532 / 14,913 / 4,687 / 5,764 / 7,594** — 3× spread, no proxy involved |
+| Origin-direct, HTTP/2 over TLS | 16,665 / 16,257 / 16,250 — stable |
 
-**The stall is intermittent, so a single-run bisect is not trustworthy.** Repeating the identical row (`h1tls-h2c`, c=1, 4 s, .NET 11 host) on each SHA:
+The third row is the one that settles it: a plain Kestrel listener with no proxy in the picture is just as unstable as the proxy arms. HTTP/2 over TLS on the same listener is stable. **HTTP/1.1 over TLS on macOS .NET 11 is the failing path.**
 
-| SHA | rep 1 | rep 2 | rep 3 |
-| :--- | ---: | ---: | ---: |
-| `bf2c2f919` (works per single run) | 2,879 | **0** | — |
-| `15cbd69b1` (works per single run) | 2,251 | **0** | **0** |
-| `305b0f5a0` (6,553 once) | **0** | **0** | **0** |
-| `0086d9fc9` | **0** | **0** | **0** |
+**It is not the Network.framework switch.** 5 rounds each on `h1tls-h2c`, c=1, alternating the backend:
 
-The first single-run pass over this range reported `bf2c2f919`, `c6f8ae76f`, `659d42408`, `cfcfcd6af`, `5879c8c18`, `4d45f1e27`, `aa16850c8`, `c1dcfc11b` and `305b0f5a0` as WORKS, and `0086d9fc9` and HEAD as HANGS. **Those verdicts do not survive repetition**: `305b0f5a0` was 6,553 RPS once and 0 RPS three times; `15cbd69b1` is 2,251 once and 0 twice. The commits in the narrowest remaining window are docs, tests and smoke changes with no product-code change at all, which is consistent with "no commit introduced it" rather than with a real regression.
+| Arm | Pass |
+| :--- | ---: |
+| .NET 11, `USENETWORKFRAMEWORK=1` (Network.framework) | 2/5 |
+| .NET 11, `USENETWORKFRAMEWORK=0` (Secure Transport) | 3/5 |
+| .NET 10, either flag | 0/5 — **invalid control**: that runtime cannot negotiate TLS 1.3 on macOS at all, so it fails for an unrelated reason |
 
-So the harness TLS 1.3 pin is exonerated (`659d42408` and `cfcfcd6af` both reach several thousand RPS), and so is the whole `bf2c2f919..ebf3f0bfa` range as a *specific* introducing commit: the failure looks like a race in the TLS-inbound → bridged-origin path that any build in this range can hit. Every run of the same binary can land either way.
+Both backends stall at the same rate, so the earlier hypothesis that this is a Network.framework server `SslStream` race does not hold. Nor is it commit-determined: repeating one SHA gave 6,553 RPS once and 0 three times, and the narrowest bisect window contained only docs/tests/smoke commits with no product change.
 
-Diagnosis gathered while it hangs:
+**Consequence for this page.** No family can be measured on macOS through an HTTP/1.1-over-TLS inbound leg until the platform path is stable. That covers `h1tls-*` and the WS dual-TLS rows, which is most of Family A. Rows with a cleartext or h2-inbound leg (`h1c-*`, `h2c-*`) are usable, and HTTP/2-over-TLS origin legs are usable. macOS numbers for any h1-TLS-inbound row are **not** publishable from this lab, and the earlier reading in this section that called it a product regression is withdrawn.
 
-- `dotnet-stack report` shows the accept loop alive, thread pool idle, no managed work — the request task waits on I/O, it does not spin.
-- `dumpasync --stats` (with the .NET 11 caveat that async stacks are incomplete under runtime-async) attributes waits to `ProxyServer+<HandleClient>`, `<HandleAcceptedClientAsync>` and `HttpStream+<ReadAsyncSlow>` — a response that is never written, not a crash.
-- **A stalled run leaves its `--serve-origin` children alive**; a dozen orphaned origins accumulated and inflated the next run's load. Every macOS profiling script must kill them by pattern after each arm.
-
-**Next step is a stall repro, not another bisect.** The reliable signal is a loop of the same binary until it stalls, then a stack capture of the hung child — the open question is which await never completes (origin H2 preface/HEADERS write, response HEADERS read, or the pipe hand-off), not which commit changed it.
-
-## Windows heavier arms, 2026-10-09 (laptop-only)
+**Also worth fixing regardless:** a stalled run leaks its `--serve-origin` children — a dozen accumulated across one session and inflated every later measurement. All macOS scripts here now kill them by pattern after each round.
 
 ### Family C fix — recycling the body pipe (`89ab1324f`, kept)
 
