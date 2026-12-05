@@ -451,6 +451,21 @@ Two thirds of all allocation is pipe segments, and the second line is an async s
 
 0.76× on RPS and **1.97× on RSS**. YARP scales monotonically with concurrency here while Titanium plateaus near 8k, and Titanium's RSS climbs at every step (127 → 174 → 214 → 321 MB) where YARP's stays under 163 MB. Both parts matter: the RSS growth across the ramp is the signature of holding per-stream response state, so this belongs with the Family D window-update work rather than with the early-response handler alone.
 
+Re-run after the body-pipe change (`89ab1324f`), same shape and the same conclusion:
+
+| Arm | c=8 | c=16 | c=32 | c=64 | RSS at c=8 → c=64 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Titanium | 6,317 | **9,020** | — | 7,907 | **231 → 277 MB** |
+| YARP | 8,433 | 11,351 | 10,739 | **11,943** | 118 → 156 MB (flat) |
+
+The workload is a 64 KiB POST whose origin starts responding after 8 KiB, so the response arrives while the client is still uploading — request body and response body are in flight at the same time.
+
+**The shape is the finding, and it is not a per-request cost problem.** Titanium peaks at c=16 and then *declines* as concurrency rises, while YARP is monotonic; and Titanium's RSS climbs with concurrency where YARP's is flat. Peaking early and falling is the serialization-point signature from [Technique 1](#user-content-technique-1-concurrency-sweep-as-a-shape-test), and RSS growing with concurrency means something per-stream is retained rather than released. A per-request allocation fix would not move this row; the duplex hand-off in `Http2ToHttp11BridgeHandler` is where it has to be found.
+
+The allocation profile at c=32 is consistent with that: **82.3% of all allocated bytes are `System.Byte[]`** (2.85 GB over a 5 s window), with `RunHttp2ToHttp11BridgeAttemptAsync` / `RunHttp2ToHttp11BridgeRoundTripAsync` async boxes, a per-attempt `<>c__DisplayClass2_2` closure and `ContinuationTaskFromTask` behind it. That is roughly 2,000 large array allocations per second sustained, which is why RSS climbs: throughput is being paid for in LOH churn.
+
+**Not yet isolated:** which specific allocation inside the attempt path retains per stream. The attempt method is ~1,000 lines; the next step is a dump of the proxy under this arm with `dumpasync --stats` plus a heap breakdown by type, not more allocation-type counting.
+
 ### Family A/B — macOS: the stall is the platform's HTTP/1.1-over-TLS path, not the proxy
 
 **Symptom.** On `macOS 26.6.2` (arm64, .NET 11) arms whose inbound leg is **HTTP/1.1 over TLS** often return 0 RPS with 0 errors: roughly 40–50% of rounds, with the client connect established and the proxy's thread pool idle. `dotnet-stack` shows no request task running, `.NET Sockets` parked in `__read_nocancel`, and 24 threads in `__psynch_cvwait`. `lsof` during a stalled round shows the TCP connections ESTABLISHED — the client connects and nothing progresses.
