@@ -105,6 +105,8 @@ internal sealed class QuicLossRecovery
 
     internal ulong? LargestAcked(QuicPacketKind kind) => _largestAcked[Space(kind)];
 
+    internal int PtoCount => _ptoCount;
+
     internal int DeclaredLost { get; private set; }
 
     internal int InFlight

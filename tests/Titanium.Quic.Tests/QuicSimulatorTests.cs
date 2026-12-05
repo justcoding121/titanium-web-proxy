@@ -245,6 +245,83 @@ public sealed class QuicSimulatorTests
         Assert.IsFalse(server.IsClosed);
     }
 
+    [TestMethod]
+    public void AProbeTimeoutSendsStreamDataTheCongestionWindowIsRefusing()
+    {
+        // The window is already full of packets newer than the largest acknowledgement, so loss
+        // recovery will not free them, and stream bytes are credited but unsent. A probe has to
+        // carry those bytes. Retransmitting the oldest payload leaves them queued until idle timeout.
+        var sim = new QuicSimulator();
+        using var pair = Open(sim);
+        QuicConnectionCore client = pair.Client;
+        QuicConnectionCore server = pair.Server;
+        DateTimeOffset time = Now;
+        Assert.IsTrue(Pump(client, server, sim, time, 8));
+        byte[] buffer = new byte[4096];
+        for (int step = 0; step < 12 && (client.BytesInFlight > 0 || server.BytesInFlight > 0); step++)
+        {
+            Exchange(client, server, sim, time, buffer);
+            DateTimeOffset? due = Earlier(client.NextTimeout(), server.NextTimeout());
+            if (due is null)
+            {
+                break;
+            }
+
+            time = due.Value > time ? due.Value : time.AddTicks(1);
+            client.HandleTimeout(time);
+            server.HandleTimeout(time);
+        }
+
+        Exchange(client, server, sim, time, buffer);
+        Assert.AreEqual(0, server.BytesInFlight, "The server still had bytes in flight after the handshake.");
+        byte[] junk = new byte[1100];
+        Assert.AreEqual(junk.Length, server.SendStream(1, junk));
+        int dropped = 0;
+        while (server.PollTransmit(time, buffer, out _) is int count && count > 0)
+        {
+            dropped += count;
+        }
+
+        Assert.IsTrue(dropped > 0, "The filler flight was never sent.");
+        Assert.IsTrue(server.BytesInFlight > 0);
+        for (int round = 0; round < 24 && server.BytesInFlight <= server.CongestionWindow; round++)
+        {
+            DateTimeOffset? due = server.NextTimeout();
+            Assert.IsTrue(due.HasValue, "The filler flight produced no probe timeout.");
+            time = due.Value > time ? due.Value : time.AddTicks(1);
+            server.HandleTimeout(time);
+            while (server.PollTransmit(time, buffer, out _) > 0)
+            {
+            }
+        }
+
+        Assert.IsTrue(server.BytesInFlight > server.CongestionWindow, "flight=" + server.BytesInFlight + " cwnd=" + server.CongestionWindow);
+        byte[] body = new byte[64];
+        body[0] = 0xAB;
+        Assert.AreEqual(body.Length, server.SendStream(5, body));
+        while (server.PollTransmit(time, buffer, out _) > 0)
+        {
+        }
+
+        Assert.AreEqual(0, client.CopyDelivered(5, 0, new byte[1]));
+        DateTimeOffset? probeAt = server.NextTimeout();
+        Assert.IsTrue(probeAt.HasValue);
+        time = probeAt.Value > time ? probeAt.Value : time.AddTicks(1);
+        Assert.IsTrue(server.HandleTimeout(time));
+        int delivered = 0;
+        while (server.PollTransmit(time, buffer, out PathInfo path) is int count && count > 0)
+        {
+            client.HandleDatagram(time, buffer.AsSpan(0, count), path);
+            delivered += count;
+        }
+
+        Assert.IsTrue(delivered > 0, "The probe timeout sent nothing.");
+        byte[] got = new byte[body.Length];
+        int copied = client.CopyDelivered(5, 0, got);
+        Assert.AreEqual(body.Length, copied);
+        Assert.AreEqual(0xAB, got[0]);
+    }
+
     private static int Count(QuicQlog? qlog, string name)
     {
         return qlog is null ? 0 : qlog.Events.FindAll(item => item == name).Count;
@@ -274,6 +351,47 @@ public sealed class QuicSimulatorTests
         }
 
         return client.HandshakeComplete && server.HandshakeComplete;
+    }
+
+    private static void Exchange(QuicConnectionCore client, QuicConnectionCore server, QuicSimulator sim, DateTimeOffset time, byte[] buffer)
+    {
+        bool moved = true;
+        while (moved)
+        {
+            moved = false;
+            while (client.PollTransmit(time, buffer, out _) is int count && count > 0)
+            {
+                sim.Submit(toServer: true, buffer.AsSpan(0, count), time);
+                moved = true;
+            }
+
+            while (server.PollTransmit(time, buffer, out _) is int count && count > 0)
+            {
+                sim.Submit(toServer: false, buffer.AsSpan(0, count), time);
+                moved = true;
+            }
+
+            if (sim.NextDelivery() is not null)
+            {
+                sim.Deliver(server, toServer: true, time, Path);
+                sim.Deliver(client, toServer: false, time, Path);
+            }
+        }
+    }
+
+    private static DateTimeOffset? Earlier(DateTimeOffset? left, DateTimeOffset? right)
+    {
+        if (left is null)
+        {
+            return right;
+        }
+
+        if (right is null || left.Value <= right.Value)
+        {
+            return left;
+        }
+
+        return right;
     }
 
     private static Pair Open(QuicSimulator sim, bool idle = false)

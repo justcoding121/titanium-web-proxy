@@ -2134,6 +2134,92 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _idleDeadline = now + period;
     }
 
+    /// <summary>
+    /// Sends one packet of stream data the congestion window is refusing.
+    /// Returns false when the window still has room or there is nothing new to send, so the caller retransmits the oldest payload.
+    /// </summary>
+    private bool StageCongestionProbe()
+    {
+        if (_applicationSend is null || IsClosed || _loss.Allows(64))
+        {
+            return false;
+        }
+
+        IReadOnlyList<Outgoing> ready = _flow.TakeReady();
+        if (ready.Count == 0)
+        {
+            return false;
+        }
+
+        int maxDatagram = _mtu.Ceiling;
+        int frameRoom = maxDatagram - ShortPacketOverhead(DestinationId().Length);
+        if (frameRoom <= StreamFrameHeaderMaximum)
+        {
+            ReturnUnsent(ready, 0, ready[0].Offset);
+            return false;
+        }
+
+        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        int dirty = 0;
+        try
+        {
+            Outgoing outgoing = ready[0];
+            long at = outgoing.Offset;
+            long end = outgoing.Offset + outgoing.Length;
+            int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
+            int chunk = (int)Math.Min(Math.Min(frameRoom - header, end - at), outgoing.UntilBlockEnd(at));
+            if (chunk <= 0)
+            {
+                ReturnUnsent(ready, 0, at);
+                return false;
+            }
+
+            bool lastByte = at + chunk == end && LastOutgoing(ready, 0) && _flow.FinishPending(outgoing.StreamId);
+            var stream = new QuicFrame
+            {
+                Kind = QuicFrameKind.Stream,
+                StreamId = outgoing.StreamId,
+                Offset = (ulong)at,
+                HasLength = true,
+                Fin = lastByte,
+                Data = outgoing.Slice(at, chunk),
+            };
+            int count = QuicFrameWriter.Write(in stream, default, frame.AsSpan(0, frameRoom));
+            if (count > dirty)
+            {
+                dirty = count;
+            }
+
+            if (count == 0 || SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, count), 0, probe: true) == 0)
+            {
+                ReturnUnsent(ready, 0, at);
+                return false;
+            }
+
+            if (lastByte)
+            {
+                _flow.ClearFinish(outgoing.StreamId);
+            }
+
+            long next = at + chunk;
+            if (next < end)
+            {
+                ReturnUnsent(ready, 0, next);
+            }
+            else if (ready.Count > 1)
+            {
+                ReturnUnsent(ready, 1, ready[1].Offset);
+            }
+
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, dirty));
+            ArrayPool<byte>.Shared.Return(frame);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void StageReady()
     {

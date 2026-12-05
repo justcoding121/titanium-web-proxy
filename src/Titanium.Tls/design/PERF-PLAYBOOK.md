@@ -3458,3 +3458,59 @@ linuxmini stayed on the `powersave` governor for every run, with `perf_event_par
 ### What is left open
 
 `LargeBody_256KiB_RoundTrips` is **not verified on linuxmini or on macmini**, and managed HTTP/3 is therefore **not verified on all three operating systems**. The other 190 `Http3*` tests and all 263 `Titanium.Quic.Tests` tests are. The failure is a 30 s stall on a 256 KiB request body against a managed-stack origin, it reproduces on both hosts, and it does not reproduce on Windows in 191 of 191. It is recorded here as an open defect for the 9.0.0 release decision; nothing in this unit attempted a fix, and the Windows figures still stand as previously recorded.
+
+## LargeBody stall: the probe retransmitted the old packet
+
+**The counters chose flow-control credit, not a client that drops packets.** One in-class run of `ManagedHttp3ProxyTests` on linuxmini, `powersave`, load 0.71, `TITANIUM_UDP_OFFLOAD=0`, with a temporary probe that was removed before the commit. The server connection facing the test client, at the twelfth probe timeout:
+
+`role=server sentDatagrams=151 receivedDatagrams=196 bytesInFlight=55330 inFlightPkts=47 cwnd=13319 ptoProbes=12 lastAcked=52 lastSent=100 decryptFailures=0 droppedPackets=0 declaredLost=0 peerMaxData=16777217 dataSent=65544 localMaxData=1048576 dataRecv=262194`
+
+`stream id=0 streamOffset=0 credited=65536 pending=196694 ready=65536 peerMaxStreamData=65536 recvEnd=262187 bytesDelivered=262187 recvLimit=1048576`
+
+The request had already been delivered (`bytesDelivered=262187`). The response, 65536 + 196694 = 262230 bytes, was queued. `streamOffset` (bytes framed) stayed 0. 65536 bytes had stream credit and were ready, and the congestion window refused them: `bytesInFlight` 55330 against `cwnd` 13319, so the sender rewound the frame. `peerMaxStreamData` stayed at the client's initial 65536, equal to `credited`, so the other 196694 bytes could not be credited. The client never received stream bytes, so it never sent `MAX_STREAM_DATA`. `declaredLost=0` with `lastAcked=52` and `lastSent=100`: the 47 in-flight packets are newer than the largest acknowledgement, and loss detection does not declare those lost. Each probe timeout retransmitted the oldest of those packets, which is not the response, and added still more bytes in flight. A passing run of the same stream reached `peerMaxStreamData=783043` and `streamOffset=262230`, so the window does grow once bytes are actually sent. The origin leg was finished and idle (`bytesInFlight=0`, `ptoProbes=0`).
+
+That is the opposite of a client dropping the server's packets. `decryptFailures=0`, `droppedPackets=0`, no listener drops, and `receivedDatagrams` 196 is ahead of `sentDatagrams` 151: the test client was still sending and the server was still opening those datagrams.
+
+**Server stack at that stall.** `dotnet-stack` showed no thread inside Titanium or HTTP/3. Every managed thread was idle in the pool, the timer, or the socket event loop. `WriteAsync` had already queued the response and returned; the bytes sat in the send buffer (`ready=65536`, `pending=196694`) while the timeout loop probed old packets. The client stack was the one already known: `QuicStream.ReadAsync` parked in `Http3VarInt.ReadExactSlowAsync`.
+
+**Root cause.** A probe timeout retransmits the oldest unacknowledged payload and does not frame stream bytes the congestion window is refusing. Those packets are newer than the largest acknowledgement, so they are never declared lost, bytes in flight stay above the window, the 64 KiB of stream credit is never sent, and the peer never raises `MAX_STREAM_DATA`.
+
+**Fix, and it is the real one.** On a probe timeout, when new stream data is ready and the congestion window would refuse it, the sender seals one packet of that data as the probe (RFC 9002 section 6.2.4; a probe may exceed the window). The old payload is not also sent. When the peer acknowledges the probe, the largest acknowledgement moves past the stuck packets, loss recovery frees them, and the normal send path continues. No idle timeout change, no keepalive, no window-size change, no ACK-frequency change. The wake timer was already ruled out and was not touched.
+
+**Regression test.** `QuicSimulatorTests.AProbeTimeoutSendsStreamDataTheCongestionWindowIsRefusing` builds that order: a filler flight newer than the largest acknowledgement is probed until bytes in flight exceed the congestion window, then 64 new stream bytes are queued and one probe timeout is fired. Before the fix the probe is the filler and the new stream is not delivered. After the fix the peer receives those 64 bytes.
+
+### Three-OS gate after the fix
+
+`ManagedHttp3ProxyTests` five times in a row, in-class, `TITANIUM_UDP_OFFLOAD=0` (the state that failed on the instrumented run). Then `Titanium.Quic.Tests` (`TestCategory!=Slow&TestCategory!=Perf`) and the `Http3*` integration filter, each with the offload unset and again set to `0`. Loopback ephemeral ports only. linuxmini stayed on `powersave` with `perf_event_paranoid` at `-1`, in worktree `/home/jehonathant/work/twp-lb256`. macmini used `DYLD_LIBRARY_PATH=/opt/homebrew/lib` for the test process only, in worktree `/Users/jehonathant/work/twp-lb256`. Windows set `TITANIUM_ALLOW_WILDCARD_BIND_TESTS=1`, which is what lets the suite listen when MsQuic reports a loopback bind as wildcard.
+
+`ManagedHttp3ProxyTests`, five consecutive in-class runs, `TITANIUM_UDP_OFFLOAD=0`. Every run was 6 of 6, `LargeBody_256KiB_RoundTrips` included.
+
+| OS | Runs | Each run | Load1 before each |
+| --- | ---: | --- | --- |
+| Windows | 5 | 6/6, 6/6, 6/6, 6/6, 6/6 (46 s, 38 s, 38 s, 43 s, 45 s) | local |
+| linuxmini | 5 | 6/6, 6/6, 6/6, 6/6, 6/6 (32 s, 32 s, 31 s, 32 s, 32 s) | 1.76, 1.14, 0.72, 0.66, 0.47 |
+| macmini | 5 | 6/6, 6/6, 6/6, 6/6, 6/6 (36 s, 35 s, 36 s, 35 s, 35 s) | 1.95, 1.96, 1.82, 1.44, 1.29 |
+
+`Titanium.Quic.Tests`, `TestCategory!=Slow&TestCategory!=Perf`. The new regression test is included, so the total is 264.
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Pass / total | Load1 before | Duration |
+| --- | --- | ---: | ---: | ---: |
+| Windows | unset | **264 / 264** | local | 10 s |
+| Windows | `0` | **264 / 264** | local | 36 s |
+| linuxmini | unset | **264 / 264** | 0.57 | 10 s |
+| linuxmini | `0` | **264 / 264** | 0.64 | 1 m 9 s |
+| macmini | unset | **264 / 264** | 1.52 | 20 s |
+| macmini | `0` | **264 / 264** | 1.32 | 20 s |
+
+`Titanium.Web.Proxy.IntegrationTests`, `FullyQualifiedName~Http3`, 191 tests.
+
+| OS | `TITANIUM_UDP_OFFLOAD` | Pass / total | Load1 before | Duration |
+| --- | --- | ---: | ---: | ---: |
+| Windows | unset | **191 / 191** | local | 2 m 42 s |
+| Windows | `0` | **191 / 191** | local | 2 m 40 s |
+| linuxmini | unset | **191 / 191** | 0.81 | 1 m 13 s |
+| linuxmini | `0` | **191 / 191** | 1.28 | 1 m 8 s |
+| macmini | unset | **191 / 191** | 1.64 | 2 m 29 s |
+| macmini | `0` | **191 / 191** | 1.80 | 1 m 58 s |
+
+The first Windows `Http3*` run with the offload unset, started immediately after the fifth class run, failed 2 and skipped 3. The same filter rerun with the machine otherwise idle passed 191 of 191, and the offload `0` run passed 191 of 191 on its first attempt. Those two failures did not come back.

@@ -329,10 +329,22 @@ internal sealed partial class QuicConnectionCore
 
         if (_loss.Timeout is DateTimeOffset due && now >= due)
         {
+            int probes = _loss.PtoCount;
             _loss.OnTimeout(now);
-            foreach (QuicRetransmit probe in _loss.Pending)
+            // RFC 9002 section 6.2.4: a probe should carry new data when any is available, even
+            // though that packet exceeds the congestion window. Retransmitting the oldest payload
+            // instead leaves bytes that already have stream credit unsent, so the peer never reads
+            // them and never extends the window.
+            if (_loss.PtoCount == probes || !StageCongestionProbe())
             {
-                Retransmit(probe.Kind, probe.Payload, probe.Length);
+                foreach (QuicRetransmit probe in _loss.Pending)
+                {
+                    Retransmit(probe.Kind, probe.Payload, probe.Length);
+                }
+            }
+            else
+            {
+                _loss.Pending.Clear();
             }
 
             ObservePathMtu();
