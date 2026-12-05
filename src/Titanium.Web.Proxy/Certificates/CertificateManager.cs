@@ -2383,6 +2383,10 @@ public sealed class CertificateManager : IDisposable
     ///     still trusts the CA after the private key is gone is the exact state uninstall must not
     ///     leave behind.
     /// </remarks>
+    /// <param name="home">
+    ///     Home whose browser policy directories are cleared. A test passes its scratch home so it
+    ///     cannot reach the developer's real browser configuration.
+    /// </param>
     /// <returns>True when a policy file was removed.</returns>
     public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
     {
@@ -2412,7 +2416,6 @@ public sealed class CertificateManager : IDisposable
 
     /// <summary>Test seam: observes a failure from <see cref="RemoveLinuxBrowserCaPolicy" />.</summary>
     internal static Action<Exception>? OnRemoveLinuxBrowserCaPolicyException { get; set; }
-
     /// <summary>
     ///     Removes the trusted certificates from user store, optionally also from machine store
     /// </summary>
