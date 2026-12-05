@@ -2390,7 +2390,7 @@ public sealed class CertificateManager : IDisposable
     /// <returns>True when a policy file was removed.</returns>
     public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
     {
-        if (!RunTime.IsLinux)
+        if (!RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
             return false;
 
         // Resolve policy directories against the supplied home. Uninstall runs this for the user
