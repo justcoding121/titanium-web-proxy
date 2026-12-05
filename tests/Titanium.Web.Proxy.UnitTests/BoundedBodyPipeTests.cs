@@ -41,6 +41,55 @@ public class BoundedBodyPipeTests
     }
 
     [TestMethod]
+    [Timeout(30_000)]
+    public async Task PoolOverflowAndAbandonedBodies_AreDroppedWithoutThrowing()
+    {
+        // Exercises the pool's non-happy paths: a shape pool that hits MaxPooledPerShape stops
+        // accepting, a body disposed without completing both ends is dropped rather than pooled, and
+        // disposing twice is a no-op. None of these may throw, and a later body must still work.
+        for (var round = 0; round < 40; round++)
+        {
+            var abandoned = new BoundedBodyPipe(maxBytes: 4096, applyBackpressure: false);
+            await abandoned.WriteAsync(new byte[16]);
+            abandoned.Dispose(); // writer and reader both still open -> not recyclable
+            abandoned.Dispose(); // idempotent
+
+            using var healthy = new BoundedBodyPipe(maxBytes: 4096, applyBackpressure: false);
+            await healthy.WriteAsync(new byte[64]);
+            healthy.CompleteWriter();
+            using var destination = new MemoryStream();
+            await healthy.CopyToAsync(destination);
+            Assert.AreEqual(64, destination.Length, $"round {round}");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20_000)]
+    public async Task WriterFaultedBySizeLimit_PropagatesToReader()
+    {
+        // A body that faults its writer must not be recycled, and the reader must see the failure
+        // rather than a silent empty body.
+        for (var round = 0; round < 8; round++)
+        {
+            using var body = new BoundedBodyPipe(maxBytes: 32, applyBackpressure: false);
+            await Assert.ThrowsExactlyAsync<BodySizeLimitExceededException>(
+                async () => await body.WriteAsync(new byte[64]));
+
+            using var destination = new MemoryStream();
+            await Assert.ThrowsExactlyAsync<BodySizeLimitExceededException>(
+                async () => await body.CopyToAsync(destination));
+
+            // Still usable for exactly the declared limit afterwards.
+            using var next = new BoundedBodyPipe(maxBytes: 32, applyBackpressure: false);
+            await next.WriteAsync(new byte[32]);
+            next.CompleteWriter();
+            using var d2 = new MemoryStream();
+            await next.CopyToAsync(d2);
+            Assert.AreEqual(32, d2.Length, $"round {round}");
+        }
+    }
+
+    [TestMethod]
     [Timeout(20_000)]
     public async Task RecycledPipes_DoNotLeakBytesBetweenBodiesUnderChurn()
     {
