@@ -156,9 +156,11 @@ public sealed partial class MainWindowViewModel
     /// <remarks>
     ///     The app must not delete /opt/titanium-inspector itself: dpkg/rpm owns those files, and a
     ///     later upgrade would restore them over a half-removed tree. Typing the command is also a
-    ///     poor answer for a user who just clicked Help -> Uninstall, so this runs it for them —
-    ///     <c>pkexec</c> supplies the graphical password dialog, and a non-interactive <c>sudo</c>
-    ///     is used when the session already authorized it (CI, a root shell).
+    ///     poor answer for a user who just clicked Help -> Uninstall, so this runs it for them.
+    ///     An already-authorized <c>sudo -n</c> is used first. Otherwise <c>pkexec</c> shows the
+    ///     graphical password dialog, with its text helper disabled: that helper grabs the
+    ///     controlling terminal and stops the process group, which freezes an RDP or X11 session
+    ///     that shares the group.
     /// </remarks>
     /// <summary>
     ///     Test hook: replaces the confirmation dialog, so the flow is drivable without a window.
@@ -281,35 +283,49 @@ public sealed partial class MainWindowViewModel
     {
         try
         {
-            if (File.Exists("/usr/bin/pkexec"))
+            // sudo -n never prompts and never takes the session terminal. Try it before pkexec.
+            if (File.Exists("/usr/bin/sudo")
+                && await Start("/usr/bin/sudo", ["-n", "true"]).ConfigureAwait(false) == 0)
             {
-                return await Start(("/usr/bin/pkexec", [removal.Tool, .. removal.Arguments]))
-                    .ConfigureAwait(true);
+                return await Start("/usr/bin/sudo", ["-n", removal.Tool, .. removal.Arguments])
+                    .ConfigureAwait(false);
             }
 
-            return await Start(("/usr/bin/sudo", ["-n", removal.Tool, .. removal.Arguments]))
-                .ConfigureAwait(true);
+            // --disable-internal-agent keeps pkexec from starting its text helper. That helper
+            // opens the controlling terminal and stops the foreground process group; on an RDP
+            // session that group includes the display server, so the desktop freezes on the
+            // last frame and the password can never be typed. A registered graphical agent
+            // still shows its dialog. With none, pkexec exits 127 immediately.
+            if (File.Exists("/usr/bin/pkexec"))
+            {
+                return await Start(
+                    "/usr/bin/pkexec",
+                    ["--disable-internal-agent", removal.Tool, .. removal.Arguments])
+                    .ConfigureAwait(false);
+            }
+
+            return 127;
         }
         catch (Exception)
         {
             return -1;
         }
 
-        static async Task<int> Start((string File, string[] Args) command)
+        static async Task<int> Start(string file, string[] args)
         {
             var info = new System.Diagnostics.ProcessStartInfo
             {
-                FileName = command.File,
+                FileName = file,
                 UseShellExecute = false,
             };
-            foreach (var arg in command.Args)
+            foreach (var arg in args)
                 info.ArgumentList.Add(arg);
 
             using var process = System.Diagnostics.Process.Start(info);
             if (process is null)
                 return -1;
 
-            await process.WaitForExitAsync().ConfigureAwait(true);
+            await process.WaitForExitAsync().ConfigureAwait(false);
             return process.ExitCode;
         }
     }

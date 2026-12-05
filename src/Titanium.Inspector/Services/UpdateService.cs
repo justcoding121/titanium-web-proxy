@@ -1444,10 +1444,13 @@ public static class UpdateApplyHelper
 
             // sudo -n only works when already authorized. A detached helper has no terminal,
             // so an interactive sudo cannot prompt; pkexec supplies its own dialog.
+            // --disable-internal-agent skips pkexec's text helper, which stops the foreground
+            // process group and freezes an RDP/X11 session that shares it. The graphical
+            // agent still prompts.
             sb.AppendLine("if sudo -n true >/dev/null 2>&1; then");
             sb.AppendLine("  sudo -n \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("elif [[ -x /usr/bin/pkexec ]]; then");
-            sb.AppendLine("  pkexec \"$tool\" \"${tool_args[@]}\"");
+            sb.AppendLine("  pkexec --disable-internal-agent \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("else");
             sb.AppendLine("  # No way to elevate from a detached helper: hand the file to the system installer.");
             sb.AppendLine("  xdg-open \"$package\" >/dev/null 2>&1 || true");
