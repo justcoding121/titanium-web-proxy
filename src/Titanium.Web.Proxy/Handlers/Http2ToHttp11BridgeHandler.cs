@@ -698,6 +698,8 @@ public partial class ProxyServer
             closeConnection = !response.KeepAlive;
             var restoreResponseVersionAfterEmit = false;
             byte[]? eagerWireBody = null;
+            var eagerWireBodyLength = 0;
+            byte[]? eagerWireBodyRented = null;
 
             // Streaming compression decides last, so BeforeResponse handlers saw the origin's headers.
             StreamingCompressionPlan? streamingCompression = null;
@@ -747,31 +749,48 @@ public partial class ProxyServer
                     && originContentLength <= eagerBodyThreshold)
                 {
                     byte[] bodyBytes;
-                    if (originContentLength == 0)
+                    byte[]? rentedBody = null;
+                    // originContentLength is a long but is bounded by eagerBodyThreshold (≤ 64 KiB), so the
+                    // int conversion is safe here; the guard above already proved it is non-negative.
+                    var bodyLength = (int)originContentLength;
+                    if (bodyLength == 0)
                     {
                         bodyBytes = Array.Empty<byte>();
                     }
                     else
                     {
-                        bodyBytes = new byte[originContentLength];
+                        // Pooled: this buffer is read once and emitted once below, so it does not need to
+                        // outlive the attempt. Allocating it fresh cost a 64 KiB LOH object per request,
+                        // which on this arm (82% of all bytes allocated) drove the RSS climb with
+                        // concurrency. Only the fast-path branch hands it to the emitter and releases it
+                        // immediately after; the hooked branch stores it on Response.Body, where a
+                        // BeforeResponse/AfterResponse handler can still read it, so that branch keeps a
+                        // private array.
+                        var usePooledBody = sessionArgs.IsFastPath;
+                        bodyBytes = usePooledBody
+                            ? ArrayPool<byte>.Shared.Rent(bodyLength)
+                            : new byte[bodyLength];
                         var offset = 0;
-                        while (offset < bodyBytes.Length)
+                        while (offset < bodyLength)
                         {
                             var read = await originConnection.Stream.ReadAsync(
-                                bodyBytes.AsMemory(offset), cancellationToken);
+                                bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken);
                             if (read == 0)
                                 break;
                             offset += read;
                         }
 
-                        if (offset != bodyBytes.Length)
+                        if (offset != bodyLength)
                         {
+                            if (usePooledBody) ArrayPool<byte>.Shared.Return(bodyBytes);
                             // Short read: do not pool — framing is ambiguous. Nothing has reached the client
                             // yet, so fail the exchange (clean 502 below) instead of rewriting the length and
                             // presenting a truncated body as a complete response.
                             throw new IOException(
-                                $"Origin response body ended after {offset} of {bodyBytes.Length} declared bytes.");
+                                $"Origin response body ended after {offset} of {bodyLength} declared bytes.");
                         }
+
+                        if (usePooledBody) rentedBody = bodyBytes;
                     }
 
                     response.HttpVersion = clientHttpVersion;
@@ -780,7 +799,7 @@ public partial class ProxyServer
                     if (sessionArgs.IsFastPath)
                     {
                         response.IsBodyRead = true;
-                        response.ContentLength = bodyBytes.Length;
+                        response.ContentLength = bodyLength;
                         response.HttpVersion = HttpHeader.Version11;
                         if (response.Headers.HeaderExists(KnownHeaders.TransferEncoding.String))
                             response.Headers.RemoveHeader(KnownHeaders.TransferEncoding);
@@ -788,7 +807,11 @@ public partial class ProxyServer
                         LowercaseHeaderNames(response.Headers);
                         if (response.HasTrailingHeaders) LowercaseHeaderNames(response.TrailingHeaders);
                         response.Locked = true;
+                        // Rent may return a larger array than requested; the emitter must see exactly the
+                        // declared length.
                         eagerWireBody = bodyBytes;
+                        eagerWireBodyLength = bodyLength;
+                        eagerWireBodyRented = rentedBody;
                     }
                     else
                     {
@@ -925,8 +948,20 @@ public partial class ProxyServer
                 }
             }
 
-            await Http2Helper.EmitSyntheticResponseAsync(sessionArgs, streamId, connectionState, clientStream,
-                cancellationToken, wireBody: eagerWireBody is { } bytes ? (ReadOnlyMemory<byte>?)bytes.AsMemory() : null);
+            try
+            {
+                await Http2Helper.EmitSyntheticResponseAsync(sessionArgs, streamId, connectionState, clientStream,
+                    cancellationToken,
+                    wireBody: eagerWireBody is { } bytes
+                        ? (ReadOnlyMemory<byte>?)bytes.AsMemory(0, eagerWireBodyLength)
+                        : null);
+            }
+            finally
+            {
+                // The wire body is consumed by the emitter; return the rental even when emission throws.
+                if (eagerWireBodyRented is { } rented)
+                    ArrayPool<byte>.Shared.Return(rented);
+            }
 
             if (restoreResponseVersionAfterEmit)
                 sessionArgs.HttpClient.Response.HttpVersion = HttpHeader.Version11;

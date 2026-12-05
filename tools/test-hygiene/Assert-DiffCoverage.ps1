@@ -28,8 +28,11 @@ if ([string]::IsNullOrWhiteSpace($BaseRef)) {
 
 $diff = git diff --unified=0 "origin/$BaseRef...HEAD" -- '*.cs'
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "git diff could not see origin/$BaseRef. Fetch the base branch before this script."
-    exit 0
+    # Exiting 0 here hid a real failure: a shallow checkout has no merge base, so the three-dot diff
+    # cannot be computed at all - and the caller read that as "nothing to measure" instead of "the gate
+    # never ran". Say so and fail, so the workflow has to provide usable history.
+    Write-Host "::error::git diff could not compute origin/$BaseRef...HEAD (no merge base?). Deepen the checkout before this script."
+    exit 1
 }
 
 $changed = @{}
