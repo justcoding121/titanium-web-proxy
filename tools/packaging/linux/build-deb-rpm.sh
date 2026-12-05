@@ -154,7 +154,20 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
 elif [[ "${PRODUCT}" == "cli" ]]; then
   # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
-  chmod 755 "${PRERM}"
+  POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-postinst.sh"
+  chmod 755 "${POSTINST}" "${PRERM}"
+
+  # AppStream metadata for the terminal app. Without it GNOME Software and App
+  # Center list the CLI package with no name, icon or screenshot, and some
+  # software centres do not show it at all.
+  HERE_PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  CLI_METAINFO="${HERE_PKG}/titanium-cli.metainfo.xml"
+  if [[ ! -f "${CLI_METAINFO}" ]]; then
+    echo "error: titanium-cli.metainfo.xml missing under ${HERE_PKG}" >&2
+    exit 1
+  fi
+  mkdir -p "${STAGE}/usr/share/metainfo"
+  cp "${CLI_METAINFO}" "${STAGE}/usr/share/metainfo/titanium-cli.metainfo.xml"
 fi
 
 pkg_dirs=(opt usr)

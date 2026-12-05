@@ -63,18 +63,23 @@ EOF
 chmod +x "${APPDIR}/AppRun"
 
 # One main category only (appimagetool warns on multiple)
-cat > "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" <<EOF
+{
+  cat <<EOF
 [Desktop Entry]
 Type=Application
 Name=${DESKTOP_NAME}
 Exec=${EXE_NAME}
 Icon=${ICON_ID}
 Categories=Development;
-# Match the WM_CLASS the Avalonia window presents so the dock shows the bundled icon
-# instead of a generic gear when the app runs from the AppImage.
-StartupWMClass=TitaniumInspector
-Terminal=$([ "${PRODUCT}" = "cli" ] && echo true || echo false)
 EOF
+  # Match the WM_CLASS the Avalonia window presents so the dock shows the bundled
+  # icon instead of a generic gear when the app runs from the AppImage. A terminal
+  # command has no window, so it gets no StartupWMClass.
+  if [[ "${PRODUCT}" = "inspector" ]]; then
+    echo 'StartupWMClass=TitaniumInspector'
+  fi
+  echo "Terminal=$([ "${PRODUCT}" = "cli" ] && echo true || echo false)"
+} > "${APPDIR}/usr/share/applications/${ICON_ID}.desktop"
 cp "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" "${APPDIR}/${ICON_ID}.desktop"
 
 ICON_PNG="${APPDIR}/usr/share/icons/hicolor/256x256/apps/${ICON_ID}.png"
@@ -95,6 +100,15 @@ if [[ ! -f "${ICON_PNG}" ]]; then
 fi
 cp -f "${ICON_PNG}" "${APPDIR}/${ICON_ID}.png"
 cp -f "${ICON_PNG}" "${APPDIR}/.DirIcon"
+
+# AppStream metadata so a software centre that indexes AppImages lists the app
+# with its name, icon and screenshot instead of a bare executable. appimagetool
+# validates this file when it is present, so keep it valid.
+METAINFO="${ROOT}/tools/packaging/linux/${ICON_ID}.metainfo.xml"
+if [[ -f "${METAINFO}" ]]; then
+  mkdir -p "${APPDIR}/usr/share/metainfo"
+  cp -f "${METAINFO}" "${APPDIR}/usr/share/metainfo/"
+fi
 
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in

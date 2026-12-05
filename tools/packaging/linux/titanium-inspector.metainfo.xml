@@ -59,14 +59,15 @@
   </keywords>
 
   <!--
-    Software centres download this URL while showing the install page and the
-    installed page. titaniumproxy.com/images/inspector-screenshot.jpg is not on
-    the live site (it 404s), so GNOME Software draws no screenshot. This file is
-    the copy already published with the repository and returns image/jpeg.
+    Software centres download this URL for the install page and the installed
+    page; a 404 there means no screenshot at all. The image is the one already
+    used by README.md and the wiki, published to the site from
+    website/public/images so the deploy-website workflow ships it. Keep the
+    width/height in step with the file: AppStream rejects unlabelled sizes.
   -->
   <screenshots>
     <screenshot type="default">
-      <image type="source" width="2256" height="1432">https://raw.githubusercontent.com/justcoding121/titanium-web-proxy/develop/wiki/images/inspector-screenshot.jpg</image>
+      <image type="source" width="2256" height="1432">https://titaniumproxy.com/images/inspector-screenshot.jpg</image>
       <caption>Session grid, HTTPS decryption and header inspectors</caption>
     </screenshot>
   </screenshots>
