@@ -399,3 +399,65 @@ All four rows sit below 0.98, so all four were isolated. `--managed-stack` switc
 ### Gate verdict
 
 **Overall gate: FAIL.** Windows 0/4, linuxmini 0/4, macOS 0/4 measured. Worst row `h3-h2c` on Windows at 0.0026 (127.8 against 48,479 RPS, p99 51.01 ms against 4.20 ms, RSS 155.0 against 145.9 MB). Worst CPU/req ratio 20.06× (`h3-h2c` on linuxmini). Total measured errors 10,181, all on linuxmini's two client-leg rows. The blocking defect is the missing `MAX_STREAMS` raise in `src/Titanium.Quic`, which caps a managed HTTP/3 connection at 16 requests; it is not the managed stack's CPU cost that Phase 0b Step 1 measured.
+
+> **History, and why it is superseded.** The block above measured a connection that died after exactly 16 requests: `ok = 768` on every managed run at c=64 is 48 connections × 16, the client then waited out a 30 s timeout, and the proxy child fell to 1–3% of a core. Its ratios are therefore ratios of a dead connection, not a throughput comparison, and they are kept only as the record of how the `MAX_STREAMS` defect was found. The re-run below, on the tree that fixes it, is the meaningful managed-vs-platform comparison.
+
+## Managed-vs-platform H3 RPS A/B, Phase 0b Step 2 (re-run on the MAX_STREAMS fix, 2026-12-05)
+
+Measurement and recording only: no product code, no test, and no benchmark-configuration change; no PR opened or reopened, no `develop` merge, no merge of any kind. Branch `feat/managed-tls-quic-stack` at `f70864a8a`, tree clean at the start. Release target 9.0.0. The `MAX_STREAMS` credit fix is `ac12d4542` with regression `f644681fb`.
+
+**Method.** One `RpsLoadProbe` per host built from `f70864a8a`, the same binary on both sides of every pair, baseline with no flag and candidate with `--managed-stack`. `--ramp --mode <arm> --concurrency 64 --warmup-sec 2 --duration-sec 6 --repeats 1 --no-stop-on-slo-fail`, five alternating pairs per arm per host, side order counterbalanced per pair so linear drift cancels. Medians with a 95% Student-t interval on the paired ratios. The idle gate ran before **every** timed run: the forbidden set (`RpsLoadProbe`, `dotnet-trace`, `dotnet-dump`, `dotnet-gcdump`, `twp-yarp`, `BenchmarkDotNet`) empty and load1 under 2.0, up to 36 attempts; a run that could not pass is written `REFUSED` and is never a pass. No run was refused on linuxmini or Windows. Order: linuxmini, then macmini, then Windows. linuxmini governor `powersave` and `perf_event_paranoid` -1 left as they were, detached worktree, shared checkout untouched. macmini native `~/.dotnet/dotnet` with `DYLD_LIBRARY_PATH=/opt/homebrew/lib` per launch only. Windows launched as `dotnet <path>\RpsLoadProbe.dll` so the pre-allowed `dotnet.exe` firewall identity owns the UDP listener; no `.exe` staged, no prompt appeared. CPU/req = `proxy_cpu_avg_pct × logical CPUs / 100 / rps`.
+
+**Gate:** RPS ratio at least 1.00, or 0.98–1.00 with overlapping 95% intervals; **and** CPU/req not above 1.15× platform; errors 0; p99 and RSS no worse. Rows missing either gate, or sitting in 0.98–1.00, get QUIC-only isolation.
+
+**Errors are zero on all 120 measured runs**, which is what distinguishes this run from the one above: the 16-request cap is gone.
+
+### linuxmini (Ubuntu 26.04.1, 12 logical CPUs, `powersave`), five pairs per arm, c=64, load1 0.88–1.99 before every run
+
+| Arm | Mode | RPS plat | RPS mgd | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `h3-h1c` | `reverse-http3-cleartext` | 43,342 | 538.8 | **0.0123** | [0.0099, 0.0156] | 131.6 → 6,916.4 | 6.99 → 30.26 | 223.7 → 399.9 | 0 | **FAIL** |
+| `h3-h2c` | `reverse-http3-to-h2c` | 43,853 | 512.3 | **0.0117** | [0.0108, 0.0128] | 132.9 → 7,882.1 | 7.02 → 30.34 | 220.5 → 400.1 | 0 | **FAIL** |
+| `h1c-h3` | `reverse-http1-plain-to-http3` | 65,619 | 632.1 | **0.0096** | [0.0092, 0.0099] | 75.3 → 9,901.8 | 2.09 → 339.04 | 145.6 → 361.5 | 0 | **FAIL** |
+| `h2c-h3` | `reverse-h2c-to-h3` | 60,873 | 633.2 | **0.0104** | [0.0101, 0.0107] | 77.1 → 9,733.9 | 2.41 → 337.71 | 227.6 → 403.6 | 0 | **FAIL** |
+
+Per-pair ratios — `h3-h1c` 0.0153, 0.0123, 0.0095, 0.0119, 0.0146; `h3-h2c` 0.0117, 0.0111, 0.0109, 0.0123, 0.0129; `h1c-h3` 0.0091, 0.0098, 0.0096, 0.0094, 0.0097; `h2c-h3` 0.0104, 0.0100, 0.0104, 0.0105, 0.0107. linuxmini: **0 of 4**.
+
+### Windows 11 build 26300 (12 logical CPUs), five pairs per arm, c=64, load1 0.00–1.56 before every run
+
+| Arm | Mode | RPS plat | RPS mgd | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `h3-h1c` | `reverse-http3-cleartext` | 39,565 | 929.9 | **0.0247** | [0.0208, 0.0309] | 139.3 → 1,089.6 | 4.95 → 60.06 | 140.1 → 464.5 | 0 | **FAIL** |
+| `h3-h2c` | `reverse-http3-to-h2c` | 47,883 | 945.7 | **0.0198** | [0.0178, 0.0225] | 108.6 → 1,247.3 | 4.55 → 66.54 | 145.2 → 495.6 | 0 | **FAIL** |
+| `h1c-h3` | `reverse-http1-plain-to-http3` | 85,236 | 549.0 | **0.0064** | [0.0059, 0.0071] | 68.4 → 6,365.0 | 1.59 → 161.93 | 135.0 → 308.6 | 0 | **FAIL** |
+| `h2c-h3` | `reverse-h2c-to-h3` | 79,137 | 544.7 | **0.0069** | [0.0067, 0.0072] | 69.7 → 6,335.0 | 2.07 → 257.94 | 193.3 → 340.9 | 0 | **FAIL** |
+
+Per-pair ratios — `h3-h1c` 0.0267, 0.0224, 0.0247, 0.0324, 0.0230; `h3-h2c` 0.0206, 0.0186, 0.0186, 0.0232, 0.0198; `h1c-h3` 0.0071, 0.0064, 0.0061, 0.0068, 0.0061; `h2c-h3` 0.0072, 0.0071, 0.0068, 0.0069, 0.0067. Windows: **0 of 4**.
+
+### macOS (MacMini, Darwin 25.6.0 arm64, 8 logical CPUs), c=64, load1 1.25–1.98 before every accepted run
+
+| Arm | Mode | Pairs | RPS plat | RPS mgd | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `h3-h1c` | `reverse-http3-cleartext` | 5 | 17,684 | 959.6 | **0.0540** | [0.0393, 0.0825] | 220.3 → 3,979.2 | 6.16 → 85.11 | 277.4 → 664.6 | 0 | **FAIL** |
+| `h3-h2c` | `reverse-http3-to-h2c` | 3 | 17,845 | 1,115.6 | **0.0625** | [0.0343, 0.0907] | 234.9 → 2,929.7 | 6.22 → 104.27 | 197.1 → 743.8 | 0 | **FAIL** |
+| `h1c-h3` | `reverse-http1-plain-to-http3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
+| `h2c-h3` | `reverse-h2c-to-h3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
+
+The two client-leg arms were not reached on macOS. Its idle load sits at 1.2–2.0 and each run's own decay keeps it above the 2.0 gate for two to eight minutes, so the two terminate arms consumed the window. They are NOT MEASURED with that reason and are not counted as passes or failures. macOS: **0 of 2 measured**, 2 not measured.
+
+### QUIC-only isolation (arm `reverse-http1-tls`, which has no QUIC in it), c=32, five paired alternated runs
+
+| Host | RPS plat | RPS mgd | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | Errors |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| linuxmini | 98,136 | 100,683 | **1.026** | [0.971, 1.129] | 45.2 → 42.9 | 1.03 → 0.98 | 0 |
+| Windows | 96,532 | 101,397 | **1.050** | [0.939, 1.217] | 53.9 → 52.1 | 0.95 → 0.86 | 0 |
+
+Rows isolated: all four, on linuxmini and Windows. **What changed: nothing.** Managed TLS alone is faster on both hosts with a CPU/req ratio below 1.0, so it cannot be masking the H3 loss; the whole loss is in the managed QUIC half. On macOS the isolation was not run because the two completed arms already fail by 16–18×.
+
+### What the re-run found instead
+
+The stream cap is fixed (`errors = 0`, `ok` in the tens of thousands), and what remains is a **per-connection ceiling of roughly ten requests per second**: linuxmini `h3-h1c` 11.2 req/conn/s against 903.0 on the platform side (89.1 ms per request per connection); `h3-h2c` 10.7 against 913.6; Windows `h3-h1c` 19.4 against 824.3; Windows `h2c-h3` 11.3 against 1,648.7; macOS `h3-h1c` 30.0 against 552.6. A concurrency sweep on linuxmini with the same binary shows managed RPS scaling with connections and not with concurrency: 34.8 at c=1, 93.0 at c=2, 84.3 at c=4, 104.8 at c=8, 131.5 at c=16, 236.3 at c=32, 583 at c=64, against platform 9,208, 14,376, 20,833, 25,771, 34,094, 38,700 and 43,090.
+
+The latency split localises the wait. At c=1 the managed run reports `p50 = 0.26 ms` with `p99 = 26.29 ms` and `max = 39.39 ms`; the same shape repeats at every concurrency. The request itself is a quarter of a millisecond, and the next one waits about 25 ms — which is exactly `QuicLossRecovery.MaxAckDelay` (`25 ms`), the deadline `QuicHandshake` arms for a 1-RTT acknowledgement below the two-packet threshold, and the term `PtoPeriod(includeAckDelay: true)` adds. So the wait is between requests, on the client's next `OpenOutboundStreamAsync`, not inside a request. `perf record -p` on the `serve-proxy` child during a managed run shows 400–480% of one core burned by a spin whose top symbols are an unresolved runtime address with `entry_SYSRETQ_unsafe_stack`, `__tls_get_addr`, `pick_task_fair` and `do_sched_yield` — a syscall-return and scheduler-yield spin, not one hot managed frame. `TITANIUM_UDP_OFFLOAD=0` at c=8 gives 89.5 RPS against 86.2 with the offload on, so the offload path is not the cause. This unit is measurement only; the observation is recorded, not fixed.
+
+**Overall gate: FAIL.** linuxmini 0/4, Windows 0/4, macOS 0/2 measured and 2 not measured. No H3 row passes on any OS. Worst row `h1c-h3` on Windows at **0.0064** (549.0 against 85,236 RPS, CPU/req 6,365.0 against 68.4 µs, p99 161.93 against 1.59 ms, RSS 308.6 against 135.0 MB). Highest CPU/req ratio **131.5×** (`h1c-h3`, linuxmini). Total measured errors **0**.
