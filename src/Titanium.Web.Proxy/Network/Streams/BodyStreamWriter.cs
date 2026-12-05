@@ -92,18 +92,15 @@ internal sealed class BodyStreamWriter : Stream
             : WriteToWriterAsync(buffer, cancellationToken);
     }
 
-    /// <summary>True when the message closes with <see cref="WriteFinalChunkAsync" /> rather than <see cref="CompleteAsync" />: chunked, still open, and no trailer block to follow.</summary>
-    internal bool CanCoalesceTerminator(HeaderCollection? trailingHeaders) =>
-        isChunked && !completed && !ChunkedTrailerHelper.HasAny(trailingHeaders);
+    /// <summary>True when the message closes with <see cref="WriteFinalChunkAsync" />: chunked, still open, no trailer block to follow.</summary>
+    internal bool CanCoalesceTerminator(HeaderCollection? trailingHeaders) => isChunked && !completed && !ChunkedTrailerHelper.HasAny(trailingHeaders);
 
-    /// <summary>Writes the last body bytes plus the terminating chunk in one call; use only when <see cref="CanCoalesceTerminator" /> held for the same trailers. Marks the stream complete.</summary>
+    /// <summary>Writes the last body bytes plus the terminating chunk in one call; only when <see cref="CanCoalesceTerminator" /> held for the same trailers. Marks the stream complete.</summary>
     internal ValueTask WriteFinalChunkAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (completed) return default;
-
         completed = true;
         if (!isChunked) return WriteToWriterAsync(buffer, cancellationToken);
-
         return buffer.IsEmpty
             ? writer.WriteAsync(TerminatingChunk, 0, TerminatingChunk.Length, cancellationToken)
             : WriteChunkAsync(buffer, includeTerminator: true, cancellationToken);
@@ -113,27 +110,32 @@ internal sealed class BodyStreamWriter : Stream
     private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> buffer, bool includeTerminator, CancellationToken cancellationToken)
     {
         var terminatorLength = includeTerminator ? TerminatingChunk.Length : 0;
-        var rented = ArrayPool<byte>.Shared.Rent(MaxChunkHeaderBytes + buffer.Length + terminatorLength);
+        var rented = ArrayPool<byte>.Shared.Rent(MaxChunkHeaderBytes + buffer.Length + 2 + terminatorLength);
         try
         {
-            // An int can always be formatted into 8 hex digits, so the false branch is unreachable.
-            Utf8Formatter.TryFormat(buffer.Length, rented.AsSpan(0, 8), out var hexLength, 'x');
-            rented[hexLength] = (byte)'\r';
-            rented[hexLength + 1] = (byte)'\n';
-            var payloadOffset = hexLength + 2;
-            buffer.Span.CopyTo(rented.AsSpan(payloadOffset));
-            var trailerOffset = payloadOffset + buffer.Length;
-            rented[trailerOffset] = (byte)'\r';
-            rented[trailerOffset + 1] = (byte)'\n';
-            var total = trailerOffset + 2;
-            if (terminatorLength > 0) { TerminatingChunk.AsSpan().CopyTo(rented.AsSpan(total)); total += terminatorLength; }
-
+            var total = FormatChunkFrame(buffer, terminatorLength, rented);
             await writer.WriteAsync(rented, 0, total, cancellationToken);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(rented);
         }
+    }
+
+    /// <summary>Lays out <c>[hex]\r\n[payload]\r\n</c> (plus the terminator when asked) into <paramref name="destination" /> and returns the bytes used.</summary>
+    internal static int FormatChunkFrame(ReadOnlyMemory<byte> payload, int terminatorLength, byte[] destination)
+    {
+        // An int always fits in 8 hex digits, so Utf8Formatter's failure branch is unreachable here.
+        Utf8Formatter.TryFormat(payload.Length, destination.AsSpan(0, 8), out var hexLength, 'x');
+        destination[hexLength] = (byte)'\r';
+        destination[hexLength + 1] = (byte)'\n';
+        var payloadOffset = hexLength + 2;
+        payload.Span.CopyTo(destination.AsSpan(payloadOffset));
+        var trailerOffset = payloadOffset + payload.Length;
+        destination[trailerOffset] = (byte)'\r';
+        destination[trailerOffset + 1] = (byte)'\n';
+        if (terminatorLength > 0) TerminatingChunk.AsSpan().CopyTo(destination.AsSpan(trailerOffset + 2));
+        return trailerOffset + 2 + terminatorLength;
     }
 
     private ValueTask WriteToWriterAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)

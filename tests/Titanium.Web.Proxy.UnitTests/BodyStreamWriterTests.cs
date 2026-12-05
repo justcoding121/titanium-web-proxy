@@ -518,6 +518,31 @@ public class BodyStreamWriterTests
             () => stream.PumpAsync(channel.Reader, null, cts.Token).AsTask());
     }
 
+    [TestMethod]
+    public void FormatChunkFrame_LaysOutHexPayloadAndTerminator()
+    {
+        var destination = new byte[64];
+        var payload = new byte[] { 0xAA, 0xBB };
+
+        var total = BodyStreamWriter.FormatChunkFrame(payload, TerminatingChunkLength, destination);
+
+        Assert.AreEqual(3 + 2 + 2 + 5, total);
+        CollectionAssert.AreEqual(Bytes("2\r\n", payload, "\r\n0\r\n\r\n"), destination.AsSpan(0, total).ToArray());
+    }
+
+    [TestMethod]
+    public void FormatChunkFrame_WithoutTerminator_StopsAfterTheTrailingCrlf()
+    {
+        var destination = new byte[0x1_0000 + 16];
+
+        var total = BodyStreamWriter.FormatChunkFrame(new byte[0x1_0000], 0, destination);
+
+        Assert.AreEqual("10000\r\n".Length + 0x1_0000 + 2, total);
+        Assert.AreEqual("10000\r\n", Encoding.ASCII.GetString(destination, 0, 7));
+    }
+
+    private const int TerminatingChunkLength = 5;
+
     private static void WriteChunk(ChannelWriter<(byte[] Buffer, int Length)> writer, byte[] payload)
     {
         // Mirror the H2 DATA producer: rent from the shared pool, hand the whole rental over.
