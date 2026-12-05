@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -48,6 +49,32 @@ public class LinuxBrowserProxyCoverageTests
         {
             // best-effort scratch cleanup
         }
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_DeletesOnlyTheNamedHome()
+    {
+        var managed = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(managed);
+        var policy = Path.Combine(managed, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(policy, """{"CACertificates":[]}""");
+        var linuxBefore = CoverageOs.TreatAsLinuxForTests;
+
+        var removed = CertificateManager.RemoveLinuxBrowserCaPolicy(_home);
+
+        Assert.IsTrue(removed);
+        Assert.IsFalse(File.Exists(policy));
+        Assert.AreEqual(linuxBefore, CoverageOs.TreatAsLinuxForTests);
+        Assert.AreEqual(_home, CoverageOs.HomeForTests);
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_WithoutAHome_LeavesANonLinuxHostAlone()
+    {
+        if (OperatingSystem.IsLinux())
+            Assert.Inconclusive("The non-Linux return is covered on the Windows coverage host.");
+
+        Assert.IsFalse(CertificateManager.RemoveLinuxBrowserCaPolicy());
     }
 
     [TestMethod]
