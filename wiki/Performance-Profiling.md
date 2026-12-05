@@ -581,6 +581,17 @@ Every published Family B miss (the `H3 → H3` Windows 0.95× and the H3 bridge 
 
 Re-validated Family B on the repaired harness afterwards, c=64: `H3 → H3` 41,311 vs 30,452 (**1.36×**), `H2 TLS → H3` 73,148 vs 57,613 (**1.27×**), `H3 → H1 TLS` 35,210 vs 32,067 (**1.10×**) — all still ahead, so the conclusion holds independent of the store state.
 
+### Reading the numbers in this section correctly
+
+Two different baselines appear in this section and they are **not interchangeable**:
+
+- Family C's `+46%` / `+31%` figures compare the recycled-pipe branch against `develop` without it. That is the pipe fix's own contribution.
+- The Family D A/B compares the branch against a baseline that **already contains** the pipe fix, so it isolates only the eager-body change. Measured that way the 256 KiB `H3 → H2 TLS` row reads 1.033× over 5 pairs (intervals overlap) and 0.856× over 3 pairs — high variance on a noisy row, and in both cases the baseline already has the pipe win baked in.
+
+Do not add the Family C and Family D ratios together, and do not read the post-D ratio as evidence the pipe fix regressed. Each was measured against its own control.
+
+## Windows heavier arms, 2026-10-09 (laptop-only)
+
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
 The published Windows cells at `482f5984` put three arms under the 0.50 floor (`h3-h1tls-body256k` 0.443, `h3-h2tls-slow256k` 0.450, `h3-h1tls-slow256k` 0.464) and three more under parity. Re-measured on this 8-core Windows 11 laptop with the probe pinned to 4 logical CPUs (`RpsLoadProbe`, warmup 2 s, measure 8 s).
