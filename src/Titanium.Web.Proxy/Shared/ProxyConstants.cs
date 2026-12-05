@@ -15,6 +15,13 @@ internal static class ProxyConstants
     internal static readonly string NewLine = "\r\n";
     internal static readonly byte[] NewLineBytes = { (byte)'\r', (byte)'\n' };
 
+    /// <summary>
+    ///     The complete terminating chunk of a chunked message with no trailer block: the zero-length chunk
+    ///     size line followed by the empty trailer block (<c>"0\r\n\r\n"</c>).
+    /// </summary>
+    internal static readonly byte[] TerminatorChunkBytes =
+        { (byte)'0', (byte)'\r', (byte)'\n', (byte)'\r', (byte)'\n' };
+
     internal static readonly HashSet<string> ProxySupportedCompressions =
         new(StringComparer.OrdinalIgnoreCase)
         {

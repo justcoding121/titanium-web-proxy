@@ -593,24 +593,12 @@ public partial class ProxyServer
             {
                 if (streamRequestBody && requestBodyChannel is { } bodyChannel)
                 {
+                    // One write per frame, and the terminating chunk appended to the final frame: an 8 KiB
+                    // H2 DATA cadence would otherwise cost one writer call per DATA frame plus two more
+                    // for the terminator, all of it kernel sends on a 64 KiB upload.
                     var bodyWriter = new Helpers.BodyStreamWriter(connection.Stream, request.IsChunked);
-                    long written = 0;
-                    await foreach (var chunk in bodyChannel.Reader.ReadAllAsync(cancellationToken))
-                    {
-                        try
-                        {
-                            if (chunk.Length > 0)
-                            {
-                                written += chunk.Length;
-                                await bodyWriter.WriteAsync(chunk.Buffer.AsMemory(0, chunk.Length),
-                                    cancellationToken);
-                            }
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(chunk.Buffer);
-                        }
-                    }
+                    var written = await bodyWriter.PumpAsync(bodyChannel.Reader,
+                        request.HasTrailingHeaders ? request.TrailingHeaders : null, cancellationToken);
 
                     // Declared Content-Length must match bytes actually streamed; a short body would leave
                     // the H1 origin waiting and desync the pooled keep-alive socket.
@@ -624,8 +612,6 @@ public partial class ProxyServer
                             null, sessionArgs);
                     }
 
-                    await bodyWriter.CompleteAsync(
-                        request.HasTrailingHeaders ? request.TrailingHeaders : null, cancellationToken);
                     request.IsBodyReceived = true;
                 }
                 else
