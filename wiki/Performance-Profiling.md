@@ -479,7 +479,27 @@ RPS did not move, which confirms the earlier reading: the 0.76× plateau is a se
 
 Zero errors on every arm, H2 integration 739/739. Kept as a memory win with no throughput regression on either OS.
 
-**Still open for this family:** the plateau itself. The bridge writes the whole client body (`await foreach` over the request-body channel) and only then calls `ReceiveResponse`, so with an early response at 8 KiB the origin's remaining response bytes sit in the socket while the upload finishes, and a full origin receive window would stall both directions. Overlapping those two directions is the change that could move RPS, but it is a much larger edit to a ~1,000-line attempt path and was not attempted here.
+**The serialization theory was tested and does not hold.** The bridge writes the whole client body (`await foreach` over the request-body channel) and only then calls `ReceiveResponse`, so with an early response at 8 KiB the origin's remaining bytes sit in the socket while the upload finishes. That looks like a stall, but removing the overlap entirely — asking the origin to wait for the full 64 KiB before answering, so no overlap is possible — gave **7,924 RPS against 8,127** for the overlapping case. Same rate. Overlapping the two directions cannot win, because there is no serialization cost to recover.
+
+What is actually happening is a concurrency ceiling at flat per-request cost: in one sweep Titanium went 8,693 / 9,044 / 9,855 at c=16 / 32 / 64 with p99 6.2 / 10.5 / 18.0 ms, so RPS rises and latency rises with it. That is honest work, not a stall. Closing the remaining gap needs per-request CPU reduction on the attempt path, which is the same class of problem as `h2c → h2tls` below and was not attempted here.
+
+### A host hazard that silently breaks every TLS row: stale probe root CAs
+
+Worth recording because it costs an hour to notice and looks like a product failure. Each probe run seeds a root named `CN=Titanium RPS LoadProbe Root CA` and copies it into `CurrentUser\CA` as a side effect of `SslStreamCertificateContext.Create`; `CertificateManager.DropTestHostOsStoreSideEffects` is meant to remove it again. After a long session of hundreds of runs, **64 copies with that identical subject** had accumulated there.
+
+`CertificateManager.BuildSslCertificateContext` already documents what happens next: a self-signed root sharing a subject with a different certificate in the Windows store makes `X509Chain.Build` throw **"An unknown chain building error occurred"** instead of returning a partial chain. Both Titanium *and* YARP then fail to start their TLS listeners, so every TLS row reads 0 RPS and it looks exactly like a product regression.
+
+Cleanup that worked:
+
+```powershell
+certutil -user -delstore CA "Titanium RPS LoadProbe Root CA"
+```
+
+`Remove-Item` on the cert provider silently removed none of them (64 → 64); `certutil -delstore` removed all 64 in one pass, after which the origin reported `READY` again. **Run this before a long measurement session**, and treat "every TLS arm is 0 including the peer" as a cert-store symptom first, not a code regression.
+
+Two smaller leaks from the same session, both fixed or worked around: 275 `twp-rps-certs-*` directories accumulated under `%TEMP%`, and a stalled macOS run leaks its `--serve-origin` children.
+
+## Windows heavier arms, 2026-10-09 (laptop-only)
 
 ### Family A/B — macOS: the stall is the platform's HTTP/1.1-over-TLS path, not the proxy
 
@@ -496,7 +516,7 @@ Zero errors on every arm, H2 integration 739/739. Kept as a memory win with no t
 
 The third row is the one that settles it: a plain Kestrel listener with no proxy in the picture is just as unstable as the proxy arms. HTTP/2 over TLS on the same listener is stable. **HTTP/1.1 over TLS on macOS .NET 11 is the failing path.**
 
-**It is not the Network.framework switch.** 5 rounds each on `h1tls-h2c`, c=1, alternating the backend:
+**It is not the Network.framework switch — and the earlier run that "proved" both backends stall was invalid.** 5 rounds each on `h1tls-h2c`, c=1, alternating the backend:
 
 | Arm | Pass |
 | :--- | ---: |
@@ -504,7 +524,9 @@ The third row is the one that settles it: a plain Kestrel listener with no proxy
 | .NET 11, `USENETWORKFRAMEWORK=0` (Secure Transport) | 3/5 |
 | .NET 10, either flag | 0/5 — **invalid control**: that runtime cannot negotiate TLS 1.3 on macOS at all, so it fails for an unrelated reason |
 
-Both backends stall at the same rate, so the earlier hypothesis that this is a Network.framework server `SslStream` race does not hold. Nor is it commit-determined: repeating one SHA gave 6,553 RPS once and 0 three times, and the narrowest bisect window contained only docs/tests/smoke commits with no product change.
+That comparison could not have distinguished the backends, because `tools/RpsLoadProbe/Program.cs` set `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1` **and** the `UseNetworkFramework` switch unconditionally on macOS, so a run asking for `0` silently ran `1`. Both arms above were Network.framework; the 2/5 versus 3/5 difference is the stall's own randomness. `Program.cs` now honours a non-empty value and only defaults when the variable is unset, so the experiment can be re-run meaningfully.
+
+Nor is it commit-determined: repeating one SHA gave 6,553 RPS once and 0 three times, and the narrowest bisect window contained only docs/tests/smoke commits with no product change. The one control that does isolate it is the origin-direct row: a plain Kestrel listener over HTTP/1.1+TLS varies 4,687–14,913 RPS on this host, while HTTP/2+TLS on the same listener is stable at ~16.2–16.7k.
 
 **Consequence for this page.** No family can be measured on macOS through an HTTP/1.1-over-TLS inbound leg until the platform path is stable. That covers `h1tls-*` and the WS dual-TLS rows, which is most of Family A. Rows with a cleartext or h2-inbound leg (`h1c-*`, `h2c-*`) are usable, and HTTP/2-over-TLS origin legs are usable. macOS numbers for any h1-TLS-inbound row are **not** publishable from this lab, and the earlier reading in this section that called it a product regression is withdrawn.
 
