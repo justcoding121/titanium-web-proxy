@@ -66,7 +66,7 @@ internal static class LinuxUninstall
     {
         options ??= new LinuxUninstallOptions();
         var log = write ?? Console.WriteLine;
-        var home = options.HomeOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = options.HomeOverride ?? ResolveProcessHome();
 
         if (options.IsSandboxed)
         {
@@ -92,6 +92,22 @@ internal static class LinuxUninstall
         }
         return 0;
     }
+
+    /// <summary>
+    ///     The home a production (non-overridden) run cleans. Honors the same environment override the
+    ///     proxy helpers read, so a test that exercises the real path cannot delete the developer's
+    ///     launchers. Production never sets that variable.
+    /// </summary>
+    private static string ResolveProcessHome()
+    {
+        var overridden = Environment.GetEnvironmentVariable(HomeOverrideEnvironmentVariable);
+        return string.IsNullOrWhiteSpace(overridden)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : overridden;
+    }
+
+    /// <summary>Mirrors <c>CoverageOs.HomeOverrideEnvironmentVariable</c>, which is internal to the proxy.</summary>
+    private const string HomeOverrideEnvironmentVariable = "TITANIUM_TEST_HOME";
 
     private static void ClearSystemProxy(Action<string> log)
     {
@@ -147,10 +163,40 @@ internal static class LinuxUninstall
         if (!options.IsSandboxed)
             removed |= FirefoxCertificateTrust.UntrustInstalledProfiles(options.FriendlyName);
 
+        // The Chromium managed CA policy is separate from NSS: decrypt writes it into each
+        // browser's policies/managed directory, and it survives removal of the NSS entry.
+        // Leaving it in place keeps a deleted install's CA trusted by every Chromium browser,
+        // which is exactly the interception the uninstall is meant to revoke.
+        //
+        // Runs even for a sandboxed home: RemoveBrowserCaPolicy points the policy resolver at this
+        // run's home, so it only ever deletes files under that directory.
+        removed |= RemoveBrowserCaPolicy(home, log);
+
         if (options.System)
             removed |= RemoveSystemTrust(options.FriendlyName, log);
 
         log(removed ? "Untrusted the Titanium root CA." : "No Titanium root CA trust entries were found.");
+    }
+
+    /// <summary>
+    ///     Removes the Chromium/Edge/Brave managed CA policy files. Separate from the NSS untrust so a
+    ///     CA installed only as browser policy is still revoked.
+    /// </summary>
+    /// <param name="home">Home whose browser policy directories are cleared.</param>
+    /// <param name="log">Receives one line per failure.</param>
+    private static bool RemoveBrowserCaPolicy(string home, Action<string> log)
+    {
+        try
+        {
+            // CertificateManager owns the resolver and the file name, so a real run clears the real
+            // browsers and a sandboxed run can only touch files under the supplied home.
+            return CertificateManager.RemoveLinuxBrowserCaPolicy(home);
+        }
+        catch (Exception ex)
+        {
+            log("Could not remove the browser CA policy: " + ex.Message);
+            return false;
+        }
     }
 
     /// <summary>Mirrors UnixCertificateTrust.SanitizeFileName so the name matches what TrustLinuxSystem wrote.</summary>

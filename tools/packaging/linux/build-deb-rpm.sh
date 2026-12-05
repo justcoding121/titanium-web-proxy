@@ -189,10 +189,15 @@ if command -v fpm >/dev/null 2>&1; then
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libnuma1" \
     --depends "libssl3t64 | libssl3" \
+    --deb-no-default-config-files \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
     -C "${STAGE}" -p "${DEB_OUT}" \
     "${pkg_dirs[@]}"
+  # --deb-no-default-config-files: the only file this package puts under /etc is the autostart
+  # cleanup entry, and dpkg keeps config files on `remove`. That left the entry behind pointing at
+  # a deleted Exec, so it errored at every later login. Nothing here is user-editable state, so
+  # the file should be removed with the package.
   # Same postinst as the deb: without it Fedora's Software app keeps a stale
   # AppStream cache, so the screenshot and the installed-app entry stay missing
   # after dnf/PackageKit finishes.

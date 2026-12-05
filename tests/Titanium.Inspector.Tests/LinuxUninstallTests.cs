@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Inspector.Tests;
 
@@ -201,6 +202,53 @@ public class LinuxUninstallTests
     }
 
     [TestMethod]
+    public void Run_RemovesTheBrowserCaPolicyUnderTheHome()
+    {
+        // Bug class: decrypt writes a Chromium managed CA policy file, and uninstall left it behind
+        // because only the NSS entry was cleared. A deleted install whose CA is still trusted by
+        // every Chromium browser is exactly the interception uninstall must revoke.
+        var managed = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(managed);
+        var policy = Path.Combine(managed, "titanium-inspector-ca.json");
+        File.WriteAllText(policy, """{"CACertificates":["MIIB"]}""");
+
+        var lines = new List<string>();
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        Assert.IsFalse(File.Exists(policy),
+            "Uninstall must delete the browser CA policy the install wrote: " + string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_LeavesARealBrowserPolicyAloneWhenTheHomeIsSandboxed()
+    {
+        // The sandbox must bound the policy delete: a scratch home may not reach the developer's
+        // real browser directories.
+        var realManaged = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".config", "google-chrome", "policies", "managed", "titanium-inspector-ca.json");
+        var existed = File.Exists(realManaged);
+        Assert.IsFalse(
+            existed && new FileInfo(realManaged).Length == 0,
+            "precondition: the real policy file, if present, belongs to a real install");
+
+        var sandboxManaged = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(sandboxManaged);
+        File.WriteAllText(Path.Combine(sandboxManaged, "titanium-inspector-ca.json"), "{}");
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(File.Exists(Path.Combine(sandboxManaged, "titanium-inspector-ca.json")),
+            "the sandboxed policy file must be removed");
+        Assert.AreEqual(existed, File.Exists(realManaged),
+            "a sandboxed uninstall must not touch the real browser policy");
+    }
+
+    [TestMethod]
     public void Run_System_AsRoot_RemovesMachineCaAndRefreshes()
     {
 
@@ -324,11 +372,16 @@ public class LinuxUninstallTests
     public void ConfigAndCacheDirectories_UseTheProcessWidePaths_WhenNotSandboxed()
     {
         // A production run (no HomeOverride) must not derive the paths from the override; it uses
-        // the process-wide resolvers. HomeForTests redirects those, so nothing real is touched.
+        // the process-wide resolvers. Every one of those has to be redirected, or this test performs
+        // a real uninstall: the original form redirected only InspectorPaths and
+        // SessionBodyDiskCache, so LinuxUninstall still removed the developer's real launchers and
+        // had update-desktop-database rewrite the real ~/.local/share/applications/mimeinfo.cache.
         var previousHome = InspectorPaths.HomeForTests;
         var previousCacheHome = SessionBodyDiskCache.HomeForTests;
+        var previousCoverageHome = CoverageOs.HomeForTests;
         InspectorPaths.HomeForTests = _home;
         SessionBodyDiskCache.HomeForTests = _home;
+        CoverageOs.HomeForTests = _home;
         var lines = new List<string>();
         try
         {
@@ -340,6 +393,7 @@ public class LinuxUninstallTests
         {
             InspectorPaths.HomeForTests = previousHome;
             SessionBodyDiskCache.HomeForTests = previousCacheHome;
+            CoverageOs.HomeForTests = previousCoverageHome;
         }
 
         // The sandbox never reports a "Removed" line for a directory it did not have; what matters
