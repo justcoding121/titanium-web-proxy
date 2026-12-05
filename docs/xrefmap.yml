@@ -8871,6 +8871,22 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.Network.CertificateManager.RemoveCertificateByThumbprint
   nameWithType: CertificateManager.RemoveCertificateByThumbprint
+- uid: Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy(System.String)
+  name: RemoveLinuxBrowserCaPolicy(string?)
+  href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_RemoveLinuxBrowserCaPolicy_System_String_
+  commentId: M:Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy(System.String)
+  name.vb: RemoveLinuxBrowserCaPolicy(String)
+  fullName: Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy(string?)
+  fullName.vb: Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy(String)
+  nameWithType: CertificateManager.RemoveLinuxBrowserCaPolicy(string?)
+  nameWithType.vb: CertificateManager.RemoveLinuxBrowserCaPolicy(String)
+- uid: Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy*
+  name: RemoveLinuxBrowserCaPolicy
+  href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_RemoveLinuxBrowserCaPolicy_
+  commentId: Overload:Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy
+  nameWithType: CertificateManager.RemoveLinuxBrowserCaPolicy
 - uid: Titanium.Web.Proxy.Network.CertificateManager.RemoveTrustedRootCertificate(System.Boolean)
   name: RemoveTrustedRootCertificate(bool)
   href: api/Titanium.Web.Proxy.Network.CertificateManager.html#Titanium_Web_Proxy_Network_CertificateManager_RemoveTrustedRootCertificate_System_Boolean_
