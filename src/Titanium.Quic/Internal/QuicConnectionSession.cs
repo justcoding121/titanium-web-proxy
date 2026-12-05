@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
+using System.Diagnostics;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Net;
@@ -789,7 +790,6 @@ internal sealed class QuicConnectionSession : IDisposable
     private async Task RunClientAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-        using var wait = new QuicReceiveWait(cancellationToken);
         int immediate = 0;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
@@ -817,23 +817,18 @@ internal sealed class QuicConnectionSession : IDisposable
                     }
                 }
 
-                if (hasCarried && wait.Token.IsCancellationRequested && !carried.IsCompletedSuccessfully)
-                {
-                    carried = default;
-                    hasCarried = false;
-                }
-
-                // Post the receive before the timer. A short deadline must not cancel a read that already has datagrams queued.
-                wait.Arm(null);
+                // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                // read drops a datagram the socket already queued.
                 if (!hasCarried)
                 {
-                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
                     hasCarried = true;
                 }
 
+                TimeSpan? race = null;
                 if (carried.IsCompleted)
                 {
-                    // The socket already held a datagram, or the read already failed. Take it before any timer.
+                    // The read already finished. Take it before any timer.
                     immediate = 0;
                 }
                 else if (timerDue)
@@ -848,13 +843,26 @@ internal sealed class QuicConnectionSession : IDisposable
                         continue;
                     }
 
-                    // A deadline that never advances would spin here. A datagram still wakes this wait.
-                    armed = StuckTimerRetry;
-                    wait.Arm(armed);
+                    // A deadline that never advances would spin here. The receive stays posted.
+                    race = StuckTimerRetry;
                 }
                 else if (armed is not null)
                 {
-                    wait.Arm(armed);
+                    race = armed;
+                }
+
+                if (race is TimeSpan raceFor)
+                {
+                    Task<UdpReceived> posted = carried.AsTask();
+                    carried = new ValueTask<UdpReceived>(posted);
+                    if (!await QuicReceiveRace.DataArrivedFirstAsync(posted, raceFor, cancellationToken).ConfigureAwait(false)
+                        && !posted.IsCompleted
+                        && !_transport.DatagramPending)
+                    {
+                        Timeout(TimeProvider.System.GetUtcNow());
+                        await FlushAsync().ConfigureAwait(false);
+                        continue;
+                    }
                 }
 
                 try
@@ -918,11 +926,6 @@ internal sealed class QuicConnectionSession : IDisposable
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    Timeout(TimeProvider.System.GetUtcNow());
-                    await FlushAsync().ConfigureAwait(false);
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
                 {

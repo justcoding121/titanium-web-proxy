@@ -1,5 +1,6 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
 using System;
+using System.Diagnostics;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Net;
@@ -239,7 +240,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-        using var wait = new QuicReceiveWait(cancellationToken);
         int immediate = 0;
         ValueTask<UdpReceived> carried = default;
         bool hasCarried = false;
@@ -250,27 +250,20 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 DateTimeOffset now = TimeProvider.System.GetUtcNow();
                 TimeSpan waitFor = NextDelay(now);
-                TimeSpan? armed = null;
 
-                // A carried receive whose token already fired is dead. Drop it before the source is replaced.
-                if (hasCarried && wait.Token.IsCancellationRequested && !carried.IsCompletedSuccessfully)
-                {
-                    carried = default;
-                    hasCarried = false;
-                }
-
-                // Disarm first, then post. Arming a short timer before the receive is posted lets that timer cancel
-                // the read while datagrams are already queued, and the loop then waits out the timer to see them.
-                wait.Arm(null);
+                // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                // read drops a datagram the socket already queued, and that datagram is often the
+                // acknowledgement that would open the congestion window.
                 if (!hasCarried)
                 {
-                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
                     hasCarried = true;
                 }
 
+                TimeSpan? race = null;
                 if (carried.IsCompleted)
                 {
-                    // The socket already held a datagram, or the read already failed. Take it. A timer must not win that race.
+                    // The read already finished. Take it. A timer must not win that race.
                     immediate = 0;
                 }
                 else if (waitFor <= TimeSpan.Zero)
@@ -284,15 +277,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         continue;
                     }
 
-                    // A deadline that never advances would spin here. A datagram still wakes this wait.
-                    armed = QuicConnectionSession.StuckTimerRetry;
-                    wait.Arm(armed);
+                    // A deadline that never advances would spin here. The receive stays posted.
+                    race = QuicConnectionSession.StuckTimerRetry;
                 }
                 else if (waitFor < TimeSpan.MaxValue)
                 {
                     immediate = 0;
-                    armed = waitFor;
-                    wait.Arm(armed);
+                    race = waitFor;
+                }
+
+                if (race is TimeSpan delay)
+                {
+                    Task<UdpReceived> posted = carried.AsTask();
+                    carried = new ValueTask<UdpReceived>(posted);
+                    if (!await QuicReceiveRace.DataArrivedFirstAsync(posted, delay, cancellationToken).ConfigureAwait(false)
+                        && !posted.IsCompleted
+                        && !_transport.DatagramPending)
+                    {
+                        await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
+                        continue;
+                    }
                 }
 
                 try
@@ -374,7 +378,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                         }
 
                         await CompleteBatchAsync(touched).ConfigureAwait(false);
-                        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), wait.Token);
+                        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
                         if (!more.IsCompleted)
                         {
                             carried = more;
@@ -397,10 +401,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
 #endif
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
                 }
                 catch (SocketException)
                 {

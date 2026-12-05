@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Titanium.Quic;
 
@@ -61,5 +62,28 @@ internal sealed class QuicReceiveWait : IDisposable
             ? outer.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), source)
             : default;
         return source;
+    }
+}
+
+/// <summary>
+/// Races a posted receive against a timer without cancelling the receive.
+/// Cancelling the socket read drops a datagram that was already queued, and the acknowledgement
+/// in that datagram is what opens the congestion window.
+/// </summary>
+internal static class QuicReceiveRace
+{
+    internal static async ValueTask<bool> DataArrivedFirstAsync(Task<UdpReceived> receive, TimeSpan delay, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task delayTask = Task.Delay(delay, linked.Token);
+        Task winner = await Task.WhenAny(receive, delayTask).ConfigureAwait(false);
+        if (winner == receive)
+        {
+            linked.Cancel();
+            return true;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return false;
     }
 }
