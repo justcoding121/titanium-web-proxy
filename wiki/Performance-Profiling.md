@@ -442,6 +442,8 @@ Two thirds of all allocation is pipe segments, and the second line is an async s
 
 ### Family D — `Early response H2 TLS → H1` (Windows)
 
+> **Fixed — see [the per-chunk framing follow-up](#follow-up-the-per-chunk-framing-was-the-cost-and-coalescing-it-closes-the-gap).** The row below is the October baseline. The `0.76×` was HTTP/1.1 chunked request framing in `BodyStreamWriter` (three unbuffered writes plus a `ToString("x")` per chunk), not the response path; on a 4-vCPU cap it now runs 0.98–1.08× of YARP. The RSS growth recorded here is separate and still open.
+
 `compare-arch` / `h2tls-h1c-early64k`, c=8→64, warmup 2 s, measure 8 s, this laptop:
 
 | Arm | c=8 | c=16 | c=32 | c=64 | Peak RSS |
@@ -545,20 +547,22 @@ Paired A/B, 3 pairs, alternating order, probe pinned to 4 logical CPUs, warmup 2
 
 | Host | c | Arm | Baseline TWP / YARP | Candidate TWP / YARP | Base ratio | Cand ratio |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| Windows | 16 | `h2tls-h1c-early64k` | 3,432 / 4,696 | 5,058 / 4,685 | 0.73× | **1.08×** |
-| Windows | 32 | same | 3,751 / 4,998 | 5,337 / 5,278 | 0.75× | **1.01×** |
-| Windows | 64 | same | 3,909 / 5,013 | 5,337 / 5,368 | 0.78× | **0.99×** |
+| Windows | 16 | `h2tls-h1c-early64k` | 3,741 / 4,819 | 5,215 / 4,814 | 0.78× | **1.08×** |
+| Windows | 32 | same | 3,962 / 5,418 | 5,309 / 5,249 | 0.73× | **1.01×** |
+| Windows | 64 | same | 4,027 / 5,558 | 5,475 / 5,565 | 0.73× | **0.98×** |
 | linuxmini | 16 | same | 5,301 / 6,377 | 6,888 / 6,372 | 0.83× | **1.08×** |
 | linuxmini | 32 | same | 6,335 / 7,530 | 7,900 / 7,483 | 0.84× | **1.06×** |
 | linuxmini | 64 | same | 6,761 / 7,851 | 8,545 / 7,816 | 0.86× | **1.09×** |
 
-Candidate-over-baseline on the same product, which is the number the change is responsible for, is **1.30× / 1.25× / 1.26×** at c=16/32/64 on Windows and **1.30× / 1.25× / 1.26×** on `linuxmini`, with the YARP peer flat across the same pairs (0.99× candidate/baseline, i.e. noise). Proxy CPU per request fell from 18–21% to 16–17%, and latency improved with it: p50/p99 at c=64 went from 15.7 / 24.5 ms to 11.3 / 17.0 ms.
+Candidate-over-baseline on the same product, which is the number the change is responsible for, is **1.39× / 1.34× / 1.36×** at c=16/32/64 on Windows and **1.30× / 1.25× / 1.26×** on `linuxmini`, with the YARP peer flat across the same pairs (0.94× / 0.97× / 1.00× candidate/baseline on Windows, i.e. noise). Proxy CPU per request fell from 18.7–21.6% to 16.7–16.8%, and latency improved with it: p50/p99 at c=64 went from 15.4 / 23.5 ms to 11.1 / 16.5 ms.
+
+An earlier independent 3-pair run of the same baseline measured 3,432 / 3,751 / 3,909 against YARP 4,696 / 4,998 / 5,013 (0.73× / 0.75× / 0.78×), so the baseline ratio sits in 0.72–0.78× and the candidate in 0.98–1.09× across both runs.
 
 The 0.96× control did not regress, which confirms the fix is specific to the chunked framing and not to the relay in general: `h2tls-h1c-post64k` moved 0.94× → 1.00× at c=64, and `h1tls-h1c-post64k` stayed at 1.50×.
 
 **The "kernel time" reading was right about the mechanism and wrong about the owner.** 437 µs of kernel time per request was ~26 `send()` calls for one 64 KiB upload; after the change the same upload is 1–2 writer calls per frame plus one terminator. It was never a receive-window or overlap problem, so no socket read/write overlap was needed.
 
-The concurrency *shape* is also gone. Baseline Titanium rose 3,432 → 3,909 across c=16→64 while YARP rose 4,696 → 5,013, so Titanium was the flatter of the two — the earlier "peaks at c=16 then declines" reading came from sweeps that mixed hosts. Candidate now tracks YARP monotonically.
+The concurrency *shape* is also gone. Baseline Titanium rose 3,741 → 4,027 across c=16→64 while YARP rose 4,819 → 5,558, so Titanium was the flatter of the two — the earlier "peaks at c=16 then declines" reading came from sweeps that mixed hosts. Candidate now runs 5,215 / 5,309 / 5,475 against YARP 4,814 / 5,249 / 5,565, i.e. it tracks the peer at every step instead of sitting ~25% below it.
 
 
 ### Wave 2 — the macOS misses do not reproduce directly on `macmini`
