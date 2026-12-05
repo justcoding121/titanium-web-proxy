@@ -742,7 +742,22 @@ jobs:
         .\.coverage\tools\dotnet-coverage merge ($files | ForEach-Object { $_.FullName }) --output coverage/coverage.xml --output-format xml
         if (-not (Test-Path -LiteralPath coverage/coverage.xml)) { Write-Error "coverage merge produced no coverage.xml"; exit 1 }
         if ((Get-Item -LiteralPath coverage/coverage.xml).Length -lt 100) { Write-Error "coverage.xml is empty"; exit 1 }
-        if ('${{ github.base_ref }}' -ne '') { git fetch origin '${{ github.base_ref }}' --depth=1 }
+        # Assert-DiffCoverage diffs origin/<base>...HEAD, which is a three-dot diff and therefore needs a
+        # merge base. A --depth=1 fetch leaves none on a branch that has diverged, and git then fails with
+        # "no merge base" - the gate reads that as "every changed line is uncovered" and fails the PR even
+        # when the tests ran. Deepen until the merge base exists.
+        if ('${{ github.base_ref }}' -ne '') {
+          git fetch origin '${{ github.base_ref }}'
+          if ($LASTEXITCODE -ne 0) { Write-Error "could not fetch the base branch"; exit 1 }
+          git merge-base 'origin/${{ github.base_ref }}' HEAD *> $null
+          if ($LASTEXITCODE -ne 0) {
+            # Shallow checkout: pull enough history to reach the fork point.
+            git fetch --unshallow origin 2>$null
+            if ($LASTEXITCODE -ne 0) { git fetch --deepen=500 origin }
+          }
+          git merge-base 'origin/${{ github.base_ref }}' HEAD *> $null
+          if ($LASTEXITCODE -ne 0) { Write-Error "no merge base with origin/${{ github.base_ref }}; diff coverage cannot be computed"; exit 1 }
+        }
         dotnet tool install --global dotnet-reportgenerator-globaltool
         reportgenerator "-reports:coverage/coverage.xml" "-targetdir:coverage/report" "-reporttypes:MarkdownSummaryGithub"
         if (Test-Path coverage/report/SummaryGithub.md) { Get-Content coverage/report/SummaryGithub.md | Out-File -Append $env:GITHUB_STEP_SUMMARY }
