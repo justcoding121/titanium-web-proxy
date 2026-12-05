@@ -593,9 +593,8 @@ public partial class ProxyServer
             {
                 if (streamRequestBody && requestBodyChannel is { } bodyChannel)
                 {
-                    // One write per frame, and the terminating chunk appended to the final frame: an 8 KiB
-                    // H2 DATA cadence would otherwise cost one writer call per DATA frame plus two more
-                    // for the terminator, all of it kernel sends on a 64 KiB upload.
+                    // One write per frame, plus the terminator on the final write: an 8 KiB DATA cadence would
+                    // otherwise cost a writer call per frame and two more for the terminator.
                     var bodyWriter = new Helpers.BodyStreamWriter(connection.Stream, request.IsChunked);
                     var written = await bodyWriter.PumpAsync(bodyChannel.Reader,
                         request.HasTrailingHeaders ? request.TrailingHeaders : null, cancellationToken);

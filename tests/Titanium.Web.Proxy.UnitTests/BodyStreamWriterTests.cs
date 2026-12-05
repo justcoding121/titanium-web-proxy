@@ -477,6 +477,34 @@ public class BodyStreamWriterTests
         CollectionAssert.AreEqual(Bytes("3\r\n", new byte[] { 3, 1, 4 }, "\r\n0\r\n\r\n"), fake.ByteWrites[0]);
     }
 
+    /// <summary>
+    ///     A chunk that arrives after the pump has already waited makes the pump re-check the channel; a
+    ///     completion that lands in that window must still finish the message with the terminator.
+    /// </summary>
+    [TestMethod]
+    public async Task PumpAsync_CompletionRacingTheWaitStillTerminates()
+    {
+        var fake = new RecordingHttpStreamWriter();
+        using var stream = new BodyStreamWriter(fake, isChunked: true);
+        var channel = Channel.CreateBounded<(byte[] Buffer, int Length)>(1);
+        WriteChunk(channel.Writer, new byte[] { 6, 7 });
+
+        var pump = stream.PumpAsync(channel.Reader, null, CancellationToken.None);
+        Assert.IsFalse(pump.IsCompleted);
+
+        // Complete only after the pump is parked in WaitToReadAsync, so the completion is observed
+        // through the awaited path rather than the synchronous one.
+        await Task.Yield();
+        channel.Writer.TryComplete();
+        var written = await pump;
+
+        Assert.AreEqual(2, written);
+        // The chunk is published once the pump parks, then the terminator cannot ride along with it.
+        Assert.AreEqual(2, fake.ByteWrites.Count);
+        CollectionAssert.AreEqual(Bytes("2\r\n", new byte[] { 6, 7 }, "\r\n"), fake.ByteWrites[0]);
+        CollectionAssert.AreEqual(Bytes("0\r\n\r\n"), fake.ByteWrites[1]);
+    }
+
     [TestMethod]
     public async Task PumpAsync_CancelledWhileWaiting_ThrowsAndReturnsBuffers()
     {

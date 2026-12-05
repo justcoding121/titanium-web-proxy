@@ -19,16 +19,10 @@ namespace Titanium.Web.Proxy.Helpers;
 /// </summary>
 internal sealed class BodyStreamWriter : Stream
 {
-    /// <summary>
-    ///     Largest chunk-header text a chunked frame can need: 8 lowercase hex digits for an
-    ///     <see cref="int" />-sized payload, plus the CRLF pair that follows it.
-    /// </summary>
+    /// <summary>Largest chunk-header text a chunked frame needs: 8 hex digits plus the CRLF after them.</summary>
     private const int MaxChunkHeaderBytes = 8 + 2;
 
-    /// <summary>
-    ///     The complete terminating chunk (<c>0</c> size line, empty trailer block) as one buffer, so the
-    ///     common no-trailer case costs a single write instead of two.
-    /// </summary>
+    /// <summary>The whole no-trailer terminator (<c>"0\r\n\r\n"</c>) as one buffer, so it costs one write.</summary>
     private static readonly byte[] TerminatingChunk = ProxyConstants.TerminatorChunkBytes;
 
     private readonly IHttpStreamWriter writer;
@@ -98,20 +92,11 @@ internal sealed class BodyStreamWriter : Stream
             : WriteToWriterAsync(buffer, cancellationToken);
     }
 
-    /// <summary>
-    ///     True when the message can be closed by <see cref="WriteFinalChunkAsync" /> instead of a separate
-    ///     <see cref="CompleteAsync" /> call: chunked framing with no trailer block to emit after the
-    ///     zero-length chunk. Fixed-length bodies have no terminator at all, and a body with trailers has to
-    ///     write them after the zero-length chunk, so both keep the two-call shape.
-    /// </summary>
+    /// <summary>True when the message closes with <see cref="WriteFinalChunkAsync" /> rather than <see cref="CompleteAsync" />: chunked, still open, and no trailer block to follow.</summary>
     internal bool CanCoalesceTerminator(HeaderCollection? trailingHeaders) =>
         isChunked && !completed && !ChunkedTrailerHelper.HasAny(trailingHeaders);
 
-    /// <summary>
-    ///     Writes the message's last body bytes together with the terminating zero-length chunk in one
-    ///     writer call. Only valid when <see cref="CanCoalesceTerminator" /> returned true for the same
-    ///     trailer set; marks the stream complete so a following <see cref="CompleteAsync" /> is a no-op.
-    /// </summary>
+    /// <summary>Writes the last body bytes plus the terminating chunk in one call; use only when <see cref="CanCoalesceTerminator" /> held for the same trailers. Marks the stream complete.</summary>
     internal ValueTask WriteFinalChunkAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (completed) return default;
@@ -124,12 +109,7 @@ internal sealed class BodyStreamWriter : Stream
             : WriteChunkAsync(buffer, includeTerminator: true, cancellationToken);
     }
 
-    /// <summary>
-    ///     Formats <c>[hex length]\r\n[payload]\r\n</c> into one pooled buffer and hands it to the writer as a
-    ///     single call. The naive shape - a size line, the payload, then a CRLF line - is three unbuffered
-    ///     writes, i.e. three kernel sends per chunk, which dominates the per-request cost of a relayed
-    ///     chunked body. The hex digits come from <see cref="Utf8Formatter" /> so no string is allocated.
-    /// </summary>
+    /// <summary>Formats <c>[hex]\r\n[payload]\r\n</c> into one pooled buffer and writes it once; the hex digits come from <see cref="Utf8Formatter" /> so no string is allocated.</summary>
     private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> buffer, bool includeTerminator,
         CancellationToken cancellationToken)
     {
@@ -137,20 +117,15 @@ internal sealed class BodyStreamWriter : Stream
         var rented = ArrayPool<byte>.Shared.Rent(MaxChunkHeaderBytes + buffer.Length + terminatorLength);
         try
         {
-            // int payloads need at most 8 lowercase hex digits; format into the head of the buffer.
-            if (!Utf8Formatter.TryFormat(buffer.Length, rented.AsSpan(0, 8), out var hexLength, 'x'))
-                throw new InvalidOperationException($"Failed to format the chunk length {buffer.Length}.");
-
+            // An int can always be formatted into 8 hex digits, so the false branch is unreachable.
+            Utf8Formatter.TryFormat(buffer.Length, rented.AsSpan(0, 8), out var hexLength, 'x');
             rented[hexLength] = (byte)'\r';
             rented[hexLength + 1] = (byte)'\n';
-
             var payloadOffset = hexLength + 2;
             buffer.Span.CopyTo(rented.AsSpan(payloadOffset));
-
             var trailerOffset = payloadOffset + buffer.Length;
             rented[trailerOffset] = (byte)'\r';
             rented[trailerOffset + 1] = (byte)'\n';
-
             var total = trailerOffset + 2;
             if (terminatorLength > 0)
             {
@@ -261,24 +236,15 @@ internal sealed class BodyStreamWriter : Stream
                 var more = reader.WaitToReadAsync(cancellationToken);
                 if (more.IsCompletedSuccessfully)
                 {
-                    // Completed-with-no-data is the only false result, so the terminator can ride along
-                    // with the bytes already staged instead of costing its own write.
-                    if (!more.Result)
-                    {
-                        await FlushAsync(true);
-                        return written;
-                    }
-
+                    // Already done: either the channel drained (drain again) or completed, in which case
+                    // FlushAsync(true) rides the terminator along with the bytes already staged.
+                    if (!more.Result) { await FlushAsync(true); return written; }
                     continue;
                 }
 
                 // The upload is still in flight: publish what is staged now rather than holding it back.
                 await FlushAsync(false);
-                if (!await more.ConfigureAwait(false))
-                {
-                    await FlushAsync(true);
-                    return written;
-                }
+                if (!await more.ConfigureAwait(false)) { await FlushAsync(true); return written; }
             }
         }
         finally

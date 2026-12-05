@@ -142,11 +142,7 @@ internal static class ChunkedTrailerHelper
         await writer.WriteLineAsync(cancellationToken);
     }
 
-    /// <summary>
-    ///     True when <paramref name="trailingHeaders" /> holds at least one header to emit after the
-    ///     terminating zero-length chunk. When it does not, the whole chunked terminator is the fixed
-    ///     5-byte <c>"0\r\n\r\n"</c> and callers can emit it as a single write.
-    /// </summary>
+    /// <summary>True when <paramref name="trailingHeaders" /> has at least one header to emit after the zero-length chunk; when it does not, the whole terminator is the fixed 5-byte <c>"0\r\n\r\n"</c> and one write suffices.</summary>
     internal static bool HasAny(HeaderCollection? trailingHeaders)
     {
         if (trailingHeaders is null) return false;
