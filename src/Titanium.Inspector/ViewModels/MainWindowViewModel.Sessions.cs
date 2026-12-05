@@ -291,7 +291,7 @@ public sealed partial class MainWindowViewModel
         var window = TryGetMainWindow();
         if (window?.Clipboard is { } clipboard)
         {
-            await clipboard.SetTextAsync(text);
+            await Services.ClipboardText.SetAsync(clipboard, text);
         }
 
         StatusText = urls.Count == 1 ? "Copied URL" : $"Copied {urls.Count} URLs";
@@ -519,7 +519,7 @@ public sealed partial class MainWindowViewModel
         var window = TryGetMainWindow();
         if (window?.Clipboard is { } clipboard)
         {
-            await clipboard.SetTextAsync(text).ConfigureAwait(false);
+            await Services.ClipboardText.SetAsync(clipboard, text).ConfigureAwait(false);
         }
     }
     private async Task FindRelatedAsync(string? kind)

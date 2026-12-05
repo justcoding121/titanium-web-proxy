@@ -94,6 +94,29 @@ public class LinuxUninstallTests
     }
 
     [TestMethod]
+    public void Run_KeepsSettings_RearmsAppImageInstallPrompt()
+    {
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        Directory.CreateDirectory(config);
+        File.WriteAllText(
+            Path.Combine(config, "settings.json"),
+            """{"linuxAppImageInstallPromptDismissed":true,"bindPort":8866}""");
+
+#pragma warning disable CA1416
+        var code = LinuxUninstall.Run(
+            new LinuxUninstallOptions { HomeOverride = _home },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.AreEqual(0, code);
+        var settings = new SettingsService(Path.Combine(config, "settings.json"));
+        Assert.IsFalse(
+            settings.Current.LinuxAppImageInstallPromptDismissed,
+            "uninstall removes the home-folder copy, so the next AppImage open must offer Install locally");
+        Assert.AreEqual(8866, settings.Current.BindPort);
+    }
+
+    [TestMethod]
     public void Run_PurgeData_RemovesCapturedSessions()
     {
 
@@ -451,5 +474,79 @@ public class LinuxUninstallTests
         Assert.IsFalse(
             lines.Any(l => l.Contains("Removed the root CA", StringComparison.Ordinal)),
             "nothing was removed, so it must not claim success");
+    }
+
+    [TestMethod]
+    public void IconPathsToRemove_FindsEverySizeOnDiskNotJustTheKnownList()
+    {
+        // Install copies whatever sizes the AppImage ships, so uninstall must walk the theme:
+        // a hardcoded size list would leave a future size behind in the menu icon theme.
+        var iconRoot = Path.Combine(_root, "icons", "hicolor");
+        foreach (var size in new[] { "24x24", "96x96", "1024x1024" })
+        {
+            var dir = Path.Combine(iconRoot, size, "apps");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, LinuxAppRelocation.IconId + ".png"), [1]);
+        }
+
+        var found = LinuxUninstall.IconPathsToRemove(iconRoot).ToList();
+
+        foreach (var size in new[] { "24x24", "96x96", "1024x1024" })
+        {
+            Assert.IsTrue(
+                found.Any(p => p.Contains(size, StringComparison.Ordinal) && File.Exists(p)),
+                $"uninstall must remove the {size} icon");
+        }
+    }
+
+    [TestMethod]
+    public void IconPathsToRemove_KeepsKnownSizesAsFallbackWhenThemeDirIsGone()
+    {
+        var iconRoot = Path.Combine(_root, "missing-theme");
+        var found = LinuxUninstall.IconPathsToRemove(iconRoot).ToList();
+
+        // Still yields the known paths so a pruned theme directory cannot leave icons behind.
+        Assert.IsTrue(found.Count >= 6, "expected the fallback size list, got " + found.Count);
+        Assert.IsTrue(found.All(p => p.StartsWith(iconRoot, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void Run_RemovesLauncherIconFromEverySizeDirectory()
+    {
+        var iconRoot = Path.Combine(_home, ".local", "share", "icons", "hicolor");
+        var sizes = new[] { "48x48", "256x256", "999x999" };
+        foreach (var size in sizes)
+        {
+            var dir = Path.Combine(iconRoot, size, "apps");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, LinuxAppRelocation.IconId + ".png"), [1]);
+        }
+
+        var apps = Path.Combine(_home, ".local", "share", "applications");
+        Directory.CreateDirectory(apps);
+        File.WriteAllText(Path.Combine(apps, "titanium-inspector.desktop"), "[Desktop Entry]\n");
+
+        var lines = new List<string>();
+        LinuxUninstall.IconRootOverrideForTests = iconRoot;
+        try
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+        }
+        finally
+        {
+            LinuxUninstall.IconRootOverrideForTests = null;
+        }
+
+        foreach (var size in sizes)
+        {
+            var icon = Path.Combine(iconRoot, size, "apps", LinuxAppRelocation.IconId + ".png");
+            Assert.IsFalse(File.Exists(icon), $"icon survived uninstall: {icon}");
+        }
+
+        Assert.IsFalse(
+            File.Exists(Path.Combine(apps, "titanium-inspector.desktop")),
+            "the app-menu shortcut must be gone after uninstall");
     }
 }

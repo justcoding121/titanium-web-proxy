@@ -16,6 +16,13 @@ public static class MitmExclusionDefaults
     /// <summary>WinINET / system-proxy bypass patterns for Microsoft identity endpoints (Entra / WAM / RDP).</summary>
     public static readonly string[] SystemProxyBypassRules =
     [
+        // The editor/agent control plane runs on loopback. Enabling the system proxy must never
+        // route it through Inspector: a proxy that stops, crashes, or is uninstalled mid-session
+        // would cut the remote-control connection and lock the user out of their own machine.
+        // These are also the hosts GNOME lists by default, so keeping them matches the OS.
+        "localhost",
+        "127.0.0.1",
+        "::1",
         "*.microsoftonline.com",
         "*.microsoftonline-p.com",
         "login.windows.net",

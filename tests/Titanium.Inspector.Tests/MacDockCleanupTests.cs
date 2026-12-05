@@ -301,6 +301,59 @@ public class MacDockCleanupTests
     }
 
     [TestMethod]
+    public void TrashBundles_IncludeFinderTimestampedRenames()
+    {
+        // Finder renames a colliding Trash move ("Titanium Inspector 10.13.08 AM.app"), and each
+        // rename left its own Launch Services record. Exact-name matching missed all of them.
+        var trash = Path.Combine(_root, ".Trash");
+        Directory.CreateDirectory(trash);
+        foreach (var name in new[]
+                 {
+                     "Titanium Inspector.app",
+                     "Titanium Inspector 10.13.08 AM.app",
+                     "TitaniumInspector 10.10.07 AM.app",
+                     "Unrelated.app",
+                     "Titanium Inspector notes.txt",
+                 })
+        {
+            // A directory named *.app is enough; the match is on the name.
+            Directory.CreateDirectory(Path.Combine(trash, name));
+        }
+
+        var found = MacDockCleanup.TrashBundlesNamedAfterInspector(trash)
+            .Select(Path.GetFileName)
+            .ToList();
+
+        CollectionAssert.Contains(found, "Titanium Inspector.app");
+        CollectionAssert.Contains(found, "Titanium Inspector 10.13.08 AM.app");
+        CollectionAssert.Contains(found, "TitaniumInspector 10.10.07 AM.app");
+        CollectionAssert.DoesNotContain(found, "Unrelated.app");
+        CollectionAssert.DoesNotContain(found, "Titanium Inspector notes.txt",
+            "only bundles are candidates, not files that merely share the prefix");
+    }
+
+    [TestMethod]
+    public void TrashBundles_MissingTrashYieldsNothing()
+    {
+        var missing = Path.Combine(_root, "no-such-trash");
+        Assert.AreEqual(0, MacDockCleanup.TrashBundlesNamedAfterInspector(missing).Count());
+    }
+
+    [TestMethod]
+    public void CandidatePaths_IncludeTrashedRenames()
+    {
+        var trash = Path.Combine(_root, ".Trash");
+        Directory.CreateDirectory(Path.Combine(trash, "TitaniumInspector 10.10.07 AM.app"));
+        MacDockCleanup.HomeForTests = _root;
+
+        var candidates = MacDockCleanup.CandidateBundlePaths(null).ToList();
+
+        Assert.IsTrue(
+            candidates.Any(c => c.EndsWith("TitaniumInspector 10.10.07 AM.app", StringComparison.Ordinal)),
+            "a Finder-renamed Trash bundle must be withdrawn too: " + string.Join(", ", candidates));
+    }
+
+    [TestMethod]
     public void RemoveAppShortcuts_RestartsTheDockOnlyWhenATileWasRemoved()
     {
         var restarted = 0;

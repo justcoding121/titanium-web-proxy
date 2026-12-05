@@ -272,7 +272,6 @@ public partial class TimelineWindow : Window
                 context.FillRectangle(Fill, rect);
                 return;
             }
-
             using (context.PushClip(rect))
             {
                 context.FillRectangle(Fill, rect);

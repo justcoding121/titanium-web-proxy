@@ -351,7 +351,7 @@
           <views:SearchQueryTextBox x:Name="SearchBox" Classes="searchQuery" MinWidth="200" MaxWidth="480" Width="320"
                    MinHeight="{DynamicResource SearchQueryBoxHeight}" Margin="0,0,12,0"
                    VerticalAlignment="Top"
-                   Watermark="{loc:Loc toolbar.searchWatermark}"
+                   PlaceholderText="{loc:Loc toolbar.searchWatermark}"
                    ToolTip.Tip="{loc:Loc toolbar.searchTip}"
                    Text="{Binding SearchQuery}" AutomationProperties.AutomationId="SearchBox" />
           <Border x:Name="ToolbarFilterGroup" Margin="0,0,12,0" Padding="10,6" CornerRadius="6"
@@ -386,7 +386,7 @@
                         <CheckBox Content="5xx" IsChecked="{Binding StatusClass5xx}"
                                   AutomationProperties.AutomationId="StatusFilter5xx" />
                         <TextBox Text="{Binding StatusFreeText}"
-                                 Watermark="{loc:Loc filter.statusFree}"
+                                 PlaceholderText="{loc:Loc filter.statusFree}"
                                  AutomationProperties.AutomationId="StatusFilterFree" />
                         <TextBlock Text="{Binding StatusFilterError}" TextWrapping="Wrap"
                                    IsVisible="{Binding HasStatusFilterError}"
@@ -477,16 +477,16 @@
               </ItemsPanelTemplate>
             </ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
-              <DataTemplate>
+              <DataTemplate x:DataType="x:String">
                 <Border CornerRadius="10" Padding="8,2" Margin="0,0,6,6"
                         BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                         Background="{DynamicResource SystemControlBackgroundAltHighBrush}">
                   <StackPanel Orientation="Horizontal" Spacing="4">
-                    <TextBlock VerticalAlignment="Center" IsVisible="{Binding DataContext.ShowProcessChipPrefix, RelativeSource={RelativeSource AncestorType=Window}}"
+                    <TextBlock VerticalAlignment="Center" IsVisible="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ShowProcessChipPrefix}"
                                Text="{loc:Loc chip.host}" Opacity="0.65" Margin="0,0,2,0" />
                     <TextBlock Text="{Binding}" VerticalAlignment="Center" />
                     <Button Content="×" Padding="4,0" MinWidth="0"
-                            Command="{Binding DataContext.RemoveHiddenHostCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemoveHiddenHostCommand}"
                             CommandParameter="{Binding}"
                             AutomationProperties.AutomationId="SearchHideChipRemoveHost" />
                   </StackPanel>
@@ -501,16 +501,16 @@
               </ItemsPanelTemplate>
             </ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
-              <DataTemplate>
+              <DataTemplate x:DataType="x:String">
                 <Border CornerRadius="10" Padding="8,2" Margin="0,0,6,6"
                         BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                         Background="{DynamicResource SystemControlBackgroundAltHighBrush}">
                   <StackPanel Orientation="Horizontal" Spacing="4">
-                    <TextBlock VerticalAlignment="Center" IsVisible="{Binding DataContext.ShowProcessChipPrefix, RelativeSource={RelativeSource AncestorType=Window}}"
+                    <TextBlock VerticalAlignment="Center" IsVisible="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ShowProcessChipPrefix}"
                                Text="{loc:Loc chip.process}" Opacity="0.65" Margin="0,0,2,0" />
                     <TextBlock Text="{Binding}" VerticalAlignment="Center" />
                     <Button Content="×" Padding="4,0" MinWidth="0"
-                            Command="{Binding DataContext.RemoveHiddenProcessCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemoveHiddenProcessCommand}"
                             CommandParameter="{Binding}"
                             AutomationProperties.AutomationId="SearchHideChipRemoveProcess" />
                   </StackPanel>
@@ -544,13 +544,13 @@
         </WrapPanel>
         <!-- Bind / intercept controls wrap independently of the rows above. -->
         <WrapPanel Orientation="Horizontal" AutomationProperties.AutomationId="ToolbarEndpoint">
-          <TextBox Width="150" Watermark="{loc:Loc toolbar.bindWatermark}" Text="{Binding BindAddress}"
+          <TextBox Width="150" PlaceholderText="{loc:Loc toolbar.bindWatermark}" Text="{Binding BindAddress}"
                    IsEnabled="{Binding BindFieldsEnabled}"
                    VerticalAlignment="Center" Margin="0,0,12,6"
                    ToolTip.Tip="{loc:Loc toolbar.bindTip}"
                    FlowDirection="LeftToRight"
                    AutomationProperties.AutomationId="ToolbarBindAddress" />
-          <TextBox Width="90" Watermark="{loc:Loc toolbar.portWatermark}" Text="{Binding BindPortText}"
+          <TextBox Width="90" PlaceholderText="{loc:Loc toolbar.portWatermark}" Text="{Binding BindPortText}"
                    IsEnabled="{Binding BindFieldsEnabled}"
                    VerticalAlignment="Center" Margin="0,0,12,6"
                    ToolTip.Tip="{loc:Loc toolbar.portTip}"
@@ -730,7 +730,7 @@
                   <TextBlock.Foreground>
                     <MultiBinding Converter="{StaticResource StatusCodeBrushConverter}">
                       <Binding Path="StatusCode" />
-                      <Binding Path="DataContext.ThemeRefreshTick" RelativeSource="{RelativeSource AncestorType=Window}" />
+                      <Binding Path="$parent[Window].((vm:MainWindowViewModel)DataContext).ThemeRefreshTick" />
                     </MultiBinding>
                   </TextBlock.Foreground>
                 </TextBlock>
@@ -1111,16 +1111,16 @@
                 <TextBlock Opacity="0.75" TextWrapping="Wrap"
                            Text="{loc:Loc composer.help}" />
                 <Grid ColumnDefinitions="Auto,*" Margin="0">
-                  <TextBox Grid.Column="0" Width="80" MinWidth="64" Watermark="{loc:Loc composer.method}" Text="{Binding ComposerMethod}" Margin="0,0,8,0"
+                  <TextBox Grid.Column="0" Width="80" MinWidth="64" PlaceholderText="{loc:Loc composer.method}" Text="{Binding ComposerMethod}" Margin="0,0,8,0"
                            AutomationProperties.AutomationId="ComposerMethod" />
-                  <TextBox Grid.Column="1" Watermark="{loc:Loc composer.url}" Text="{Binding ComposerUrl}"
+                  <TextBox Grid.Column="1" PlaceholderText="{loc:Loc composer.url}" Text="{Binding ComposerUrl}"
                            MinWidth="80"
                            AutomationProperties.AutomationId="ComposerUrl" />
                 </Grid>
-                <TextBox Watermark="{loc:Loc composer.headers}" Text="{Binding ComposerHeaders}"
+                <TextBox PlaceholderText="{loc:Loc composer.headers}" Text="{Binding ComposerHeaders}"
                          AcceptsReturn="True" Height="100" FontFamily="Consolas,Courier New,monospace"
                          AutomationProperties.AutomationId="ComposerHeaders" />
-                <TextBox Watermark="{loc:Loc composer.body}" Text="{Binding ComposerBody}"
+                <TextBox PlaceholderText="{loc:Loc composer.body}" Text="{Binding ComposerBody}"
                          AcceptsReturn="True" Height="120" FontFamily="Consolas,Courier New,monospace"
                          IsEnabled="{Binding ComposerBodyEditorEnabled}"
                          AutomationProperties.AutomationId="ComposerBody" />
@@ -1154,9 +1154,9 @@
               <CheckBox Content="{loc:Loc bp.breakOnResponse}" IsChecked="{Binding BreakpointOnResponse}"
                         AutomationProperties.AutomationId="BreakpointOnResponse" />
               <TextBlock Text="{loc:Loc bp.match}" />
-              <TextBox Watermark="{loc:Loc bp.urlWatermark}" Text="{Binding Breakpoints.UrlFilter}"
+              <TextBox PlaceholderText="{loc:Loc bp.urlWatermark}" Text="{Binding Breakpoints.UrlFilter}"
                        AutomationProperties.AutomationId="BreakpointUrlFilter" />
-              <TextBox Watermark="{loc:Loc bp.graphqlWatermark}"
+              <TextBox PlaceholderText="{loc:Loc bp.graphqlWatermark}"
                        Text="{Binding Breakpoints.GraphQlOperationName}"
                        ToolTip.Tip="{loc:Loc bp.graphqlTip}"
                        AutomationProperties.AutomationId="BreakpointGraphQlOperation" />
@@ -1167,7 +1167,7 @@
                       AutomationProperties.AutomationId="BreakpointGraphQlFromSelected" />
               <TextBlock Opacity="0.75" FontSize="12" TextWrapping="Wrap"
                          Text="{loc:Loc bp.graphqlHelp}" />
-              <TextBox Watermark="{loc:Loc bp.editWatermark}" Text="{Binding BreakpointEditBody}"
+              <TextBox PlaceholderText="{loc:Loc bp.editWatermark}" Text="{Binding BreakpointEditBody}"
                        AcceptsReturn="True" Height="80" FontFamily="Consolas,Courier New,monospace"
                        AutomationProperties.AutomationId="BreakpointEditBody" />
               <WrapPanel>
@@ -1202,9 +1202,9 @@
                 </ListBox.ItemTemplate>
               </ListBox>
               <TextBlock Text="{loc:Loc bp.match}" />
-              <TextBox Watermark="{loc:Loc ar.urlWatermark}" Text="{Binding AutoResponderMatch}"
+              <TextBox PlaceholderText="{loc:Loc ar.urlWatermark}" Text="{Binding AutoResponderMatch}"
                        AutomationProperties.AutomationId="AutoResponderMatch" />
-              <TextBox Watermark="{loc:Loc bp.graphqlWatermark}"
+              <TextBox PlaceholderText="{loc:Loc bp.graphqlWatermark}"
                        Text="{Binding AutoResponderGraphQlOperation}"
                        ToolTip.Tip="{loc:Loc bp.graphqlTip}"
                        AutomationProperties.AutomationId="AutoResponderGraphQlOperation" />
@@ -1217,20 +1217,20 @@
                          Text="{loc:Loc ar.graphqlHelp}" />
               <TextBlock Text="{loc:Loc ar.respondWith}" />
               <WrapPanel>
-                <TextBox Watermark="100–599" Text="{Binding AutoResponderStatusText}" Width="80" Margin="0,0,8,8"
+                <TextBox PlaceholderText="100–599" Text="{Binding AutoResponderStatusText}" Width="80" Margin="0,0,8,8"
                          ToolTip.Tip="{loc:Loc ar.statusTip}"
                          AutomationProperties.AutomationId="AutoResponderStatus" />
-                <TextBox Watermark="{loc:Loc ar.contentType}" Text="{Binding AutoResponderContentType}" Width="160" Margin="0,0,8,8"
+                <TextBox PlaceholderText="{loc:Loc ar.contentType}" Text="{Binding AutoResponderContentType}" Width="160" Margin="0,0,8,8"
                          AutomationProperties.AutomationId="AutoResponderContentType" />
               </WrapPanel>
               <Grid ColumnDefinitions="*,Auto">
-                <TextBox Grid.Column="0" Watermark="{loc:Loc ar.mapLocal}" Text="{Binding AutoResponderLocalFilePath}"
+                <TextBox Grid.Column="0" PlaceholderText="{loc:Loc ar.mapLocal}" Text="{Binding AutoResponderLocalFilePath}"
                          Margin="0,0,8,0"
                          AutomationProperties.AutomationId="AutoResponderLocalFile" />
                 <Button Grid.Column="1" Content="{loc:Loc common.browse}" Command="{Binding BrowseAutoResponderLocalFileCommand}"
                         AutomationProperties.AutomationId="AutoResponderBrowseLocal" />
               </Grid>
-              <TextBox Watermark="{loc:Loc ar.bodyWatermark}" Text="{Binding AutoResponderBody}" AcceptsReturn="True" Height="80"
+              <TextBox PlaceholderText="{loc:Loc ar.bodyWatermark}" Text="{Binding AutoResponderBody}" AcceptsReturn="True" Height="80"
                        AutomationProperties.AutomationId="AutoResponderBody" />
               <WrapPanel>
                 <Button Content="{loc:Loc ar.add}" Command="{Binding AddAutoResponderRuleCommand}" Margin="0,0,8,8"
@@ -1278,7 +1278,7 @@
               <TextBlock Text="{loc:Loc script.onRequest}" />
               <TextBox Text="{Binding ScriptOnRequest}" AcceptsReturn="True" Height="100"
                        FontFamily="Consolas,Courier New,monospace"
-                       Watermark="Example: set-header X-Debug: 1"
+                       PlaceholderText="Example: set-header X-Debug: 1"
                        ToolTip.Tip="One command per line. Example:&#x0a;set-header X-Debug: 1&#x0a;set-status 404&#x0a;abort"
                        AutomationProperties.AutomationId="ScriptOnRequest" />
               <TextBlock Opacity="0.75" FontSize="12" TextWrapping="Wrap"
@@ -1286,7 +1286,7 @@
               <TextBlock Text="{loc:Loc script.onResponse}" />
               <TextBox Text="{Binding ScriptOnResponse}" AcceptsReturn="True" Height="100"
                        FontFamily="Consolas,Courier New,monospace"
-                       Watermark="Example: set-header Cache-Control: no-store"
+                       PlaceholderText="Example: set-header Cache-Control: no-store"
                        ToolTip.Tip="One command per line. Example:&#x0a;set-header Cache-Control: no-store&#x0a;set-status 418"
                        AutomationProperties.AutomationId="ScriptOnResponse" />
             </StackPanel>
@@ -1313,9 +1313,9 @@
                 </ListBox.ItemTemplate>
               </ListBox>
               <TextBlock Text="{loc:Loc bp.match}" />
-              <TextBox Watermark="{loc:Loc ar.urlWatermark}" Text="{Binding MapRemoteMatch}"
+              <TextBox PlaceholderText="{loc:Loc ar.urlWatermark}" Text="{Binding MapRemoteMatch}"
                        AutomationProperties.AutomationId="MapRemoteMatch" />
-              <TextBox Watermark="{loc:Loc bp.graphqlWatermark}"
+              <TextBox PlaceholderText="{loc:Loc bp.graphqlWatermark}"
                        Text="{Binding MapRemoteGraphQlOperation}"
                        ToolTip.Tip="{loc:Loc bp.graphqlTip}"
                        AutomationProperties.AutomationId="MapRemoteGraphQlOperation" />
@@ -1327,7 +1327,7 @@
               <TextBlock Opacity="0.75" FontSize="12" TextWrapping="Wrap"
                          Text="{loc:Loc map.graphqlHelp}" />
               <TextBlock Text="{loc:Loc map.rewriteTo}" />
-              <TextBox Watermark="{loc:Loc map.targetWatermark}" Text="{Binding MapRemoteTarget}"
+              <TextBox PlaceholderText="{loc:Loc map.targetWatermark}" Text="{Binding MapRemoteTarget}"
                        AutomationProperties.AutomationId="MapRemoteTarget" />
               <WrapPanel>
                 <Button Content="{loc:Loc ar.add}" Command="{Binding AddMapRemoteRuleCommand}" Margin="0,0,8,8"

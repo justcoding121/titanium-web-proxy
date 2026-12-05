@@ -92,6 +92,18 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
   fi
   sed -e "s|@EXEC@|/opt/${NAME}/${EXE}|g" -e "s|@ICON@|titanium-inspector|g" \
     "${DESKTOP_IN}" > "${STAGE}/usr/share/applications/titanium-inspector.desktop"
+
+  # AppStream metadata: this is what makes the app visible in GNOME App Center and
+  # other software centres. A .desktop file alone only reaches the application menu.
+  # The component <id> and <launchable> name the desktop file above, so both must
+  # stay in step if that filename ever changes.
+  METAINFO_SRC="${HERE_PKG}/titanium-inspector.metainfo.xml"
+  if [[ ! -f "${METAINFO_SRC}" ]]; then
+    echo "error: titanium-inspector.metainfo.xml missing under ${HERE_PKG}" >&2
+    exit 1
+  fi
+  mkdir -p "${STAGE}/usr/share/metainfo"
+  cp "${METAINFO_SRC}" "${STAGE}/usr/share/metainfo/titanium-inspector.metainfo.xml"
   # Double-clicking a newer .deb opens App Center, which shows a disabled
   # "Installed" button even when the file version is higher. This handler asks
   # to update Titanium packages and forwards every other package to App Center.
@@ -142,7 +154,20 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
 elif [[ "${PRODUCT}" == "cli" ]]; then
   # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
-  chmod 755 "${PRERM}"
+  POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-postinst.sh"
+  chmod 755 "${POSTINST}" "${PRERM}"
+
+  # AppStream metadata for the terminal app. Without it GNOME Software and App
+  # Center list the CLI package with no name, icon or screenshot, and some
+  # software centres do not show it at all.
+  HERE_PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  CLI_METAINFO="${HERE_PKG}/titanium-cli.metainfo.xml"
+  if [[ ! -f "${CLI_METAINFO}" ]]; then
+    echo "error: titanium-cli.metainfo.xml missing under ${HERE_PKG}" >&2
+    exit 1
+  fi
+  mkdir -p "${STAGE}/usr/share/metainfo"
+  cp "${CLI_METAINFO}" "${STAGE}/usr/share/metainfo/titanium-cli.metainfo.xml"
 fi
 
 pkg_dirs=(opt usr)
@@ -168,11 +193,15 @@ if command -v fpm >/dev/null 2>&1; then
     "${fpm_pre[@]}" \
     -C "${STAGE}" -p "${DEB_OUT}" \
     "${pkg_dirs[@]}"
+  # Same postinst as the deb: without it Fedora's Software app keeps a stale
+  # AppStream cache, so the screenshot and the installed-app entry stay missing
+  # after dnf/PackageKit finishes.
   fpm -s dir -t rpm -n "${NAME}" -v "${VERSION}" -a "${RPM_ARCH}" \
     --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libssl.so.3()(64bit)" \
     --depends "libnuma.so.1()(64bit)" \
+    "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
     -C "${STAGE}" -p "${RPM_OUT}" \
     "${pkg_dirs[@]}"

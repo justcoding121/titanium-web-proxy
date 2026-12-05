@@ -4,6 +4,7 @@ using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Threading;
 
 namespace Titanium.Inspector.Localization;
 
@@ -175,8 +176,32 @@ public sealed class LanguageService : INotifyPropertyChanged
     public static void AttachWindow(Window window)
     {
         window.FlowDirection = Instance.FlowDirection;
-        void OnLanguageChanged(object? sender, EventArgs e) =>
-            window.FlowDirection = Instance.FlowDirection;
+        void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            // FlowDirection is a Visual property and is thread-affine. Production switches language
+            // from the UI thread, but a test host calls PinForTests from the test thread while a
+            // previous fixture's window is still subscribed — that handler then threw
+            // "the calling thread cannot access this object because a different thread owns it" and
+            // aborted the language switch partway. Marshal instead of assuming the caller's thread.
+            if (window.CheckAccess())
+            {
+                window.FlowDirection = Instance.FlowDirection;
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    window.FlowDirection = Instance.FlowDirection;
+                }
+                catch (InvalidOperationException)
+                {
+                    // The window closed between the post and the callback.
+                }
+            });
+        }
+
         Instance.LanguageChanged += OnLanguageChanged;
         window.Closed += (_, _) => Instance.LanguageChanged -= OnLanguageChanged;
     }
@@ -236,6 +261,14 @@ public sealed class LanguageService : INotifyPropertyChanged
                 _targets.RemoveAt(i);
                 continue;
             }
+
+            // Targets outlive the window that registered them: the list holds weak references, and
+            // in a test host the previous fixture's controls can still be alive here. SetCurrentValue
+            // is thread-affine, so writing from the wrong thread throws "the calling thread cannot
+            // access this object because a different thread owns it" and aborts the language switch
+            // for every remaining target. Skip those instead: the owner is gone anyway.
+            if (!target.CheckAccess())
+                continue;
 
             target.SetCurrentValue(binding.Property, Lookup(binding.Key));
         }

@@ -131,4 +131,31 @@ grep -qx -- '--uninstall --system' "${EXE_LOG}" || {
 }
 rm -rf "${work}/home/.local/share"
 
+# 4. Removing must leave /etc/xdg/mimeapps.list readable by unprivileged users.
+#    prerm rewrites the file through mktemp (0600) + mv, which used to leave it
+#    0600: xdg-mime then could not read it, ignored the handler and fell back to
+#    App Center, so double-clicking a downloaded .deb never offered Update.
+mimeapps="${work}/mimeapps.list"
+printf '[Default Applications]\napplication/vnd.debian.binary-package=titanium-inspector-package.desktop\napplication/x-rpm=titanium-inspector-package.desktop\nimage/png=other.desktop\n' > "${mimeapps}"
+chmod 600 "${mimeapps}"
+TITANIUM_PRERM_MIMEAPPS="${mimeapps}" bash "${script}" remove || {
+  echo "ASSERT: deb-prerm failed while rewriting mimeapps" >&2
+  exit 1
+}
+if grep -q 'titanium-inspector-package.desktop' "${mimeapps}"; then
+  echo "ASSERT: removal left the package handler in mimeapps" >&2
+  cat "${mimeapps}" >&2
+  exit 1
+fi
+grep -qx 'image/png=other.desktop' "${mimeapps}" || {
+  echo "ASSERT: removal dropped unrelated MIME defaults" >&2
+  cat "${mimeapps}" >&2
+  exit 1
+}
+mode="$(stat -c '%a' "${mimeapps}")"
+if [[ "${mode}" != "644" ]]; then
+  echo "ASSERT: mimeapps left mode ${mode}; xdg-mime needs it world-readable (644)" >&2
+  exit 1
+fi
+
 echo "inspector-prerm ok"

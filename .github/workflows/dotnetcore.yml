@@ -707,7 +707,7 @@ jobs:
         cache-dependency-path: '**/*.csproj'
     - name: Install coverage tool
       shell: pwsh
-      run: dotnet tool install --tool-path .coverage/tools dotnet-coverage
+      run: dotnet tool install --tool-path .coverage/tools dotnet-coverage --version 18.12.0
     - name: Install SonarScanner
       if: env.SONAR_TOKEN != ''
       shell: pwsh
@@ -736,12 +736,32 @@ jobs:
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path coverage | Out-Null
+        # Every part, including coverage-heavy and the Linux leg. The heavy jobs (inspector, e2e,
+        # cli-e2e) are the only Windows jobs that execute the Inspector UI, and coverage-ui-portable-linux
+        # is the only place the Linux-only Inspector code runs at all, so dropping either silently
+        # zeroed Titanium.Inspector and failed the SonarCloud coverage floor. The merge used to
+        # truncate on this path because Avalonia 12 Release builds named compiled-XAML helper types
+        # with 0x01 control bytes, which XML 1.0 forbids; Titanium.Inspector.csproj now sets
+        # AvaloniaXamlIlCompactHelperNames=false.
         $files = @(Get-ChildItem -Path coverage-parts -Recurse -Filter *.coverage)
         if ($files.Count -eq 0) { Write-Error 'no .coverage files downloaded'; exit 1 }
         Write-Host "Merging $($files.Count) coverage files"
         .\.coverage\tools\dotnet-coverage merge ($files | ForEach-Object { $_.FullName }) --output coverage/coverage.xml --output-format xml
         if (-not (Test-Path -LiteralPath coverage/coverage.xml)) { Write-Error "coverage merge produced no coverage.xml"; exit 1 }
         if ((Get-Item -LiteralPath coverage/coverage.xml).Length -lt 100) { Write-Error "coverage.xml is empty"; exit 1 }
+        # Validate before any consumer parses it. A truncated merge used to surface as
+        # "unclosed literal string. Line 183567" from reportgenerator, which points at the consumer
+        # instead of the producer. Fail here, naming the merge and the offset.
+        try {
+          $xmlReader = [System.Xml.XmlReader]::Create((Resolve-Path coverage/coverage.xml).Path)
+          while ($xmlReader.Read()) { }
+          $xmlReader.Dispose()
+          Write-Host 'coverage.xml is well formed'
+        }
+        catch {
+          Write-Error "coverage.xml from dotnet-coverage merge is not well formed: $($_.Exception.Message)"
+          exit 1
+        }
         # Assert-DiffCoverage diffs origin/<base>...HEAD, which is a three-dot diff and therefore needs a
         # merge base. A --depth=1 fetch leaves none on a branch that has diverged, and git then fails with
         # "no merge base" - the gate reads that as "every changed line is uncovered" and fails the PR even
@@ -1009,7 +1029,7 @@ jobs:
         dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI"
     - name: Inspector Headless + Visual + Plus Playwright
       run: |
-        dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --filter "TestCategory=E2E-UI-Headless|TestCategory=E2E-UI-Visual|TestCategory=E2E-UI-Plus-Dashboard|TestCategory=E2E-UI-Manager"
+        dotnet test tests/Titanium.E2E.Tests/Titanium.E2E.Tests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/e2e --filter "TestCategory=E2E-UI-Headless|TestCategory=E2E-UI-Visual|TestCategory=E2E-UI-Plus-Dashboard|TestCategory=E2E-UI-Manager"
     - name: Inspector retention stress (spill + H3)
       env:
         TITANIUM_REQUIRE_QUIC: "1"
@@ -1026,8 +1046,20 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         # These assert Linux-only paths and report Inconclusive anywhere else, so they only
-        # prove anything on this leg.
-        dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher"
+        # prove anything on this leg. Coverage is collected here because these are the only
+        # tests that execute the Linux-only Inspector code; the Windows-only coverage jobs
+        # cannot measure it, which is why SonarCloud scored those new lines at 0%.
+        dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --collect:"Code Coverage" --results-directory coverage/linux-extra --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher|FullyQualifiedName~LinuxSessionProbe|FullyQualifiedName~LinuxAppRelocation|FullyQualifiedName~LinuxAppImage|FullyQualifiedName~PackageUninstall|FullyQualifiedName~DesktopUninstall|FullyQualifiedName~MacDockCleanup"
+    # Inspector unit coverage from Linux. The coverage job downloads every coverage-* artifact
+    # and merges them, so this makes the Linux-only code measurable instead of reported at 0%.
+    - name: Upload Inspector Linux coverage
+      if: runner.os == 'Linux'
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-ui-portable-linux
+        path: coverage
+        if-no-files-found: error
+        retention-days: 1
     - name: Inspector E2E-UI macOS platform + publish smoke
       if: runner.os == 'macOS'
       run: |

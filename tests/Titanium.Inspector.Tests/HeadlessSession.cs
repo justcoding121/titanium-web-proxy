@@ -18,6 +18,15 @@ namespace Titanium.Inspector.Tests;
 /// calls. That removes both the teardown race and the deadlock, and every test still gets the same
 /// dispatcher it had before.
 /// </para>
+/// <para>
+/// The isolation level stays at Avalonia's <c>PerTest</c> default deliberately. These tests build a
+/// new <see cref="Titanium.Inspector.App"/> and window per method and mutate shared statics
+/// (AutoResponder selection, status text, trust state), so a single shared application would let one
+/// test leak into the next. Measured: switching this assembly to <c>PerAssembly</c> fails
+/// AutoResponderAndSelectionGuardTests, BindEndpointUxTests and BodyInspectCoverageTests and then
+/// crashes the host. The UI E2E assembly is the opposite case - one fixture per test method over a
+/// shared window - and uses PerAssembly there; see Titanium.E2E.Tests.Harness.InspectorHeadlessSessionHost.
+/// </para>
 /// </remarks>
 internal static class HeadlessSession
 {

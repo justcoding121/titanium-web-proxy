@@ -39,23 +39,21 @@ public sealed partial class MainWindowViewModel
         var owner = TryGetMainWindow();
 
         // A deb/rpm install owns /opt/titanium-inspector. Deleting files there would desync the
-        // package, and the next upgrade would put them back, so point at the package manager.
+        // package, and the next upgrade would put them back, so the package manager must do it.
         if (OperatingSystem.IsLinux() && IsPackageInstallPath(Environment.ProcessPath))
         {
-            SetOutcomeStatus(
-                LanguageService.Get("uninstall.usePackageManager"),
-                StatusSeverity.Warning,
-                toastImportant: true);
+            await UninstallPackageInstallAsync(owner).ConfigureAwait(true);
             return;
         }
 
-        var confirmed = await SimpleConfirmDialog.ShowAsync(
+        var (confirmed, purgeData) = await SimpleConfirmDialog.ShowWithOptionAsync(
             owner,
             LanguageService.Get("menu.uninstall"),
             LanguageService.Get("uninstall.confirm"),
             accept: LanguageService.Get("uninstall.accept"),
             cancel: LanguageService.Get("common.cancel"),
-            height: 240).ConfigureAwait(true);
+            optionLabel: LanguageService.Get("uninstall.purgeOption"),
+            height: 280).ConfigureAwait(true);
         if (!confirmed)
             return;
 
@@ -64,7 +62,14 @@ public sealed partial class MainWindowViewModel
             var exe = Environment.ProcessPath;
             if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
             {
-                SetOutcomeStatus("Could not find the Titanium Inspector binary.", StatusSeverity.Error, toastImportant: true);
+                // Environment.ProcessPath is captured at startup, so it goes stale once the bundle
+                // is moved. A first attempt can trash the bundle while failing later, and the retry
+                // then reports "could not find the binary" about a path the app no longer occupies.
+                SetOutcomeStatus(
+                    "Could not find the Titanium Inspector binary. It was already moved, so quit the app " +
+                    "and delete Titanium Inspector.app yourself.",
+                    StatusSeverity.Error,
+                    toastImportant: true);
                 return;
             }
 
@@ -75,31 +80,53 @@ public sealed partial class MainWindowViewModel
                 await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
             }
 
-            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = exe,
-                ArgumentList = { "--uninstall" },
                 UseShellExecute = false,
-            });
+                // The uninstaller reports what it did on stdout; an exit code alone cannot say
+                // whether a clean machine or a failed step produced it.
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("--uninstall");
+            if (purgeData)
+                psi.ArgumentList.Add("--purge-data");
+
+            using var process = System.Diagnostics.Process.Start(psi);
             if (process is null)
             {
                 SetOutcomeStatus("Could not start the uninstaller.", StatusSeverity.Error, toastImportant: true);
                 return;
             }
 
-            // Wait for it, or the app reports success while the uninstall may still have failed.
+            // Read before waiting: a full pipe buffer would deadlock WaitForExit on a long run.
+            // CancellationToken.None is deliberate: the child owns the uninstall, and abandoning the
+            // read on a cancelled token would lose the outcome line the result is parsed from.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
-            if (process.ExitCode != 0)
+            var stdout = await stdoutTask.ConfigureAwait(true);
+            _ = await stderrTask.ConfigureAwait(true);
+
+            // LastOutcome belongs to the child process, so the outcome is parsed from its output.
+            var outcome = DesktopUninstall.ParseResultLine(stdout);
+            if (process.ExitCode != 0 || outcome is { Completed: false })
             {
+                // Report what failed, not an exit code: the code means nothing to a user, and the
+                // step name is what tells them whether anything is left to do by hand.
+                var failedSteps = outcome is { FailedSteps.Count: > 0 }
+                    ? string.Join(", ", outcome.FailedSteps)
+                    : "unknown";
                 SetOutcomeStatus(
-                    LanguageService.Format("uninstall.failed", process.ExitCode),
+                    LanguageService.Format("uninstall.partial", failedSteps),
                     StatusSeverity.Error,
                     toastImportant: true);
                 return;
             }
 
             SetOutcomeStatus(
-                LanguageService.Get("uninstall.ok"),
+                LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
                 StatusSeverity.Success,
                 toastImportant: true);
             await ExitAsync().ConfigureAwait(true);
@@ -112,6 +139,196 @@ public sealed partial class MainWindowViewModel
 
     /// <summary>Test hook: overrides the package-install decision.</summary>
     internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
+
+    /// <summary>
+    ///     Test hook: runs the package removal and reports the exit code, so the flow is testable
+    ///     without touching dpkg or raising a password prompt.
+    /// </summary>
+    internal Func<PackageRemoval, Task<int>>? RunPackageRemovalForTests { get; set; }
+
+    /// <summary>How to remove this install through its package manager.</summary>
+    internal sealed record PackageRemoval(string Tool, string[] Arguments, string CommandLine);
+
+    /// <summary>
+    ///     Removes a deb/rpm install through the package manager, behind a confirmation and the
+    ///     manager's own password prompt.
+    /// </summary>
+    /// <remarks>
+    ///     The app must not delete /opt/titanium-inspector itself: dpkg/rpm owns those files, and a
+    ///     later upgrade would restore them over a half-removed tree. Typing the command is also a
+    ///     poor answer for a user who just clicked Help -> Uninstall, so this runs it for them.
+    ///     An already-authorized <c>sudo -n</c> is used first. Otherwise <c>pkexec</c> shows the
+    ///     graphical password dialog, with its text helper disabled: that helper grabs the
+    ///     controlling terminal and stops the process group, which freezes an RDP or X11 session
+    ///     that shares the group.
+    /// </remarks>
+    /// <summary>
+    ///     Test hook: replaces the confirmation dialog, so the flow is drivable without a window.
+    /// </summary>
+    internal Func<Task<bool>>? ConfirmPackageRemovalForTests { get; set; }
+
+    private async Task UninstallPackageInstallAsync(Window? owner)
+    {
+        await UninstallPackageInstallCoreAsync(
+            owner,
+            PackageRemovalForThisInstall(),
+            RunPackageRemovalForTests is { } injected
+                ? injected
+                : RunPackageRemovalAsync).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    ///     The package-removal flow with its two side effects injected, so a test can drive the
+    ///     confirm / cancel / failure branches without dpkg or a password prompt.
+    /// </summary>
+    internal async Task UninstallPackageInstallCoreAsync(
+        Window? owner,
+        PackageRemoval? removal,
+        Func<PackageRemoval, Task<int>> runRemoval)
+    {
+        if (removal is null)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Warning,
+                toastImportant: true);
+            return;
+        }
+
+        var confirmed = ConfirmPackageRemovalForTests is { } confirm
+            ? await confirm().ConfigureAwait(true)
+            : await SimpleConfirmDialog.ShowAsync(
+                owner,
+                LanguageService.Get("menu.uninstall"),
+                LanguageService.Get("uninstall.packageConfirm"),
+                accept: LanguageService.Get("uninstall.accept"),
+                cancel: LanguageService.Get("common.cancel"),
+                height: 260).ConfigureAwait(true);
+        if (!confirmed)
+        {
+            // Declined the offer: leave the command for anyone who would rather run it themselves.
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.usePackageManager"),
+                StatusSeverity.Neutral);
+            return;
+        }
+
+        // Stop capture first: the package manager's removal script clears the system proxy, and a
+        // live proxy here would fight it and leave the desktop pointing at a dead port.
+        if (_interception.IsRunning)
+        {
+            await StopCaptureCoreAsync("Stopped for uninstall").ConfigureAwait(true);
+        }
+
+        SetOutcomeStatus(LanguageService.Get("uninstall.packageRunning"), StatusSeverity.Busy);
+
+        var exitCode = await runRemoval(removal).ConfigureAwait(true);
+
+        if (exitCode == 0)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.packageDone"),
+                StatusSeverity.Success,
+                toastImportant: true);
+            return;
+        }
+
+        // 126/127 from pkexec mean "dismissed the prompt" or "not authorized"; both are a cancel,
+        // not an error the user needs to act on.
+        if (exitCode is 126 or 127)
+        {
+            SetOutcomeStatus(
+                LanguageService.Get("uninstall.packageCancelled"),
+                StatusSeverity.Neutral);
+            return;
+        }
+
+        SetOutcomeStatus(
+            string.Format(
+                System.Globalization.CultureInfo.CurrentCulture,
+                LanguageService.Get("uninstall.packageFailed"),
+                exitCode),
+            StatusSeverity.Error,
+            toastImportant: true);
+    }
+
+    /// <summary>The deb/rpm removal for this install, or null when the manager cannot be identified.</summary>
+    internal static PackageRemoval? PackageRemovalForThisInstall()
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+
+        const string packageName = "titanium-inspector";
+
+        if (File.Exists("/usr/bin/dpkg-query"))
+            return new PackageRemoval(
+                "/usr/bin/apt-get",
+                ["remove", "-y", packageName],
+                $"sudo apt-get remove {packageName}");
+
+        if (File.Exists("/usr/bin/rpm"))
+            return new PackageRemoval(
+                "/usr/bin/dnf",
+                ["remove", "-y", packageName],
+                $"sudo dnf remove {packageName}");
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Runs the removal with the least intrusive privilege escalation available: an already
+    ///     authorized sudo, else pkexec's graphical prompt.
+    /// </summary>
+    private static async Task<int> RunPackageRemovalAsync(PackageRemoval removal)
+    {
+        try
+        {
+            // sudo -n never prompts and never takes the session terminal. Try it before pkexec.
+            if (File.Exists("/usr/bin/sudo")
+                && await Start("/usr/bin/sudo", ["-n", "true"]).ConfigureAwait(false) == 0)
+            {
+                return await Start("/usr/bin/sudo", ["-n", removal.Tool, .. removal.Arguments])
+                    .ConfigureAwait(false);
+            }
+
+            // --disable-internal-agent keeps pkexec from starting its text helper. That helper
+            // opens the controlling terminal and stops the foreground process group; on an RDP
+            // session that group includes the display server, so the desktop freezes on the
+            // last frame and the password can never be typed. A registered graphical agent
+            // still shows its dialog. With none, pkexec exits 127 immediately.
+            if (File.Exists("/usr/bin/pkexec"))
+            {
+                return await Start(
+                    "/usr/bin/pkexec",
+                    ["--disable-internal-agent", removal.Tool, .. removal.Arguments])
+                    .ConfigureAwait(false);
+            }
+
+            return 127;
+        }
+        catch (Exception)
+        {
+            return -1;
+        }
+
+        static async Task<int> Start(string file, string[] args)
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = file,
+                UseShellExecute = false,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return -1;
+
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            return process.ExitCode;
+        }
+    }
 
     /// <summary>True when this process runs from the deb/rpm install root.</summary>
     internal static bool IsPackageInstallPath(string? processPath) =>

@@ -28,11 +28,17 @@ export interface PickTarget {
 <script setup lang="ts">
 import { computed, type PropType } from 'vue'
 import { usePlatform } from '../platform'
+import LinuxDownloadPicker, { type LinuxDownloads } from './LinuxDownloadPicker.vue'
 
 const props = defineProps({
   groups: { type: Array as PropType<PickGroup[]>, required: true },
   targets: { type: Object as PropType<Record<string, PickTarget>>, required: true },
   version: { type: String as PropType<string | null>, default: null },
+  /**
+   * Linux artefacts for the chooser. Present only where the site has download
+   * data; omitted in docs that render quick picks without it.
+   */
+  linuxDownloads: { type: Object as PropType<LinuxDownloads | null>, default: null },
 })
 
 const platform = usePlatform()
@@ -89,6 +95,17 @@ const detectedLabel = computed(() => {
 })
 
 const bannerKind = computed(() => (archKnown.value ? 'Detected' : 'Suggested'))
+
+/** Linux is the only platform with a package-format choice, so only it gets the dialog. */
+const showLinuxPicker = computed(
+  () => platform.value?.os === 'linux' && !!props.linuxDownloads,
+)
+
+/** Detected architecture for the chooser; 'unknown' when no hint was available. */
+const linuxArch = computed(() => {
+  const a = platform.value?.arch
+  return a === 'arm64' ? 'arm64' : a === 'x64' ? 'x64' : 'unknown'
+})
 </script>
 
 <template>
@@ -114,7 +131,13 @@ const bannerKind = computed(() => (archKnown.value ? 'Detected' : 'Suggested'))
 
     <div v-if="showActions" class="download-picks__actions">
       <template v-if="target">
-        <a class="download-picks__cta" :href="target.inspector">
+        <LinuxDownloadPicker
+          v-if="showLinuxPicker && linuxDownloads"
+          :downloads="linuxDownloads"
+          :arch="linuxArch"
+          :version="version"
+        />
+        <a v-else class="download-picks__cta" :href="target.inspector">
           Download Inspector for {{ target.label }}
         </a>
         <a class="download-picks__secondary" :href="target.cli">CLI zip</a>

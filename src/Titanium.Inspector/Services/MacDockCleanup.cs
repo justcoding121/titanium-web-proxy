@@ -206,11 +206,21 @@ internal static class MacDockCleanup
     /// </summary>
     internal static string? UrlToPath(string url)
     {
-        var path = url.StartsWith('/')
-            ? url
-            : Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile ? uri.LocalPath : null;
+        string? path;
+        if (url.StartsWith('/'))
+        {
+            path = url;
+        }
+        else if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile)
+        {
+            path = uri.LocalPath;
+        }
+        else
+        {
+            return null;
+        }
 
-        return path?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     /// <summary>
@@ -240,10 +250,52 @@ internal static class MacDockCleanup
         foreach (var name in BundleFileNames)
         {
             // Uninstall moved the bundle here; the record outlives the move.
-            yield return Path.Combine(home, ".Trash", name);
-            yield return Path.Combine("/Volumes/Titanium Inspector", name);
+            // These are macOS paths, so they must use '/' regardless of the host that runs the
+            // logic: Path.Combine would emit a backslash on Windows and produce a path that macOS
+            // Launch Services can never match. The unit tests run on every CI OS.
+            yield return CombinePosix(home, ".Trash", name);
+            yield return $"/Volumes/Titanium Inspector/{name}";
         }
+
+        // Finder renames a Trash move that collides with an earlier one ("Titanium Inspector
+        // 10.13.08 AM.app"), and each rename left its own Launch Services record. Those are stale
+        // entries for bundles that no longer exist, so withdraw them too.
+        var trash = Path.Combine(home, ".Trash");
+        foreach (var dir in TrashBundlesNamedAfterInspector(trash))
+            yield return dir;
     }
+
+    /// <summary>
+    /// Trashed bundles whose name starts with an Inspector bundle name, including Finder's
+    /// timestamped renames. Missing or unreadable Trash yields nothing.
+    /// </summary>
+    internal static IEnumerable<string> TrashBundlesNamedAfterInspector(string trash)
+    {
+        string[] entries;
+        try
+        {
+            if (!Directory.Exists(trash))
+                return [];
+            entries = Directory.GetDirectories(trash);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A Trash we cannot read is not a reason to fail an uninstall.
+            return [];
+        }
+
+        return entries.Where(static dir =>
+        {
+            var name = Path.GetFileName(dir);
+            return name.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+                   && BundleFileNames.Any(bundle =>
+                       name.StartsWith(Path.GetFileNameWithoutExtension(bundle), StringComparison.OrdinalIgnoreCase));
+        });
+    }
+
+    /// <summary>Joins with '/' always; for paths that belong to a POSIX volume.</summary>
+    private static string CombinePosix(string first, string second, string third) =>
+        $"{first.TrimEnd('/')}/{second}/{third}";
 
     /// <summary>The bundle this process runs from, if any. Also what <c>--remove-dock-shortcut</c> uses.</summary>
     [SupportedOSPlatform("macos")]

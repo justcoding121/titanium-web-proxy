@@ -187,7 +187,10 @@ public sealed class InspectorSettings
     /// </summary>
     public bool MacDmgMovePromptDismissed { get; set; }
 
-    /// <summary>User dismissed AppImage "Install locally" (cleared when a newer AppImage is launched).</summary>
+    /// <summary>
+    ///     User chose "Not now" on the AppImage install prompt. Uninstall clears it, because the
+    ///     home-folder copy is gone and the next AppImage open is a first run again.
+    /// </summary>
     public bool LinuxAppImageInstallPromptDismissed { get; set; }
 
     /// <summary>

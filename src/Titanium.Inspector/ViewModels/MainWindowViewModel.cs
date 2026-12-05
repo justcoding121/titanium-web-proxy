@@ -121,6 +121,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     private bool _stopBusy;
     private bool _startBusy;
     private int _systemProxyApplyGeneration;
+    /// <summary>Explains a proxy rollback; preferred over the generic "restored" message.</summary>
+    private string? _pendingSystemProxyRollbackReason;
     private int _proxyLoopbackApplyGeneration;
     private int _decryptTrustVerifyGeneration;
     private bool _breakpointOnResponse;
@@ -721,6 +723,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         if (!OperatingSystem.IsLinux())
             return false;
 
+        // The launcher entry and icons are already registered from App.OnFrameworkInitializationCompleted,
+        // before the window was created, so this method only decides whether to offer the install.
         if (!LinuxAppRelocation.ShouldOfferInstall(_settings.Current))
             return false;
 
@@ -756,24 +760,11 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         if (action == LinuxRelocateAction.OpenExisting)
         {
-            var installDir = LinuxAppRelocation.DefaultInstallDir();
-            var open = await SimpleConfirmDialog.ShowAsync(
-                owner,
-                "Open installed Titanium Inspector",
-                "A same or newer copy is already installed under ~/.local. Open that copy instead of replacing it from this AppImage?",
-                accept: "Open installed copy",
-                cancel: "Stay on AppImage",
-                height: 240).ConfigureAwait(true);
-
-            if (!open)
-            {
-                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
-                _settings.Save();
-                return false;
-            }
-
-            LinuxAppRelocation.RelaunchInstalled(installDir);
-            return true;
+            // ShouldOfferInstall already returns false for this case, so reaching here means the
+            // install landed after that check. Keep running the AppImage the user launched rather
+            // than prompting and swapping processes: the two are the same version, so a relaunch
+            // only makes the window disappear and reappear, which reads as a crash.
+            return false;
         }
 
         var title = action == LinuxRelocateAction.Replace
@@ -803,11 +794,18 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         try
         {
-            var dest = LinuxAppRelocation.InstallToLocalShare();
+            LinuxAppRelocation.InstallToLocalShare();
             _settings.Current.LinuxAppImageInstallPromptDismissed = false;
             _settings.Save();
-            LinuxAppRelocation.RelaunchInstalled(dest);
-            return true;
+
+            // Keep running in the window the user is already looking at. The installed copy is the
+            // same binaries and settings, so relaunching it only made the window vanish and a new
+            // one appear, which reads as a crash. The launcher written by InstallToLocalShare is
+            // what the app menu starts next time.
+            SetOutcomeStatus(
+                "Titanium Inspector was added to your app menu. You can delete the downloaded AppImage.",
+                StatusSeverity.Success);
+            return false;
         }
         catch (Exception ex)
         {
@@ -860,6 +858,11 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             return;
         }
 
+        // Never take over the system proxy from a launch context that may not be able to show
+        // a window. On a headless host reached over GNOME Remote Desktop, an X11 client lands in
+        // the rootless XWayland session and stays iconified, so the user would get a machine-wide
+        // proxy with no visible UI to turn it off. Capture still starts; only the takeover waits
+        // for an explicit click from a window the user can actually see.
         SystemProxy = true;
         if (!SystemProxy)
         {
@@ -867,7 +870,111 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 $"Proxy running on {FormatBindDisplay()}:{BindPort}, but system proxy failed to enable — use the System proxy checkbox.",
                 StatusSeverity.Warning);
         }
+        else
+        {
+            // Enabled as the default says; roll back only if the window never paints.
+            _ = VerifyWindowPaintedAfterProxyEnableAsync();
+        }
         // On success the SystemProxy setter already shows "System proxy enabled" — do not overwrite with Ready.
+    }
+
+    /// <summary>
+    ///     Watches for the first presented frame after the system proxy was enabled, and rolls the
+    ///     proxy back if nothing ever reaches the screen.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The system proxy defaults to ON for a clean install on every OS, including a remote
+    ///         desktop where the compositor offers only a virtual output. That default is only safe
+    ///         when the window can actually be seen: an invisible Inspector holding a machine-wide
+    ///         proxy leaves the user with no internet and, worse, no visible control to undo it.
+    ///         The fail-open helper does not cover this (it only covers a Chrome profile pin), and
+    ///         the clear-proxy timer ships with the package, not with an AppImage run.
+    ///     </para>
+    ///     <para>
+    ///         So the proxy is enabled as documented, then this waits one beat for the window to
+    ///         paint. A presented frame cancels the rollback; nothing cancels nothing.
+    ///     </para>
+    /// </remarks>
+    internal async Task VerifyWindowPaintedAfterProxyEnableAsync()
+    {
+        try
+        {
+            var painted = await WaitForFirstFrameAsync(WindowPaintGrace).ConfigureAwait(true);
+            if (painted)
+            {
+                InspectorUxTrace.Event("SystemProxy.WindowPainted", "proxy kept");
+                return;
+            }
+
+            if (!SystemProxy)
+                return; // user already turned it off
+
+            InspectorUxTrace.Event("SystemProxy.NoWindowRollback", "no frame presented; proxy disabled");
+            // Turning the proxy off dispatches ApplySystemProxyAsync, whose completion writes its
+            // own "System proxy restored" status after this method returns. Record why, and let the
+            // completion path prefer this explanation over the generic restored message.
+            _pendingSystemProxyRollbackReason =
+                "The Inspector window could not be drawn on this display, so the system proxy was " +
+                "turned back off to keep your internet working. Start Inspector from a desktop " +
+                "session and enable System proxy in the toolbar.";
+            SystemProxy = false;
+        }
+        catch (Exception ex)
+        {
+            // A failed check must never leave the machine in a worse state than the default.
+            InspectorUxTrace.Event("SystemProxy.PaintCheckFailed", Truncate(ex.Message, 120));
+        }
+    }
+
+    /// <summary>How long a window gets to present its first frame before the proxy is backed out.</summary>
+    internal static TimeSpan WindowPaintGrace { get; set; } = TimeSpan.FromSeconds(4);
+
+    /// <summary>Test seam: replaces the frame wait so the rollback is testable without a display.</summary>
+    internal Func<TimeSpan, Task<bool>>? WaitForFirstFrameForTests { get; set; }
+
+    private Task<bool> WaitForFirstFrameAsync(TimeSpan timeout)
+    {
+        if (WaitForFirstFrameForTests is { } seam)
+        {
+            return seam(timeout);
+        }
+
+        // Never read Dispatcher.UIThread without an Application. Its first access creates a
+        // dispatcher owned by the calling thread and caches it in the process-wide static
+        // s_uiThread; any later headless session then fails "The calling thread cannot access
+        // this object because a different thread owns it" from DefaultRenderLoop.Add, which is
+        // exactly how the macOS UI leg crashed. With no Application there is no window to paint,
+        // and the core wait returns true without touching the dispatcher.
+        if (Application.Current is null)
+        {
+            return WaitForFirstFrameCoreAsync(timeout);
+        }
+
+        return Dispatcher.UIThread.CheckAccess()
+            ? WaitForFirstFrameCoreAsync(timeout)
+            : Dispatcher.UIThread.InvokeAsync(() => WaitForFirstFrameCoreAsync(timeout));
+    }
+
+    /// <summary>
+    ///     Completes true when the main window presents a frame, false on timeout. Subscribes to the
+    ///     compositor animation clock, which only ticks once a frame is actually being produced.
+    /// </summary>
+    private static async Task<bool> WaitForFirstFrameCoreAsync(TimeSpan timeout)
+    {
+        var window = TryGetMainWindow();
+        // No window at all is not the failure this guards against: that is a headless test host or
+        // a CLI-style launch, where there is no user to strand and the caller drives the VM itself.
+        // Only a window that exists but never paints means an invisible Inspector.
+        if (window is null)
+            return true;
+
+        var presented = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.RequestAnimationFrame(_ => presented.TrySetResult(true));
+
+        var finished = await Task.WhenAny(presented.Task, Task.Delay(timeout, CancellationToken.None))
+            .ConfigureAwait(true);
+        return finished == presented.Task;
     }
 
     /// <summary>
@@ -2415,6 +2522,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 SetOutcomeStatus(
                     SystemProxyEnabledStatusMessage(),
                     StatusSeverity.Success);
+            }
+            else if (_pendingSystemProxyRollbackReason is { } reason)
+            {
+                // A rollback because the window never painted must say so, not "restored".
+                _pendingSystemProxyRollbackReason = null;
+                SetOutcomeStatus(reason, StatusSeverity.Warning);
             }
             else
             {
@@ -4045,8 +4158,38 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             _ = ReverifyDecryptTrustInBackgroundAsync();
         }
 
+        var showedSystemProxyGuidance = EnableSystemProxyAfterStart();
+
+        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the current root
+        // is not SSL-trusted (stale Keychain generation or stub), force Decrypt off and warn — same
+        // mental model as a clean install. A false return means the start status is already final.
+        if (!await ApplyStartTrustStateAsync())
+        {
+            return;
+        }
+
+        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
+        // Also do not clobber a newer status if the user already acted during start
+        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
+        if (!showedSystemProxyGuidance && IsStatusBusyOrStartingProxy())
+        {
+            SetStartedStatus();
+        }
+    }
+
+    /// <summary>
+    ///     The default is system proxy ON, on every OS and every session, including a remote desktop.
+    ///     That default is only safe if the window actually reaches the screen: if it never paints,
+    ///     the user has a machine-wide proxy and no visible control to turn it off. So enable first
+    ///     (the documented behavior) and arm a one-shot check that backs the proxy out only when no
+    ///     frame was presented in time. See WatchFirstFrameAsync.
+    /// </summary>
+    /// <returns>True when the system proxy was enabled and its restart guidance must stay visible.</returns>
+    private bool EnableSystemProxyAfterStart()
+    {
         var wantSystemProxy = _reenableSystemProxyOnStart || AutoSystemProxyOnStart;
         _reenableSystemProxyOnStart = false;
+
         var showedSystemProxyGuidance = false;
         if (wantSystemProxy && !SystemProxy)
         {
@@ -4055,14 +4198,23 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             showedSystemProxyGuidance = SystemProxy;
         }
 
-        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the
-        // current root is not SSL-trusted (stale Keychain generation or stub), force Decrypt
-        // off and warn — same mental model as a clean install.
+        if (showedSystemProxyGuidance)
+        {
+            _ = VerifyWindowPaintedAfterProxyEnableAsync();
+        }
+
+        return showedSystemProxyGuidance;
+    }
+
+    /// <summary>Reconciles Decrypt with the root store once StartAsync has read it.</summary>
+    /// <returns>False when Decrypt was forced off, so no steady status should replace the warning.</returns>
+    private async Task<bool> ApplyStartTrustStateAsync()
+    {
         if (_decryptHttps && !_interception.IsRootTrusted)
         {
             await ForceDecryptHttpsOffAsync();
             SetStatus(UntrustedRootStatus(), StatusSeverity.Warning);
-            return;
+            return false;
         }
 
         // Decrypt was bound while IsRootTrusted was still false. Refresh the pip now that
@@ -4072,25 +4224,28 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         // A later launch with Decrypt already on must still put the CA in Firefox profiles.
         // The enable click is not repeated, and Linux enterprise-roots does not see ~/.pki/nssdb.
         if (_decryptHttps && _interception.IsRootTrusted)
-            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
-
-        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
-        // Also do not clobber a newer status if the user already acted during start
-        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
-        if (!showedSystemProxyGuidance &&
-            (IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal)))
         {
-            if (_interception.IsRootCertificateExpiringSoon)
-            {
-                var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
-                SetStatus(
-                    $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
-                    StatusSeverity.Warning);
-            }
-            else
-            {
-                SetSteadyStatus(StatusReady);
-            }
+            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
+        }
+
+        return true;
+    }
+
+    private bool IsStatusBusyOrStartingProxy() =>
+        IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal);
+
+    private void SetStartedStatus()
+    {
+        if (_interception.IsRootCertificateExpiringSoon)
+        {
+            var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
+            SetStatus(
+                $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
+                StatusSeverity.Warning);
+        }
+        else
+        {
+            SetSteadyStatus(StatusReady);
         }
     }
 

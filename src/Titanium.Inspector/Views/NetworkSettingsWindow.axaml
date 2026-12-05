@@ -39,9 +39,9 @@
         <RadioButton x:Name="ProxyRadio" GroupName="Upstream" Content="{loc:Loc network.proxy}"
                      AutomationProperties.AutomationId="NetworkUpstreamProxy" />
         <Grid ColumnDefinitions="*,120">
-          <TextBox x:Name="HostBox" Grid.Column="0" Margin="0,0,8,0" Watermark="{loc:Loc network.host}"
+          <TextBox x:Name="HostBox" Grid.Column="0" Margin="0,0,8,0" PlaceholderText="{loc:Loc network.host}"
                    AutomationProperties.AutomationId="NetworkUpstreamHost" />
-          <TextBox x:Name="PortBox" Grid.Column="1" Watermark="{loc:Loc network.port}"
+          <TextBox x:Name="PortBox" Grid.Column="1" PlaceholderText="{loc:Loc network.port}"
                    AutomationProperties.AutomationId="NetworkUpstreamPort" />
         </Grid>
         <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.appliesNextStart}" />
@@ -64,7 +64,7 @@
       <StackPanel x:Name="WinAuthSection" Spacing="4">
         <TextBlock FontWeight="SemiBold" Text="{loc:Loc network.winAuth}" />
         <TextBox x:Name="WinAuthBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="72"
-                 Watermark="{loc:Loc network.winAuthWatermark}"
+                 PlaceholderText="{loc:Loc network.winAuthWatermark}"
                  AutomationProperties.AutomationId="NetworkWinAuthHosts" />
         <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.winAuthHelp}" />
       </StackPanel>

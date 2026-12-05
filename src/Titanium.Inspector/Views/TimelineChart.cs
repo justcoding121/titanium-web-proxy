@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Titanium.Inspector.Services;
 
 namespace Titanium.Inspector.Views;
@@ -10,17 +11,17 @@ namespace Titanium.Inspector.Views;
 /// <summary>Paints one cached <see cref="TimelineLayout.Chart"/>. Hit testing stays in the layout helper.</summary>
 public sealed class TimelineChart : Control
 {
-    private static readonly IBrush SelectedBand = new SolidColorBrush(Color.Parse("#333B82F6"));
-    private static readonly IBrush HoverBand = new SolidColorBrush(Color.Parse("#1A3B82F6"));
+    private static readonly IBrush SelectedBand = Brush("#333B82F6");
+    private static readonly IBrush HoverBand = Brush("#1A3B82F6");
 
     /// <summary>
     /// Avalonia hit-tests drawn geometry. An unpainted row only receives clicks on the label glyphs and bars.
     /// </summary>
     private static readonly IBrush RowHitTarget = Brushes.Transparent;
 
-    public static IBrush PlainBrush { get; } = new SolidColorBrush(Color.Parse("#FFE5E7EB"));
+    public static IBrush PlainBrush { get; } = Brush("#FFE5E7EB");
 
-    public static IBrush HatchBrush { get; } = new SolidColorBrush(Color.Parse("#FF111827"));
+    public static IBrush HatchBrush { get; } = Brush("#FF111827");
 
     public static IReadOnlyList<IBrush> PhaseBrushes { get; } =
     [
@@ -33,7 +34,7 @@ public sealed class TimelineChart : Control
         Brush("#FF22D3EE"),
     ];
 
-    private readonly IBrush _label = new SolidColorBrush(Color.Parse("#FF6B7280"));
+    private readonly IBrush _label = Brush("#FF6B7280");
     private readonly Pen _hatchPen;
     private IReadOnlySet<long> _selectedIds = new HashSet<long>();
     private long? _hoveredId;
@@ -178,5 +179,14 @@ public sealed class TimelineChart : Control
         }
     }
 
-    private static SolidColorBrush Brush(string hex) => new(Color.Parse(hex));
+    /// <summary>
+    ///     A compositor-independent brush. These live in static fields and are drawn by every
+    ///     Timeline window, so a mutable brush binds to the first compositor that sees it and a
+    ///     later window on another compositor throws "the calling thread cannot access this object
+    ///     because a different thread owns it" from Brush.Transform. Only the Immutable* types are
+    ///     compositor-free; SolidColorBrush.ToImmutable() returns a new instance and does not change
+    ///     the one held here, which is why it did not fix this.
+    /// </summary>
+    private static ImmutableSolidColorBrush Brush(string hex) =>
+        new(Color.Parse(hex));
 }

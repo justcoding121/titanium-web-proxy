@@ -65,8 +65,8 @@ public class FilterStripHeadlessTests
             search.ApplyTemplate();
             Dispatcher.UIThread.RunJobs();
             var watermark = search.GetVisualDescendants().OfType<TextBlock>()
-                .FirstOrDefault(block => block.Name == "PART_Watermark");
-            Assert.IsNotNull(watermark, "Search watermark was not created.");
+                .FirstOrDefault(block => block.Name == "PART_Placeholder");
+            Assert.IsNotNull(watermark, "Search placeholder was not created.");
             Assert.AreEqual(VerticalAlignment.Top, watermark!.VerticalAlignment);
 
             var query = string.Join(' ', Enumerable.Repeat("abcdefghij", 20));

@@ -420,6 +420,10 @@ internal static partial class UpdateCommand
             {
                 TryWidenSystemDirectory(installDir);
             }
+            else if (OperatingSystem.IsLinux())
+            {
+                TryNarrowUserDirectory(installDir);
+            }
 
             var probe = Path.Combine(installDir, ".plus-write-" + Guid.NewGuid().ToString("N"));
             File.WriteAllText(probe, "");
@@ -452,6 +456,31 @@ internal static partial class UpdateCommand
                                        or PlatformNotSupportedException or ArgumentException)
         {
             // Best effort; a permission problem surfaces on the write probe below.
+        }
+    }
+
+    /// <summary>
+    ///     Make the user plugin directory mode 0755. <see cref="Directory.CreateDirectory(string)"/>
+    ///     honours the ambient umask, and Ubuntu's default <c>umask 0002</c> produces 0775. The loader
+    ///     refuses a group-writable plugin directory on purpose: any member of the group could plant a
+    ///     DLL the CLI then loads. Setting the mode here fixes the install instead of relaxing that
+    ///     check, and 0755 still lets the owner write.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    private static void TryNarrowUserDirectory(string installDir)
+    {
+        try
+        {
+            var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            if (File.GetUnixFileMode(installDir) != ownerOnly)
+                File.SetUnixFileMode(installDir, ownerOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort; the loader still refuses a group-writable directory.
         }
     }
 

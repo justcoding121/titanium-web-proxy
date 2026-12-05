@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Cli.Config;
 using Titanium.Cli.Updates;
 using Titanium.Web.Proxy.Abstractions.Updates;
 
@@ -395,6 +396,34 @@ public class UpdateCommandTests
             Assert.IsFalse(
                 UpdateCommand.InstallDirectoryIsWritable(Path.Combine(blocker, "install")),
                 UpdateCommand.InstallDirNotWritableMessage);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void InstallDirectoryIsWritable_LeavesAPluginDirectoryTheLoaderAccepts()
+    {
+        // Ubuntu's default umask 0002 makes CreateDirectory produce 0775, and the loader
+        // refuses a group-writable plugin directory because any group member could plant a
+        // DLL the CLI then loads. The install must create a directory it will accept.
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Needs real Unix file modes.");
+            return;
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "twp-mode-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var plugin = Path.Combine(root, "plus");
+            Assert.IsTrue(UpdateCommand.InstallDirectoryIsWritable(plugin));
+            Assert.IsFalse(
+                PlusLoader.IsWritableByOtherUsers(plugin),
+                "the install directory Inspector's loader reads must not be writable by other users");
         }
         finally
         {

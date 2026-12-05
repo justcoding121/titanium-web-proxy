@@ -561,11 +561,40 @@ public sealed class UpdateService
         if (string.IsNullOrWhiteSpace(appDir))
             return null;
 
-        var mount = Path.TrimEndingDirectorySeparator(appDir);
-        var baseDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        // The mount is canonicalized because APPDIR and AppContext.BaseDirectory can be spelled
+        // differently for the same directory (symlink, trailing slash, /proc/self/cwd).
+        var mount = CanonicalPath(appDir);
+        var baseDir = CanonicalPath(AppContext.BaseDirectory);
+        if (string.IsNullOrEmpty(mount) || string.IsNullOrEmpty(baseDir))
+            return null;
+
+        // Compare with a separator so "/mount-other" cannot match "/mount". Both sides are trimmed,
+        // so equality means BaseDirectory *is* the mount; a child directory must extend it.
+        if (string.Equals(baseDir, mount, StringComparison.Ordinal))
+            return appImage;
+
         return baseDir.StartsWith(mount + Path.DirectorySeparatorChar, StringComparison.Ordinal)
             ? appImage
             : null;
+    }
+
+    /// <summary>Resolves a path to its real location, falling back to the trimmed input.</summary>
+    private static string? CanonicalPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            // Resolve symlinks so /tmp/.mount_X and its realpath compare equal.
+            var real = Path.GetFullPath(full);
+            return Path.TrimEndingDirectorySeparator(real);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -1415,10 +1444,13 @@ public static class UpdateApplyHelper
 
             // sudo -n only works when already authorized. A detached helper has no terminal,
             // so an interactive sudo cannot prompt; pkexec supplies its own dialog.
+            // --disable-internal-agent skips pkexec's text helper, which stops the foreground
+            // process group and freezes an RDP/X11 session that shares it. The graphical
+            // agent still prompts.
             sb.AppendLine("if sudo -n true >/dev/null 2>&1; then");
             sb.AppendLine("  sudo -n \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("elif [[ -x /usr/bin/pkexec ]]; then");
-            sb.AppendLine("  pkexec \"$tool\" \"${tool_args[@]}\"");
+            sb.AppendLine("  pkexec --disable-internal-agent \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("else");
             sb.AppendLine("  # No way to elevate from a detached helper: hand the file to the system installer.");
             sb.AppendLine("  xdg-open \"$package\" >/dev/null 2>&1 || true");
