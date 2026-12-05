@@ -573,11 +573,13 @@ Before profiling further, each published Family A/B row was re-measured against 
 | `H3 → H3` | 45,136 | 35,642 | **1.27×** | Windows **0.95×** |
 | `h2c → h1c` | 106,123 | 104,073 | 1.02× | — |
 | `h1c → h1c` | 116,427 | 109,874 | 1.06× | — |
-| `h2c → h2tls` | 107,806 | **131,846** | **0.82×** | — |
+| `h2c → h2tls` | 107,806 | **131,846** | **0.82×** → see below | — |
 
-Every published Family B miss (the `H3 → H3` Windows 0.95× and the H3 bridge rows) is **ahead** of the peer here, and by a wide margin on the H3 rows. The published numbers come from 4 vCPU GitHub runners where the datapath is near saturation; on a faster local host the gap closes and inverts. That is the same conclusion the 2026-10-09 Windows note reached from the other direction ("the CI collapse did not reproduce"), so Family B has no reproducible target to fix on this hardware. Recording it rather than tuning against a number that does not reproduce.
+Every published Family B miss (the `H3 → H3` Windows 0.95× and the H3 bridge rows) is **ahead** of the peer here, and by a wide margin on the H3 rows. The published numbers come from 4 vCPU GitHub runners where the datapath is near saturation; on a faster local host the gap closes and inverts. That is the same conclusion the 2026-10-09 Windows note reached from the other direction ("the CI collapse did not reproduce"), so Family B has no reproducible target to fix on this hardware.
 
-The one row that genuinely trails is **`h2c → h2tls` at 0.82×** — same inbound leg as `h2c → h1c` (1.02×), differing only in the origin leg. That isolates it to the origin TLS path, not the bridge. Its allocation profile at c=32 shows no dominant buffer: `Byte[]` is 11.3%, and the top three entries are `Http2FrameIntake+<ReadExactAsync>` (18.1%), `+<FillAsync>` (16.2%) and `HttpStream+<ReadAsyncSlow>` (16.0%) async state machines, plus `Channels.WaitingReadAsyncOperation` (13.5%). That is per-request async machinery and channel hand-off, not churn — so it is not the same class of fix as Families C and D, and it is not yet root-caused.
+**The `h2c → h2tls` 0.82× was measurement pollution, not a gap.** It was taken while this host's certificate store was degrading (see the stale-root-CA section below). Re-measured after the repair: 112,510 against 111,247 at c=64 (1.01×), and a 3-pair counterbalanced A/B gives **1.014× with overlapping intervals** (115,445 → 117,072) at +0.5% RSS. There is no origin-TLS gap to fix, and the async-machinery profile that "isolated" it was taken under the same corruption, so it should not be trusted either.
+
+Re-validated Family B on the repaired harness afterwards, c=64: `H3 → H3` 41,311 vs 30,452 (**1.36×**), `H2 TLS → H3` 73,148 vs 57,613 (**1.27×**), `H3 → H1 TLS` 35,210 vs 32,067 (**1.10×**) — all still ahead, so the conclusion holds independent of the store state.
 
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
