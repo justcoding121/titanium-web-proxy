@@ -353,3 +353,49 @@ Outcome @ `f2061c27` (do not paste the body shards into one table — Linux shar
 - H3 scratch stays. Block C in the performance wiki is this SHA. The filtered `http3-to-https-http1` product jobs failed the MITM gate because the filter omitted the Lite/Full twins; reverse Titanium÷YARP was **1.05×** Linux and **0.94×** Windows (floor 0.60). That failure is not a product miss.
 
 On gate failure: classify (real regression / miscalibrated threshold / runner noise / harness bug / build-env), fix the root cause, and re-run until **Win and Linux pass** (required). For wiki-grade `compare-product`, also require **`macos-15`** (Apple Silicon; historical results before 2026-10-01 were on `macos-15-intel`) before publishing Mac tables. Partial OS **gate** passes do not count as a green product gate. Gate steps **hard-fail** the job on every event (including manual `workflow_dispatch`); CSVs still upload via `if: always()`, and `fail-fast: false` never cancels sibling matrix legs for a gate miss. Thresholds must not be relaxed for code convenience.
+
+## Managed-vs-platform H3 RPS A/B, Phase 0b Step 2 (2026-12-04)
+
+Measurement only: no product code, no test, and no benchmark-config change. Branch `feat/managed-tls-quic-stack` at `0f7466426`. This block records a **release-blocking failure** and the defect behind it.
+
+**Method.** One `RpsLoadProbe` per host built from `0f7466426`; the baseline side runs with no flag and the candidate side with `--managed-stack`. Five alternating pairs per arm per host, `--concurrency 64 --warmup-sec 2 --duration-sec 6 --no-stop-on-slo-fail`, medians with a 95% Student-t interval on the paired ratios. An idle gate ran before every timed run (forbidden set `RpsLoadProbe`, `dotnet-trace`, `dotnet-dump`, `dotnet-gcdump`, `twp-yarp`, `BenchmarkDotNet` empty, one-minute load under 2.0) and its reading is stored per run in each arm's `manifest.json`; a run that could not pass the gate was recorded as a refusal, never as a pass. Windows launched as `dotnet <path>\RpsLoadProbe.dll` so the pre-allowed `dotnet.exe` firewall identity listens and no prompt appears; none did. CPU/req = `proxy_cpu_avg_pct × logical CPUs / 100 / rps`.
+
+**Gate for this row family:** managed/platform RPS ratio at least 1.00, or 0.98–1.00 with overlapping 95% intervals; **errors 0**; p99 and RSS no worse; CPU/req not above 1.15× platform.
+
+### Cause: the managed QUIC stack never raises `MAX_STREAMS`
+
+`QuicConnectionSession.Parameters` advertises `InitialMaxStreamsBidi = 16` (default). `QuicFlow.SetLocal`/`SetPeer` copy that into `_localMaxBidi`/`_peerMaxBidi` and nothing raises either. `QuicHandshake.GrantStreamCredit` emits `MAX_DATA` and `MAX_STREAM_DATA` only; `QuicFlow.Grant` raises the connection and per-stream byte windows only. The receive dispatcher in `QuicHandshake` handles `MaxData` and `MaxStreamData` and has **no `MaxStreams` case**, so a peer's `MAX_STREAMS` is dropped. Net effect: **16 requests per client connection, then the connection is dead.** Observed as `ok = 768` on every managed H3 run at c=64 (48 connections × 16) on both Windows and linuxmini, and 16 requests at c=1 followed by a 30 s `HttpClient` timeout with the box's UDP counters frozen.
+
+### Windows 11 (12 logical CPUs)
+
+| Arm | RPS platform | RPS managed | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `h3-h1c` | 38,059 | 127.9 | 0.0034 | [0.0032, 0.0035] | 133.9 → 1,398.0 | 4.58 → 50.66 | 133.4 → 152.1 | 0 | **FAIL** |
+| `h3-h2c` | 48,479 | 127.8 | 0.0026 | [0.0025, 0.0027] | 111.5 → 1,172.8 | 4.20 → 51.01 | 145.9 → 155.0 | 0 | **FAIL** |
+| `h1c-h3` (c=8) | 33,690 | 9,656 | 0.2866 | [0.2713, 0.2994] | 141.0 → 588.3 | 0.57 → 2.79 | 85.7 → 170.5 | 0 | **FAIL** |
+| `h2c-h3` (c=8) | 32,228 | 9,452 | 0.2933 | [0.2806, 0.3079] | 152.4 → 640.2 | 0.73 → 2.83 | 108.5 → 197.3 | 0 | **FAIL** |
+
+`h1c-h3` returned `rps=0`, `err%=100`, 0 completed on **both** sides at c=64, so it is recorded at c=8 where the pairing is real. `h2c-h3` at c=64 had a 0-RPS platform baseline in three of five pairs and was re-run at c=8 with five clean pairs. Windows pass count: **0 of 4.**
+
+### linuxmini (Ubuntu 26.04.1, 12 logical CPUs, `powersave`, `perf_event_paranoid` -1)
+
+| Arm | RPS platform | RPS managed | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `h3-h1c` | 42,907 | 127.9 | 0.0030 | [0.0029, 0.0032] | 131.6 → 2,814.7 | 6.88 → 29.95 | 209.0 → 168.8 | 0 | **FAIL** |
+| `h3-h2c` | 44,634 | 127.9 | 0.0029 | [0.0028, 0.0030] | 130.3 → 2,598.9 | 6.56 → 29.11 | 215.2 → 169.6 | 0 | **FAIL** |
+| `h1c-h3` | 64,875 | 8,788 | 0.1343 | [0.1207, 0.1433] | 76.2 → 866.7 | 2.14 → 16.59 | 141.0 → 231.3 | **5,407** | **FAIL** |
+| `h2c-h3` | 60,449 | 8,801 | 0.1427 | [0.1260, 0.1595] | 79.5 → 854.2 | 2.48 → 15.39 | 213.6 → 258.6 | **4,774** | **FAIL** |
+
+Every accepted run had a gate reading of load1 1.17–1.99 with a clean scan. The two client-leg rows carry non-zero Linux errors (351–1,494 per run) where Windows shows none. linuxmini pass count: **0 of 4.**
+
+### macOS: NOT MEASURED
+
+The host never came under the gate in a window of about three hours. The `.NET 11` Kestrel/Network.framework repro restarted on a 60 s cadence at 300–340% CPU per process; load1 read 29.4 at the start, touched 2.91 once, and was back to 13–15 within three minutes. Two `h3-h1c` baseline runs passed the gate (18,103 RPS at load1 1.80) but every managed-side attempt was refused at load1 13.36 and 13.97, so no pair completed. **0 of 4 measured, 4 not measured** with this reason. The gate is already settled by the other two hosts.
+
+### QUIC-only isolation
+
+All four rows sit below 0.98, so all four were isolated. `--managed-stack` switches managed TLS and managed QUIC together, and managed TLS is **faster** than `SslStream`, which could hide a QUIC loss on a mixed row. Measured on linuxmini on an arm with no QUIC in it, `reverse-http1-tls`: platform **105,244 RPS** at 39.2% CPU against managed **107,992 RPS** at 39.5%, i.e. managed TLS is **+2.6%**. Since TLS contributes a small gain, the QUIC leg has to carry more than the entire measured loss, so isolation **confirms** the QUIC failure and changes no verdict. Rows isolated: `h3-h1c`, `h3-h2c`, `h1c-h3`, `h2c-h3`; nothing changed for any of them.
+
+### Gate verdict
+
+**Overall gate: FAIL.** Windows 0/4, linuxmini 0/4, macOS 0/4 measured. Worst row `h3-h2c` on Windows at 0.0026 (127.8 against 48,479 RPS, p99 51.01 ms against 4.20 ms, RSS 155.0 against 145.9 MB). Worst CPU/req ratio 20.06× (`h3-h2c` on linuxmini). Total measured errors 10,181, all on linuxmini's two client-leg rows. The blocking defect is the missing `MAX_STREAMS` raise in `src/Titanium.Quic`, which caps a managed HTTP/3 connection at 16 requests; it is not the managed stack's CPU cost that Phase 0b Step 1 measured.
