@@ -37,13 +37,10 @@ public sealed class DefaultCertificateDiskCache : ICertificateCache
     /// </summary>
     public static string GetSharedLeafCertificateDirectory()
     {
-        string basePath;
-        if (RunTime.IsWindows)
-            basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        else
-            basePath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-
-        return Path.Combine(basePath, AppDirectoryName, DefaultCertificateDirectoryName);
+        // A test host points this at a scratch directory (see ResolvePerUserDataRoot): constructing
+        // a CertificateManager or ProxyServer writes and prunes leaves through this cache, and
+        // without the redirect every such test mutates the developer's real profile.
+        return Path.Combine(ResolvePerUserDataRoot(), AppDirectoryName, DefaultCertificateDirectoryName);
     }
 
     public X509Certificate2? LoadRootCertificate(string pathOrName, string password, X509KeyStorageFlags storageFlags)
@@ -227,13 +224,7 @@ public sealed class DefaultCertificateDiskCache : ICertificateCache
         {
             var legacyPath = GetLegacyRootCertificateDirectory();
 
-            string basePath;
-            if (RunTime.IsWindows) // covers both UWP and desktop Windows
-                basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            else // Linux/Mac
-                basePath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-
-            var appPath = Path.Combine(basePath, AppDirectoryName);
+            var appPath = Path.Combine(ResolvePerUserDataRoot(), AppDirectoryName);
             EnsureProtectedDirectoryExists(appPath);
             WarnIfLegacyRootIsOrphaned(legacyPath, appPath);
 
@@ -241,6 +232,30 @@ public sealed class DefaultCertificateDiskCache : ICertificateCache
         }
 
         return rootCertificatePath;
+    }
+
+    /// <summary>
+    ///     Per-user data root for the certificate cache. A test host that set
+    ///     <see cref="CoverageOs.HomeForTests" /> gets that scratch directory: creating a
+    ///     <see cref="CertificateManager" /> writes a root PFX and prunes leaves, and tests must never
+    ///     do that to the developer's real profile.
+    /// </summary>
+    private static string ResolvePerUserDataRoot()
+    {
+        if (!string.IsNullOrWhiteSpace(CoverageOs.HomeForTests))
+            return RunTime.IsWindows
+                ? Path.Combine(CoverageOs.HomeForTests, "AppData", "Local")
+                : Path.Combine(CoverageOs.HomeForTests, ".config");
+
+        var fromEnvironment = Environment.GetEnvironmentVariable(CoverageOs.HomeOverrideEnvironmentVariable);
+        if (!string.IsNullOrWhiteSpace(fromEnvironment))
+            return RunTime.IsWindows
+                ? Path.Combine(fromEnvironment, "AppData", "Local")
+                : Path.Combine(fromEnvironment, ".config");
+
+        return RunTime.IsWindows // covers both UWP and desktop Windows
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
     }
 
     /// <summary>

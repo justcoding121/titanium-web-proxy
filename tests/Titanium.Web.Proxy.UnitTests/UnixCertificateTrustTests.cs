@@ -346,11 +346,23 @@ public class UnixCertificateTrustTests
             Titanium Inspector Root Certificate                          C,,
             """);
 
+        _ = EnsureSandboxNssDatabase();
         Assert.IsTrue(UnixCertificateTrust.UntrustUserSsl(
             cert, "Titanium Root Certificate Authority", runner));
         Assert.IsTrue(runner.Commands.Exists(c =>
             c.Contains("-D", StringComparison.Ordinal) &&
             c.Contains("Titanium Inspector Root Certificate", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    ///     The trust helpers enumerate existing NSS databases, so at least one must exist for the
+    ///     untrust path to run. It lives in the sandbox home, never the developer's real ~/.pki.
+    /// </summary>
+    private static string EnsureSandboxNssDatabase()
+    {
+        var nssDir = Path.Combine(CoverageOs.Home, ".pki", "nssdb");
+        Directory.CreateDirectory(nssDir);
+        return nssDir;
     }
 
     [TestMethod]
@@ -385,8 +397,7 @@ public class UnixCertificateTrustTests
         var cerPath = UnixCertificateTrust.WriteTempCer(cert);
         try
         {
-            var nssDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pki", "nssdb");
+            var nssDir = Path.Combine(CoverageOs.Home, ".pki", "nssdb");
             Directory.CreateDirectory(nssDir);
             var add = runner.Run("certutil",
                 $"-d sql:{nssDir} -A -t \"C,,\" -n \"{alias}\" -i \"{cerPath}\"");
