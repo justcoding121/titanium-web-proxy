@@ -94,6 +94,29 @@ public class LinuxUninstallTests
     }
 
     [TestMethod]
+    public void Run_KeepsSettings_RearmsAppImageInstallPrompt()
+    {
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        Directory.CreateDirectory(config);
+        File.WriteAllText(
+            Path.Combine(config, "settings.json"),
+            """{"linuxAppImageInstallPromptDismissed":true,"bindPort":8866}""");
+
+#pragma warning disable CA1416
+        var code = LinuxUninstall.Run(
+            new LinuxUninstallOptions { HomeOverride = _home },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.AreEqual(0, code);
+        var settings = new SettingsService(Path.Combine(config, "settings.json"));
+        Assert.IsFalse(
+            settings.Current.LinuxAppImageInstallPromptDismissed,
+            "uninstall removes the home-folder copy, so the next AppImage open must offer Install locally");
+        Assert.AreEqual(8866, settings.Current.BindPort);
+    }
+
+    [TestMethod]
     public void Run_PurgeData_RemovesCapturedSessions()
     {
 

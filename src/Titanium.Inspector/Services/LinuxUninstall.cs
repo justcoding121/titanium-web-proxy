@@ -84,7 +84,12 @@ internal static class LinuxUninstall
         if (options.PurgeData)
             RemoveUserData(home, options, log);
         else
+        {
+            // Settings stay, including a "Not now" on the AppImage install prompt. The local
+            // install is gone, so the next time that AppImage opens it is a first run again.
+            RearmAppImageInstallPrompt(home, options, log);
             log("Kept settings and captured sessions. Pass --purge-data to remove them.");
+        }
         return 0;
     }
 
@@ -406,6 +411,33 @@ internal static class LinuxUninstall
         catch (Exception ex)
         {
             log("Could not remove the install directory: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    ///     Clears <see cref="InspectorSettings.LinuxAppImageInstallPromptDismissed"/> when settings
+    ///     are kept. "Not now" only applies while the user is still choosing not to install; once
+    ///     the install has been removed, opening the AppImage must offer Install locally again.
+    /// </summary>
+    private static void RearmAppImageInstallPrompt(string home, LinuxUninstallOptions options, Action<string> log)
+    {
+        try
+        {
+            var path = Path.Combine(ConfigDirectory(home, options), "settings.json");
+            if (!File.Exists(path))
+                return;
+
+            var settings = new SettingsService(path);
+            if (!settings.Current.LinuxAppImageInstallPromptDismissed)
+                return;
+
+            settings.Current.LinuxAppImageInstallPromptDismissed = false;
+            settings.Save();
+            log("The AppImage install prompt will be offered the next time the AppImage is opened.");
+        }
+        catch (Exception ex)
+        {
+            log("Could not re-arm the AppImage install prompt: " + ex.Message);
         }
     }
 
