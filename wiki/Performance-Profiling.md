@@ -591,6 +591,8 @@ Lossy `H3 → H1` on `linuxmini` (published Linux 0.92×, macOS 0.89×), two bac
 
 Titanium trails on both passes, and the ratio moved 0.16 while the host load was about 4–5. The last coalesce attempt on this path was reverted after it hurt slow-consumer and did not clear the 256 KiB row, so it was not retried on a spread this wide.
 
+Two separate causes produced the same 0-RPS symptom in this one session: the `TITANIUM_ALLOW_WILDCARD_BIND_TESTS` gate above, and orphaned `serve-origin`/`serve-proxy` processes from aborted runs (two still alive, plus 114 stale `twp-rps-certs-*` directories) holding the loopback ports the arm needs — the QUIC listener then failed with *"A socket operation was attempted to an unreachable host"* and three consecutive runs read 0 RPS on this branch *and* on `develop`. Killing the orphans and clearing the temp directories restored 36,687 RPS on the same binary. **Before concluding anything from a zero or a collapse, check both.**
+
 The same lossy row on `macmini` itself (8 logical CPUs, not pinned; 0 errors; `--serve-origin` children killed after the pass) does not reproduce the published macOS 0.89× as a deficit: c=16 is 363 / 423 (**0.86×**), c=64 is 1,282 / 1,211 (**1.06×**). Titanium's RSS at c=64 was 189 MiB against YARP's 462 MiB.
 
 ### Family A/B — macOS: a .NET 11 Network.framework TLS 1.3 concurrency ceiling, not a proxy defect
