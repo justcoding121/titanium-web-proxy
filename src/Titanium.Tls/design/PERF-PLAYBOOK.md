@@ -3599,7 +3599,7 @@ Measurement and recording only: no product code, no test, and no benchmark-confi
 
 **Host order and state.** linuxmini first (Ubuntu 26.04.1, 12 logical CPUs, governor `powersave` left as it was, `perf_event_paranoid` -1, `$HOME/.dotnet` on `PATH` and in `DOTNET_ROOT`, detached worktree; the shared `~/work/twp` was never stashed, reset, checked out, or cleaned). Then macmini (`MacMini`, Darwin 25.6.0 arm64, 8 logical CPUs, native `~/.dotnet/dotnet` 10.0.404, `DYLD_LIBRARY_PATH=/opt/homebrew/lib` set per launch only). Then Windows 11 build 26300 (12 logical processors), always launched as `dotnet <path>\RpsLoadProbe.dll` so the pre-allowed `dotnet.exe` firewall identity owns the UDP listener; no `.exe` was staged and no prompt appeared. One measurement per host at a time; the three hosts ran concurrently with each other, which is what the plan asks for.
 
-**Errors are zero on every arm of every host.** That is the point of the re-run: the 16-request cap is gone. At concurrency 64 the managed side now completes tens of thousands of requests per run instead of 768, on every arm, with `errors=0` and `err%=0.000` in all 120 measured runs. What the numbers below show is a different problem, and it is not the stream cap.
+**Errors are zero on every arm of every host.** That is the point of the re-run: the 16-request cap is gone. At concurrency 64 the managed side now completes tens of thousands of requests per run instead of 768, on every arm, with `errors=0` and `err%=0.000` in all 98 measured runs (40 linuxmini, 40 Windows, 18 macOS). What the numbers below show is a different problem, and it is not the stream cap.
 
 ### Per-OS tables
 
@@ -3621,16 +3621,16 @@ Measurement and recording only: no product code, no test, and no benchmark-confi
 | `h1c-h3` | `reverse-http1-plain-to-http3` | 85,236 | 549.0 | **0.0064** | [0.0059, 0.0071] | 68.4 → 6,365.0 | 1.59 → 161.93 | 135.0 → 308.6 | 0 | **FAIL** |
 | `h2c-h3` | `reverse-h2c-to-h3` | 79,137 | 544.7 | **0.0069** | [0.0067, 0.0072] | 69.7 → 6,335.0 | 2.07 → 257.94 | 193.3 → 340.9 | 0 | **FAIL** |
 
-**macOS (MacMini, 8 logical CPUs).** `h3-h1c` and `h3-h2c` completed five and three pairs respectively within the window; `h1c-h3` and `h2c-h3` did not start. Every accepted run had load1 1.25–1.98 with a clean scan. The two arms that did complete fail by the same margin as on the other hosts.
+**macOS (MacMini, 8 logical CPUs).** `h3-h1c` completed five pairs and `h3-h2c` four within the window; `h1c-h3` and `h2c-h3` did not start. Every accepted run had load1 1.25–1.98 with a clean scan. Both arms that completed fail by a factor of about 17–18, the same order as the other hosts.
 
-| Arm | Mode | Pairs | RPS platform (median) | RPS managed (median) | Ratio managed/platform | CPU/req platform → managed (µs) | p99 platform → managed (ms) | RSS platform → managed (MB) | Errors | Gate |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Arm | Mode | Pairs | RPS platform (median) | RPS managed (median) | Ratio managed/platform | 95% interval | CPU/req platform → managed (µs) | p99 platform → managed (ms) | RSS platform → managed (MB) | Errors | Gate |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | `h3-h1c` | `reverse-http3-cleartext` | 5 | 17,684 | 959.6 | **0.0540** | [0.0393, 0.0825] | 220.3 → 3,979.2 | 6.16 → 85.11 | 277.4 → 664.6 | 0 | **FAIL** |
-| `h3-h2c` | `reverse-http3-to-h2c` | 3 | 17,845 | 1,115.6 | **0.0625** | [0.0343, 0.0907] | 234.9 → 2,929.7 | 6.22 → 104.27 | 197.1 → 743.8 | 0 | **FAIL** |
-| `h1c-h3` | `reverse-http1-plain-to-http3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | **NOT MEASURED** |
-| `h2c-h3` | `reverse-h2c-to-h3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | **NOT MEASURED** |
+| `h3-h2c` | `reverse-http3-to-h2c` | 4 | 17,845 | 1,026.2 | **0.0576** | [0.0480, 0.0674] | 230.1 → 3,688.8 | 6.22 → 96.36 | 197.8 → 711.3 | 0 | **FAIL** |
+| `h1c-h3` | `reverse-http1-plain-to-http3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
+| `h2c-h3` | `reverse-h2c-to-h3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
 
-On macOS the two client-leg arms were not reached. The host's own runs need roughly two to eight minutes each to clear the load-2.0 gate between pairs (its idle load sits at 1.2–2.0 and the decaying load of the previous run keeps it above 2.0 for a while), so 10 runs per arm take far longer than the two terminate arms did within this unit's window. They are recorded as NOT MEASURED with that reason, not as a pass and not as a failure, and they would not change the gate: the two macOS rows that did complete fail by a factor of 16 and 18, and the same arms fail by 104× and 145× on linuxmini and 156× and 145× on Windows.
+On macOS the two client-leg arms were not reached. The host's idle load sits at 1.2–2.0 and each run's own decay keeps it above the 2.0 gate for tens of minutes, so `h3-h1c` and `h3-h2c` consumed the window and `h3-h2c` stopped at four of the five planned pairs. The two client-leg arms are recorded as NOT MEASURED with that reason, not as a pass and not as a failure, and they would not change the gate: the two macOS rows that did complete fail by a factor of 17 and 18, and the same arms fail by 104× and 145× on linuxmini and 156× and 145× on Windows.
 
 ### What the re-run actually shows
 
@@ -3680,7 +3680,7 @@ Gate: RPS ratio at least 1.00, or 0.98–1.00 with overlapping 95% intervals; **
 | Windows | `h1c-h3` | 0.0064 | miss | 93.1× | miss | 0 | miss | miss | **FAIL** |
 | Windows | `h2c-h3` | 0.0069 | miss | 90.8× | miss | 0 | miss | miss | **FAIL** |
 | macOS | `h3-h1c` | 0.0540 | miss | 18.1× | miss | 0 | miss | miss | **FAIL** |
-| macOS | `h3-h2c` | 0.0625 | miss | 12.5× | miss | 0 | miss | miss | **FAIL** |
+| macOS | `h3-h2c` | 0.0576 | miss | 16.0× | miss | 0 | miss | miss | **FAIL** |
 | macOS | `h1c-h3` | — | — | — | — | — | — | — | **NOT MEASURED** |
 | macOS | `h2c-h3` | — | — | — | — | — | — | — | **NOT MEASURED** |
 

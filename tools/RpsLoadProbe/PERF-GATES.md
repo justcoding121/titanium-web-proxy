@@ -410,7 +410,7 @@ Measurement and recording only: no product code, no test, and no benchmark-confi
 
 **Gate:** RPS ratio at least 1.00, or 0.98–1.00 with overlapping 95% intervals; **and** CPU/req not above 1.15× platform; errors 0; p99 and RSS no worse. Rows missing either gate, or sitting in 0.98–1.00, get QUIC-only isolation.
 
-**Errors are zero on all 120 measured runs**, which is what distinguishes this run from the one above: the 16-request cap is gone.
+**Errors are zero on all 98 measured runs** (40 linuxmini, 40 Windows, 18 macOS), which is what distinguishes this run from the one above: the 16-request cap is gone.
 
 ### linuxmini (Ubuntu 26.04.1, 12 logical CPUs, `powersave`), five pairs per arm, c=64, load1 0.88–1.99 before every run
 
@@ -439,11 +439,11 @@ Per-pair ratios — `h3-h1c` 0.0267, 0.0224, 0.0247, 0.0324, 0.0230; `h3-h2c` 0.
 | Arm | Mode | Pairs | RPS plat | RPS mgd | Ratio | 95% interval | CPU/req plat → mgd (µs) | p99 plat → mgd (ms) | RSS plat → mgd (MB) | Errors | Gate |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | `h3-h1c` | `reverse-http3-cleartext` | 5 | 17,684 | 959.6 | **0.0540** | [0.0393, 0.0825] | 220.3 → 3,979.2 | 6.16 → 85.11 | 277.4 → 664.6 | 0 | **FAIL** |
-| `h3-h2c` | `reverse-http3-to-h2c` | 3 | 17,845 | 1,115.6 | **0.0625** | [0.0343, 0.0907] | 234.9 → 2,929.7 | 6.22 → 104.27 | 197.1 → 743.8 | 0 | **FAIL** |
+| `h3-h2c` | `reverse-http3-to-h2c` | 4 | 17,845 | 1,026.2 | **0.0576** | [0.0480, 0.0674] | 230.1 → 3,688.8 | 6.22 → 96.36 | 197.8 → 711.3 | 0 | **FAIL** |
 | `h1c-h3` | `reverse-http1-plain-to-http3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
 | `h2c-h3` | `reverse-h2c-to-h3` | 0 | — | — | **NOT MEASURED** | — | — | — | — | — | **NOT MEASURED** |
 
-The two client-leg arms were not reached on macOS. Its idle load sits at 1.2–2.0 and each run's own decay keeps it above the 2.0 gate for two to eight minutes, so the two terminate arms consumed the window. They are NOT MEASURED with that reason and are not counted as passes or failures. macOS: **0 of 2 measured**, 2 not measured.
+The two client-leg arms were not reached on macOS. Its idle load sits at 1.2–2.0 and each run's own decay keeps it above the 2.0 gate for tens of minutes, so the two terminate arms consumed the window and `h3-h2c` stopped at four of five pairs. They are NOT MEASURED with that reason and are not counted as passes or failures. macOS: **0 of 2 measured**, 2 not measured.
 
 ### QUIC-only isolation (arm `reverse-http1-tls`, which has no QUIC in it), c=32, five paired alternated runs
 
