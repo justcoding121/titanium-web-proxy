@@ -147,10 +147,12 @@ internal static class ChunkedTrailerHelper
     {
         if (trailingHeaders is null) return false;
 
-        // Enumerate rather than Count: HeaderCollection exposes its unique and non-unique maps
-        // separately, and its struct enumerator allocates nothing.
-        foreach (var _ in trailingHeaders) return true;
-        return false;
+        // Enumerator-based, not Count: HeaderCollection keeps unique and non-unique maps separately,
+        // and its struct enumerator allocates nothing.
+        var enumerator = trailingHeaders.GetEnumerator();
+        var any = enumerator.MoveNext();
+        enumerator.Dispose();
+        return any;
     }
 
     private static void EnsureTrailerFieldPermitted(string headerName)

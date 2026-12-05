@@ -180,74 +180,99 @@ internal sealed class BodyStreamWriter : Stream
     internal async ValueTask<long> PumpAsync(ChannelReader<(byte[] Buffer, int Length)> reader,
         HeaderCollection? trailingHeaders, CancellationToken cancellationToken)
     {
-        var staged = ArrayPool<byte>.Shared.Rent(PumpStagingBytes);
-        long written = 0;
-        var stagedLength = 0;
-
-        async ValueTask FlushAsync(bool final)
-        {
-            var length = stagedLength;
-            stagedLength = 0;
-            if (length == 0)
-            {
-                if (final) await CompleteAsync(trailingHeaders, cancellationToken);
-                return;
-            }
-
-            if (final && CanCoalesceTerminator(trailingHeaders))
-            {
-                await WriteFinalChunkAsync(staged.AsMemory(0, length), cancellationToken);
-                return;
-            }
-
-            await WriteAsync(staged.AsMemory(0, length), cancellationToken);
-            if (final) await CompleteAsync(trailingHeaders, cancellationToken);
-        }
-
+        var stager = new BodyChunkStager(this, trailingHeaders, cancellationToken);
         try
         {
             while (true)
             {
                 // Everything the producer has already queued becomes one frame and one write.
-                while (reader.TryRead(out var chunk))
-                {
-                    written += chunk.Length;
-                    if (chunk.Length > staged.Length)
-                    {
-                        // Single DATA frame larger than the staging buffer: relay it on its own.
-                        await FlushAsync(false);
-                        await WriteAsync(chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken);
-                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
-                        continue;
-                    }
-
-                    if (stagedLength + chunk.Length > staged.Length) await FlushAsync(false);
-
-                    Buffer.BlockCopy(chunk.Buffer, 0, staged, stagedLength, chunk.Length);
-                    stagedLength += chunk.Length;
-                    ArrayPool<byte>.Shared.Return(chunk.Buffer);
-
-                    if (stagedLength == staged.Length) await FlushAsync(false);
-                }
+                while (reader.TryRead(out var chunk)) await stager.AcceptAsync(chunk);
 
                 var more = reader.WaitToReadAsync(cancellationToken);
                 if (more.IsCompletedSuccessfully)
                 {
-                    // Already done: either the channel drained (drain again) or completed, in which case
-                    // FlushAsync(true) rides the terminator along with the bytes already staged.
-                    if (!more.Result) { await FlushAsync(true); return written; }
-                    continue;
+                    if (await more) continue;
+                    await stager.FlushAsync(final: true);
+                    return stager.Written;
                 }
 
                 // The upload is still in flight: publish what is staged now rather than holding it back.
-                await FlushAsync(false);
-                if (!await more.ConfigureAwait(false)) { await FlushAsync(true); return written; }
+                await stager.FlushAsync(final: false);
+                if (await more) continue;
+                await stager.FlushAsync(final: true);
+                return stager.Written;
             }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(staged);
+            stager.Dispose();
         }
+    }
+
+    /// <summary>
+    ///     Accumulates request-body channel chunks into one staging buffer so queued chunks leave as a single
+    ///     chunked frame, and owns that rented buffer plus every chunk buffer handed to <see cref="AcceptAsync" />.
+    /// </summary>
+    private sealed class BodyChunkStager : IDisposable
+    {
+        private readonly BodyStreamWriter writer;
+        private readonly HeaderCollection? trailingHeaders;
+        private readonly CancellationToken cancellationToken;
+        private readonly byte[] staged = ArrayPool<byte>.Shared.Rent(PumpStagingBytes);
+        private int stagedLength;
+
+        internal BodyChunkStager(BodyStreamWriter writer, HeaderCollection? trailingHeaders,
+            CancellationToken cancellationToken)
+        {
+            this.writer = writer;
+            this.trailingHeaders = trailingHeaders;
+            this.cancellationToken = cancellationToken;
+        }
+
+        internal long Written { get; private set; }
+
+        /// <summary>Takes ownership of <paramref name="chunk" />'s buffer, staging it or relaying it directly.</summary>
+        internal async ValueTask AcceptAsync((byte[] Buffer, int Length) chunk)
+        {
+            Written += chunk.Length;
+            try
+            {
+                if (chunk.Length > staged.Length)
+                {
+                    // A single DATA frame larger than the staging buffer: relay it on its own.
+                    await FlushAsync(final: false);
+                    await writer.WriteAsync(chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken);
+                    return;
+                }
+
+                if (stagedLength + chunk.Length > staged.Length) await FlushAsync(final: false);
+                Buffer.BlockCopy(chunk.Buffer, 0, staged, stagedLength, chunk.Length);
+                stagedLength += chunk.Length;
+                if (stagedLength == staged.Length) await FlushAsync(final: false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk.Buffer);
+            }
+        }
+
+        internal async ValueTask FlushAsync(bool final)
+        {
+            var length = stagedLength;
+            stagedLength = 0;
+            if (length > 0)
+            {
+                if (final && writer.CanCoalesceTerminator(trailingHeaders))
+                    await writer.WriteFinalChunkAsync(staged.AsMemory(0, length), cancellationToken);
+                else
+                    await writer.WriteAsync(staged.AsMemory(0, length), cancellationToken);
+            }
+
+            // No-op when the terminator already rode along with the last frame.
+            if (final) await writer.CompleteAsync(trailingHeaders, cancellationToken);
+        }
+
+        public void Dispose() => ArrayPool<byte>.Shared.Return(staged);
     }
 
     /// <summary>
