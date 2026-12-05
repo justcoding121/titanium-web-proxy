@@ -45,9 +45,43 @@ public class BodyInspectNoticeBrushConverterTests
             BodyInspectNoticeBrushConverter.Instance.ConvertBack(null, typeof(BodyInspectNoticeSeverity), null, Culture));
     }
 
-    private static SolidColorBrush AssertSolid(object? value)
+    [TestMethod]
+    public void FallbackBrushes_AreReadableFromAnotherThread()
     {
-        Assert.IsInstanceOfType<SolidColorBrush>(value);
-        return (SolidColorBrush)value!;
+        // Bug class: the converter is static and shared, and a SolidColorBrush is an AvaloniaObject
+        // whose Color getter calls VerifyAccess. A mutable fallback therefore threw
+        // "The calling thread cannot access this object" whenever a test or render pass read it from
+        // a different thread than the one that created it.
+        var warning = AssertSolid(BodyInspectNoticeBrushConverter.Instance.Convert(
+            BodyInspectNoticeSeverity.Warning, typeof(IBrush), null, Culture));
+
+        Color? fromOtherThread = null;
+        Exception? thrown = null;
+        var thread = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                fromOtherThread = warning.Color;
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+        });
+        thread.Start();
+        thread.Join();
+
+        Assert.IsNull(thrown, "reading the brush from another thread must not throw: " + thrown?.Message);
+        Assert.AreEqual(Color.Parse("#7A5200"), fromOtherThread);
+    }
+
+    /// <summary>
+    ///     The converter returns an immutable brush so reading it from another thread cannot throw
+    ///     VerifyAccess, so the assertion is on the interface, not on <see cref="SolidColorBrush" />.
+    /// </summary>
+    private static ISolidColorBrush AssertSolid(object? value)
+    {
+        Assert.IsInstanceOfType<ISolidColorBrush>(value);
+        return (ISolidColorBrush)value!;
     }
 }
