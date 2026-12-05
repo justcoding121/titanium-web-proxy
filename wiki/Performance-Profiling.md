@@ -466,6 +466,21 @@ The allocation profile at c=32 is consistent with that: **82.3% of all allocated
 
 **Not yet isolated:** which specific allocation inside the attempt path retains per stream. The attempt method is ~1,000 lines; the next step is a dump of the proxy under this arm with `dumpasync --stats` plus a heap breakdown by type, not more allocation-type counting.
 
+**Fixed (`1cd29b552`).** The eager-buffered response body was the dominant allocation: the bridge did `new byte[originContentLength]` per request, a 64 KiB LOH object on this arm. Allocating it from `ArrayPool` on the fast path and returning it after the emitter consumes it (declared length, so a larger rental cannot leak trailing bytes; the hooked path keeps a private array because a handler can still read `Response.Body`) drops the proxy child's allocation at c=32 from **3,464 MB to 708 MB** over the same 5 s window, with `byte[]` falling from **2,851 MB to 32 MB**.
+
+RPS did not move, which confirms the earlier reading: the 0.76× plateau is a serialization point, not allocation. Paired runs after the fix:
+
+| Arm | Ratio | RSS |
+| :--- | ---: | :--- |
+| `Early response H2 TLS → H1` (Windows, 5 pairs) | 0.986 (CIs overlap) | **−6.0%** |
+| same, linuxmini (5 pairs) | **1.006** (every candidate sample above every baseline sample) | — |
+| Lossy `H2 → H2` (Windows) | 0.991 | +0.2% |
+| Tiny `H2 TLS → H1` (Windows) | 0.987 | −2.4% |
+
+Zero errors on every arm, H2 integration 739/739. Kept as a memory win with no throughput regression on either OS.
+
+**Still open for this family:** the plateau itself. The bridge writes the whole client body (`await foreach` over the request-body channel) and only then calls `ReceiveResponse`, so with an early response at 8 KiB the origin's remaining response bytes sit in the socket while the upload finishes, and a full origin receive window would stall both directions. Overlapping those two directions is the change that could move RPS, but it is a much larger edit to a ~1,000-line attempt path and was not attempted here.
+
 ### Family A/B — macOS: the stall is the platform's HTTP/1.1-over-TLS path, not the proxy
 
 **Symptom.** On `macOS 26.6.2` (arm64, .NET 11) arms whose inbound leg is **HTTP/1.1 over TLS** often return 0 RPS with 0 errors: roughly 40–50% of rounds, with the client connect established and the proxy's thread pool idle. `dotnet-stack` shows no request task running, `.NET Sockets` parked in `__read_nocancel`, and 24 threads in `__psynch_cvwait`. `lsof` during a stalled round shows the TCP connections ESTABLISHED — the client connects and nothing progresses.
@@ -523,6 +538,24 @@ Two readings worth keeping honest:
 
 - **The target row is the only large win.** `H3 → H1` and slow consumer are flat. That is the expected shape: `H3 → H2 TLS` is the arm whose origin leg streams through the body pipe at 256 KiB, while `H3 → H1` already had a direct path. The fix removes a cost that only that topology paid.
 - **The Windows slow-consumer mean is dragged down by one sample.** Baseline was tightly clustered at 239.6–244.6; candidate was 239.6 / 240.9 / 242.6 / 245.0 plus a single 208.5. Four of five candidate samples overlap the entire baseline range, and the median ratio is 0.991×. This arm is documented above as bimodal, so it is read as noise rather than a regression — but it is the one arm where the mean does not clear the 1% control guard, so it is called out rather than smoothed over.
+
+### Family B and Family A — the published gaps do not reproduce on this hardware
+
+Before profiling further, each published Family A/B row was re-measured against its own YARP control on the same box (`dotnet <path>\RpsLoadProbe.dll`, c=16 and 64, warmup 2 s, measure 8 s):
+
+| Row | Titanium | YARP | TWP ÷ YARP | Published gap |
+| :--- | ---: | ---: | ---: | :--- |
+| `H2 TLS → H3` | 74,351 | 65,192 | **1.14×** | Linux 1.04×, Win 1.03× |
+| `H1 plain → H3` | 90,429 | 85,881 | **1.05×** | macOS 0.72×, Linux 0.99× |
+| `H3 → H1 TLS` | 43,514 | 34,287 | **1.27×** | macOS 0.89× |
+| `H3 → H3` | 45,136 | 35,642 | **1.27×** | Windows **0.95×** |
+| `h2c → h1c` | 106,123 | 104,073 | 1.02× | — |
+| `h1c → h1c` | 116,427 | 109,874 | 1.06× | — |
+| `h2c → h2tls` | 107,806 | **131,846** | **0.82×** | — |
+
+Every published Family B miss (the `H3 → H3` Windows 0.95× and the H3 bridge rows) is **ahead** of the peer here, and by a wide margin on the H3 rows. The published numbers come from 4 vCPU GitHub runners where the datapath is near saturation; on a faster local host the gap closes and inverts. That is the same conclusion the 2026-10-09 Windows note reached from the other direction ("the CI collapse did not reproduce"), so Family B has no reproducible target to fix on this hardware. Recording it rather than tuning against a number that does not reproduce.
+
+The one row that genuinely trails is **`h2c → h2tls` at 0.82×** — same inbound leg as `h2c → h1c` (1.02×), differing only in the origin leg. That isolates it to the origin TLS path, not the bridge. Its allocation profile at c=32 shows no dominant buffer: `Byte[]` is 11.3%, and the top three entries are `Http2FrameIntake+<ReadExactAsync>` (18.1%), `+<FillAsync>` (16.2%) and `HttpStream+<ReadAsyncSlow>` (16.0%) async state machines, plus `Channels.WaitingReadAsyncOperation` (13.5%). That is per-request async machinery and channel hand-off, not churn — so it is not the same class of fix as Families C and D, and it is not yet root-caused.
 
 ## Windows heavier arms, 2026-10-09 (laptop-only)
 
