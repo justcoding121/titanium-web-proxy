@@ -20,6 +20,9 @@ public class LinuxUninstallTests
         _root = Path.Combine(Path.GetTempPath(), "ti-uninst-" + Guid.NewGuid().ToString("N"));
         _home = Path.Combine(_root, "home");
         Directory.CreateDirectory(_home);
+        // The whole suite runs on every CI OS (heavy-suites is windows-latest). The browser policy
+        // step is Linux-only in production; force that branch so the removal is exercised here too.
+        CoverageOs.TreatAsLinuxForTests = true;
     }
 
     [TestCleanup]
@@ -32,6 +35,7 @@ public class LinuxUninstallTests
         LinuxUninstall.CertutilPath = null;
         LinuxUninstall.CertutilRunForTests = null;
         LinuxUninstall.CertutilCaptureForTests = null;
+        CoverageOs.TreatAsLinuxForTests = false;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 

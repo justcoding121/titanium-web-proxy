@@ -2391,10 +2391,10 @@ public sealed class CertificateManager : IDisposable
     public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
     {
         var sandboxed = !string.IsNullOrWhiteSpace(home);
-        // No home means the real profile, which is a Linux trust-store operation. A named home
-        // is a sandbox: uninstall tests run on the Windows coverage host and only delete files
-        // under that directory.
-        if (!sandboxed && !RunTime.IsLinux)
+        // No home means the real profile, which is a Linux trust-store operation. A named home is a
+        // sandbox: uninstall tests run on the Windows coverage host and only delete files under that
+        // directory. TreatAsLinuxForTests lets a test that passes no home opt in explicitly.
+        if (!sandboxed && !RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
             return false;
 
         var previousHome = Helpers.CoverageOs.HomeForTests;
