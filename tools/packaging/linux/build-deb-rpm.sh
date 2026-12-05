@@ -180,11 +180,15 @@ if command -v fpm >/dev/null 2>&1; then
     "${fpm_pre[@]}" \
     -C "${STAGE}" -p "${DEB_OUT}" \
     "${pkg_dirs[@]}"
+  # Same postinst as the deb: without it Fedora's Software app keeps a stale
+  # AppStream cache, so the screenshot and the installed-app entry stay missing
+  # after dnf/PackageKit finishes.
   fpm -s dir -t rpm -n "${NAME}" -v "${VERSION}" -a "${RPM_ARCH}" \
     --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libssl.so.3()(64bit)" \
     --depends "libnuma.so.1()(64bit)" \
+    "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
     -C "${STAGE}" -p "${RPM_OUT}" \
     "${pkg_dirs[@]}"

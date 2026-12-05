@@ -89,6 +89,36 @@ public class UnixCertificateTrustTests
     }
 
     [TestMethod]
+    public void LinuxElevation_PasswordlessSudoDoesNotStartPkexec()
+    {
+        var launch = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: true, "dnf", "install -y nss-tools");
+        Assert.AreEqual("sudo", launch.FileName);
+        StringAssert.Contains(launch.Arguments, "-n ");
+        StringAssert.Contains(launch.Arguments, "dnf");
+        StringAssert.Contains(launch.Arguments, "nss-tools");
+        Assert.IsFalse(launch.Arguments.Contains("pkexec", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void LinuxElevation_PolkitPathDisablesTheTextAgent()
+    {
+        // Debian/Ubuntu (apt-get) and Fedora (dnf) share this launch. The text agent
+        // is what stops the desktop process group.
+        var apt = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: false, "apt-get", "install -y libnss3-tools");
+        Assert.AreEqual("pkexec", apt.FileName);
+        StringAssert.StartsWith(apt.Arguments, "--disable-internal-agent ");
+        StringAssert.Contains(apt.Arguments, "apt-get");
+        StringAssert.Contains(apt.Arguments, "libnss3-tools");
+
+        var dnf = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: false, "dnf", "install -y nss-tools");
+        StringAssert.StartsWith(dnf.Arguments, "--disable-internal-agent ");
+        StringAssert.Contains(dnf.Arguments, "nss-tools");
+    }
+
+    [TestMethod]
     public void CertificateOsTrustResult_OkAndFail_Helpers()
     {
         Assert.IsTrue(CertificateOsTrustResult.Ok().Succeeded);
