@@ -72,6 +72,12 @@ internal sealed class QuicFlow
 
     private ulong _localMaxUni;
 
+    // The last MAX_STREAMS value staged for the peer. It starts equal to the transport parameter, so the
+    // handshake stays the advertised initial limit and a later frame is sent only when the limit rises.
+    private ulong _sentLocalBidi;
+
+    private ulong _sentLocalUni;
+
     private ulong _dataSent;
 
     private ulong _dataReceived;
@@ -128,6 +134,8 @@ internal sealed class QuicFlow
         _localUni = parameters.InitialMaxStreamDataUni;
         _localMaxBidi = parameters.InitialMaxStreamsBidi;
         _localMaxUni = parameters.InitialMaxStreamsUni;
+        _sentLocalBidi = _localMaxBidi;
+        _sentLocalUni = _localMaxUni;
     }
 
     internal void SetPeer(QuicTransportParameters parameters)
@@ -136,8 +144,17 @@ internal sealed class QuicFlow
         _peerBidiLocal = parameters.InitialMaxStreamDataBidiLocal;
         _peerBidiRemote = parameters.InitialMaxStreamDataBidiRemote;
         _peerUni = parameters.InitialMaxStreamDataUni;
-        _peerMaxBidi = parameters.InitialMaxStreamsBidi;
-        _peerMaxUni = parameters.InitialMaxStreamsUni;
+        // A limit that does not increase is ignored, including a transport parameter that arrives after a MAX_STREAMS frame.
+        if (parameters.InitialMaxStreamsBidi > _peerMaxBidi)
+        {
+            _peerMaxBidi = parameters.InitialMaxStreamsBidi;
+        }
+
+        if (parameters.InitialMaxStreamsUni > _peerMaxUni)
+        {
+            _peerMaxUni = parameters.InitialMaxStreamsUni;
+        }
+
         Flush();
     }
 
@@ -268,6 +285,111 @@ internal sealed class QuicFlow
         return true;
     }
 
+    internal ulong PeerMaxBidirectional => _peerMaxBidi;
+
+    internal ulong PeerMaxUnidirectional => _peerMaxUni;
+
+    internal ulong SentMaxBidirectional => _sentLocalBidi;
+
+    internal ulong SentMaxUnidirectional => _sentLocalUni;
+
+    /// <summary>
+    /// Applies a received MAX_STREAMS value. A value above <see cref="QuicFrameReader.MaxStreamsLimit"/> is a frame encoding error.
+    /// A value that does not increase the limit is ignored: loss and reordering deliver an older frame after a newer one.
+    /// </summary>
+    internal bool RaisePeerStreams(bool unidirectional, ulong limit, out ulong error)
+    {
+        error = 0;
+        if (limit > QuicFrameReader.MaxStreamsLimit)
+        {
+            error = QuicFrameReader.FrameEncodingError;
+            return false;
+        }
+
+        if (unidirectional)
+        {
+            if (limit > _peerMaxUni)
+            {
+                _peerMaxUni = limit;
+            }
+        }
+        else if (limit > _peerMaxBidi)
+        {
+            _peerMaxBidi = limit;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// The MAX_STREAMS value a FIN on <paramref name="streamId"/> would advertise. The transport parameter stays the initial credit.
+    /// Each retired peer stream adds one, so the cumulative limit is the initial value plus the number of retired streams, and it never falls.
+    /// </summary>
+    internal bool PreviewSendCloseCredit(ulong streamId, out ulong limit)
+    {
+        limit = 0;
+        if ((streamId & 2) != 0
+            || LocallyInitiated(streamId)
+            || !_streams.TryGetValue(streamId, out StreamFlow? stream)
+            || stream.Retired
+            || stream.LocalSendClosed
+            || (!stream.PeerFinished && !stream.Reset)
+            || _localMaxBidi >= QuicFrameReader.MaxStreamsLimit)
+        {
+            return false;
+        }
+
+        limit = _localMaxBidi + 1;
+        return true;
+    }
+
+    internal void NoteLocalSendClosed(ulong streamId)
+    {
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || stream.LocalSendClosed)
+        {
+            return;
+        }
+
+        stream.LocalSendClosed = true;
+        ConsiderRetirement(streamId, stream);
+    }
+
+    internal bool TryPeekMaxStreams(out bool unidirectional, out ulong limit)
+    {
+        if (_localMaxBidi > _sentLocalBidi)
+        {
+            unidirectional = false;
+            limit = _localMaxBidi;
+            return true;
+        }
+
+        if (_localMaxUni > _sentLocalUni)
+        {
+            unidirectional = true;
+            limit = _localMaxUni;
+            return true;
+        }
+
+        unidirectional = false;
+        limit = 0;
+        return false;
+    }
+
+    internal void CommitAdvertised(bool unidirectional, ulong limit)
+    {
+        if (unidirectional)
+        {
+            if (limit > _sentLocalUni)
+            {
+                _sentLocalUni = limit;
+            }
+        }
+        else if (limit > _sentLocalBidi)
+        {
+            _sentLocalBidi = limit;
+        }
+    }
+
     internal bool PushCrypto(QuicPacketKind kind, ulong offset, ReadOnlySpan<byte> data, out ReadOnlySpan<byte> ready, out ulong error)
     {
         CryptoLevel level = kind == QuicPacketKind.Initial ? _initialCrypto : _handshakeCrypto;
@@ -341,6 +463,7 @@ internal sealed class QuicFlow
         {
             stream.PeerFinished = true;
             stream.FinalSize = end;
+            ConsiderRetirement(streamId, stream);
         }
 
         return true;
@@ -439,6 +562,7 @@ internal sealed class QuicFlow
         stream.Reset = true;
         stream.FinalSize = finalSize;
         ResetsDelivered++;
+        ConsiderRetirement(streamId, stream);
         return true;
     }
 
@@ -460,6 +584,38 @@ internal sealed class QuicFlow
         stream.StopSending = true;
         StopsDelivered++;
         return true;
+    }
+
+    // A peer-initiated stream is retired when both of its directions are done. The cumulative
+    // limit then grows by one from the transport parameter, which keeps about that many streams
+    // open at once and lets a long-lived connection open a new stream for every one that closes.
+    private void ConsiderRetirement(ulong streamId, StreamFlow stream)
+    {
+        if (stream.Retired || LocallyInitiated(streamId))
+        {
+            return;
+        }
+
+        bool unidirectional = (streamId & 2) != 0;
+        bool receiveDone = stream.PeerFinished || stream.Reset;
+        bool sendDone = unidirectional || stream.LocalSendClosed;
+        if (!receiveDone || !sendDone)
+        {
+            return;
+        }
+
+        stream.Retired = true;
+        if (unidirectional)
+        {
+            if (_localMaxUni < QuicFrameReader.MaxStreamsLimit)
+            {
+                _localMaxUni++;
+            }
+        }
+        else if (_localMaxBidi < QuicFrameReader.MaxStreamsLimit)
+        {
+            _localMaxBidi++;
+        }
     }
 
     private bool LocallyInitiated(ulong streamId) => _client ? (streamId & 1) == 0 : (streamId & 1) == 1;
@@ -784,6 +940,10 @@ internal sealed class QuicFlow
         internal bool StopSending;
 
         internal bool FinishRequested;
+
+        internal bool LocalSendClosed;
+
+        internal bool Retired;
 
         internal bool PeerFinished;
 

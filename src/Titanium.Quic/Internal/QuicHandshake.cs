@@ -361,6 +361,18 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal void FastForwardSendForTest(ulong streamId, long offset, ulong ahead) => _flow.FastForwardSendForTest(streamId, offset, ahead);
 
+    internal int MaxStreamsBidiFramesSent { get; private set; }
+
+    internal int MaxStreamsUniFramesSent { get; private set; }
+
+    internal ulong LastMaxStreamsBidiSent { get; private set; }
+
+    internal ulong LastMaxStreamsUniSent { get; private set; }
+
+    internal ulong PeerBidirectionalStreamLimit => _flow.PeerMaxBidirectional;
+
+    internal ulong PeerUnidirectionalStreamLimit => _flow.PeerMaxUnidirectional;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void FinishStream(ulong streamId)
     {
@@ -369,7 +381,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        Span<byte> frame = stackalloc byte[32];
+        Span<byte> frame = stackalloc byte[48];
         var stream = new QuicFrame
         {
             Kind = QuicFrameKind.Stream,
@@ -379,9 +391,39 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Fin = true,
         };
         int count = QuicFrameWriter.Write(in stream, default, frame);
-        if (count > 0)
+        if (count == 0)
         {
-            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
+            return;
+        }
+
+        bool include = _flow.PreviewSendCloseCredit(streamId, out ulong limit);
+        if (include)
+        {
+            var maxStreams = new QuicFrame { Kind = QuicFrameKind.MaxStreams, Limit = limit };
+            int extra = QuicFrameWriter.Write(in maxStreams, default, frame[count..]);
+            if (extra == 0)
+            {
+                include = false;
+            }
+            else
+            {
+                count += extra;
+            }
+        }
+
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0) == 0)
+        {
+            return;
+        }
+
+        _flow.NoteLocalSendClosed(streamId);
+        if (include)
+        {
+            CommitMaxStreams(unidirectional: false, limit);
+        }
+        else
+        {
+            EmitPendingMaxStreams();
         }
     }
 
@@ -407,6 +449,57 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (count > 0)
         {
             SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
+        }
+
+        // Stream-count credit uses the same staging as the byte windows. A retirement raises the
+        // cumulative limit; this sends that MAX_STREAMS when a byte-window grant is the next flight.
+        EmitPendingMaxStreams();
+    }
+
+    private void EmitPendingMaxStreams()
+    {
+        if (_applicationSend is null || IsClosed)
+        {
+            return;
+        }
+
+        Span<byte> frame = stackalloc byte[16];
+        while (_flow.TryPeekMaxStreams(out bool unidirectional, out ulong limit))
+        {
+            var maxStreams = new QuicFrame
+            {
+                Kind = QuicFrameKind.MaxStreams,
+                Unidirectional = unidirectional,
+                Limit = limit,
+            };
+            int count = QuicFrameWriter.Write(in maxStreams, default, frame);
+            if (count == 0 || SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0) == 0)
+            {
+                return;
+            }
+
+            CommitMaxStreams(unidirectional, limit);
+        }
+    }
+
+    private void CommitMaxStreams(bool unidirectional, ulong limit)
+    {
+        _flow.CommitAdvertised(unidirectional, limit);
+        if (unidirectional)
+        {
+            MaxStreamsUniFramesSent++;
+            if (limit > LastMaxStreamsUniSent)
+            {
+                LastMaxStreamsUniSent = limit;
+            }
+        }
+        else
+        {
+            MaxStreamsBidiFramesSent++;
+            if (limit > LastMaxStreamsBidiSent)
+            {
+                LastMaxStreamsBidiSent = limit;
+            }
         }
     }
 
@@ -934,6 +1027,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 continue;
             }
 
+            if (frame.Kind == QuicFrameKind.MaxStreams)
+            {
+                if (!_flow.RaisePeerStreams(frame.Unidirectional, frame.Limit, out ulong error))
+                {
+                    MarkClosed(error, send: true);
+                    return false;
+                }
+
+                continue;
+            }
+
             if (frame.Kind == QuicFrameKind.NewConnectionId)
             {
                 var retire = new List<ulong>();
@@ -1017,6 +1121,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
+        EmitPendingMaxStreams();
         return eliciting;
     }
 
@@ -2017,9 +2122,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
         };
         Span<byte> frame = stackalloc byte[32];
         int count = QuicFrameWriter.Write(in reset, default, frame);
-        if (count > 0)
+        if (count > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true) > 0)
         {
-            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true);
+            _flow.NoteLocalSendClosed(streamId);
+            EmitPendingMaxStreams();
         }
     }
 
@@ -2199,6 +2305,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
             if (lastByte)
             {
                 _flow.ClearFinish(outgoing.StreamId);
+                _flow.NoteLocalSendClosed(outgoing.StreamId);
+                EmitPendingMaxStreams();
             }
 
             long next = at + chunk;
@@ -2322,6 +2430,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
                     if (lastByte)
                     {
                         _flow.ClearFinish(outgoing.StreamId);
+                        _flow.NoteLocalSendClosed(outgoing.StreamId);
+                        EmitPendingMaxStreams();
                     }
 
                     at += chunk;
