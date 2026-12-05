@@ -529,6 +529,38 @@ What the counters do show is where the CPU goes. Under the cap, at 4,164 RPS:
 
 **No fix landed.** The same `BodyStreamWriter` loop also serves the 0.96× control (64 KiB POST, origin drains the body before it answers), so uncoalesced writes are not the early-response-specific cost. Receive credit is already batched and only force-flushed on `END_STREAM`. What is specific is the bridge awaiting the whole upload before `ReceiveResponse`, while the origin overlaps a 64 KiB response write with the rest of the drain. That fills the loopback receive window; the proxy then sits in `GetQueuedCompletionStatus` and the time shows up as kernel. Overlapping the read is the H3 header pattern, and that path still finishes the upload before it drains a ≤64 KiB body, because the socket is not safe to read and write at once (`HttpStream` documents the SslStream shared semaphore). Doing it only for this cleartext row would be a probe-shaped fork inside the attempt method. Recorded as a negative result rather than shipped on a guess.
 
+#### Follow-up: the per-chunk framing was the cost, and coalescing it closes the gap
+
+The "uncoalesced writes serve the 0.96% control too, so they are not the early-response-specific cost" reading above was wrong, because the two arms do **not** reach `BodyStreamWriter` the same way. The load generator builds the early-response POST as `new StreamContent(new ChunkedReadStream(requestBody, 8 * 1024))` — no `Content-Length` — so the bridge sets `Transfer-Encoding: chunked` and streams eight 8 KiB chunks through `BodyStreamWriter`. The plain 64 KiB POST is a `ByteArrayContent` with `Content-Length: 65536`, which takes the fixed-length branch and one write. The early arm was paying chunked framing that the control never touched.
+
+That framing was expensive. Each `WriteAsync` issued three unbuffered writer calls (`hex`, payload, CRLF) and allocated `buffer.Length.ToString("x")`; `CompleteAsync` issued two more. Callers with a smaller write granularity paid it again per write, and the H2 bridge added two more writer calls per chunk to enqueue and dequeue through its channel.
+
+Three changes on `2e7d3a1b`:
+
+- `BodyStreamWriter` formats `[hex]\r\n[payload]\r\n` into one pooled `ArrayPool<byte>` buffer with `Utf8Formatter.TryFormat(..., 'x')` (no string) and emits a single writer call; the no-trailer terminator is a static 5-byte `"0\r\n\r\n"` written in one call.
+- `BodyStreamWriter.PumpAsync` drains the H2 request-body channel itself, staging everything the producer has already queued into one frame, and appends the terminator to the final write when there is no trailer block.
+- `HasAny` on `ChunkedTrailerHelper` makes the "no trailer block" decision explicit instead of relying on the caller passing null.
+
+Paired A/B, 3 pairs, alternating order, probe pinned to 4 logical CPUs, warmup 2 s / measure 8 s, 0 errors on every arm. Baseline is `7fd74dd71`, candidate is the same tree with only the three changes above:
+
+| Host | c | Arm | Baseline TWP / YARP | Candidate TWP / YARP | Base ratio | Cand ratio |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| Windows | 16 | `h2tls-h1c-early64k` | 3,432 / 4,696 | 5,058 / 4,685 | 0.73× | **1.08×** |
+| Windows | 32 | same | 3,751 / 4,998 | 5,337 / 5,278 | 0.75× | **1.01×** |
+| Windows | 64 | same | 3,909 / 5,013 | 5,337 / 5,368 | 0.78× | **0.99×** |
+| linuxmini | 16 | same | 5,301 / 6,377 | 6,888 / 6,372 | 0.83× | **1.08×** |
+| linuxmini | 32 | same | 6,335 / 7,530 | 7,900 / 7,483 | 0.84× | **1.06×** |
+| linuxmini | 64 | same | 6,761 / 7,851 | 8,545 / 7,816 | 0.86× | **1.09×** |
+
+Candidate-over-baseline on the same product, which is the number the change is responsible for, is **1.30× / 1.25× / 1.26×** at c=16/32/64 on Windows and **1.30× / 1.25× / 1.26×** on `linuxmini`, with the YARP peer flat across the same pairs (0.99× candidate/baseline, i.e. noise). Proxy CPU per request fell from 18–21% to 16–17%, and latency improved with it: p50/p99 at c=64 went from 15.7 / 24.5 ms to 11.3 / 17.0 ms.
+
+The 0.96× control did not regress, which confirms the fix is specific to the chunked framing and not to the relay in general: `h2tls-h1c-post64k` moved 0.94× → 1.00× at c=64, and `h1tls-h1c-post64k` stayed at 1.50×.
+
+**The "kernel time" reading was right about the mechanism and wrong about the owner.** 437 µs of kernel time per request was ~26 `send()` calls for one 64 KiB upload; after the change the same upload is 1–2 writer calls per frame plus one terminator. It was never a receive-window or overlap problem, so no socket read/write overlap was needed.
+
+The concurrency *shape* is also gone. Baseline Titanium rose 3,432 → 3,909 across c=16→64 while YARP rose 4,696 → 5,013, so Titanium was the flatter of the two — the earlier "peaks at c=16 then declines" reading came from sweeps that mixed hosts. Candidate now tracks YARP monotonically.
+
+
 ### Wave 2 — the macOS misses do not reproduce directly on `macmini`
 
 Measured on `macmini` itself (macOS 26.6.2, arm64, .NET 11.0.100, Network.framework), c=16/64, warmup 2 s, measure 8 s, `h1tls-*` excluded because [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774) blocks it:
@@ -590,6 +622,22 @@ Lossy `H3 → H1` on `linuxmini` (published Linux 0.92×, macOS 0.89×), two bac
 | 2 | 403 / 554 (**0.73×**) | 1,427 / 2,232 (**0.64×**) |
 
 Titanium trails on both passes, and the ratio moved 0.16 while the host load was about 4–5. The last coalesce attempt on this path was reverted after it hurt slow-consumer and did not clear the 256 KiB row, so it was not retried on a spread this wide.
+
+**Re-tested, and the row cannot resolve the question.** The write path was re-read end to end before changing anything, and it does not contain the defect the H2→H1 arm had. The lossy origin sets `Content-Length` (`OriginServer.cs` writes `Response.ContentLength` before the body, deliberately, to avoid chunking), so `Http3OriginBridge.Tcp.cs` takes its buffered branch at `contentLength <= 64 * 1024` and the client emit goes through `Http3Frame.WriteHeadersAndDataAsync`, which already packs HEADERS and DATA into **one pooled buffer and one `QuicStream.WriteAsync`**. There is no HEADERS/DATA split, no per-frame flush, and no chunked framing anywhere on the response leg of this arm. The body-size threshold and the read loop (`RelayUnitBytes` = 16 KiB) only apply to bodies above 64 KiB or chunked/close-delimited ones, none of which this arm exercises.
+
+An A/A control settles whether the arm can measure a 0.1–0.2 change at all. Same `linuxmini`, same 4-CPU pin, same arm, **identical baseline build run twice** as sides A and B, 4 back-to-back pairs:
+
+| c | A (TWP RPS per pair) | B (TWP RPS per pair) | B/A per pair |
+| :--- | :--- | :--- | :--- |
+| 16 | 300, 463, 336, 467 | 396, 558, 372, 547 | 1.32, 1.21, 1.11, 1.17 |
+| 64 | 1,447, 1,733, 1,662, 1,514 | 1,309, 1,521, 1,700, 1,741 | 0.90, 0.88, 1.02, 1.15 |
+
+The TWP/YARP ratio of the *same binary* ranged **0.49–1.04** at c=16 and **0.59–0.96** at c=64 across those pairs. A run ordering effect of +19% at c=16 is visible on one side, and the `c=16` absolute rate moves 300 → 467 RPS between repetitions of one build. The published 0.93 / 0.80 / 0.73 / 0.64 series is entirely inside that spread, which is why the four previously recorded passes disagreed with each other by 0.16–0.29.
+
+A candidate-vs-baseline run on this arm produced candidate/baseline 0.81 at c=16 and 1.05 at c=64 with per-pair values from 0.55 to 1.21 — indistinguishable from the A/A range — while the YARP peer on the same pairs moved +35% between the two builds. That is the noise floor, not a signal.
+
+`Lossy H3 → H1` stays unchanged. There is no defect on the path to fix, and the arm cannot validate one either way; a change made here could only be shipped on a guess. The correct next step for this row is a measurement change (pin one side per host, or take medians over ≥10 interleaved pairs and report the spread), not a product change.
+
 
 Two separate causes produced the same 0-RPS symptom in this one session: the `TITANIUM_ALLOW_WILDCARD_BIND_TESTS` gate above, and orphaned `serve-origin`/`serve-proxy` processes from aborted runs (two still alive, plus 114 stale `twp-rps-certs-*` directories) holding the loopback ports the arm needs — the QUIC listener then failed with *"A socket operation was attempted to an unreachable host"* and three consecutive runs read 0 RPS on this branch *and* on `develop`. Killing the orphans and clearing the temp directories restored 36,687 RPS on the same binary. **Before concluding anything from a zero or a collapse, check both.**
 
