@@ -308,8 +308,7 @@ internal sealed class QuicLossRecovery
         Pending.Clear();
         if (HandshakeConfirmed)
         {
-            // The peer has dropped Initial and Handshake keys, so another copy only fills the window.
-            DiscardInitial();
+            // The peer has dropped handshake keys, so another copy only fills the window.
             DiscardHandshake();
         }
 
@@ -324,7 +323,7 @@ internal sealed class QuicLossRecovery
         // A lost Handshake packet must be resent even while an Initial packet is still in flight.
         for (int probe = 0; probe < _flight.Length; probe++)
         {
-            if (HandshakeConfirmed && probe <= 1)
+            if (HandshakeConfirmed && probe == 1)
             {
                 continue;
             }

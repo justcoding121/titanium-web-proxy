@@ -248,9 +248,7 @@ internal sealed partial class QuicConnectionCore
         }
 
         DateTimeOffset? soonest = _loss.Timeout;
-        // A send the congestion window is refusing becomes possible when an acknowledgement arrives
-        // or when loss recovery fires. Waking on the smoothed round trip only to retry it keeps a
-        // sub-millisecond timer due, and the loop never waits for that acknowledgement.
+        Consider(PaceDeadline(), ref soonest);
         Consider(_idleDeadline, ref soonest);
         Consider(_keepAliveDeadline, ref soonest);
         Consider(AckDeadline, ref soonest);
@@ -788,6 +786,21 @@ internal sealed partial class QuicConnectionCore
         }
 
         return bytes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private DateTimeOffset? PaceDeadline()
+    {
+        for (int i = _stagedHead; i < _staged.Count; i++)
+        {
+            Staged staged = _staged[i];
+            if (staged.Track && !staged.Probe && !_loss.Allows(staged.Length, staged.Kind))
+            {
+                return _now + _loss.SmoothedRtt;
+            }
+        }
+
+        return null;
     }
 
     internal long BytesReceived(in PathInfo path)
