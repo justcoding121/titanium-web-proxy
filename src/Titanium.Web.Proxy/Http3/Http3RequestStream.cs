@@ -15,6 +15,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Options;
@@ -51,8 +52,8 @@ internal static partial class Http3RequestStream
     /// <param name="onBeforeResponse">Proxy BeforeResponse event dispatcher.</param>
     /// <param name="onAfterResponse">Proxy AfterResponse event dispatcher.</param>
     public static async Task HandleAsync( // NOSONAR S3776, CA1068 -- Protocol flow and established token position are retained.
-        QuicStream stream,
-        QuicConnection connection,
+        Http3QuicStream stream,
+        IHttp3QuicConnection connection,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
         ProxyServer server,
@@ -259,7 +260,7 @@ internal static partial class Http3RequestStream
                 }
                 else
                 {
-                    // 5. Leave the inbound QuicStream readable. BeforeRequest runs on headers only
+                    // 5. Leave the inbound Http3QuicStream readable. BeforeRequest runs on headers only
                     // (matching HTTP/1.1 / HTTP/2). GetRequestBody() buffers remaining DATA; otherwise
                     // the origin bridge streams DATA frames as they arrive.
                     sessionArgs.Http3BufferedBodyReader = async ct =>
@@ -540,7 +541,7 @@ internal static partial class Http3RequestStream
 
                     // Stream unread client DATA to the origin when the body was not buffered
                     // during BeforeRequest. Bodiless fast path already drained FIN above.
-                    Func<QuicStream, CancellationToken, Task>? copyRequestBody = null;
+                    Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null;
                     if (!sessionArgs.HttpClient.Request.IsBodyRead
                         && !sessionArgs.HttpClient.Request.IsBodyReceived)
                     {
@@ -688,7 +689,7 @@ internal static partial class Http3RequestStream
     ///     Dispatches to H3→H2 / H3→H3 / H3→H1 session-lite forwards.
     /// </summary>
     private static async Task HandleH3OriginFastPathAsync( // NOSONAR S107 -- Parameters kept explicit to avoid allocating options bags on hot bridge/pool paths.
-        QuicStream stream,
+        Http3QuicStream stream,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
         ProxyServer server,
@@ -994,7 +995,7 @@ internal static partial class Http3RequestStream
     private static async Task FinishMitmPreencodedResponseAsync( // NOSONAR S3776 -- MITM lite emit stays one method; splitting adds await/state-machine risk.
         SessionEventArgs sessionArgs,
         H3H2FastForward fwd,
-        QuicStream stream,
+        Http3QuicStream stream,
         ProxyServer server,
         Func<SessionEventArgs, Task> onBeforeResponse,
         QpackContext? qpackContext,
@@ -1116,7 +1117,7 @@ internal static partial class Http3RequestStream
     ///     Consumes remaining client DATA until END_STREAM without exposing a body (bodiless GET/HEAD).
     ///     Used on the interception-off fast path so we never allocate Http3RequestBodyPump closures.
     /// </summary>
-    private static async Task DrainClientFinOnlyAsync(QuicStream stream, CancellationToken ct)
+    private static async Task DrainClientFinOnlyAsync(Http3QuicStream stream, CancellationToken ct)
     {
         while (true)
         {
@@ -1147,7 +1148,7 @@ internal static partial class Http3RequestStream
     ///     <c>OnRequestBodyWrite</c> (whole-body read bypasses the streaming hook, matching HTTP/1.1).
     /// </summary>
     private static async Task<byte[]> BufferRequestBodyAsync(
-        QuicStream stream,
+        Http3QuicStream stream,
         Request request,
         ProxyServer server,
         SessionEventArgs sessionArgs,
@@ -1204,8 +1205,8 @@ internal static partial class Http3RequestStream
     ///     even when there are zero DATA frames (GET).
     /// </summary>
     private static async Task StreamRequestBodyToOriginAsync( // NOSONAR S3776 -- Protocol/state-machine path; splitting further creates disproportionate regression risk.
-        QuicStream clientStream,
-        QuicStream originStream,
+        Http3QuicStream clientStream,
+        Http3QuicStream originStream,
         ProxyServer server,
         SessionEventArgs sessionArgs,
         CancellationToken ct)
@@ -1230,7 +1231,7 @@ internal static partial class Http3RequestStream
     ///     Streams client DATA payloads to <paramref name="writeData"/> (H3→H1 / H3→H2 / shared pump).
     /// </summary>
     private static async Task StreamRequestBodyToWriteAsync( // NOSONAR S3776 -- Protocol/state-machine path; splitting further creates disproportionate regression risk.
-        QuicStream clientStream,
+        Http3QuicStream clientStream,
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> writeData,
         ProxyServer server,
         SessionEventArgs sessionArgs,
@@ -1326,7 +1327,7 @@ internal static partial class Http3RequestStream
     ///     available, e.g. a request-body budget breach (RFC 9110 §15.5.14, status 413).
     /// </summary>
     private static async Task SendSimpleStatusResponseAsync(
-        QuicStream stream, int statusCode, QpackContext? qpackContext, CancellationToken ct)
+        Http3QuicStream stream, int statusCode, QpackContext? qpackContext, CancellationToken ct)
     {
         var headers = new List<(string, string)> { (":status", statusCode.ToString()) };
         var encoded = QpackEncoder.Encode(headers, qpackContext);
@@ -1341,7 +1342,7 @@ internal static partial class Http3RequestStream
         {
             scratch.Return();
         }
-        // completeWrites:true already FINed the QuicStream write side.
+        // completeWrites:true already FINed the Http3QuicStream write side.
     }
 
     /// <summary>
@@ -1350,7 +1351,7 @@ internal static partial class Http3RequestStream
     ///     in progress.
     /// </summary>
     private static async Task SendInterimResponseAsync(
-        QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
+        Http3QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
     {
         var headers = new List<(string, string)> { (":status", StatusCodeString(response.StatusCode)) };
         foreach (var header in response.Headers)
@@ -1378,7 +1379,7 @@ internal static partial class Http3RequestStream
     ///     Writes a pre-encoded QPACK HEADERS block (+ optional DATA) from the H3→H1 one-pass path.
     /// </summary>
     private static async ValueTask SendPreencodedResponseAsync(
-        QuicStream stream,
+        Http3QuicStream stream,
         byte[] qpackHeaders,
         ReadOnlyMemory<byte> body,
         Func<Stream, CancellationToken, Task>? streamBodyWriter,
@@ -1427,7 +1428,7 @@ internal static partial class Http3RequestStream
     /// <summary>
     ///     Sends the HTTP/3 response (HEADERS frame + optional DATA frames) to the client stream.
     /// </summary>
-    private static async Task SendResponseAsync(QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
+    private static async Task SendResponseAsync(Http3QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct)
     {
         // EncodeResponse already omits transfer-encoding; avoid a RemoveHeader scan on the hot path
         // when HPACK already produced lowercase names (H3→H2).
@@ -1455,7 +1456,7 @@ internal static partial class Http3RequestStream
     }
 
     private static async Task SendBufferedResponseAsync(
-        QuicStream stream, Response response, byte[] qpackHeaders, QpackContext? qpackContext, bool hasTrailers,
+        Http3QuicStream stream, Response response, byte[] qpackHeaders, QpackContext? qpackContext, bool hasTrailers,
         CancellationToken ct, Http3FrameScratch scratch)
     {
 
@@ -1519,7 +1520,7 @@ internal static partial class Http3RequestStream
     ///     HEADERS + streamed DATA (+ optional trailer HEADERS) for origin-bridged H3 bodies.
     /// </summary>
     private static async Task SendStreamedResponseAsync(
-        QuicStream stream, Response response, ReadOnlyMemory<byte> qpackHeaders,
+        Http3QuicStream stream, Response response, ReadOnlyMemory<byte> qpackHeaders,
         QpackContext? qpackContext, bool hasTrailers, CancellationToken ct)
     {
         var scratch = Http3FrameScratch.Rent();
@@ -1580,10 +1581,10 @@ internal static partial class Http3RequestStream
     /// </summary>
     private sealed class Http3DataBodyWriter : Stream
     {
-        private readonly QuicStream _stream;
+        private readonly Http3QuicStream _stream;
         private readonly Http3FrameScratch? _scratch;
 
-        public Http3DataBodyWriter(QuicStream stream, Http3FrameScratch? scratch = null)
+        public Http3DataBodyWriter(Http3QuicStream stream, Http3FrameScratch? scratch = null)
         {
             _stream = stream;
             _scratch = scratch;
@@ -1675,11 +1676,11 @@ internal static partial class Http3RequestStream
             : throw new Http3StreamException(Http3ErrorCode.MessageError, $"Duplicate {name} pseudo-header.");
 
     internal static Task SendSimpleStatusForTunnelAsync(
-        QuicStream stream, int statusCode, QpackContext? qpackContext, CancellationToken ct) =>
+        Http3QuicStream stream, int statusCode, QpackContext? qpackContext, CancellationToken ct) =>
         SendSimpleStatusResponseAsync(stream, statusCode, qpackContext, ct);
 
     internal static Task SendResponseForTunnelAsync(
-        QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct) =>
+        Http3QuicStream stream, Response response, QpackContext? qpackContext, CancellationToken ct) =>
         SendResponseAsync(stream, response, qpackContext, ct);
 
 }

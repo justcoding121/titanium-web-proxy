@@ -17,6 +17,7 @@ using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Shared;
@@ -854,7 +855,7 @@ public partial class ProxyServer
                 // A known length is copied onto the HTTP/3 request stream, so the HTTP/1.1 socket
                 // stops at the next request line without holding the body. GET and HEAD have no body.
                 // Chunked and unknown lengths are still buffered so the framing is consumed exactly.
-                Func<System.Net.Quic.QuicStream, CancellationToken, Task>? copyBody = null;
+                Func<Http3QuicStream, CancellationToken, Task>? copyBody = null;
                 var h3Request = args.HttpClient.Request;
                 if (h3Request.HasBody && !h3Request.IsBodyRead
                     && h3Request.Method is not "GET" and not "HEAD"
@@ -1324,7 +1325,10 @@ public partial class ProxyServer
                 }
             }
 
-            await args.ClientStream.WriteResponseAsync(fastResponse, cancellationToken);
+            await args.ClientStream.WriteResponseAsync(fastResponse,
+                deferHeadersForBody: fastResponse.HasBody
+                                     && CanDeferResponseHeadersForBodyCopy(args.HttpClient.Connection.Stream, isFastPath: true),
+                cancellationToken);
             args.IsClientResponseCommitted = true;
 
             if (fastResponse.HasBody)
@@ -1363,8 +1367,16 @@ public partial class ProxyServer
 
         var body = request.CompressBodyAndUpdateContentLength();
 
+        // A request body that is already in memory, or already buffered behind the client headers, is sent in
+        // the same write as the request headers. Expect: 100-continue, multipart observers, and a body-write
+        // hook (which can pause before the first write) keep the headers separate.
+        var deferRequestHeaders = request.HasBody && !request.ExpectContinue
+                                  && (request.IsBodyRead || args.ClientStream.DataAvailable)
+                                  && !(args.HasMulipartEventSubscribers && request.IsMultipartFormData)
+                                  && (args.IsFastPath || request.IsBodyRead || !ShouldCallBeforeRequestBodyWrite());
+
         await args.HttpClient.SendRequest(Enable100ContinueBehaviour, args.IsTransparent,
-            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, cancellationToken);
+            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, deferRequestHeaders, cancellationToken);
 
         // If a successful 100 continue request was made, inform that to the client and reset response
         if (request.ExpectationSucceeded)

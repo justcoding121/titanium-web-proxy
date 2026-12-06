@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.Masque;
@@ -21,7 +22,7 @@ internal static partial class Http3RequestStream
     ///     the request, so a large body blocks the next capsule (head-of-line). There is no
     ///     SETTINGS_H3_DATAGRAM on this path.
     /// </summary>
-    private static async Task RunHttp3ConnectUdpAsync(QuicStream stream, SessionEventArgs session,
+    private static async Task RunHttp3ConnectUdpAsync(Http3QuicStream stream, SessionEventArgs session,
         QpackContext? qpackContext, CancellationToken cancellationToken)
     {
         var server = session.Server;
@@ -54,7 +55,7 @@ internal static partial class Http3RequestStream
             try
             {
                 await MasqueTunnel.RelayAsync(admission.Host, inbound.Reader, new FlushingWriteStream(body),
-                    admission.Open.Socket, server.Logger, token).ConfigureAwait(false);
+                    admission.Open.Socket, server.Logger, token, server.ConnectUdpQuicOrNull()).ConfigureAwait(false);
             }
             finally
             {
@@ -83,7 +84,7 @@ internal static partial class Http3RequestStream
         }
     }
 
-    private static async Task PumpRequestCapsulesAsync(QuicStream stream,
+    private static async Task PumpRequestCapsulesAsync(Http3QuicStream stream,
         ChannelWriter<ReadOnlyMemory<byte>> writer, ProxyServer server, SessionEventArgs session,
         CancellationToken cancellationToken)
     {

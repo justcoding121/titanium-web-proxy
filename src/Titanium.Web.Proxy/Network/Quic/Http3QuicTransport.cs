@@ -1,0 +1,204 @@
+#pragma warning disable CA1416 // Platform QUIC members are delegated only when that stream is present.
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Quic;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Quic;
+
+namespace Titanium.Web.Proxy.Network.Quic;
+
+/// <summary>
+///     One QUIC connection as HTTP/3 needs it: open a stream, accept the next peer stream, close.
+///     The framing layer uses this and <see cref="Http3QuicStream" />. It does not see which stack
+///     produced them.
+/// </summary>
+internal interface IHttp3QuicConnection
+{
+    IPEndPoint LocalEndPoint { get; }
+
+    IPEndPoint RemoteEndPoint { get; }
+
+    ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken);
+
+    ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken);
+
+    ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken);
+}
+
+/// <summary>
+///     A bidirectional or unidirectional QUIC stream for HTTP/3 framing. Platform
+///     <see cref="QuicStream" /> and <see cref="ManagedQuicStream" /> both sit behind this type.
+/// </summary>
+internal sealed class Http3QuicStream : Stream
+{
+    private readonly QuicStream? _platform;
+    private readonly ManagedQuicStream? _managed;
+
+    internal Http3QuicStream(QuicStream platform) => _platform = platform;
+
+    internal Http3QuicStream(ManagedQuicStream managed) => _managed = managed;
+
+    internal long Id => _platform is not null ? _platform.Id : _managed!.Id;
+
+    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed!.Type;
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => _platform is not null ? _platform.CanWrite : _managed!.CanWrite;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    internal void Abort(QuicAbortDirection direction, long errorCode)
+    {
+        if (_platform is not null)
+            _platform.Abort(direction, errorCode);
+        else
+            _managed!.Abort(direction, errorCode);
+    }
+
+    internal void CompleteWrites()
+    {
+        if (_platform is not null)
+            _platform.CompleteWrites();
+        else
+            _managed!.CompleteWrites();
+    }
+
+    internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken)
+    {
+        if (!completeWrites)
+            return WriteAsync(buffer, cancellationToken);
+        if (_platform is not null)
+            return _platform.WriteAsync(buffer, completeWrites: true, cancellationToken);
+        return WriteManagedFinAsync(buffer, cancellationToken);
+    }
+
+    public override void Flush()
+    {
+    }
+
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_platform is not null)
+            return _platform.FlushAsync(cancellationToken);
+        return Task.CompletedTask;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) =>
+        throw new NotSupportedException("Use ReadAsync.");
+
+    public override void Write(byte[] buffer, int offset, int count) =>
+        throw new NotSupportedException("Use WriteAsync.");
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_platform is not null)
+            return _platform.ReadAsync(buffer, cancellationToken);
+        return _managed!.ReadAsync(buffer, cancellationToken);
+    }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_platform is not null)
+            return _platform.WriteAsync(buffer, cancellationToken);
+        return _managed!.WriteAsync(buffer, cancellationToken);
+    }
+
+    public override ValueTask DisposeAsync()
+    {
+        if (_platform is not null)
+            return _platform.DisposeAsync();
+        _managed!.Dispose();
+        return default;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (_platform is not null)
+                _platform.Dispose();
+            else
+                _managed!.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private async ValueTask WriteManagedFinAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (!buffer.IsEmpty)
+            await _managed!.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+        await _managed!.CompleteWritesAsync(cancellationToken).ConfigureAwait(false);
+    }
+}
+
+/// <summary><see cref="System.Net.Quic.QuicConnection" /> behind <see cref="IHttp3QuicConnection" />.</summary>
+internal sealed class PlatformHttp3Connection : IHttp3QuicConnection
+{
+    private readonly QuicConnection _connection;
+
+    internal PlatformHttp3Connection(QuicConnection connection) => _connection = connection;
+
+    public IPEndPoint LocalEndPoint => _connection.LocalEndPoint;
+
+    public IPEndPoint RemoteEndPoint => _connection.RemoteEndPoint;
+
+    public async ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken)
+    {
+        QuicStream stream = await _connection.OpenOutboundStreamAsync(type, cancellationToken).ConfigureAwait(false);
+        return new Http3QuicStream(stream);
+    }
+
+    public async ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
+    {
+        QuicStream stream = await _connection.AcceptInboundStreamAsync(cancellationToken).ConfigureAwait(false);
+        return new Http3QuicStream(stream);
+    }
+
+    public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) =>
+        _connection.CloseAsync(errorCode, cancellationToken);
+}
+
+/// <summary><see cref="ManagedQuicConnection" /> behind <see cref="IHttp3QuicConnection" />.</summary>
+internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
+{
+    private readonly ManagedQuicConnection _connection;
+
+    internal ManagedHttp3Connection(ManagedQuicConnection connection) => _connection = connection;
+
+    public IPEndPoint LocalEndPoint => _connection.LocalEndPoint;
+
+    public IPEndPoint RemoteEndPoint => _connection.RemoteEndPoint;
+
+    public async ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken)
+    {
+        ManagedQuicStream stream = await _connection.OpenOutboundStreamAsync(type, cancellationToken).ConfigureAwait(false);
+        return new Http3QuicStream(stream);
+    }
+
+    public async ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
+    {
+        ManagedQuicStream stream = await _connection.AcceptPeerInitiatedStreamAsync(cancellationToken).ConfigureAwait(false);
+        return new Http3QuicStream(stream);
+    }
+
+    public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) =>
+        _connection.CloseAsync(errorCode, cancellationToken);
+}
+#pragma warning restore CA1416

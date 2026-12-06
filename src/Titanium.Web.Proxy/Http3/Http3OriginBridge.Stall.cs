@@ -66,13 +66,13 @@ internal static partial class Http3OriginBridge
     ///     cancellation by the caller still propagates as is.
     /// </summary>
     private static async ValueTask<(Http3Frame? Frame, bool Stalled)> ReadResponseFrameAsync(
-        QuicStream stream, long maxPayloadBytes, bool stallGuard, QuicServerConnection? connection,
+        Http3QuicStream stream, long maxPayloadBytes, bool stallGuard, QuicServerConnection? connection,
         CancellationToken cancellationToken)
     {
         if (!stallGuard)
             return (await Http3Frame.ReadAsync(stream, maxPayloadBytes, cancellationToken), false);
 
-        // The read itself is never cancelled by the timer: cancelling a QuicStream read aborts the stream, and
+        // The read itself is never cancelled by the timer: cancelling a Http3QuicStream read aborts the stream, and
         // a slow-but-alive origin must still be able to answer on it.
         var read = Http3Frame.ReadAsync(stream, maxPayloadBytes, cancellationToken).AsTask();
         var timeout = Http3ResponseStallTimeout;
@@ -120,7 +120,7 @@ internal static partial class Http3OriginBridge
     /// </summary>
     private static async Task ReplayStalledRequestOverTcpAsync( // NOSONAR S107 -- Origin identity and transport state stay explicit.
         SessionEventArgs sessionArgs, ProxyServer server, ILogger logger,
-        QuicStream? originStream, QuicServerConnection? quicConn, string sniHost, int port,
+        Http3QuicStream? originStream, QuicServerConnection? quicConn, string sniHost, int port,
         CancellationToken cancellationToken, Func<Response, CancellationToken, Task>? onInterimResponse)
     {
         if (originStream != null)

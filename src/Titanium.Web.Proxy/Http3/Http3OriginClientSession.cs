@@ -9,6 +9,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Options;
 
 namespace Titanium.Web.Proxy.Http3;
@@ -21,12 +22,12 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class Http3OriginClientSession : IAsyncDisposable
 {
-    private readonly QuicConnection _connection;
+    private readonly IHttp3QuicConnection _connection;
     private readonly ProxyServer _proxyServer;
     private readonly CancellationTokenSource _cts = new();
     private readonly Http2PendingWork _backgroundTasks = new();
     private Task? _acceptLoop;
-    private QuicStream? _controlStream;
+    private Http3QuicStream? _controlStream;
     private Http3Settings? _peerSettings;
     private readonly TaskCompletionSource _peerSettingsReceived =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -40,6 +41,11 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
     private CachedEncodedRequestHeaders? _cachedEncodedRequestHeaders;
 
     internal Http3OriginClientSession(QuicConnection connection, ProxyServer proxyServer)
+        : this(new PlatformHttp3Connection(connection), proxyServer)
+    {
+    }
+
+    internal Http3OriginClientSession(IHttp3QuicConnection connection, ProxyServer proxyServer)
     {
         _connection = connection;
         _proxyServer = proxyServer;
@@ -124,7 +130,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
     }
 
     private static async Task<Response> ReadExtendedConnectResponseAsync(
-        QuicStream originStream,
+        Http3QuicStream originStream,
         long maxFramePayloadBytes,
         CancellationToken cancellationToken)
     {
@@ -226,7 +232,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
         }
     }
 
-    private async Task<QuicStream?> TryAcceptInboundStreamAsync(CancellationToken ct)
+    private async Task<Http3QuicStream?> TryAcceptInboundStreamAsync(CancellationToken ct)
     {
         try
         {
@@ -281,7 +287,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
             _proxyServer.Logger.Log(level, ex, "{Message}", message);
     }
 
-    private async Task DisposeUnexpectedBidiStreamQuietlyAsync(QuicStream stream)
+    private async Task DisposeUnexpectedBidiStreamQuietlyAsync(Http3QuicStream stream)
     {
         try { await stream.DisposeAsync(); }
         catch (Exception ex)
@@ -291,7 +297,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
         }
     }
 
-    private async Task DrainInboundUnidirectionalStreamAsync(QuicStream stream, CancellationToken ct)
+    private async Task DrainInboundUnidirectionalStreamAsync(Http3QuicStream stream, CancellationToken ct)
     {
         await using (stream)
         {
@@ -318,7 +324,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
         }
     }
 
-    private static async Task DrainBytesAsync(QuicStream stream, CancellationToken ct)
+    private static async Task DrainBytesAsync(Http3QuicStream stream, CancellationToken ct)
     {
         var buf = new byte[4096];
         while (!ct.IsCancellationRequested)
@@ -328,7 +334,7 @@ internal sealed class Http3OriginClientSession : IAsyncDisposable
         }
     }
 
-    private async Task ProcessPeerControlStreamAsync(QuicStream stream, CancellationToken ct)
+    private async Task ProcessPeerControlStreamAsync(Http3QuicStream stream, CancellationToken ct)
     {
         var receivedSettings = false;
         while (!ct.IsCancellationRequested)

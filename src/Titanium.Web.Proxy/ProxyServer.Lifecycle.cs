@@ -47,6 +47,7 @@ public partial class ProxyServer : IDisposable
 
         // Freeze the active logging configuration for the duration of this run.
         ApplyLoggingConfiguration();
+        EnsureManagedStackAllowedUnderFips();
 
         SetThreadPoolMinThread(ThreadPoolWorkerThread);
 
@@ -393,6 +394,7 @@ public partial class ProxyServer : IDisposable
             QuitListenQuic(dual);
         quicListenerCts?.Dispose();
         quicListenerCts = null;
+        DisposeTransparentQuic();
 
         // Keep ProxyEndPoints so Start() can re-bind the same listeners (issue #799).
 

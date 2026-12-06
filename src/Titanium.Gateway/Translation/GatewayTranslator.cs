@@ -212,6 +212,8 @@ internal sealed partial class TranslationPass
                 PreStopDelaySeconds = 5,
                 Readiness = new AdminReadinessConfig { RequireHealthyClusters = false },
             },
+            // Explicit false matches the chart bootstrap. Null would be omitted from JSON and the two would drift.
+            ManagedStack = false,
             ForwardedHeaders = _options.TrustedProxies is { Count: > 0 } proxies
                 ? new ForwardedHeadersConfig { TrustedProxies = proxies }
                 : null,

@@ -12,6 +12,7 @@ using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
 namespace Titanium.Web.Proxy.Http3;
 
@@ -28,7 +29,7 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class Http3Connection
 {
-    private readonly QuicConnection _connection;
+    private readonly IHttp3QuicConnection _connection;
     private readonly ProxyEndPoint _endPoint;
     private readonly BeforeQuicAuthenticateEventArgs _authArgs;
     private readonly ProxyServer _server;
@@ -56,7 +57,7 @@ internal sealed class Http3Connection
     ///     unidirectional-stream handlers, the QPACK decoder-stream ack writer). Uses
     ///     <see cref="Http2PendingWork" /> so completed tasks unroot immediately — a
     ///     <see cref="ConcurrentBag{T}"/> retained every completed stream Task (and its
-    ///     async state machine / QuicStream locals) for the connection lifetime under multiplex.
+    ///     async state machine / Http3QuicStream locals) for the connection lifetime under multiplex.
     /// </summary>
     private readonly Http2PendingWork _backgroundTasks = new();
 
@@ -76,7 +77,7 @@ internal sealed class Http3Connection
     ///     The outbound control stream opened by this proxy (server direction → client).
     ///     Kept open for the duration of the connection.
     /// </summary>
-    private QuicStream? _serverControlStream;
+    private Http3QuicStream? _serverControlStream;
 
     /// <summary>
     ///     The client's inbound control stream (client direction → proxy). We read SETTINGS and
@@ -97,7 +98,7 @@ internal sealed class Http3Connection
     private QuicClientConnection? _clientConnection;
 
     private Http3Connection( // NOSONAR S107, CA1068 -- Existing connection wiring and token position are retained.
-        QuicConnection connection,
+        IHttp3QuicConnection connection,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
         ProxyServer server,
@@ -123,7 +124,7 @@ internal sealed class Http3Connection
     ///     closed or <paramref name="shutdownToken" /> is cancelled.
     /// </summary>
     public static async Task RunAsync( // NOSONAR S107, CA1068 -- Existing connection wiring and token position are retained.
-        QuicConnection connection,
+        IHttp3QuicConnection connection,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
         ProxyServer server,
@@ -290,7 +291,7 @@ internal sealed class Http3Connection
     /// <summary>
     ///     Opens the server-side outbound control stream and sends the SETTINGS frame.
     /// </summary>
-    private static async Task SendServerSettingsAsync(QuicStream controlStream, QpackContext? qpackContext,
+    private static async Task SendServerSettingsAsync(Http3QuicStream controlStream, QpackContext? qpackContext,
         bool enableConnectProtocol, int maxDecodedHeaderListBytes, CancellationToken ct)
     {
         // Write the stream type byte (0x00 = control stream).
@@ -322,7 +323,7 @@ internal sealed class Http3Connection
     {
         while (!ct.IsCancellationRequested)
         {
-            QuicStream stream;
+            Http3QuicStream stream;
             try
             {
                 stream = await _connection.AcceptInboundStreamAsync(ct);
@@ -349,7 +350,7 @@ internal sealed class Http3Connection
         }
     }
 
-    private async Task HandleUnidirectionalStreamAsync(QuicStream stream, CancellationToken ct)
+    private async Task HandleUnidirectionalStreamAsync(Http3QuicStream stream, CancellationToken ct)
     {
         await using (stream)
         {
@@ -399,7 +400,7 @@ internal sealed class Http3Connection
         }
     }
 
-    private async Task ProcessClientControlStreamAsync(QuicStream stream, CancellationToken ct) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private async Task ProcessClientControlStreamAsync(Http3QuicStream stream, CancellationToken ct) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
         var receivedSettings = false;
         var isFirstFrame = true;
@@ -471,7 +472,7 @@ internal sealed class Http3Connection
         }
     }
 
-    private async Task HandleRequestStreamAsync(QuicStream stream, CancellationToken ct)
+    private async Task HandleRequestStreamAsync(Http3QuicStream stream, CancellationToken ct)
     {
         var streamId = stream.Id;
         // Atomically track the highest stream ID seen (used for GOAWAY payload).
@@ -517,7 +518,7 @@ internal sealed class Http3Connection
         }
     }
 
-    private static async Task DrainStreamAsync(QuicStream stream, CancellationToken ct)
+    private static async Task DrainStreamAsync(Http3QuicStream stream, CancellationToken ct)
     {
         var buf = new byte[4096];
         while (true)

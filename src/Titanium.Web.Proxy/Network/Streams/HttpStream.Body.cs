@@ -328,6 +328,21 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     }
 
     /// <summary>
+    ///     Appends the exact bytes <see cref="WriteBodyChunkedAsync" /> would write (one chunk, the terminating
+    ///     zero chunk, the trailer block and the final blank line) to <paramref name="headerBuilder" />.
+    /// </summary>
+    private static void AppendChunkedBody(HeaderBuilder headerBuilder, byte[] data, HeaderCollection? trailingHeaders)
+    {
+        headerBuilder.Write(data.Length.ToString("x2"));
+        headerBuilder.WriteLine();
+        headerBuilder.WriteRaw(data);
+        headerBuilder.WriteLine();
+        headerBuilder.Write("0");
+        headerBuilder.WriteLine();
+        ChunkedTrailerHelper.AppendTrailingHeaders(headerBuilder, trailingHeaders);
+    }
+
+    /// <summary>
     ///     Copies the given input bytes to output stream chunked
     /// </summary>
     /// <param name="data"></param>
@@ -516,8 +531,22 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     protected ValueTask WriteAsync(RequestResponseBase requestResponse, HeaderBuilder headerBuilder,
         CancellationToken cancellationToken = default)
     {
+        return WriteAsync(requestResponse, headerBuilder, deferHeadersForBody: false, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Writes the request/response headers and body. With <paramref name="deferHeadersForBody" /> and no body
+    ///     in memory, the header block is held (see <see cref="TryDeferHeaders" />) so the body copy the caller
+    ///     starts next, which writes at once, sends it together with the first body bytes in one transport write.
+    /// </summary>
+    protected ValueTask WriteAsync(RequestResponseBase requestResponse, HeaderBuilder headerBuilder,
+        bool deferHeadersForBody, CancellationToken cancellationToken)
+    {
         var body = requestResponse.CompressBodyAndUpdateContentLength();
         headerBuilder.WriteHeaders(requestResponse.Headers);
+
+        if (body == null && deferHeadersForBody && IsNetworkStream && TryDeferHeaders(headerBuilder))
+            return default;
 
         // Fixed-length body up to one large-copy grain: one SslStream/NetworkStream write
         // (headers+body) instead of a header-only TLS record + body records, which helps on
@@ -536,6 +565,24 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             }
 
             return MarkBodySentAfterWriteAsync(coalesceVt, requestResponse);
+        }
+
+        // Chunked body in memory (and trailers, if any): headers, chunk, terminator and trailers leave in one
+        // write instead of the header block plus seven small ones.
+        if (body != null
+            && body.Length <= 64 * 1024
+            && requestResponse.IsChunked)
+        {
+            AppendChunkedBody(headerBuilder, body,
+                requestResponse.HasTrailingHeaders ? requestResponse.TrailingHeaders : null);
+            var chunkedVt = WriteHeadersAsync(headerBuilder, cancellationToken);
+            if (chunkedVt.IsCompletedSuccessfully)
+            {
+                requestResponse.IsBodySent = true;
+                return default;
+            }
+
+            return MarkBodySentAfterWriteAsync(chunkedVt, requestResponse);
         }
 
         var headersVt = WriteHeadersAsync(headerBuilder, cancellationToken);

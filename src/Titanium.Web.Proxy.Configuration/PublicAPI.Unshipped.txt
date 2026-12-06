@@ -319,6 +319,14 @@ Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttp2.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttp2.set -> void
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttp3.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttp3.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedQuic.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedQuic.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedStack.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedStack.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedStackFipsOverride.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedStackFipsOverride.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedTls.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ManagedTls.set -> void
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttpsSvcbDnsDiscovery.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableHttpsSvcbDnsDiscovery.set -> void
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableQpackDynamicTable.get -> bool?
@@ -812,3 +820,7 @@ Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.OriginPort.ge
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.OriginPort.set -> void
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.RequireAuth.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.WebTransportListenerConfig.RequireAuth.set -> void
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.ClientNoDelay.set -> void
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.PoolingConfig.OriginNoDelay.set -> void
