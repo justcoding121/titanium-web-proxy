@@ -4,9 +4,9 @@ using Titanium.Cli.Updates;
 namespace Titanium.Cli.Tests;
 
 /// <summary>
-/// The CLI must update according to how it was installed: replace the AppImage, or install
-/// the matching package through the distribution tool. Both never write into the install
-/// directory, because the package manager owns it.
+/// The CLI must update according to how it was installed: install the matching package
+/// through the distribution tool, which never writes into the install directory, because
+/// the package manager owns it.
 /// </summary>
 [TestClass]
 public class CliInstallKindTests
@@ -22,65 +22,8 @@ public class CliInstallKindTests
     public void Cleanup()
     {
         CliInstallKindDetector.BaseDirectoryForTests = null;
-        CliInstallKindDetector.AppImageEnvForTests = null;
-        CliInstallKindDetector.AppDirForTests = null;
-        CliInstallKindDetector.AppImageExistsForTests = File.Exists;
         CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
         CliInstallKindDetector.IsLinuxForTests = null;
-    }
-
-    [TestMethod]
-    public void Detect_AppImage_WhenTheImageExists()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-        CliInstallKindDetector.AppImageExistsForTests = _ => true;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli-linux-x64.AppImage";
-        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_x/usr/bin";
-        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x";
-
-        Assert.AreEqual(CliInstallKind.AppImage, CliInstallKindDetector.Detect());
-    }
-
-    [TestMethod]
-    public void Detect_IgnoresAnInheritedAppImage_WhenNotRunningFromItsMount()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-
-        // A shell started from an AppImage IDE exports APPIMAGE to every child. A deb CLI started
-        // there must not think it is that image, or `titanium update` would replace another app.
-        CliInstallKindDetector.AppImageExistsForTests = _ => true;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/OtherApp.AppImage";
-        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_other";
-        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
-        CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "deb";
-
-        Assert.AreEqual(CliInstallKind.Deb, CliInstallKindDetector.Detect());
-    }
-
-    [TestMethod]
-    public void Detect_IgnoresAnInheritedAppImage_WhenNoAppDirIsSet()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-
-        CliInstallKindDetector.AppImageExistsForTests = _ => true;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/OtherApp.AppImage";
-        CliInstallKindDetector.AppDirForTests = null;
-        CliInstallKindDetector.BaseDirectoryForTests = "/home/u/.local/lib/titanium-cli";
-
-        Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
-    }
-
-    [TestMethod]
-    public void Detect_IgnoresAppImageEnv_WhenTheFileIsGone()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-
-        CliInstallKindDetector.AppImageExistsForTests = _ => false;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/missing.AppImage";
-        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_missing";
-        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_missing/usr/bin";
-
-        Assert.AreEqual(CliInstallKind.Zip, CliInstallKindDetector.Detect());
     }
 
     [TestMethod]
@@ -140,76 +83,9 @@ public class CliInstallKindTests
     public void AssetKey_MatchesManifestLayout()
     {
         Assert.AreEqual("linux-x64", UpdateCommand.AssetKeyFor(CliInstallKind.Zip, "linux-x64"));
-        Assert.AreEqual("linux-x64.AppImage", UpdateCommand.AssetKeyFor(CliInstallKind.AppImage, "linux-x64"));
         Assert.AreEqual("linux-x64.deb", UpdateCommand.AssetKeyFor(CliInstallKind.Deb, "linux-x64"));
         Assert.AreEqual("linux-x64.rpm", UpdateCommand.AssetKeyFor(CliInstallKind.Rpm, "linux-x64"));
         Assert.AreEqual("linux-arm64.deb", UpdateCommand.AssetKeyFor(CliInstallKind.Deb, "linux-arm64"));
-    }
-
-    [TestMethod]
-    public void ServiceInstall_IsUnsafeFromAnAppImageMount()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-
-        Assert.IsTrue(CliInstallKindDetector.ServiceInstallIsUnsafe("/tmp/.mount_TitaniAbc/usr/bin/titanium"));
-    }
-
-    [TestMethod]
-    public void ServiceInstall_IsSafeFromAPackagePath()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-        CliInstallKindDetector.AppImageEnvForTests = null;
-        CliInstallKindDetector.AppDirForTests = null;
-        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
-
-        Assert.IsFalse(CliInstallKindDetector.ServiceInstallIsUnsafe("/opt/titanium-cli/titanium"));
-        Assert.IsFalse(CliInstallKindDetector.ServiceInstallIsUnsafe("/home/u/.local/lib/titanium-cli/titanium"));
-        Assert.IsFalse(CliInstallKindDetector.ServiceInstallIsUnsafe(null));
-    }
-
-    [TestMethod]
-    public void RunningAppImage_IsNullWithoutAppImageOrAppDir()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-
-        // No APPIMAGE at all.
-        CliInstallKindDetector.AppImageEnvForTests = null;
-        CliInstallKindDetector.AppDirForTests = null;
-        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
-
-        // APPIMAGE but blank/whitespace.
-        CliInstallKindDetector.AppImageEnvForTests = "   ";
-        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
-
-        // APPIMAGE set but no APPDIR: an inherited value alone is not enough.
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Other.AppImage";
-        CliInstallKindDetector.AppDirForTests = "  ";
-        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
-    }
-
-    [TestMethod]
-    public void RunningAppImage_TrimsTrailingSeparatorsOnTheMount()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-        CliInstallKindDetector.AppImageExistsForTests = _ => true;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli.AppImage";
-        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/.mount_x/usr/bin";
-        // A mount with a trailing slash must still match the base directory.
-        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x/";
-
-        Assert.AreEqual("/home/u/Apps/Titanium.Cli.AppImage", CliInstallKindDetector.RunningAppImage());
-    }
-
-    [TestMethod]
-    public void RunningAppImage_RejectsABaseDirectoryNotUnderTheMount()
-    {
-        CliInstallKindDetector.IsLinuxForTests = true;
-        CliInstallKindDetector.AppImageExistsForTests = _ => true;
-        CliInstallKindDetector.AppImageEnvForTests = "/home/u/Apps/Titanium.Cli.AppImage";
-        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
-        CliInstallKindDetector.AppDirForTests = "/tmp/.mount_x";
-
-        Assert.IsNull(CliInstallKindDetector.RunningAppImage());
     }
 
     [TestMethod]
@@ -249,7 +125,6 @@ public class CliInstallKindTests
         Assert.AreEqual("apt", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Deb));
         Assert.AreEqual("dnf", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Rpm));
         Assert.AreEqual("", CliInstallKindDetector.PackageManagerFor(CliInstallKind.Zip));
-        Assert.AreEqual("", CliInstallKindDetector.PackageManagerFor(CliInstallKind.AppImage));
     }
 
     [TestMethod]

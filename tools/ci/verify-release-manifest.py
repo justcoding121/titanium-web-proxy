@@ -31,7 +31,7 @@ class ManifestError(Exception):
 def cli_keys_for_rid(rid: str) -> list[str]:
     keys = [rid]
     if rid in LINUX_GLIBC_RIDS:
-        keys.extend([f"{rid}.AppImage", f"{rid}.deb", f"{rid}.rpm"])
+        keys.extend([f"{rid}.deb", f"{rid}.rpm"])
     return keys
 
 
@@ -224,7 +224,7 @@ def self_test() -> None:
             h = touch(f"Titanium.Cli-{rid}.zip")
             files.append((f"Titanium.Cli-{rid}.zip", h))
             if rid in LINUX_GLIBC_RIDS:
-                for ext in (".AppImage", ".deb", ".rpm"):
+                for ext in (".deb", ".rpm"):
                     name = f"Titanium.Cli-{rid}{ext}"
                     files.append((name, touch(name)))
         for rid in RIDS:

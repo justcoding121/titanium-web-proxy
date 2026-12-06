@@ -41,11 +41,13 @@ case "${PRODUCT}" in
     NAME="titanium-cli"
     EXE="titanium"
     DESC="Titanium Web Proxy CLI"
+    PKG_LICENSE="MIT"
     ;;
   inspector)
     NAME="titanium-inspector"
     EXE="TitaniumInspector"
     DESC="Titanium Inspector MITM debugger"
+    PKG_LICENSE="PolyForm-Noncommercial-1.0.0"
     ;;
   *)
     echo "error: product must be cli or inspector" >&2
@@ -154,7 +156,7 @@ PRERM=""
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 DOC_DIR="${STAGE}/usr/share/doc/${NAME}"
 mkdir -p "${DOC_DIR}"
-if [[ -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" ]]; then
+if [[ "${PRODUCT}" == "inspector" && -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" ]]; then
   cp -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" \
     "${DOC_DIR}/PolyForm-Noncommercial-1.0.0.txt"
 fi
@@ -169,20 +171,7 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
 elif [[ "${PRODUCT}" == "cli" ]]; then
   # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
-  POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-postinst.sh"
-  chmod 755 "${POSTINST}" "${PRERM}"
-
-  # AppStream metadata for the terminal app. Without it GNOME Software and App
-  # Center list the CLI package with no name, icon or screenshot, and some
-  # software centres do not show it at all.
-  HERE_PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  CLI_METAINFO="${HERE_PKG}/titanium-cli.metainfo.xml"
-  if [[ ! -f "${CLI_METAINFO}" ]]; then
-    echo "error: titanium-cli.metainfo.xml missing under ${HERE_PKG}" >&2
-    exit 1
-  fi
-  mkdir -p "${STAGE}/usr/share/metainfo"
-  cp "${CLI_METAINFO}" "${STAGE}/usr/share/metainfo/titanium-cli.metainfo.xml"
+  chmod 755 "${PRERM}"
 fi
 
 pkg_dirs=(opt usr)
@@ -200,7 +189,7 @@ if command -v fpm >/dev/null 2>&1; then
     fpm_pre=(--before-remove "${PRERM}")
   fi
   fpm -s dir -t deb -n "${NAME}" -v "${VERSION}" -a "${DEB_ARCH}" \
-    --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
+    --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libnuma1" \
     --depends "libssl3t64 | libssl3" \
@@ -217,7 +206,7 @@ if command -v fpm >/dev/null 2>&1; then
   # AppStream cache, so the screenshot and the installed-app entry stay missing
   # after dnf/PackageKit finishes.
   fpm -s dir -t rpm -n "${NAME}" -v "${VERSION}" -a "${RPM_ARCH}" \
-    --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
+    --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libssl.so.3()(64bit)" \
     --depends "libnuma.so.1()(64bit)" \
@@ -230,6 +219,11 @@ else
   DEB_ROOT="$(mktemp -d)"
   mkdir -p "${DEB_ROOT}/DEBIAN"
   cp -a "${STAGE}/." "${DEB_ROOT}/"
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    DEB_DEPENDS="libnuma1, libssl3t64 | libssl3, zenity"
+  else
+    DEB_DEPENDS="libnuma1, libssl3t64 | libssl3"
+  fi
   cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: ${NAME}
 Version: ${VERSION}
@@ -238,7 +232,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Jehonathan Thomas <jehonathan@live.com>
 Description: ${DESC}
-Depends: libnuma1, libssl3t64 | libssl3, zenity
+Depends: ${DEB_DEPENDS}
 EOF
   if [[ -n "${POSTINST}" ]]; then
     cp "${POSTINST}" "${DEB_ROOT}/DEBIAN/postinst"

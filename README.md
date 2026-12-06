@@ -121,7 +121,7 @@ Heavier reverse load (64 KB GET/POST on typical wires):
 
 ## Installation
 
-**Inspector and CLI** (Windows, Linux, macOS): use [Download](https://titaniumproxy.com/download) — MSI / DMG / AppImage / `.deb` / `.rpm` / zip. Short walkthrough: [Install](https://titaniumproxy.com/docs/install).
+**Inspector** (Windows, Linux, macOS): [Download](https://titaniumproxy.com/download) — MSI / DMG / AppImage / `.deb` / `.rpm` / zip. **CLI:** `.deb` / `.rpm` / zip, plus Homebrew, winget, Chocolatey, Docker, and Helm. Short walkthrough: [Install](https://titaniumproxy.com/docs/install).
 
 After the CLI is on your PATH (or in the current folder):
 

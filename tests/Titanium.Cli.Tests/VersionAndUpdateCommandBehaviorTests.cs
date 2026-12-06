@@ -19,6 +19,10 @@ public class VersionAndUpdateCommandBehaviorTests
     private const string FeedEnv = "TITANIUM_UPDATE_FEED";
     private const string ChannelEnv = "TITANIUM_UPDATE_CHANNEL";
 
+    /// <summary>Production probe, restored after a test forces a deb or rpm install.</summary>
+    private static readonly Func<string, bool> DefaultPackageOwnedProbe =
+        CliInstallKindDetector.PackageOwnedProbeForTests;
+
     private string? _previousFeed;
     private string? _previousChannel;
 
@@ -35,6 +39,9 @@ public class VersionAndUpdateCommandBehaviorTests
     {
         Environment.SetEnvironmentVariable(FeedEnv, _previousFeed);
         Environment.SetEnvironmentVariable(ChannelEnv, _previousChannel);
+        CliInstallKindDetector.BaseDirectoryForTests = null;
+        CliInstallKindDetector.IsLinuxForTests = null;
+        CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
     }
 
     // Bug class: `version` without --check hits the network or exits non-zero; component versions go missing.
@@ -408,6 +415,30 @@ public class VersionAndUpdateCommandBehaviorTests
         StringAssert.Contains(stderr, "has no SHA256 checksum");
         Assert.IsFalse(stderr.Contains("Download failed", StringComparison.Ordinal),
             "a missing digest is a metadata problem, not a download failure: " + stderr);
+    }
+
+    // Bug class: a deb install must refuse an unverifiable package before apt runs.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenDebInstallHasNoChecksum_RefusesBeforeInstalling()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "deb";
+
+        await using var feed = await FeedServer.StartAsync();
+        var rid = Http3DepsCommand.SuggestRid();
+        feed.Json(
+            "/feed.json",
+            "{\"version\":\"99.0.0\",\"products\":{\"cli\":{\"assets\":{\""
+            + rid + ".deb\":{\"url\":\"" + feed.Url("/missing.deb") + "\"}}}}}");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "has no SHA256 checksum");
+        Assert.IsFalse(stderr.Contains("sudo", StringComparison.Ordinal), stderr);
     }
 
     // Bug class: `update --plus` against a feed without Plus tries to install nothing and exits 0.

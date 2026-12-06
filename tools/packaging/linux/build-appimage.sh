@@ -3,7 +3,7 @@
 # Runs on x86_64 GHA runners for both target arches: download host appimagetool, set ARCH=target.
 set -euo pipefail
 
-PRODUCT="${1:?cli|inspector}"
+PRODUCT="${1:?inspector}"
 PAYLOAD_DIR="${2:?payload dir}"
 OUT_APPIMAGE="${3:?output .AppImage path}"
 VERSION="${4:-0.0.0}"
@@ -26,12 +26,6 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 case "${PRODUCT}" in
-  cli)
-    EXE_NAME="titanium"
-    DESKTOP_NAME="Titanium CLI"
-    ICON_ID="titanium-cli"
-    ICON_ICO="${ROOT}/src/Titanium.Cli/Assets/app.ico"
-    ;;
   inspector)
     EXE_NAME="TitaniumInspector"
     DESKTOP_NAME="Titanium Inspector"
@@ -39,7 +33,7 @@ case "${PRODUCT}" in
     ICON_ICO="${ROOT}/src/Titanium.Inspector/Assets/app.ico"
     ;;
   *)
-    echo "error: product must be cli or inspector" >&2
+    echo "error: product must be inspector (CLI no longer ships an AppImage)" >&2
     exit 1
     ;;
 esac
@@ -71,14 +65,9 @@ Name=${DESKTOP_NAME}
 Exec=${EXE_NAME}
 Icon=${ICON_ID}
 Categories=Development;
+StartupWMClass=TitaniumInspector
+Terminal=false
 EOF
-  # Match the WM_CLASS the Avalonia window presents so the dock shows the bundled
-  # icon instead of a generic gear when the app runs from the AppImage. A terminal
-  # command has no window, so it gets no StartupWMClass.
-  if [[ "${PRODUCT}" = "inspector" ]]; then
-    echo 'StartupWMClass=TitaniumInspector'
-  fi
-  echo "Terminal=$([ "${PRODUCT}" = "cli" ] && echo true || echo false)"
 } > "${APPDIR}/usr/share/applications/${ICON_ID}.desktop"
 cp "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" "${APPDIR}/${ICON_ID}.desktop"
 

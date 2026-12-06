@@ -179,13 +179,6 @@
     },
     {
       "product": "cli",
-      "rid": "linux-x64",
-      "format": "AppImage",
-      "phases": ["upgrade", "uninstall", "in-app-apply"],
-      "exception": null
-    },
-    {
-      "product": "cli",
       "rid": "linux-arm64",
       "format": "zip",
       "phases": ["upgrade", "uninstall", "in-app-apply"],
@@ -202,13 +195,6 @@
       "product": "cli",
       "rid": "linux-arm64",
       "format": "rpm",
-      "phases": ["upgrade", "uninstall", "in-app-apply"],
-      "exception": null
-    },
-    {
-      "product": "cli",
-      "rid": "linux-arm64",
-      "format": "AppImage",
       "phases": ["upgrade", "uninstall", "in-app-apply"],
       "exception": null
     },

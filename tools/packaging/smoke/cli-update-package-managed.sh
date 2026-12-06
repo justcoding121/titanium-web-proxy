@@ -4,7 +4,7 @@
 # the install tree is unchanged (CLI does not emit InstallDirNotWritableMessage today).
 #
 # Usage:
-#   cli-update-package-managed.sh <candidate.deb> <candidate.zip> <candidate.AppImage> [version]
+#   cli-update-package-managed.sh <candidate.deb> <candidate.zip> [version]
 #   cli-update-package-managed.sh --self-test
 set -euo pipefail
 
@@ -29,14 +29,12 @@ fi
 
 deb="${1:?candidate deb}"
 zip="${2:?candidate zip}"
-appimage="${3:?candidate AppImage}"
-version="${4:-99.0.0-smoke}"
+version="${3:-99.0.0-smoke}"
 
 deb="$(cd "$(dirname "$deb")" && pwd)/$(basename "$deb")"
 zip="$(cd "$(dirname "$zip")" && pwd)/$(basename "$zip")"
-appimage="$(cd "$(dirname "$appimage")" && pwd)/$(basename "$appimage")"
 
-for f in "$deb" "$zip" "$appimage"; do
+for f in "$deb" "$zip"; do
   if [[ ! -f "$f" ]]; then
     echo "ASSERT: missing input $f" >&2
     exit 1
@@ -196,33 +194,5 @@ assert_deb_managed_update() {
   trap - EXIT
 }
 
-assert_appimage_managed_update() {
-  local work bin root baseline
-  work="$(mktemp -d)"
-  chmod +x "$appimage"
-  export APPIMAGE_EXTRACT_AND_RUN=1
-  (cd "$work" && "$appimage" --appimage-extract >/dev/null)
-  root="$work/squashfs-root"
-  bin="$root/usr/bin/titanium"
-  [[ -x "$bin" ]] || bin="$root/titanium"
-  if [[ ! -x "$bin" ]]; then
-    echo "ASSERT: AppImage extract missing titanium" >&2
-    exit 1
-  fi
-  baseline="$(sha256sum "$bin" | awk '{print $1}')"
-
-  start_local_feed "$zip" "$version"
-  trap stop_local_feed EXIT
-
-  run_unpriv_update "$bin" "$root" || true
-  wait_install_stable "$bin" "$baseline"
-
-  echo "AppImage package-managed update ok"
-  rm -rf "$work"
-  stop_local_feed
-  trap - EXIT
-}
-
 assert_deb_managed_update
-assert_appimage_managed_update
 echo "cli-update-package-managed ok"
