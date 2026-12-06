@@ -47,7 +47,7 @@ internal static partial class Http3OriginBridge
         ILogger logger,
         CancellationToken cancellationToken,
         Func<Response, CancellationToken, Task>? onInterimResponse = null,
-        Func<QuicStream, CancellationToken, Task>? copyRequestBody = null)
+        Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null)
     {
         var request = sessionArgs.HttpClient.Request;
         var sniHost = request.GetOriginHostPort(request.IsHttps ? 443 : 80).Host;
@@ -109,7 +109,7 @@ internal static partial class Http3OriginBridge
         ILogger logger,
         CancellationToken cancellationToken,
         Func<Response, CancellationToken, Task>? onInterimResponse = null,
-        Func<QuicStream, CancellationToken, Task>? copyRequestBody = null)
+        Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null)
     {
         var request = sessionArgs.HttpClient.Request;
         var (host, port) = request.GetOriginHostPort(443);
@@ -132,7 +132,7 @@ internal static partial class Http3OriginBridge
         ILogger logger,
         CancellationToken cancellationToken,
         Func<Response, CancellationToken, Task>? onInterimResponse,
-        Func<QuicStream, CancellationToken, Task>? copyRequestBody)
+        Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody)
     {
         var host = target.Host;
         var destinationPort = target.Port;

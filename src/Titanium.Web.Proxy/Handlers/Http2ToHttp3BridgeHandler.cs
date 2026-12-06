@@ -13,6 +13,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Http3.Qpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
@@ -307,7 +308,7 @@ public partial class ProxyServer
                 return;
             }
 
-            Func<System.Net.Quic.QuicStream, CancellationToken, Task>? copyRequestBody = null;
+            Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null;
             if (requestBodyChannel != null && !sessionArgs.HttpClient.Request.IsBodyRead)
             {
                 var request = sessionArgs.HttpClient.Request;

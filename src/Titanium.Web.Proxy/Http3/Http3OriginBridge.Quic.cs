@@ -64,7 +64,7 @@ internal static partial class Http3OriginBridge
         ILogger logger,
         CancellationToken cancellationToken,
         Func<Response, CancellationToken, Task>? onInterimResponse = null,
-        Func<QuicStream, CancellationToken, Task>? copyRequestBody = null)
+        Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null)
     {
         var request = sessionArgs.HttpClient.Request;
         var upStreamEndPoint = sessionArgs.HttpClient.UpStreamEndPoint ?? server.UpStreamEndPoint;
@@ -106,7 +106,7 @@ internal static partial class Http3OriginBridge
         {
         while (true)
         {
-        QuicStream? originStream = null;
+        Http3QuicStream? originStream = null;
         try
         {
             // Pass the session so ServerCertificateValidationCallback is honoured. The factory's
@@ -188,7 +188,7 @@ internal static partial class Http3OriginBridge
             originStream = await quicConn.OpenRequestStreamAsync(cancellationToken);
 
             // Do not start reading client DATA until the origin stream is open (stale-pool retry).
-            Func<QuicStream, CancellationToken, Task>? pendingCopy = null;
+            Func<Http3QuicStream, CancellationToken, Task>? pendingCopy = null;
             byte[]? body = null;
             if (copyRequestBody != null && !request.IsBodyRead && !request.BodyAvailable)
             {
@@ -221,7 +221,7 @@ internal static partial class Http3OriginBridge
                     completeWrites: true);
             }
 
-            // QuicStream WriteAsync may buffer; without Flush the peer can see the request hundreds of
+            // Http3QuicStream WriteAsync may buffer; without Flush the peer can see the request hundreds of
             // ms late, so always Flush on every OS (skipping it on macOS measurably lowered RPS). When HEADERS/DATA
             // already packed STREAM+FIN via completeWrites:true, CompleteWrites is a no-op / throw —
             // only finish the write side if it is still open (body copy path).
@@ -458,7 +458,7 @@ internal static partial class Http3OriginBridge
                 break;
             }
 
-            QuicStream streamToClient = originStream;
+            Http3QuicStream streamToClient = originStream;
             QuicServerConnection connToRelease = quicConn;
             originStream = null;
             quicConn = null;
@@ -718,7 +718,7 @@ internal static partial class Http3OriginBridge
             // When StreamBodyWriter owns the stream/connection, only that writer may release.
             // Calling pendingHandoffRelease here races EmitSyntheticResponseAsync / the bridge body
             // pump: ForwardOverQuicAsync returns before StreamBodyWriter runs, so an eager release
-            // disposes QuicStream under the reader (ObjectDisposedException → H2→H3 stream failure,
+            // disposes Http3QuicStream under the reader (ObjectDisposedException → H2→H3 stream failure,
             // observed on api.x.com 2026-10-01). Callers that replace the response without invoking
             // StreamBodyWriter must drain it to Stream.Null (see H2→H3 bridge After BeforeResponse).
             if (!streamHandedOff && quicConn != null)
@@ -760,7 +760,7 @@ internal static partial class Http3OriginBridge
         ILogger logger,
         CancellationToken cancellationToken,
         Func<SessionEventArgs> coldOpenSessionFactory,
-        QuicStream? clientStream)
+        Http3QuicStream? clientStream)
     {
         var request = fwd.Request;
         var sniHost = fwd.OriginAuthorityHost ?? "localhost";
@@ -812,7 +812,7 @@ internal static partial class Http3OriginBridge
         {
             while (true)
             {
-                QuicStream? originStream = null;
+                Http3QuicStream? originStream = null;
                 try
                 {
                     quicConn = await server.QuicConnectionPool.GetOrCreateAsync(
@@ -833,7 +833,7 @@ internal static partial class Http3OriginBridge
                     await Http3Frame.WriteAsync(originStream, Http3FrameType.Headers, encodedHeaders,
                         cancellationToken, completeWrites: true);
                     requestSent = true;
-                    // QuicStream WriteAsync may buffer; without Flush the peer can stall indefinitely under
+                    // Http3QuicStream WriteAsync may buffer; without Flush the peer can stall indefinitely under
                     // multiplex load on Linux and Windows, and skipping it on macOS lowered RPS. Keep Flush on
                     // every OS. completeWrites:true already sends the FIN.
                     await originStream.FlushAsync(cancellationToken);

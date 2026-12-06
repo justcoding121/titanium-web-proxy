@@ -101,6 +101,12 @@ Titanium.Web.Proxy.ProxyServer.BlockLoopbackDestinations.get -> bool
 Titanium.Web.Proxy.ProxyServer.BlockLoopbackDestinations.set -> void
 Titanium.Web.Proxy.ProxyServer.EnableHttpInterception.get -> bool
 Titanium.Web.Proxy.ProxyServer.EnableHttpInterception.set -> void
+Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips.get -> bool
+Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips.set -> void
+Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack.get -> bool
+Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack.set -> void
+Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack.get -> bool
+Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack.set -> void
 Titanium.Web.Proxy.ProxyServer.IgnoreServerCertificateErrors.get -> bool
 Titanium.Web.Proxy.ProxyServer.IgnoreServerCertificateErrors.set -> void
 Titanium.Web.Proxy.ProxyServer.TryEnableHttp3IfSupported() -> bool
@@ -611,4 +617,8 @@ static Titanium.Web.Proxy.Helpers.InstalledProxyCleanup.ForceClear() -> void
 Titanium.Web.Proxy.Helpers.LinuxInspectorProcess
 static Titanium.Web.Proxy.Helpers.LinuxInspectorProcess.IsRunning(string? procRoot = null) -> bool
 static Titanium.Web.Proxy.Helpers.InstalledProxyCleanup.TryForceClearWhenOwned() -> bool
+Titanium.Web.Proxy.ProxyServer.ClientNoDelay.get -> bool?
+Titanium.Web.Proxy.ProxyServer.ClientNoDelay.set -> void
+Titanium.Web.Proxy.ProxyServer.OriginNoDelay.get -> bool?
+Titanium.Web.Proxy.ProxyServer.OriginNoDelay.set -> void
 static Titanium.Web.Proxy.Network.CertificateManager.RemoveLinuxBrowserCaPolicy(string? home = null) -> bool

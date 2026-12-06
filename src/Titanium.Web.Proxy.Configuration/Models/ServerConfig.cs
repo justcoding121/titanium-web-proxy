@@ -41,6 +41,26 @@ public sealed class ServerConfig
 
     public bool? EnableHttp3 { get; set; }
 
+    /// <summary>
+    ///     When true, sets both <c>UseManagedTlsStack</c> and <c>UseManagedQuicStack</c>.
+    ///     <see cref="ManagedTls"/> and <see cref="ManagedQuic"/> override this per protocol.
+    ///     Null leaves the library default, which is off.
+    /// </summary>
+    public bool? ManagedStack { get; set; }
+
+    /// <summary>Overrides <see cref="ManagedStack"/> for TLS. Null inherits the umbrella, then the library default.</summary>
+    public bool? ManagedTls { get; set; }
+
+    /// <summary>Overrides <see cref="ManagedStack"/> for QUIC. Null inherits the umbrella, then the library default.</summary>
+    public bool? ManagedQuic { get; set; }
+
+    /// <summary>
+    ///     Allows the managed stacks to start while FIPS mode is on. The managed stack then uses only FIPS-approved
+    ///     algorithms, so a browser fingerprint will not match, and it is not a FIPS-validated module.
+    ///     <c>TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1</c> is the same switch for library callers.
+    /// </summary>
+    public bool? ManagedStackFipsOverride { get; set; }
+
     public bool? EnableRfc8441 { get; set; }
 
     /// <summary>
@@ -316,6 +336,10 @@ public sealed class PoolingConfig
     public int? MaxConcurrentClientConnections { get; set; }
 
     public bool? NoDelay { get; set; }
+
+    public bool? ClientNoDelay { get; set; }
+
+    public bool? OriginNoDelay { get; set; }
 
     public bool? EnableTcpKeepAlive { get; set; }
 

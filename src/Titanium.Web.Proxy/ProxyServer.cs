@@ -193,6 +193,7 @@ public partial class ProxyServer : IDisposable
             userTrustRootCertificate, machineTrustRootCertificate, trustRootCertificateAsAdmin, logger,
             () => ResourceLimits.MaxCertificateCacheEntries,
             () => ResourceLimits.MaxCertificateDiskCacheEntries);
+        ApplyManagedStackSuiteSwitch();
     }
 
     /// <summary>
@@ -216,7 +217,11 @@ public partial class ProxyServer : IDisposable
                 return existing;
             }
 
-            var created = new Routing.MirrorDispatcher();
+            var created = new Routing.MirrorDispatcher
+            {
+                ManagedTls = () => UseManagedTlsStack,
+                ManagedTlsOptions = ManagedTlsOptions,
+            };
             var raced = Interlocked.CompareExchange(ref mirrorDispatcher, created, null);
             if (raced is not null)
             {
@@ -990,6 +995,24 @@ public partial class ProxyServer : IDisposable
     ///     Defaults to true, no nagle algorithm is used.
     /// </summary>
     public bool NoDelay { get; set; } = true;
+
+    /// <summary>
+    ///     Overrides <see cref="NoDelay" /> for sockets accepted from clients (the client-facing role).
+    ///     <see langword="null" /> (the default) uses <see cref="NoDelay" />. Set to <see langword="false" /> to let
+    ///     the kernel coalesce back-to-back small writes toward a client; set to <see langword="true" /> to keep
+    ///     a latency-sensitive client leg unbuffered when <see cref="NoDelay" /> is false.
+    /// </summary>
+    public bool? ClientNoDelay { get; set; }
+
+    /// <summary>
+    ///     Overrides <see cref="NoDelay" /> for sockets this proxy opens to origins or upstream proxies (the
+    ///     origin-facing role). <see langword="null" /> (the default) uses <see cref="NoDelay" />.
+    /// </summary>
+    public bool? OriginNoDelay { get; set; }
+
+    internal bool EffectiveClientNoDelay => ClientNoDelay ?? NoDelay;
+
+    internal bool EffectiveOriginNoDelay => OriginNoDelay ?? NoDelay;
 
     /// <summary>
     ///     Seconds client/server connection are to be kept alive when waiting for read/write to complete.
@@ -2072,7 +2095,7 @@ public partial class ProxyServer : IDisposable
     private static readonly TimeSpan ProxyProtocolReadTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    ///     Applies <see cref="NoDelay" /> and arms the zero-byte read. Returns false after disposing the
+    ///     Applies <see cref="EffectiveClientNoDelay" /> and arms the zero-byte read. Returns false after disposing the
     ///     socket and releasing the admission slot when the socket is already unusable.
     /// </summary>
     private bool TryArmAcceptedClient(Socket tcpClient, ProxyEndPoint endPoint, CancellationToken cancellationToken,
@@ -2080,7 +2103,7 @@ public partial class ProxyServer : IDisposable
     {
         try
         {
-            tcpClient.NoDelay = NoDelay;
+            tcpClient.NoDelay = EffectiveClientNoDelay;
         }
         catch (Exception ex)
         {

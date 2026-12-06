@@ -125,6 +125,26 @@ internal static class ChunkedTrailerHelper
     }
 
     /// <summary>
+    ///     Appends the same bytes <see cref="WriteTrailingHeadersAsync" /> writes (the trailer block, then the
+    ///     terminating blank line) to a header builder so a buffered chunked message leaves in one write.
+    /// </summary>
+    /// <exception cref="ProxyHttpException">
+    ///     <paramref name="trailingHeaders" /> contains a header field that is forbidden in a trailer.
+    /// </exception>
+    internal static void AppendTrailingHeaders(HeaderBuilder builder, HeaderCollection? trailingHeaders)
+    {
+        if (trailingHeaders != null)
+            foreach (var header in trailingHeaders)
+            {
+                EnsureTrailerFieldPermitted(header.Name);
+                builder.Write($"{header.Name}: {header.Value}");
+                builder.WriteLine();
+            }
+
+        builder.WriteLine();
+    }
+
+    /// <summary>
     ///     Writes previously-collected raw trailer lines (see <paramref name="rawLines" /> in
     ///     <see cref="ReadTrailingHeaders" />) verbatim, followed by the terminating blank line. Used by a
     ///     pure pass-through relay to preserve the origin's exact trailer bytes/order instead of

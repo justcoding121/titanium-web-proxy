@@ -12,6 +12,7 @@ using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Inspector.Services;
@@ -261,6 +262,15 @@ public sealed class InterceptionService : IDisposable
     /// <summary>HTTP/3 toward servers for new connections. Applied by <see cref="ApplyHttpProtocols"/>.</summary>
     public bool PreferHttp3 { get; set; } = true;
 
+    /// <summary>Managed TLS and QUIC for the next start. Off unless the setting says otherwise.</summary>
+    public bool PreferManagedStack { get; set; }
+
+    /// <summary>FIPS detector. Tests replace it and restore <see cref="FipsEnvironment.IsEnabled"/>.</summary>
+    internal static Func<bool> FipsEnabled { get; set; } = FipsEnvironment.IsEnabled;
+
+    /// <summary>Why the platform stack was kept. Null when the managed stack was applied or not requested.</summary>
+    public string? ManagedStackReason { get; private set; }
+
     /// <summary>Outbound TLS mask. <see cref="System.Security.Authentication.SslProtocols.None"/> keeps the engine default.</summary>
     public System.Security.Authentication.SslProtocols OutboundTlsProtocols { get; set; }
 
@@ -404,6 +414,7 @@ public sealed class InterceptionService : IDisposable
         // Explicit trust flags: do not silently install into the user store on start.
         // Callers must InstallRootCertificate (or set AutoTrustRootOnStart) so UI can report success/failure.
         _proxy = new ProxyServer(userTrustRootCertificate: false, machineTrustRootCertificate: false);
+        ApplyManagedStack();
         ApplyLoggingOptions(_loggingSettings);
         _proxy.EnableHttpInterception = true;
         _proxy.EnableRequestTimingCapture = true;
@@ -510,6 +521,45 @@ public sealed class InterceptionService : IDisposable
         Http3Enabled = _proxy.SetHttp3Enabled(PreferHttp3);
         _proxy.EnableConnectionPool = ReuseServerConnections;
         _proxy.SupportedServerSslProtocols = OutboundTlsProtocols;
+    }
+
+    /// <summary>
+    /// Apply the managed stacks before <see cref="ProxyServer.Start"/>. A running proxy is left alone.
+    /// </summary>
+    public void ApplyManagedStack()
+    {
+        ManagedStackReason = null;
+        if (_proxy is null || _proxy.ProxyRunning)
+        {
+            return;
+        }
+
+        if (string.Equals(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK"), "0", StringComparison.Ordinal))
+        {
+            ManagedStackReason = "TITANIUM_MANAGED_STACK=0";
+            return;
+        }
+
+        if (FipsEnabled())
+        {
+            ManagedStackReason = "FIPS";
+            return;
+        }
+
+        if (!PreferManagedStack)
+        {
+            return;
+        }
+
+        try
+        {
+            _proxy.UseManagedTlsStack = true;
+            _proxy.UseManagedQuicStack = true;
+        }
+        catch (NotSupportedException ex)
+        {
+            ManagedStackReason = ex.Message;
+        }
     }
 
     /// <summary>Apply or refresh logging from Inspector settings (safe while running).</summary>
