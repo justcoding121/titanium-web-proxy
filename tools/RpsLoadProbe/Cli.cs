@@ -51,6 +51,8 @@ internal static class Cli
         string? armNameExcludes = null;
         var printArms = false;
         var printGroups = false;
+        var excludeMacOsTls13 = false;
+        string? forOs = null;
         string? armGroupKey = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -237,6 +239,15 @@ internal static class Cli
                     if (command == null)
                         command = "ramp";
                     break;
+                case "--exclude-macos-tls13":
+                    // Shorthand for --for-os macos; --print-groups keeps its 2-column output.
+                    excludeMacOsTls13 = true;
+                    break;
+                case "--for-os":
+                    forOs = RequireValue(args, ref i, "--for-os").Trim();
+                    if (forOs.Length == 0)
+                        return Fail("--for-os must name an OS (macos)");
+                    break;
                 default:
                     ProbeLog.Error($"Unknown argument: {args[i]}");
                     PrintHelp();
@@ -283,7 +294,7 @@ internal static class Cli
                     originHttpsExtraPorts, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "serve" => RunServe(modeText, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "ramp" => RunRamp(modeText, nginxPath, haproxyPath, envoyPath, resultsDir, concurrency, warmupSec, durationSec,
-                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, armTimeoutMin, cts.Token),
+                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, cts.Token),
                 _ => Fail("Required: --serve | --serve-origin | --serve-proxy | --ramp")
             };
         }
@@ -337,7 +348,8 @@ internal static class Cli
     private static int RunRamp(string? modeText, string? nginxPath, string? haproxyPath, string? envoyPath,
         string? resultsDir, List<int> concurrency, int warmupSec, int durationSec, int? maxCachedConnections,
         int repeats, WorkloadOptions workload, bool stopOnSloFail, (int Index, int Count)? armShard,
-        string? armGroupKey, string? armNameContains, string? armNameExcludes, bool printArms, bool printGroups, int? armTimeoutMin, CancellationToken ct)
+        string? armGroupKey, string? armNameContains, string? armNameExcludes, bool printArms, bool printGroups,
+        bool excludeMacOsTls13, string? forOs, int? armTimeoutMin, CancellationToken ct)
     {
         if (modeText == null || !TryParseMode(modeText, out var mode))
             return Fail("Required: --ramp --mode <see --help>");
@@ -367,7 +379,15 @@ internal static class Cli
         if (printGroups)
         {
             // Tab-separated: <group-key>\t<arm-count>. Stdout only; ProbeLog lines start with '['.
-            foreach (var (key, armCount) in RampOrchestrator.ListArmGroups(options))
+            // --for-os macos (or --exclude-macos-tls13) drops the rows that need macOS TCP TLS 1.3
+            // (dotnet/runtime#138774) so the suite reuses ComparisonGroup.KeyUsesTcpTls instead of
+            // duplicating wire regexes in PowerShell.
+            var excludeMacTcpTls = excludeMacOsTls13
+                || string.Equals(forOs, "macos", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(forOs, "mac", StringComparison.OrdinalIgnoreCase);
+            if (forOs != null && !excludeMacTcpTls)
+                return Fail($"--for-os supports only 'macos' (got '{forOs}')");
+            foreach (var (key, armCount) in RampOrchestrator.ListArmGroups(options, excludeMacTcpTls))
                 Console.WriteLine($"{key}\t{armCount}");
             return 0;
         }
@@ -1037,6 +1057,9 @@ internal static class Cli
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
+              --for-os macos          With --print-groups: omit rows that need macOS TCP TLS 1.3
+                                      (blocked upstream by dotnet/runtime#138774)
+              --exclude-macos-tls13   Alias of --for-os macos for --print-groups
             """);
     }
 }

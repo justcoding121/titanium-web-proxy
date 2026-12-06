@@ -42,6 +42,64 @@ internal static class ComparisonGroup
         return suffix == null ? wire : wire + suffix;
     }
 
+    /// <summary>
+    /// Wire legs that terminate TCP TLS with <c>SslStream</c>. A leg that is neither cleartext
+    /// (<c>h1c</c> / <c>h2c</c>) nor QUIC (<c>h3</c>) is one of these.
+    /// </summary>
+    private static readonly HashSet<string> TcpTlsLegs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "h1tls", "h2tls"
+    };
+
+    /// <summary>
+    /// True when the comparison group (wiki row) opens TCP TLS on either leg, i.e. the row
+    /// cannot run where <c>SslStream</c> TLS 1.3 is broken (macOS .NET 11, dotnet/runtime#138774).
+    /// Cleartext TCP rows (<c>h1c</c>, <c>h2c</c>, <c>http-mitm</c>, <c>origin-direct</c>) and every
+    /// HTTP/3 row (QUIC runs on libmsquic, not <c>Network.framework</c> <c>SslStream</c>) stay false.
+    /// </summary>
+    public static bool KeyUsesTcpTls(string groupKey)
+    {
+        if (string.IsNullOrWhiteSpace(groupKey))
+            return false;
+
+        var key = groupKey.Trim();
+
+        // Edition rows are named after the feature, not the wire, so classify from their arms.
+        // They run on Linux only, but the source of truth still has to answer correctly.
+        if (TryEditionArms(key, out var editionArms))
+        {
+            return editionArms.Any(name =>
+                name.Contains("-tls", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("tlsterm", StringComparison.OrdinalIgnoreCase));
+        }
+
+        var suffix = ExtractWorkloadSuffix(key);
+        var wire = suffix == null ? key : key[..^suffix.Length];
+
+        // A CONNECT MITM row and every unary-gRPC row terminate TLS on the client leg.
+        if (wire.Equals("https-connect", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (wire.StartsWith("grpc-unary", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // Explicit cleartext proxy row: both legs are plain HTTP/1.
+        if (wire.Equals("http-mitm", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var dash = wire.IndexOf('-');
+        if (dash > 0)
+        {
+            var client = wire[..dash];
+            var origin = wire[(dash + 1)..];
+            return TcpTlsLegs.Contains(client) || TcpTlsLegs.Contains(origin);
+        }
+
+        // Non-wire keys are enum names from the edition / CLI modes and name their TLS terminate.
+        return wire.Contains("Tls", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>True when one arm of the mode opens TCP TLS on either leg.</summary>
+    public static bool ArmUsesTcpTls(ProbeMode mode, string armName) => KeyUsesTcpTls(Key(mode, armName));
+
     public static string? ExtractWorkloadSuffix(string armName)
     {
         foreach (var suffix in WorkloadSuffixes)

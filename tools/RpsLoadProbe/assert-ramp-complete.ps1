@@ -33,6 +33,15 @@ if ($expected.Count -eq 0) {
         Write-Host "No arms after exclude '$ArmExcludes' for mode $Mode shard '$ArmShard' - skip OK."
         return
     }
+    # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774), so a TLS-only
+    # mode/shard resolves to zero arms there. That is the expected outcome, not a failure.
+    # Only 1/true re-enables the arms (the workflow may set the variable to '0').
+    $allowMacTls13 = $env:TWP_RPS_ALLOW_MACOS_TLS13 -in @('1', 'true', 'True')
+    if ($IsMacOS -and -not $allowMacTls13) {
+        Write-Host ("skip OK: no runnable arms for mode $Mode shard '$ArmShard' on macOS - every arm needs " +
+            'TCP TLS 1.3, blocked upstream by dotnet/runtime#138774 (set TWP_RPS_ALLOW_MACOS_TLS13=1 to re-test).')
+        return
+    }
     throw "No arms resolved for mode $Mode shard '$ArmShard'. A row with no runnable arms is a failure."
 }
 

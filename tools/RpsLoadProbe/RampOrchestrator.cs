@@ -417,15 +417,53 @@ internal static class RampOrchestrator
     /// host's QUIC support. The group list must be host-independent: the suite's prep job runs before
     /// libmsquic is installed, and dropping HTTP/3 groups there silently skips those wiki rows on every
     /// OS. The legs apply the real capability filters when they run.
+    /// With <paramref name="excludeMacOsTcpTls"/>, rows that need TCP TLS 1.3
+    /// (<see cref="ComparisonGroup.KeyUsesTcpTls"/>) are omitted so the suite can compute the macOS
+    /// matrix from this single source of truth instead of duplicating wire regexes in PowerShell.
     /// </summary>
-    public static IReadOnlyList<(string Key, int ArmCount)> ListArmGroups(RampOptions options)
+    public static IReadOnlyList<(string Key, int ArmCount)> ListArmGroups(RampOptions options,
+        bool excludeMacOsTcpTls = false)
     {
         if (options.Mode == ProbeMode.CompareEditions)
-            return ComparisonGroup.ListEditionGroups();
+        {
+            return ComparisonGroup.ListEditionGroups()
+                .Where(g => !excludeMacOsTcpTls || !ComparisonGroup.KeyUsesTcpTls(g.Key))
+                .ToList();
+        }
 
-        return ComparisonGroup.ListGroups(ListArms(options, applySelection: false, filterQuic: false),
-            a => ComparisonGroup.Key(a.Mode, a.Name));
+        var arms = ListArms(options, applySelection: false, filterQuic: false);
+        if (excludeMacOsTcpTls)
+            arms = arms.Where(a => !ComparisonGroup.ArmUsesTcpTls(a.Mode, a.Name)).ToList();
+
+        return ComparisonGroup.ListGroups(arms, a => ComparisonGroup.Key(a.Mode, a.Name));
     }
+
+    /// <summary>
+    /// macOS .NET 11 TCP TLS 1.3 runs on <c>Network.framework</c> (<c>UseNetworkFramework</c>), which
+    /// cannot sustain concurrent handshakes (about one or two per process) and can crash the origin in
+    /// <c>SafeDeleteNwContext</c> on a TCP RST. Both are upstream: dotnet/runtime#138774. Setting
+    /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
+    /// Cleartext TCP and HTTP/3 (libmsquic) arms are unaffected and keep running.
+    /// </summary>
+    internal static bool IsMacOsTcpTlsBlocked() =>
+        OperatingSystem.IsMacOS() && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
+
+    private static bool IsEnvTrue(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        return !string.IsNullOrWhiteSpace(value)
+            && value.Trim() is "1" or "true" or "True";
+    }
+
+    /// <summary>Drop the arms whose rows need macOS TCP TLS 1.3. Returns how many were removed.</summary>
+    private static int RemoveMacOsTcpTlsArms(List<ArmSpec> arms) =>
+        arms.RemoveAll(a => ComparisonGroup.ArmUsesTcpTls(a.Mode, a.Name));
+
+    private static void LogMacOsTcpTlsSkip(int removed) =>
+        ProbeLog.Info(
+            $"macOS .NET 11 TCP TLS 1.3 is blocked upstream by https://github.com/dotnet/runtime/issues/138774 " +
+            $"— skipping {removed} arm(s) that use SslStream TLS; set TWP_RPS_ALLOW_MACOS_TLS13=1 to re-test. " +
+            "Cleartext TCP and HTTP/3 arms keep running.");
 
     private static List<ArmSpec> ListArms(RampOptions options, bool applySelection, bool filterQuic = true)
     {
@@ -459,6 +497,15 @@ internal static class RampOrchestrator
                 && !PeerWire.IsHttp3ClientOrOrigin(a.Mode)).ToList();
         }
 
+        // Host capability filter (not --print-groups): the suite prep job must still list every
+        // group, while a macOS leg drops the rows that cannot run on this host.
+        if (filterQuic && IsMacOsTcpTlsBlocked())
+        {
+            var removed = RemoveMacOsTcpTlsArms(arms);
+            if (removed > 0)
+                LogMacOsTcpTlsSkip(removed);
+        }
+
         arms = MoveNginxArmsLastWithinGroups(arms);
 
         if (!applySelection)
@@ -490,7 +537,8 @@ internal static class RampOrchestrator
         Directory.CreateDirectory(options.ResultsDir);
         var stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         var csvPath = Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.csv");
-        TlsParityProbe.SetSidecarPath(Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.tls.tsv"));
+        var tlsSidecarPath = Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.tls.tsv");
+        TlsParityProbe.SetSidecarPath(tlsSidecarPath);
 
         string? nginxVersion = null;
         var nginxExe = NginxHost.ResolveNginxExecutable(options.NginxPath);
@@ -567,6 +615,14 @@ internal static class RampOrchestrator
                 ProbeLog.Info("QuicListener is not supported on this host — skipping HTTP/3 arms.");
         }
 
+        var macTcpTlsSkipped = 0;
+        if (IsMacOsTcpTlsBlocked())
+        {
+            macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
+            if (macTcpTlsSkipped > 0)
+                LogMacOsTcpTlsSkip(macTcpTlsSkipped);
+        }
+
         arms = MoveNginxArmsLastWithinGroups(arms);
 
         if (options.ArmShard is { } shard)
@@ -605,6 +661,22 @@ internal static class RampOrchestrator
 
         if (arms.Count == 0)
         {
+            if (macTcpTlsSkipped > 0)
+            {
+                ProbeLog.Info(
+                    "skip OK (blocked on macOS by upstream dotnet/runtime#138774): every arm for this mode/" +
+                    "shard needs TCP TLS 1.3 on macOS .NET 11. Cleartext TCP and HTTP/3 arms run on macOS.");
+                // No CSV: the leg has nothing to measure, and the gate steps detect the empty run
+                // from the missing file plus a successful ramp/completeness outcome. The writer is
+                // still open here (await using), so dispose before deleting the empty header-only file.
+                await csv.DisposeAsync().ConfigureAwait(false);
+                if (File.Exists(csvPath))
+                    File.Delete(csvPath);
+                if (File.Exists(tlsSidecarPath))
+                    File.Delete(tlsSidecarPath);
+                return 0;
+            }
+
             // CompareHaproxySmoke on Windows: HAProxy unavailable is the expected outcome (skip).
             if (options.Mode is ProbeMode.CompareHaproxySmoke && haproxyExe == null)
             {
