@@ -755,11 +755,15 @@ internal static partial class UpdateCommand
         // Plus is PolyForm Noncommercial, so agreement is a condition of installing it. Gate before
         // any download, and only once a package exists: a user who has not agreed must not receive
         // a copy of the software, and a missing package is reported on its own.
+        //
+        // Refusals go to stderr because they are errors: a script that pipes stdout must still see
+        // why the install did not happen, and `update --plus` exits non-zero.
         var license = PlusLicense.Evaluate(
             acceptFlag: LicenseAcceptRequested,
             alreadyAccepted: PlusLicense.IsAccepted(CliIdentityPath),
             interactive: PlusLicense.IsInteractive(),
             write: AsyncConsole.WriteLine,
+            writeError: AsyncConsole.WriteError,
             confirm: PlusLicense.Confirm);
         if (!license.Proceed)
         {

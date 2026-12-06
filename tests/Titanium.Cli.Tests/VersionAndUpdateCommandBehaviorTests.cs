@@ -421,7 +421,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", manifest);
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "No Plus package on channel stable");
