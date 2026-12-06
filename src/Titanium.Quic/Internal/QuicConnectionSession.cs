@@ -609,6 +609,33 @@ internal sealed class QuicConnectionSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// Queues a write and, when <paramref name="completeWrites"/> is set, the end of the stream in the same STREAM frame, so
+    /// payload and FIN leave in one packet instead of a data packet followed by a zero-length FIN-only packet.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void Send(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites)
+    {
+        lock (_gate)
+        {
+            if (_core.IsClosed)
+            {
+                string why = _core.ClosedByStatelessReset
+                    ? "a stateless reset"
+                    : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+                throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+            }
+
+            _core.ObserveTime(TimeProvider.System.GetUtcNow());
+            int queued = _core.SendStream(streamId, data, completeWrites);
+            _pathProbeBytes += queued;
+            if (queued != data.Length && !_core.StreamSendBlocked)
+            {
+                throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+            }
+        }
+    }
+
     // A flush with nothing queued is the common case after a datagram. The first drain runs here, so that case never
     // builds an async state machine, and the state machine only starts once there is a datagram to send.
     internal ValueTask FlushAsync()

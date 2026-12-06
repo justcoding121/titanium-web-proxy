@@ -58,6 +58,7 @@ Titanium.Quic.ManagedQuicStream.CompleteWrites() -> void
 Titanium.Quic.ManagedQuicStream.CompleteWritesAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicStream.Id.get -> long
 Titanium.Quic.ManagedQuicStream.Type.get -> System.Net.Quic.QuicStreamType
+Titanium.Quic.ManagedQuicStream.WriteAsync(System.ReadOnlyMemory<byte> buffer, bool completeWrites, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 override Titanium.Quic.ManagedQuicStream.CanRead.get -> bool
 override Titanium.Quic.ManagedQuicStream.CanSeek.get -> bool
 override Titanium.Quic.ManagedQuicStream.CanWrite.get -> bool
