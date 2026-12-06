@@ -1,7 +1,7 @@
 # Conformance and resilience program
 
 What is checked, where it runs, and where the known gaps are written down. The workflows are
-`.github/workflows/conformance.yml` (parser, chaos, h2spec, Autobahn, real peer) and `.github/workflows/soak.yml`.
+`.github/workflows/conformance.yml` (parser, chaos, h2spec, Autobahn, real peer, tlsfuzzer, TLS-Anvil, h3spec, QUIC interop, BoGo) and `.github/workflows/soak.yml`.
 
 | Area | What | Where | When |
 |---|---|---|---|
@@ -13,6 +13,12 @@ What is checked, where it runs, and where the known gaps are written down. The w
 | WebSocket conformance | Autobahn|Testsuite client cases through a reverse listener | `conformance.yml` job `autobahn`, allow-list `autobahn-known.txt` | nightly + dispatch |
 | Real peer | reverse listener in front of a stock nginx container; compares the proxy with the peer | `conformance.yml` job `real-peer` | nightly + dispatch |
 | Soak | 60 minutes of constant reverse-proxy load with error, memory and fd gates | `soak.yml` (RpsLoadProbe) | nightly + dispatch |
+| Managed handshake soak | 30 minutes of TLS handshakes and 30 minutes of QUIC connections. The job sets `TITANIUM_SOAK_SECONDS=1800`; both tests return Inconclusive when it is unset. | `soak.yml` job `managed-handshake-soak` | nightly + dispatch; not started |
+| tlsfuzzer | `test-tls13-conversation.py` against the loopback TLS probe | `conformance.yml` job `tlsfuzzer` | nightly + dispatch |
+| TLS-Anvil | Feature scan, then `sendEmptyRecordFinished` (scored succeeded; the tool still does not parse a fatal alert). The 27-template run is not this job. | `conformance.yml` job `tls-anvil` | nightly + dispatch |
+| h3spec | v0.1.15 against the loopback HTTP/3 probe (86 examples, 77 failures, 5 pending) | `conformance.yml` job `h3spec` | nightly + dispatch |
+| QUIC interop | Handshake case: quic-go client downloads two files from the loopback HTTP/0.9 server | `conformance.yml` job `quic-interop` | nightly + dispatch |
+| BoGo | TLS 1.3 server slice against BoringSSL `a003590712db` (49 passed, 248 failed, 7821 unimplemented) | `conformance.yml` job `bogo` | nightly + dispatch |
 
 ## Existing coverage that these jobs rely on
 
@@ -68,4 +74,4 @@ h2spec -h 127.0.0.1 -p 9101 -j report.xml
 
 Documented at the top of `soak.yml`: zero-ish errors and the probe's own SLO verdict, bounded RSS growth between the
 first and last third of the window, bounded file-descriptor growth, and a live proxy at the end. Throughput is recorded
-and not gated.
+and not gated. The `managed-handshake-soak` job is separate: it runs the existing 30 minute TLS and QUIC tests and does not change the reverse-proxy window.
