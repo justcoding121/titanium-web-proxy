@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Runtime.Versioning;
 using Titanium.Cli.Updates;
 using Titanium.Web.Proxy.Abstractions.Plugins;
 using Titanium.Web.Proxy.Abstractions.Updates;
@@ -133,6 +134,7 @@ internal static class PlusLoader
     ///     as much as the directory: a group-writable DLL can be replaced in place even in a 0755
     ///     directory.
     /// </summary>
+    [SupportedOSPlatform("linux")]
     private static void ClearGroupWrite(string path, bool isDirectory)
     {
         try
