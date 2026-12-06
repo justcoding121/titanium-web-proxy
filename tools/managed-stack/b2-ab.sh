@@ -19,7 +19,11 @@ OUT="${1:?usage: b2-ab.sh OUT ARM PAIRS}"
 ARM="${2:?usage: b2-ab.sh OUT ARM PAIRS}"
 PAIRS="${3:-3}"
 DOTNET="$HOME/.dotnet/dotnet"
-PROBE="$HOME/work/twp/tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll"
+
+# PROBE_A / PROBE_B select the probe binary for each side, so the two sides can be two builds of the
+# same tree (a baseline worktree and the candidate). Both default to the current tree's Release probe.
+PROBE_A="${PROBE_A:-$HOME/work/twp/tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll}"
+PROBE_B="${PROBE_B:-$PROBE_A}"
 DUR=6
 WARM=2
 CONC=64
@@ -68,13 +72,13 @@ snmp6() {
   echo "$in $rcv $err"
 }
 
-run_one() { # SIDE DIR
-  local side="$1" dir="$2"
+run_one() { # SIDE PROBE DIR
+  local side="$1" probe="$2" dir="$3"
   mkdir -p "$dir"
   local extra=""
   [ "$side" = mgd ] && extra="--managed-stack"
   # shellcheck disable=SC2086
-  "$DOTNET" "$PROBE" --ramp --mode "$ARM" $extra \
+  "$DOTNET" "$probe" --ramp --mode "$ARM" $extra \
     --concurrency "$CONC" --warmup-sec "$WARM" --duration-sec "$DUR" \
     --repeats 1 --no-stop-on-slo-fail --results-dir "$dir/csv" > "$dir/probe.log" 2>&1 &
   local ppid=$! n=0
@@ -115,7 +119,9 @@ for pair in $(seq 1 "$PAIRS"); do
     dir="$OUT/$ARM-$side-p$pair"
     say "pair $pair side $side"
     idle_gate || continue
-    run_one "$side" "$dir"
+    probe="$PROBE_A"
+    [ "$side" = mgd ] && probe="$PROBE_B"
+    run_one "$side" "$probe" "$dir"
     sleep 6
   done
 done
