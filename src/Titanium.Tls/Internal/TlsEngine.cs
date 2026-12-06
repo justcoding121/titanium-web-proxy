@@ -1,0 +1,1029 @@
+using System;
+using System.Buffers;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Titanium.Tls;
+
+internal enum TlsRole
+{
+    Client = 0,
+    Server = 1,
+}
+
+internal enum TlsEngineState
+{
+    Start = 0,
+    WaitServerHelloOrHrr = 1,
+    WaitCertificateRequestOrCertificate = 11,
+    WaitEncryptedExtensions = 2,
+    WaitCertificate = 3,
+    WaitCertificateDecision = 4,
+    WaitCertificateVerify = 5,
+    WaitClientHello = 6,
+    WaitClientHelloDecision = 7,
+    WaitClientCertificate = 12,
+    WaitClientCertificateVerify = 13,
+    WaitClientCertificateDecision = 14,
+    WaitFinished = 8,
+    Connected = 9,
+    Closed = 10,
+}
+
+internal enum TlsEventKind
+{
+    ClientHelloReceived = 1,
+    ServerCertificateReceived = 2,
+    HandshakeCompleted = 3,
+    PeerAlert = 4,
+    NeedMoreData = 5,
+    TicketReceived = 6,
+    KeyUpdateRequired = 7,
+    ClientCertificateReceived = 8,
+}
+
+internal readonly struct TlsEvent
+{
+    internal TlsEventKind Kind { get; init; }
+
+    internal byte Alert { get; init; }
+}
+
+/// <summary>Bytes to write and events from one <see cref="TlsEngine.Advance"/> or Resume call.</summary>
+internal sealed class TlsOutput
+{
+    // A 0-RTT flight carries the ClientHello plus up to 16 KiB of early records. The ordinary handshake stays well under 16 KiB.
+    private const int MaxBytes = 32768;
+    private byte[] _bytes = [];
+    private readonly TlsEvent[] _events = new TlsEvent[8];
+    private readonly TlsSegment[] _segments = new TlsSegment[8];
+    private int _length;
+    private int _eventCount;
+    private int _segmentCount;
+
+    private struct TlsSegment
+    {
+        internal int Level;
+
+        internal int Offset;
+
+        internal int Length;
+    }
+
+    internal ReadOnlySpan<byte> Bytes => _bytes.AsSpan(0, _length);
+
+    internal ReadOnlyMemory<byte> WrittenMemory => _bytes.AsMemory(0, _length);
+
+    internal int EventCount => _eventCount;
+
+    internal TlsEvent Event(int index) => _events[index];
+
+    internal void Clear()
+    {
+        _length = 0;
+        _eventCount = 0;
+        _segmentCount = 0;
+    }
+
+    internal void Release()
+    {
+        if (_bytes.Length > 0)
+        {
+            // A socket keeps a reference to the last buffer a write used. Returning the buffer to the
+            // shared pool means that reference costs an idle connection nothing.
+            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+            _bytes = [];
+        }
+
+        Clear();
+    }
+
+    internal int SegmentCount => _segmentCount;
+
+    internal (int Level, int Offset, int Length) Segment(int index)
+    {
+        TlsSegment segment = _segments[index];
+        return (segment.Level, segment.Offset, segment.Length);
+    }
+
+    internal void AddDatagram(int level, ReadOnlySpan<byte> bytes)
+    {
+        int start = _length;
+        AddBytes(bytes);
+        if (_segmentCount > 0)
+        {
+            TlsSegment previous = _segments[_segmentCount - 1];
+            if (previous.Level == level && previous.Offset + previous.Length == start)
+            {
+                previous.Length += bytes.Length;
+                _segments[_segmentCount - 1] = previous;
+                return;
+            }
+        }
+
+        if (_segmentCount == _segments.Length)
+        {
+            throw new TlsProtocolViolation("The engine produced more datagram segments than the stub buffer holds.");
+        }
+
+        _segments[_segmentCount++] = new TlsSegment { Level = level, Offset = start, Length = bytes.Length };
+    }
+
+    internal void AddBytes(ReadOnlySpan<byte> bytes)
+    {
+        Ensure(_length + bytes.Length);
+        bytes.CopyTo(_bytes.AsSpan(_length));
+        _length += bytes.Length;
+    }
+
+    private void Ensure(int length)
+    {
+        if (length > MaxBytes)
+        {
+            throw new TlsProtocolViolation("The engine produced more output than the stub buffer holds.");
+        }
+
+        if (_bytes.Length >= length)
+        {
+            return;
+        }
+
+        int size = _bytes.Length == 0 ? 256 : _bytes.Length;
+        while (size < length)
+        {
+            size *= 2;
+        }
+
+        byte[] next = ArrayPool<byte>.Shared.Rent(size);
+        if (_length > 0)
+        {
+            _bytes.AsSpan(0, _length).CopyTo(next);
+        }
+
+        if (_bytes.Length > 0)
+        {
+            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+        }
+
+        _bytes = next;
+    }
+
+    internal void AddEvent(TlsEventKind kind, byte alert = 0)
+    {
+        if (_eventCount == _events.Length)
+        {
+            throw new TlsProtocolViolation("The engine produced more events than the stub buffer holds.");
+        }
+
+        _events[_eventCount++] = new TlsEvent { Kind = kind, Alert = alert };
+    }
+}
+
+/// <summary>
+/// Sans-IO handshake driver. The client completes a TLS 1.3 handshake. The server answers one after
+/// <see cref="TlsEventKind.ClientHelloReceived"/>.
+/// </summary>
+internal sealed partial class TlsEngine : IDisposable
+{
+    internal const int MaxEmptyRecords = 32;
+
+    internal const int MaxKeyUpdates = 32;
+    internal const int DefaultMaxBufferedBytes = HandshakeFraming.DefaultMaxMessageBytes + TlsRecordProtector.HeaderLength;
+
+    private readonly TlsRole _role;
+    private readonly int _maxBufferedBytes;
+    private readonly int _maxHandshakeMessage;
+    private byte[] _stash = [];
+    private byte[] _body = [];
+    private HandshakeReassembler _handshake = null!;
+    private bool _buffersReady;
+    private bool _keepRecordBuffer;
+    private int _stashLength;
+    private int _pendingHandshake;
+    private int _emptyRecords;
+
+    private int _keyUpdates;
+    private int _acceptedChangeCipherSpec;
+    private bool _paused;
+    private bool _endOfRecord;
+    private bool _alertsEncrypted;
+    private bool _ignoreEarlyData;
+    private int _earlyDataSkipped;
+    private const int MaxIgnoredEarlyData = 16384;
+    private bool _clientOfferedEarly;
+    private bool _acceptEarly;
+    private int _earlyReceived;
+    private uint _acceptedMaxEarlyData;
+    private TlsRecordProtector? _earlyRead;
+    private TlsRecordProtector? _earlyWrite;
+    private SecretBuffer? _earlyTraffic;
+    private byte[]? _earlyPlaintext;
+    private int _earlySent;
+    private bool _replayEarlyAtApplication;
+    private bool _offeringEarly;
+    private uint _ticketMaxEarlyData;
+    private byte[]? _resumedIdentity;
+    private long _ticketExpires;
+
+    internal bool EnableEarlyData { get; set; }
+
+    internal EarlyDataAntiReplay? EarlyDataReplay { get; set; }
+
+    internal bool SendOversizedEarlyData { get; set; }
+
+    internal byte[]? EarlyApplicationData
+    {
+        get => _earlyPlaintext;
+        set => _earlyPlaintext = value is { Length: > 0 } ? (byte[])value.Clone() : null;
+    }
+
+    internal bool EarlyDataAccepted { get; private set; }
+
+    internal bool EarlyDataLacksForwardSecrecy { get; private set; }
+
+    internal bool OfferedEarlyData => _offeringEarly;
+
+    internal int EarlyOctetsSent => _earlySent;
+
+    internal uint AcceptedMaxEarlyData => _acceptedMaxEarlyData;
+    private byte[]? _plaintext;
+    private int _plaintextLength;
+    private int _plaintextOffset;
+    private SecretBuffer? _exporter;
+    private TlsCertificateCheck? _serverCheck;
+    private X509Certificate2? _remoteCertificate;
+    private bool _sentClientCertificate;
+    private bool _clientAuthenticated;
+    private byte[]? _loggedRandom;
+    internal bool KeyUpdateResponseNeeded;
+
+    internal bool SendKeyUpdate;
+
+    internal byte LastLocalAlert { get; private set; }
+
+    /// <summary>QUIC carries handshake bytes without TLS records. Packet protection is outside this engine.</summary>
+    internal bool DatagramTransport { get; set; }
+
+    internal byte[]? LocalTransportParameters { get; set; }
+
+    internal byte[]? PeerTransportParameters { get; private set; }
+
+    /// <summary>When set, a protected alert is recorded and <see cref="TlsStream"/> writes it under the write lock.</summary>
+    internal bool DeferSealedAlerts { get; set; }
+
+    internal bool HasDeferredAlert { get; private set; }
+
+    internal void ClearDeferredAlert() => HasDeferredAlert = false;
+
+    private TlsAlgorithmPolicy _algorithmPolicy;
+
+    internal TlsAlgorithmPolicy AlgorithmPolicy
+    {
+        get => _algorithmPolicy;
+        set
+        {
+            _algorithmPolicy = value;
+            if (value == TlsAlgorithmPolicy.FipsApprovedOnly && _shareGroup == (ushort)NamedGroup.X25519)
+            {
+                _shareGroup = (ushort)NamedGroup.Secp256r1;
+            }
+        }
+    }
+    private readonly IEntropySource _entropy;
+    private readonly string? _serverName;
+    private readonly ITlsSessionCache? _cache;
+    private TranscriptStore? _transcript;
+    private TlsKeySchedule? _schedule;
+    private bool _disposed;
+
+    internal TlsEngine(
+        TlsRole role,
+        int maxHandshakeMessage = HandshakeFraming.DefaultMaxMessageBytes,
+        int maxBufferedBytes = DefaultMaxBufferedBytes,
+        IEntropySource? entropy = null,
+        string? serverName = null,
+        ITlsSessionCache? cache = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBufferedBytes);
+        _role = role;
+        _maxBufferedBytes = maxBufferedBytes;
+        _maxHandshakeMessage = maxHandshakeMessage;
+        _entropy = entropy ?? new SystemEntropy();
+        _serverName = serverName;
+        _cache = cache;
+        if (role == TlsRole.Client)
+        {
+            _transcript = new TranscriptStore(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            _schedule = new TlsKeySchedule(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            State = TlsEngineState.Start;
+        }
+        else
+        {
+            State = TlsEngineState.WaitClientHello;
+        }
+    }
+
+    internal long UnixTimeSeconds { get; set; }
+
+    internal TlsEngineState State { get; private set; }
+
+    internal void Advance(ReadOnlySpan<byte> input, out int consumed, TlsOutput output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        output.Clear();
+        consumed = 0;
+        if (State == TlsEngineState.Closed)
+        {
+            return;
+        }
+
+        if (_paused)
+        {
+            return;
+        }
+
+        if (_role == TlsRole.Client && State == TlsEngineState.Start)
+        {
+            WriteClientHello(output, helloRetry: false);
+            if (State == TlsEngineState.Closed)
+            {
+                return;
+            }
+
+            State = TlsEngineState.WaitServerHelloOrHrr;
+        }
+
+        bool needMore = false;
+        int offset = 0;
+        while (State != TlsEngineState.Closed)
+        {
+            if (!TryFillRecord(input, ref offset, out int recordLength, out bool incomplete, out byte alert))
+            {
+                Fail(output, alert);
+                break;
+            }
+
+            if (incomplete)
+            {
+                needMore = _stashLength > 0 || offset < input.Length;
+                break;
+            }
+
+            byte contentType = _stash[0];
+            if (recordLength == 0)
+            {
+                Consume(recordLength);
+                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                break;
+            }
+
+            if (contentType == 20)
+            {
+                bool beforeHello = _role == TlsRole.Server && _firstHello is null;
+                bool accepted = !beforeHello &&
+                    _pendingHandshake == 0 &&
+                    State != TlsEngineState.Connected &&
+                    TlsPlaintextRecord.TryAcceptChangeCipherSpec(_stash.AsSpan(0, TlsRecordProtector.HeaderLength + recordLength), ref _acceptedChangeCipherSpec);
+                Consume(recordLength);
+                if (!accepted)
+                {
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    break;
+                }
+
+                continue;
+            }
+
+            if (contentType == 21)
+            {
+                if (_read != null)
+                {
+                    Consume(recordLength);
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    break;
+                }
+
+                byte description = recordLength == 2 ? _stash[6] : (byte)0;
+                Consume(recordLength);
+                if (recordLength != 2)
+                {
+                    Fail(output, (byte)HandshakeAlert.DecodeError);
+                    break;
+                }
+
+                output.AddEvent(TlsEventKind.PeerAlert, description);
+                State = TlsEngineState.Closed;
+                break;
+            }
+
+            if (contentType == 22)
+            {
+                if (_read != null)
+                {
+                    Consume(recordLength);
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    break;
+                }
+
+                bool ok = AppendHandshake(_stash.AsSpan(TlsRecordProtector.HeaderLength, recordLength), output) && DrainHandshake(output);
+                Consume(recordLength);
+                if (!ok || _paused || State == TlsEngineState.Closed)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            if (contentType == 23)
+            {
+                if (_read == null)
+                {
+                    if (_ignoreEarlyData &&
+                        State != TlsEngineState.Connected &&
+                        _earlyDataSkipped + recordLength <= MaxIgnoredEarlyData)
+                    {
+                        _earlyDataSkipped += recordLength;
+                        Consume(recordLength);
+                        continue;
+                    }
+
+                    Consume(recordLength);
+                    if (State != TlsEngineState.Connected)
+                    {
+                        Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    }
+
+                    continue;
+                }
+
+                int recordBytes = TlsRecordProtector.HeaderLength + recordLength;
+                byte[]? saved = null;
+                if (_earlyRead is not null)
+                {
+                    saved = System.Buffers.ArrayPool<byte>.Shared.Rent(recordBytes);
+                    _stash.AsSpan(0, recordBytes).CopyTo(saved);
+                }
+
+                RecordResult result = _read.TryUnprotect(_stash.AsSpan(0, recordBytes));
+                if (!result.Success && saved is not null)
+                {
+                    saved.AsSpan(0, recordBytes).CopyTo(_stash);
+                    result = _earlyRead!.TryUnprotect(_stash.AsSpan(0, recordBytes));
+                }
+
+                if (saved is not null)
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(saved);
+                }
+
+                if (!result.Success)
+                {
+                    if (result.Alert == TlsRecordAlert.BadRecordMac &&
+                        _ignoreEarlyData &&
+                        State != TlsEngineState.Connected &&
+                        _earlyDataSkipped + recordLength <= MaxIgnoredEarlyData)
+                    {
+                        _earlyDataSkipped += recordLength;
+                        _emptyRecords = 0;
+                        Consume(recordLength);
+                        continue;
+                    }
+
+                    Consume(recordLength);
+                    Fail(output, (byte)result.Alert);
+                    break;
+                }
+
+                _ignoreEarlyData = false;
+                if (result.ContentLength == 0 && result.ContentType is 20 or 21 or 22)
+                {
+                    Consume(recordLength);
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    break;
+                }
+
+                if (result.ContentType == 23 && result.ContentLength == 0)
+                {
+                    if (State != TlsEngineState.Connected)
+                    {
+                        Consume(recordLength);
+                        Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                        break;
+                    }
+
+                    _emptyRecords++;
+                    Consume(recordLength);
+                    if (_emptyRecords > MaxEmptyRecords)
+                    {
+                        Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                        break;
+                    }
+
+                    continue;
+                }
+
+                _emptyRecords = 0;
+
+                if (result.ContentType == 21)
+                {
+                    if (result.ContentLength != 2)
+                    {
+                        Consume(recordLength);
+                        Fail(output, (byte)HandshakeAlert.DecodeError);
+                        break;
+                    }
+
+                    byte description = _stash[TlsRecordProtector.HeaderLength + 1];
+                    Consume(recordLength);
+                    output.AddEvent(TlsEventKind.PeerAlert, description);
+                    State = TlsEngineState.Closed;
+                    _paused = false;
+                    break;
+                }
+
+                if (result.ContentType == 22)
+                {
+                    bool ok = AppendHandshake(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength), output) && DrainHandshake(output);
+                    Consume(recordLength);
+                    if (!ok || _paused || State == TlsEngineState.Closed)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (result.ContentType == 23 && _acceptEarly && State != TlsEngineState.Connected)
+                {
+                    if ((ulong)_earlyReceived + (ulong)result.ContentLength > _acceptedMaxEarlyData)
+                    {
+                        Consume(recordLength);
+                        Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                        break;
+                    }
+
+                    _earlyReceived += result.ContentLength;
+                    if (result.ContentLength > 0)
+                    {
+                        AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                        _keepRecordBuffer = true;
+                    }
+
+                    Consume(recordLength);
+                    continue;
+                }
+
+                if (result.ContentType != 23 || State != TlsEngineState.Connected)
+                {
+                    Consume(recordLength);
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    break;
+                }
+
+                AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                _keepRecordBuffer = true;
+                Consume(recordLength);
+                if (result.ContentLength > 0)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            Consume(recordLength);
+            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+        }
+
+        if (needMore && State != TlsEngineState.Closed && !_paused)
+        {
+            output.AddEvent(TlsEventKind.NeedMoreData);
+        }
+
+        // Handshake scratch goes away once the handshake is idle. The record buffer stays
+        // after the first application record so the next record does not allocate it again.
+        if (!_keepRecordBuffer)
+        {
+            ReleaseHandshakeBuffers();
+        }
+
+        consumed = offset;
+    }
+
+    internal void Resume(bool accepted, TlsOutput output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        output.Clear();
+        if (!_paused)
+        {
+            throw new InvalidOperationException("The engine is not waiting for a decision.");
+        }
+
+        _paused = false;
+        if (!accepted)
+        {
+            byte alert = State == TlsEngineState.WaitClientHelloDecision ? (byte)40 : (byte)42;
+            Fail(output, alert);
+            return;
+        }
+
+        if (State == TlsEngineState.WaitClientHelloDecision)
+        {
+            if (_selection is null)
+            {
+                Fail(output, 80);
+                return;
+            }
+
+            SendServerFlight(output);
+            return;
+        }
+
+        if (State == TlsEngineState.WaitClientCertificateDecision)
+        {
+            State = TlsEngineState.WaitClientCertificateVerify;
+            DrainHandshake(output);
+            return;
+        }
+
+        State = TlsEngineState.WaitCertificateVerify;
+        DrainHandshake(output);
+    }
+
+    private void EnsureBuffers()
+    {
+        if (_buffersReady)
+        {
+            return;
+        }
+
+        // One record fits in the stash. The body and the reassembler start small and double
+        // up to the existing caps. Idle connections return all three.
+        _stash = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        _body = new byte[4096];
+        _handshake = new HandshakeReassembler(_maxHandshakeMessage);
+        _buffersReady = true;
+    }
+
+    private void EnsureBody(int length)
+    {
+        if (length <= _body.Length)
+        {
+            return;
+        }
+
+        int size = _body.Length == 0 ? 4096 : _body.Length;
+        while (size < length)
+        {
+            size *= 2;
+        }
+
+        if (size > _maxHandshakeMessage)
+        {
+            size = _maxHandshakeMessage;
+        }
+
+        byte[] next = new byte[size];
+        CryptographicOperations.ZeroMemory(_body);
+        _body = next;
+    }
+
+    internal void ReleaseIdleBuffers()
+    {
+        if (State == TlsEngineState.Connected && !DatagramTransport)
+        {
+            ReleaseHandshakeState();
+        }
+
+        ReleaseHandshakeBuffers();
+    }
+
+    // After the handshake only the application secrets, the exporter, the resumption master and the record
+    // protectors are needed. The key shares, the handshake traffic secrets, the key schedule and the
+    // transcript hash (a native handle plus its buffered bytes) are dead weight for every idle connection.
+    // A datagram transport keeps them because QUIC copies the handshake secrets out later.
+    private void ReleaseHandshakeState()
+    {
+        ReleaseFlightWriters();
+        _share?.Dispose();
+        _share = null;
+        _extraShare?.Dispose();
+        _extraShare = null;
+        _clientHandshakeSecret?.Dispose();
+        _clientHandshakeSecret = null;
+        _serverHandshakeSecret?.Dispose();
+        _serverHandshakeSecret = null;
+        _schedule?.Dispose();
+        _schedule = null;
+        _transcript?.Dispose();
+        _transcript = null;
+    }
+
+    private void ReleaseFlightWriters()
+    {
+        _flightWriter?.Release();
+        _flightWriter = null;
+        _joinWriter?.Release();
+        _joinWriter = null;
+    }
+
+    private void ReleaseHandshakeBuffers()
+    {
+        // The record buffer is the receive path for every application record. Dropping it
+        // here allocated a fresh 16 KiB stash on the next record.
+        if (_keepRecordBuffer || !_buffersReady || _pendingHandshake != 0 || _stashLength != 0 || _handshake.Pending != 0)
+        {
+            return;
+        }
+
+        ReturnHandshakeBuffers();
+        if (State == TlsEngineState.Connected)
+        {
+            _transcript?.DropRawBytes();
+        }
+    }
+
+    private void ReturnHandshakeBuffers()
+    {
+        if (_stash.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_stash);
+            _stash = [];
+        }
+
+        if (_body.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_body);
+            _body = [];
+        }
+
+        _handshake?.Return();
+        _handshake = null!;
+        _buffersReady = false;
+        _stashLength = 0;
+    }
+
+    private bool TryFillRecord(ReadOnlySpan<byte> input, ref int offset, out int recordLength, out bool incomplete, out byte alert)
+    {
+        recordLength = 0;
+        incomplete = false;
+        alert = 0;
+        if (!Pull(input, ref offset, TlsRecordProtector.HeaderLength))
+        {
+            incomplete = true;
+            return true;
+        }
+
+        int maxLength = _read is null ? TlsRecordProtector.MaxPlaintext : TlsRecordProtector.MaxCiphertext;
+        if (!TlsPlaintextRecord.TryReadHeader(_stash, out _, out _, out recordLength, out TlsRecordAlert headerAlert, maxLength))
+        {
+            alert = (byte)headerAlert;
+            return false;
+        }
+
+        int total = TlsRecordProtector.HeaderLength + recordLength;
+        if (total > _maxBufferedBytes)
+        {
+            alert = (byte)TlsRecordAlert.RecordOverflow;
+            return false;
+        }
+
+        if (!Pull(input, ref offset, total))
+        {
+            incomplete = true;
+            return true;
+        }
+
+        return true;
+    }
+
+    private bool Pull(ReadOnlySpan<byte> input, ref int offset, int total)
+    {
+        if (_stash.Length < total)
+        {
+            // An idle connection has no handshake bytes yet. Allocate when the peer sends some.
+            if (!_buffersReady && input.Length == offset && _stashLength == 0)
+            {
+                return false;
+            }
+
+            EnsureBuffers();
+        }
+
+        if (total > _stash.Length)
+        {
+            return false;
+        }
+
+        int need = total - _stashLength;
+        if (need <= 0)
+        {
+            return true;
+        }
+
+        int available = input.Length - offset;
+        int take = need < available ? need : available;
+        if (take > 0)
+        {
+            input.Slice(offset, take).CopyTo(_stash.AsSpan(_stashLength));
+            _stashLength += take;
+            offset += take;
+        }
+
+        return _stashLength >= total;
+    }
+
+    private bool AppendHandshake(ReadOnlySpan<byte> payload, TlsOutput output)
+    {
+        EnsureBuffers();
+        if (_pendingHandshake + payload.Length > _maxBufferedBytes)
+        {
+            Fail(output, (byte)TlsRecordAlert.RecordOverflow);
+            return false;
+        }
+
+        if (!_handshake.TryAppend(payload, out HandshakeAlert alert))
+        {
+            Fail(output, (byte)alert);
+            return false;
+        }
+
+        _pendingHandshake += payload.Length;
+        return true;
+    }
+
+    private bool DrainHandshake(TlsOutput output)
+    {
+        EnsureBuffers();
+        while (State != TlsEngineState.Closed && !_paused)
+        {
+            int declared = _handshake.DeclaredBodyLength();
+            if (declared > _body.Length && declared <= _maxHandshakeMessage)
+            {
+                EnsureBody(declared);
+            }
+
+            if (!_handshake.TryTake(_body, out HandshakeType type, out int bodyLength, out bool needMore, out HandshakeAlert alert))
+            {
+                Fail(output, (byte)alert);
+                return false;
+            }
+
+            if (needMore)
+            {
+                return true;
+            }
+
+            _pendingHandshake -= HandshakeFraming.HeaderLength + bodyLength;
+            if (_pendingHandshake < 0)
+            {
+                _pendingHandshake = 0;
+            }
+
+            if (!Accepts(type))
+            {
+                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                return false;
+            }
+
+            Enter(type, bodyLength, output);
+            if (_endOfRecord)
+            {
+                _endOfRecord = false;
+                if (State != TlsEngineState.Closed && _handshake.Pending > 0)
+                {
+                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    return false;
+                }
+            }
+
+            if (State == TlsEngineState.Closed || _paused)
+            {
+                return State != TlsEngineState.Closed;
+            }
+        }
+
+        return State != TlsEngineState.Closed;
+    }
+
+    private bool Accepts(HandshakeType type)
+    {
+        if (_role == TlsRole.Client)
+        {
+            return State switch
+            {
+                TlsEngineState.WaitServerHelloOrHrr => type == HandshakeType.ServerHello,
+                TlsEngineState.WaitEncryptedExtensions => type == HandshakeType.EncryptedExtensions,
+                TlsEngineState.WaitCertificateRequestOrCertificate => type is HandshakeType.CertificateRequest or HandshakeType.Certificate,
+                TlsEngineState.WaitCertificate => type == HandshakeType.Certificate,
+                TlsEngineState.WaitCertificateVerify => type == HandshakeType.CertificateVerify,
+                TlsEngineState.WaitFinished => type == HandshakeType.Finished,
+                TlsEngineState.Connected => type is HandshakeType.NewSessionTicket or HandshakeType.KeyUpdate,
+                _ => false,
+            };
+        }
+
+        return State switch
+        {
+            TlsEngineState.WaitClientHello => type == HandshakeType.ClientHello,
+            TlsEngineState.WaitClientCertificate => type == HandshakeType.Certificate,
+            TlsEngineState.WaitClientCertificateVerify => type == HandshakeType.CertificateVerify,
+            TlsEngineState.WaitFinished => type == HandshakeType.Finished || (_acceptEarly && type == HandshakeType.EndOfEarlyData),
+            TlsEngineState.Connected => type == HandshakeType.KeyUpdate,
+            _ => false,
+        };
+    }
+
+    private void Enter(HandshakeType type, int bodyLength, TlsOutput output)
+    {
+        if (_role == TlsRole.Client)
+        {
+            HandleClient(type, bodyLength, output);
+            return;
+        }
+
+        HandleServer(type, bodyLength, output);
+    }
+
+    internal void AdvanceDatagram(ReadOnlySpan<byte> handshake, TlsOutput output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        output.Clear();
+        if (State == TlsEngineState.Closed || _paused)
+        {
+            return;
+        }
+
+        if (_role == TlsRole.Client && State == TlsEngineState.Start)
+        {
+            WriteClientHello(output, helloRetry: false);
+            if (State == TlsEngineState.Closed)
+            {
+                return;
+            }
+
+            State = TlsEngineState.WaitServerHelloOrHrr;
+        }
+
+        if (handshake.IsEmpty || !AppendHandshake(handshake, output))
+        {
+            return;
+        }
+
+        DrainHandshake(output);
+    }
+
+    private void Fail(TlsOutput output, byte description)
+    {
+        State = TlsEngineState.Closed;
+        _paused = false;
+        LastLocalAlert = description;
+        if (DatagramTransport)
+        {
+            return;
+        }
+
+        if (_alertsEncrypted && _write != null)
+        {
+            if (DeferSealedAlerts)
+            {
+                HasDeferredAlert = true;
+                return;
+            }
+
+            Span<byte> plain = stackalloc byte[2];
+            plain[0] = 2;
+            plain[1] = description;
+            Span<byte> encrypted = stackalloc byte[32];
+            int written = _write.Protect(21, plain, encrypted);
+            output.AddBytes(encrypted[..written]);
+            return;
+        }
+
+        Span<byte> alert = stackalloc byte[7];
+        alert[0] = 21;
+        alert[1] = 3;
+        alert[2] = 3;
+        alert[3] = 0;
+        alert[4] = 2;
+        alert[5] = 2;
+        alert[6] = description;
+        output.AddBytes(alert);
+    }
+
+    private void Consume(int recordLength)
+    {
+        int total = TlsRecordProtector.HeaderLength + recordLength;
+        int tail = _stashLength - total;
+        if (tail > 0)
+        {
+            Buffer.BlockCopy(_stash, total, _stash, 0, tail);
+            _stashLength = tail;
+            return;
+        }
+
+        _stashLength = 0;
+        ReleaseHandshakeBuffers();
+    }
+}

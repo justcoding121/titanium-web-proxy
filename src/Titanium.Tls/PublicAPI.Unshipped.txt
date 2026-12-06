@@ -1,0 +1,124 @@
+#nullable enable
+abstract Titanium.Tls.TlsFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
+abstract Titanium.Tls.TlsFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
+abstract Titanium.Tls.TlsFingerprintProfile.Name.get -> string!
+abstract Titanium.Tls.TlsFingerprintProfile.Version.get -> string!
+override Titanium.Tls.ChromeFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
+override Titanium.Tls.ChromeFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
+override Titanium.Tls.ChromeFingerprintProfile.Name.get -> string!
+override Titanium.Tls.ChromeFingerprintProfile.Version.get -> string!
+static Titanium.Tls.TlsFingerprintProfiles.Chrome.get -> Titanium.Tls.ChromeFingerprintProfile!
+Titanium.Tls.ChromeFingerprintProfile
+Titanium.Tls.ChromeFingerprintProfile.ChromeFingerprintProfile() -> void
+Titanium.Tls.ClientHelloContext
+Titanium.Tls.ClientHelloContext.ApplicationProtocols.get -> System.Collections.Generic.IReadOnlyList<string!>?
+Titanium.Tls.ClientHelloContext.ApplicationProtocols.set -> void
+Titanium.Tls.ClientHelloContext.ClientHelloContext() -> void
+Titanium.Tls.ClientHelloContext.HelloRetryState.get -> byte[]?
+Titanium.Tls.ClientHelloContext.HelloRetryState.set -> void
+Titanium.Tls.ClientHelloContext.KeyShares.get -> System.Collections.Generic.IReadOnlyDictionary<ushort, byte[]!>?
+Titanium.Tls.ClientHelloContext.KeyShares.set -> void
+Titanium.Tls.ClientHelloContext.PskBinder.get -> byte[]?
+Titanium.Tls.ClientHelloContext.PskBinder.set -> void
+Titanium.Tls.ClientHelloContext.ServerName.get -> string?
+Titanium.Tls.ClientHelloContext.ServerName.set -> void
+Titanium.Tls.ClientHelloContext.SessionTicket.get -> byte[]?
+Titanium.Tls.ClientHelloContext.SessionTicket.set -> void
+Titanium.Tls.TlsFingerprintFidelity
+Titanium.Tls.TlsFingerprintFidelity.Full = 0 -> Titanium.Tls.TlsFingerprintFidelity
+Titanium.Tls.TlsFingerprintFidelity.ReducedFipsPolicy = 2 -> Titanium.Tls.TlsFingerprintFidelity
+Titanium.Tls.TlsFingerprintFidelity.ReducedNoPostQuantum = 1 -> Titanium.Tls.TlsFingerprintFidelity
+Titanium.Tls.TlsAlgorithmPolicy
+Titanium.Tls.TlsAlgorithmPolicy.Default = 0 -> Titanium.Tls.TlsAlgorithmPolicy
+Titanium.Tls.TlsAlgorithmPolicy.FipsApprovedOnly = 1 -> Titanium.Tls.TlsAlgorithmPolicy
+static Titanium.Tls.FipsEnvironment.IsEnabled() -> bool
+static Titanium.Tls.FipsEnvironment.ManagedStackRefusal(bool managedRequested, bool configOverride) -> string?
+Titanium.Tls.FipsEnvironment
+Titanium.Tls.TlsStreamOptions.AlgorithmPolicy.get -> Titanium.Tls.TlsAlgorithmPolicy
+Titanium.Tls.TlsStreamOptions.AlgorithmPolicy.set -> void
+Titanium.Tls.TlsStreamOptions.AllowManagedStackUnderFips.get -> bool
+Titanium.Tls.TlsStreamOptions.AllowManagedStackUnderFips.set -> void
+Titanium.Tls.TlsFingerprintProfile
+Titanium.Tls.TlsFingerprintProfile.TlsFingerprintProfile() -> void
+Titanium.Tls.TlsFingerprintProfiles
+Titanium.Tls.TlsVersionNotSupportedException
+Titanium.Tls.TlsVersionNotSupportedException.TlsVersionNotSupportedException() -> void
+Titanium.Tls.ITlsKeyLogSink
+Titanium.Tls.ITlsKeyLogSink.Write(string! line) -> void
+Titanium.Tls.TlsAlertException
+Titanium.Tls.TlsAlertException.Description.get -> byte
+Titanium.Tls.TlsAlertException.TlsAlertException(byte description, bool sent) -> void
+Titanium.Tls.TlsAlertException.WasSent.get -> bool
+Titanium.Tls.TlsServerOptionsSelectionCallback
+virtual Titanium.Tls.TlsServerOptionsSelectionCallback.Invoke(Titanium.Tls.TlsStream! stream, System.Net.Security.SslClientHelloInfo hello, object? state, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<System.Net.Security.SslServerAuthenticationOptions!>
+Titanium.Tls.TlsStream
+Titanium.Tls.TlsStream.AuthenticateAsClient(System.Net.Security.SslClientAuthenticationOptions! options) -> void
+Titanium.Tls.TlsStream.AuthenticateAsClientAsync(System.Net.Security.SslClientAuthenticationOptions! options, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.AuthenticateAsServer(System.Net.Security.SslServerAuthenticationOptions! options) -> void
+Titanium.Tls.TlsStream.AuthenticateAsServerAsync(System.Net.Security.SslServerAuthenticationOptions! options) -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.AuthenticateAsServerAsync(System.Net.Security.SslServerAuthenticationOptions! options, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.AuthenticateAsServerAsync(Titanium.Tls.TlsServerOptionsSelectionCallback! callback, object? state, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.ExportKeyingMaterial(System.Span<byte> destination, string! label, System.ReadOnlySpan<byte> context) -> void
+Titanium.Tls.TlsStream.FingerprintFidelity.get -> Titanium.Tls.TlsFingerprintFidelity
+Titanium.Tls.TlsStream.IsAuthenticated.get -> bool
+Titanium.Tls.TlsStream.IsEncrypted.get -> bool
+Titanium.Tls.TlsStream.IsMutuallyAuthenticated.get -> bool
+Titanium.Tls.TlsStream.IsServer.get -> bool
+Titanium.Tls.TlsStream.IsSigned.get -> bool
+Titanium.Tls.TlsStream.LocalCertificate.get -> System.Security.Cryptography.X509Certificates.X509Certificate?
+Titanium.Tls.TlsStream.NegotiateClientCertificateAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.NegotiatedApplicationProtocol.get -> System.Net.Security.SslApplicationProtocol
+Titanium.Tls.TlsStream.NegotiatedCipherSuite.get -> System.Net.Security.TlsCipherSuite
+Titanium.Tls.TlsStream.RemoteCertificate.get -> System.Security.Cryptography.X509Certificates.X509Certificate?
+Titanium.Tls.TlsStream.ShutdownAsync() -> System.Threading.Tasks.Task!
+Titanium.Tls.TlsStream.SslProtocol.get -> System.Security.Authentication.SslProtocols
+Titanium.Tls.TlsStream.TargetHostName.get -> string!
+Titanium.Tls.TlsStream.TlsStream(System.IO.Stream! inner) -> void
+Titanium.Tls.TlsStream.TlsStream(System.IO.Stream! inner, bool leaveInnerStreamOpen) -> void
+Titanium.Tls.TlsStream.TlsStream(System.IO.Stream! inner, bool leaveInnerStreamOpen, Titanium.Tls.TlsStreamOptions? options) -> void
+Titanium.Tls.TlsStream.TlsStream(System.IO.Stream! inner, Titanium.Tls.TlsStreamOptions? options) -> void
+override Titanium.Tls.TlsStream.CanRead.get -> bool
+override Titanium.Tls.TlsStream.CanSeek.get -> bool
+override Titanium.Tls.TlsStream.CanWrite.get -> bool
+override Titanium.Tls.TlsStream.DisposeAsync() -> System.Threading.Tasks.ValueTask
+override Titanium.Tls.TlsStream.Flush() -> void
+override Titanium.Tls.TlsStream.FlushAsync(System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+override Titanium.Tls.TlsStream.Length.get -> long
+override Titanium.Tls.TlsStream.Position.get -> long
+override Titanium.Tls.TlsStream.Position.set -> void
+override Titanium.Tls.TlsStream.Read(byte[]! buffer, int offset, int count) -> int
+override Titanium.Tls.TlsStream.Read(System.Span<byte> buffer) -> int
+override Titanium.Tls.TlsStream.ReadAsync(System.Memory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+override Titanium.Tls.TlsStream.Seek(long offset, System.IO.SeekOrigin origin) -> long
+override Titanium.Tls.TlsStream.SetLength(long value) -> void
+override Titanium.Tls.TlsStream.Write(byte[]! buffer, int offset, int count) -> void
+override Titanium.Tls.TlsStream.Write(System.ReadOnlySpan<byte> buffer) -> void
+override Titanium.Tls.TlsStream.WriteAsync(System.ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+Titanium.Tls.TlsStreamOptions
+Titanium.Tls.TlsStreamOptions.FingerprintProfile.get -> Titanium.Tls.TlsFingerprintProfile?
+Titanium.Tls.TlsStreamOptions.FingerprintProfile.set -> void
+Titanium.Tls.TlsStreamOptions.KeyLog.get -> Titanium.Tls.ITlsKeyLogSink?
+Titanium.Tls.TlsStreamOptions.KeyLog.set -> void
+Titanium.Tls.TlsStreamOptions.StrictCloseNotify.get -> bool
+Titanium.Tls.TlsStreamOptions.StrictCloseNotify.set -> void
+Titanium.Tls.TlsStreamOptions.TlsStreamOptions() -> void
+Titanium.Tls.EarlyDataAntiReplay
+Titanium.Tls.EarlyDataAntiReplay.EarlyDataAntiReplay() -> void
+const Titanium.Tls.EarlyDataAntiReplay.Capacity = 4096 -> int
+Titanium.Tls.EarlyDataAntiReplay.TryAdmit(System.ReadOnlySpan<byte> ticketIdentity, long nowUnixSeconds, long expiresUnixSeconds) -> bool
+Titanium.Tls.TlsEarlyData
+const Titanium.Tls.TlsEarlyData.HeaderName = "Early-Data" -> string!
+const Titanium.Tls.TlsEarlyData.HeaderValue = "1" -> string!
+const Titanium.Tls.TlsEarlyData.MaxEarlyDataSize = 16384 -> int
+const Titanium.Tls.TlsEarlyData.TooEarlyStatusCode = 425 -> int
+static Titanium.Tls.TlsEarlyData.IsSafeMethod(string? method) -> bool
+static Titanium.Tls.TlsEarlyData.MaySendAsEarlyData(string? method, bool callerAsked) -> bool
+static Titanium.Tls.TlsEarlyData.ShouldAnswerTooEarly(string? method, bool receivedAsEarlyData, bool upstreamRejectedEarlyData) -> bool
+Titanium.Tls.TlsStream.EarlyDataAccepted.get -> bool
+Titanium.Tls.TlsStream.EarlyDataLacksForwardSecrecy.get -> bool
+Titanium.Tls.TlsStreamOptions.EarlyData.get -> byte[]?
+Titanium.Tls.TlsStreamOptions.EarlyData.set -> void
+Titanium.Tls.TlsStreamOptions.EarlyDataReplay.get -> Titanium.Tls.EarlyDataAntiReplay?
+Titanium.Tls.TlsStreamOptions.EarlyDataReplay.set -> void
+Titanium.Tls.TlsStreamOptions.EnableEarlyData.get -> bool
+Titanium.Tls.TlsStreamOptions.EnableEarlyData.set -> void
