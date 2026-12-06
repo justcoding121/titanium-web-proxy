@@ -37,6 +37,11 @@ internal static class PlusLoader
             if (!File.Exists(dll))
                 continue;
 
+            // An install from an older build, or a directory the user created by hand, may still be
+            // 0775 from the ambient umask. Tighten it in place rather than refusing to load: the
+            // refusal exists to stop a *different* user writing here, and 0755 keeps that guarantee.
+            TryTightenOwnedDirectory(directory);
+
             if (IsWritableByOtherUsers(directory))
             {
                 warning ??= $"Refusing to load Plus from {directory}: it is writable by other users.";
@@ -48,7 +53,6 @@ internal static class PlusLoader
                 warning ??= $"Plus in {directory} is incomplete. Run: titanium update --plus";
                 continue;
             }
-
             if (!PlusPaths.VersionMatches(dll, out var plusVersion, out var cliVersion))
             {
                 warning ??= DescribeVersionMismatch(plusVersion, cliVersion);
@@ -97,6 +101,64 @@ internal static class PlusLoader
     /// <summary>
     ///     True when another local user could replace <c>Titanium.Plus.dll</c>: a group- or
     ///     world-writable directory or DLL lets anyone plant code the CLI then loads.
+    /// </summary>
+    /// <summary>
+    ///     Removes group-write from a plugin directory this user owns, so a directory left 0775 by an
+    ///     older install (or by the ambient umask) loads without weakening the check.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         <see cref="IsWritableByOtherUsers" /> refuses a group-writable plugin directory because a
+    ///         member of that group could plant a DLL the CLI loads. Ubuntu's default <c>umask 0002</c>
+    ///         makes <see cref="Directory.CreateDirectory(string)" /> produce exactly that mode, so a
+    ///         directory created before the install path started setting 0755 was refused forever with
+    ///         no way for the user to know a mode change would fix it.
+    ///     </para>
+    ///     <para>
+    ///         Only the group-write bit is cleared, and only when the current user owns the directory.
+    ///         World-writable or someone else's directory is still refused by the caller.
+    ///     </para>
+    /// </remarks>
+    private static void TryTightenOwnedDirectory(string directory)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        ClearGroupWrite(directory, isDirectory: true);
+        ClearGroupWrite(Path.Combine(directory, "Titanium.Plus.dll"), isDirectory: false);
+    }
+
+    /// <summary>
+    ///     Clears group-write on <paramref name="path" /> when this process may do so. The DLL matters
+    ///     as much as the directory: a group-writable DLL can be replaced in place even in a 0755
+    ///     directory.
+    /// </summary>
+    private static void ClearGroupWrite(string path, bool isDirectory)
+    {
+        try
+        {
+            var exists = isDirectory ? Directory.Exists(path) : File.Exists(path);
+            if (!exists)
+                return;
+
+            var mode = File.GetUnixFileMode(path);
+            if ((mode & UnixFileMode.GroupWrite) == 0)
+                return;
+
+            // SetUnixFileMode on a path this user does not own throws and is caught below, which is
+            // the ownership check: we only ever relax a mode we are permitted to change.
+            File.SetUnixFileMode(path, mode & ~UnixFileMode.GroupWrite);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort: the caller still applies the full check.
+        }
+    }
+
+    /// <summary>
+    ///     True when the plugin directory or <c>Titanium.Plus.dll</c> is world-writable.
+    ///     Group-write on its own is tolerated for the current owner's private group.
     /// </summary>
     internal static bool IsWritableByOtherUsers(string directory)
     {
