@@ -122,6 +122,7 @@ public class ForwardHostEligibilityGuardTests
             ["ClientCertificatePasswordEnv"] = ("CERT_PASSWORD", Expect.Inert),
             ["CaBundlePath"] = ("missing.crt", Expect.Ineligible),
             ["ServerName"] = ("origin.example", Expect.Ineligible),
+            ["Fingerprint"] = ("chrome", Expect.Ineligible),
             ["VerifyHostname"] = (false, Expect.Ineligible),
             ["ConnectionKey"] = (null, Expect.Inert),
         };

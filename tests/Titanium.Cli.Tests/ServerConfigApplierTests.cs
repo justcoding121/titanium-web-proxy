@@ -123,6 +123,36 @@ public class ServerConfigApplierTests
     }
 
     [TestMethod]
+    public void Apply_ManagedStack_UmbrellaAndPerProtocolOverride()
+    {
+        using var untouched = new ProxyServer(userTrustRootCertificate: false);
+        untouched.UseManagedTlsStack = true;
+        ServerConfigApplier.Apply(untouched, new ServerConfig());
+        Assert.IsTrue(untouched.UseManagedTlsStack);
+        Assert.IsFalse(untouched.UseManagedQuicStack);
+
+        using var both = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(both, new ServerConfig { ManagedStack = true });
+        Assert.IsTrue(both.UseManagedTlsStack);
+        Assert.IsTrue(both.UseManagedQuicStack);
+
+        using var tlsOff = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(tlsOff, new ServerConfig { ManagedStack = true, ManagedTls = false });
+        Assert.IsFalse(tlsOff.UseManagedTlsStack);
+        Assert.IsTrue(tlsOff.UseManagedQuicStack);
+
+        using var quicOnly = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(quicOnly, new ServerConfig { ManagedQuic = true });
+        Assert.IsFalse(quicOnly.UseManagedTlsStack);
+        Assert.IsTrue(quicOnly.UseManagedQuicStack);
+
+        using var fips = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(fips, new ServerConfig { ManagedStackFipsOverride = true });
+        Assert.IsTrue(fips.AllowManagedStackUnderFips);
+        Assert.IsFalse(fips.UseManagedTlsStack);
+    }
+
+    [TestMethod]
     public void Apply_EnableHttp2False()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
@@ -169,6 +199,8 @@ public class ServerConfigApplierTests
                 MaxConcurrentHttp11HttpsOriginCreates = 4,
                 MaxConcurrentClientConnections = 123,
                 NoDelay = true,
+                ClientNoDelay = false,
+                OriginNoDelay = true,
                 EnableTcpKeepAlive = true,
                 TcpTimeWaitSeconds = 30,
                 ListenerBackLog = 64,
@@ -288,6 +320,8 @@ public class ServerConfigApplierTests
         Assert.AreEqual(4, proxy.MaxConcurrentHttp11HttpsOriginCreates);
         Assert.AreEqual(123, proxy.MaxConcurrentClientConnections);
         Assert.IsTrue(proxy.NoDelay);
+        Assert.AreEqual(false, proxy.ClientNoDelay);
+        Assert.AreEqual(true, proxy.OriginNoDelay);
         Assert.IsTrue(proxy.EnableTcpKeepAlive);
         Assert.AreEqual(30, proxy.TcpTimeWaitSeconds);
         Assert.AreEqual(64, proxy.ListenerBackLog);

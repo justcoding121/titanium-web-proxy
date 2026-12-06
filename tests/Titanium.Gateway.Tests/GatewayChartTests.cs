@@ -50,6 +50,13 @@ public sealed partial class GatewayChartTests
         var config = TwpConfigLoader.LoadYaml(bootstrap);
         Assert.AreEqual(0, TwpConfigValidator.Validate(config).Count);
         Assert.AreEqual(0, config.Listeners.Count, "the pods start with no listeners; the controller adds them");
+        Assert.IsTrue(config.Server?.ManagedStack == false, "an empty cluster publishes the platform stack");
+    }
+
+    [TestMethod]
+    public void ManagedStack_DefaultsOff()
+    {
+        Assert.AreEqual("false", ((YamlScalarNode)Path_(Values(), "dataPlane", "managedStack", "enabled")).Value);
     }
 
     [TestMethod]

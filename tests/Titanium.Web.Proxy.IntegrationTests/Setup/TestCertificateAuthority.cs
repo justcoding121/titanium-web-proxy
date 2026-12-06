@@ -103,9 +103,13 @@ internal static class TestCertificateAuthority
         // "Do you want to install this certificate?" for the Trusted Root store. The root is
         // an in-memory trust anchor and signer, not a Schannel server certificate.
         var bytes = proxy.CertificateManager.RootCertificate.Export(X509ContentType.Pkcs12);
-        return X509CertificateLoader.LoadPkcs12(
-            bytes,
-            null,
-            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+        X509KeyStorageFlags flags = X509KeyStorageFlags.Exportable;
+        if (OperatingSystem.IsWindows())
+        {
+            // Exportable alone persists a CA private key, and Windows then asks to install it.
+            flags |= X509KeyStorageFlags.EphemeralKeySet;
+        }
+
+        return X509CertificateLoader.LoadPkcs12(bytes, null, flags);
     }
 }
