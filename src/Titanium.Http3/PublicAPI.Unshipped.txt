@@ -1,0 +1,109 @@
+#nullable enable
+Titanium.Http3.Http3VarInt
+const Titanium.Http3.Http3VarInt.Max1ByteValue = 63 -> ulong
+const Titanium.Http3.Http3VarInt.Max2ByteValue = 16383 -> ulong
+const Titanium.Http3.Http3VarInt.Max4ByteValue = 1073741823 -> ulong
+const Titanium.Http3.Http3VarInt.Max8ByteValue = 4611686018427387903 -> ulong
+static Titanium.Http3.Http3VarInt.GetByteCount(ulong value) -> int
+static Titanium.Http3.Http3VarInt.ReadAsync(System.IO.Stream! stream, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<ulong?>
+static Titanium.Http3.Http3VarInt.TryRead(System.ReadOnlySpan<byte> source, out ulong value, out int bytesConsumed) -> bool
+static Titanium.Http3.Http3VarInt.Write(System.Span<byte> destination, ulong value) -> int
+Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.ClosedCriticalStream = 260 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.ConnectError = 271 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.ExcessiveLoad = 263 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.FrameError = 262 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.FrameUnexpected = 261 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.GeneralProtocolError = 257 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.IdError = 264 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.InternalError = 258 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.MessageError = 270 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.MissingSettings = 266 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.NoError = 256 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.QpackDecoderStreamError = 514 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.QpackDecompressionFailed = 512 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.QpackEncoderStreamError = 513 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.RequestCancelled = 268 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.RequestIncomplete = 269 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.RequestRejected = 267 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.SettingsError = 265 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.StreamCreationError = 259 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3ErrorCode.VersionFallback = 272 -> Titanium.Http3.Http3ErrorCode
+Titanium.Http3.Http3FrameType
+const Titanium.Http3.Http3FrameType.CancelPush = 3 -> ulong
+const Titanium.Http3.Http3FrameType.Data = 0 -> ulong
+const Titanium.Http3.Http3FrameType.GoAway = 7 -> ulong
+const Titanium.Http3.Http3FrameType.Headers = 1 -> ulong
+const Titanium.Http3.Http3FrameType.MaxPushId = 13 -> ulong
+const Titanium.Http3.Http3FrameType.PushPromise = 5 -> ulong
+const Titanium.Http3.Http3FrameType.Settings = 4 -> ulong
+Titanium.Http3.Http3StreamType
+const Titanium.Http3.Http3StreamType.Control = 0 -> ulong
+const Titanium.Http3.Http3StreamType.Push = 1 -> ulong
+const Titanium.Http3.Http3StreamType.QpackDecoder = 3 -> ulong
+const Titanium.Http3.Http3StreamType.QpackEncoder = 2 -> ulong
+Titanium.Http3.CapsuleReader
+Titanium.Http3.CapsuleReader.CapsuleReader(int maxCapsuleBytes = 2048, int maxDatagramBytes = 1500) -> void
+const Titanium.Http3.CapsuleReader.DefaultMaxCapsuleBytes = 2048 -> int
+const Titanium.Http3.CapsuleReader.DefaultMaxDatagramBytes = 1500 -> int
+Titanium.Http3.CapsuleReader.Dropped.get -> int
+Titanium.Http3.CapsuleReader.Feed(System.ReadOnlySpan<byte> data, Titanium.Http3.DatagramHandler! onDatagram) -> void
+Titanium.Http3.CapsuleReader.OnUnknownCapsule.get -> System.Action<long, System.ReadOnlyMemory<byte>>?
+Titanium.Http3.CapsuleReader.OnUnknownCapsule.set -> void
+static Titanium.Http3.CapsuleReader.WriteDatagram(System.Span<byte> destination, System.ReadOnlySpan<byte> payload) -> int
+static Titanium.Http3.CapsuleReader.WriteVarint(System.Span<byte> destination, long value) -> int
+Titanium.Http3.DatagramHandler
+virtual Titanium.Http3.DatagramHandler.Invoke(System.ReadOnlySpan<byte> payload) -> void
+Titanium.Http3.Http3Settings
+Titanium.Http3.Http3Settings.Http3Settings() -> void
+Titanium.Http3.Http3Settings.Add(ulong id, ulong value) -> void
+Titanium.Http3.Http3Settings.EnableConnectProtocol.get -> bool
+Titanium.Http3.Http3Settings.MaxFieldSectionSize.get -> ulong
+Titanium.Http3.Http3Settings.Parameters.get -> System.Collections.Generic.IReadOnlyList<(ulong Id, ulong Value)>!
+Titanium.Http3.Http3Settings.QpackBlockedStreams.get -> uint
+Titanium.Http3.Http3Settings.QpackMaxTableCapacity.get -> uint
+static Titanium.Http3.Http3Settings.Parse(System.ReadOnlySpan<byte> payload) -> Titanium.Http3.Http3Settings!
+Titanium.Http3.Http3Settings.Serialize() -> byte[]!
+Titanium.Http3.Http3Settings.SetEnableConnectProtocol(bool enabled) -> void
+Titanium.Http3.Http3Settings.SetMaxFieldSectionSize(ulong size) -> void
+Titanium.Http3.Http3Settings.SetQpackBlockedStreams(uint count) -> void
+Titanium.Http3.Http3Settings.SetQpackMaxTableCapacity(uint capacity) -> void
+Titanium.Http3.Http3SettingsId
+const Titanium.Http3.Http3SettingsId.EnableConnectProtocol = 8 -> ulong
+const Titanium.Http3.Http3SettingsId.EnablePush = 2 -> ulong
+const Titanium.Http3.Http3SettingsId.HeaderTableSize = 1 -> ulong
+const Titanium.Http3.Http3SettingsId.InitialWindowSize = 4 -> ulong
+const Titanium.Http3.Http3SettingsId.MaxConcurrentStreams = 3 -> ulong
+const Titanium.Http3.Http3SettingsId.MaxFieldSectionSize = 6 -> ulong
+const Titanium.Http3.Http3SettingsId.MaxFrameSize = 5 -> ulong
+const Titanium.Http3.Http3SettingsId.QpackBlockedStreams = 7 -> ulong
+const Titanium.Http3.Http3SettingsId.QpackMaxTableCapacity = 1 -> ulong
+Titanium.Http3.HuffmanDecoder
+static readonly Titanium.Http3.HuffmanDecoder.Instance -> Titanium.Http3.HuffmanDecoder!
+Titanium.Http3.HuffmanDecoder.Decode(byte[]! buf) -> System.ReadOnlyMemory<byte>
+Titanium.Http3.HuffmanEncoder
+static readonly Titanium.Http3.HuffmanEncoder.Instance -> Titanium.Http3.HuffmanEncoder!
+Titanium.Http3.HuffmanEncoder.Encode(System.IO.BinaryWriter! output, System.ReadOnlySpan<byte> data) -> void
+Titanium.Http3.HuffmanEncoder.GetEncodedLength(System.ReadOnlySpan<byte> data) -> int
+Titanium.Http3.QpackDynamicTable
+Titanium.Http3.QpackDynamicTable.Capacity.get -> uint
+Titanium.Http3.QpackDynamicTable.Dispose() -> void
+Titanium.Http3.QpackDynamicTable.Insert(string! name, string! value, System.Collections.Concurrent.ConcurrentDictionary<long, ulong>? inFlightMinAbsoluteIndex = null) -> ulong
+Titanium.Http3.QpackDynamicTable.InsertCount.get -> ulong
+Titanium.Http3.QpackDynamicTable.QpackDynamicTable(uint capacity) -> void
+Titanium.Http3.QpackDynamicTable.SetCapacity(uint newCapacity) -> void
+Titanium.Http3.QpackDynamicTable.Size.get -> int
+Titanium.Http3.QpackDynamicTable.TryFind(string! name, string! value, out ulong absoluteIndex, out bool exactMatch) -> bool
+Titanium.Http3.QpackDynamicTable.TryGetByAbsoluteIndex(ulong absoluteIndex, out string! name, out string! value) -> bool
+Titanium.Http3.QpackStaticTable
+static readonly Titanium.Http3.QpackStaticTable.Entries -> (string! Name, string! Value)[]!
+static Titanium.Http3.QpackStaticTable.FindExact(string! name, string! value) -> int
+static Titanium.Http3.QpackStaticTable.FindName(string! name) -> int
+Titanium.Http3.Http3FrameCodec
+const Titanium.Http3.Http3FrameCodec.DefaultMaxPayloadBytes = 4194304 -> long
+const Titanium.Http3.Http3FrameCodec.ProgressiveRentChunkBytes = 262144 -> int
+const Titanium.Http3.Http3FrameCodec.RelayUnitBytes = 16384 -> int
+static Titanium.Http3.Http3FrameCodec.PayloadLimitForFrameType(ulong frameType, long fieldSectionLimit, long dataFrameLimit) -> long
+static Titanium.Http3.Http3FrameCodec.StreamsPastFrameCap(ulong frameType, long length, long frameCap, bool captureWholeFrame) -> bool
+static Titanium.Http3.Http3FrameCodec.Write(System.Span<byte> destination, ulong frameType, System.ReadOnlySpan<byte> payload) -> int
+static Titanium.Http3.Http3FrameCodec.WriteHeader(System.Span<byte> destination, ulong frameType, ulong payloadLength) -> int

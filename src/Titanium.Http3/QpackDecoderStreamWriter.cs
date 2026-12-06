@@ -1,0 +1,34 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Titanium.Http3;
+
+/// <summary>
+///     Drains <see cref="QpackContext.DecoderAckChannel" /> and writes the pending Section Acknowledgment
+///     and Insert Count Increment instructions to the peer's unidirectional QPACK decoder stream.
+///     Runs as a background loop until the channel is completed (on connection close).
+/// </summary>
+internal static class QpackDecoderStreamWriter
+{
+    /// <summary>
+    ///     Continuously drains the decoder ack channel and writes instructions to
+    ///     <paramref name="stream" /> until the channel is completed or <paramref name="ct" /> is cancelled.
+    /// </summary>
+    internal static async Task RunAsync(Stream stream, QpackContext context, CancellationToken ct)
+    {
+        var reader = context.DecoderAckChannel.Reader;
+
+        try
+        {
+            await foreach (var instruction in reader.ReadAllAsync(ct))
+            {
+                await stream.WriteAsync(instruction, ct);
+            }
+            await stream.FlushAsync(CancellationToken.None);
+        }
+        catch (OperationCanceledException) { /* shutdown */ }
+        catch (Exception) { /* stream closed — stop writing */ }
+    }
+}
