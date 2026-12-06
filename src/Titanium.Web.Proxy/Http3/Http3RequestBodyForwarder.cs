@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.Net.Quic;
+using Titanium.Web.Proxy.Network.Quic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,7 +15,7 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal static class Http3RequestBodyForwarder
 {
-    internal static async Task CopyContentLengthAsync(Stream client, long contentLength, QuicStream origin,
+    internal static async Task CopyContentLengthAsync(Stream client, long contentLength, Http3QuicStream origin,
         CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);

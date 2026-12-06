@@ -44,6 +44,7 @@ public partial class NetworkSettingsWindow : Window
             Http3Check.IsChecked = true;
             SelectTls(InspectorNetworkSettings.TlsDefault);
             ReuseCheck.IsChecked = true;
+            LoadStackChoice(managed: false);
             WinAuthBox.Text = string.Empty;
             StatusText.Text = string.Empty;
             UpdateFieldsEnabled();
@@ -101,6 +102,38 @@ public partial class NetworkSettingsWindow : Window
         SelectTls(s.OutboundTlsPreset);
         ReuseCheck.IsChecked = s.ReuseServerConnections;
         WinAuthBox.Text = s.WinAuthHosts;
+        LoadStackChoice(s.UseManagedStack);
+    }
+
+    private bool StackChoiceForced() =>
+        InterceptionService.FipsEnabled()
+        || string.Equals(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK"), "0", StringComparison.Ordinal);
+
+    private void LoadStackChoice(bool managed)
+    {
+        bool forced = StackChoiceForced();
+        ManagedStackRadio.IsEnabled = !forced;
+        if (forced || !managed)
+        {
+            PlatformStackRadio.IsChecked = true;
+        }
+        else
+        {
+            ManagedStackRadio.IsChecked = true;
+        }
+
+        if (!forced)
+        {
+            StackForcedText.IsVisible = false;
+            return;
+        }
+
+        string reason = InterceptionService.FipsEnabled() ? "FIPS" : "TITANIUM_MANAGED_STACK=0";
+        StackForcedText.Text = string.Format(
+            System.Globalization.CultureInfo.CurrentCulture,
+            LanguageService.Get("network.stackForced"),
+            reason);
+        StackForcedText.IsVisible = true;
     }
 
     private void SelectTls(string? preset)
@@ -181,6 +214,7 @@ public partial class NetworkSettingsWindow : Window
         s.EnableHttp3 = Http3Check.IsEnabled && Http3Check.IsChecked == true;
         s.OutboundTlsPreset = SelectedTlsPreset();
         s.ReuseServerConnections = ReuseCheck.IsChecked == true;
+        s.UseManagedStack = !StackChoiceForced() && ManagedStackRadio.IsChecked == true;
         s.WinAuthHosts = WinAuthBox.Text?.Replace("\r\n", "\n", StringComparison.Ordinal) ?? string.Empty;
         _settings.Save();
         _saved = true;
