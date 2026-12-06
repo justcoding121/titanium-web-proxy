@@ -1,0 +1,209 @@
+# Managed TLS and QUIC suites, plus an advisory benchmark-regression check.
+#
+# Reusable: dotnetcore.yml calls it on a code change and merge-gate requires the result. The suites run
+# against the managed stacks themselves (Titanium.Tls and Titanium.Quic), not the proxy on top of them;
+# managed-stack-proxy.yml keeps its own soft proxy-level gate.
+#
+# The oracle step installs a real OpenSSL 3.5+ and exports TITANIUM_OPENSSL. TITANIUM_REQUIRE_ORACLE=1
+# then makes a missing oracle a failure instead of an Inconclusive test, so the differential tests
+# against a real TLS peer can never be skipped silently.
+#
+# The perf job is advisory and never fails the pull request. It runs the TestCategory=Perf guards and a
+# quick BenchmarkDotNet pass, then uploads the exports. It does not compare them with a checked-in
+# baseline.
+name: managed-stack
+
+on:
+  workflow_call:
+    inputs:
+      advisory_perf:
+        description: 'Run the advisory perf guards and a short benchmark pass.'
+        type: boolean
+        required: false
+        default: true
+      linux_runner:
+        description: 'Linux runner label. Pinned to the current image so the cells do not move under us.'
+        type: string
+        required: false
+        default: 'ubuntu-26.04'
+  workflow_dispatch:
+    inputs:
+      advisory_perf:
+        description: 'Run the advisory perf guards and a short benchmark pass.'
+        type: boolean
+        required: false
+        default: true
+      linux_runner:
+        description: 'Linux runner label. Pinned to the current image so the cells do not move under us.'
+        type: string
+        required: false
+        default: 'ubuntu-26.04'
+
+permissions:
+  contents: read
+
+jobs:
+  suites:
+    name: suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Built from the input so the label lives in one place. The same idiom rps-suite.yml uses;
+        # an expression keeps actionlint from pinning a label it does not know yet.
+        os: ${{ fromJSON(format('["windows-latest","{0}","macos-15"]', inputs.linux_runner)) }}
+    env:
+      TITANIUM_REQUIRE_ORACLE: '1'
+      TITANIUM_ALLOW_WILDCARD_BIND_TESTS: 1
+      TITANIUM_SKIP_ROOT_STORE_UI: 1
+      TITANIUM_NO_ELEVATE: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      - name: Install the OpenSSL oracle
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/tls/install-oracle.ps1 -MinimumVersion 3.5
+
+      - name: Restore and build the suites
+        shell: pwsh
+        run: |
+          $projects = @(
+            'tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj',
+            'tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj'
+          )
+          foreach ($proj in $projects) {
+            dotnet restore $proj --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet build $proj --configuration Release --no-restore --warnaserror
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Managed TLS suite
+        shell: pwsh
+        run: |
+          dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore `
+            --settings tests/test.runsettings `
+            --filter "TestCategory!=Slow&TestCategory!=Perf" `
+            --logger "trx;LogFileName=managed-tls.trx" `
+            --results-directory "artifacts/managed-tls-${{ matrix.os }}" --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Managed QUIC suite
+        shell: pwsh
+        run: |
+          dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore `
+            --settings tests/test.runsettings `
+            --filter "TestCategory!=Slow&TestCategory!=Perf" `
+            --logger "trx;LogFileName=managed-quic.trx" `
+            --results-directory "artifacts/managed-quic-${{ matrix.os }}" --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload suite results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-stack-suites-${{ matrix.os }}
+          path: |
+            artifacts/managed-tls-${{ matrix.os }}/**
+            artifacts/managed-quic-${{ matrix.os }}/**
+            **/TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  perf:
+    name: perf (advisory)
+    if: inputs.advisory_perf
+    # Advisory: a warning or a broken benchmark run must never fail the reusable workflow's result.
+    continue-on-error: true
+    runs-on: ${{ inputs.linux_runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+          cache: true
+          cache-dependency-path: '**/*.csproj'
+
+      # The guards and the benchmark cells compare the managed stack with SslStream on this machine.
+      # The platform QUIC arm stays off (TITANIUM_QUIC_PLATFORM_LISTENER is unset), so the QUIC cells
+      # report the managed stack only.
+      - name: Perf guards (TestCategory=Perf)
+        shell: pwsh
+        run: |
+          dotnet build tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --nologo --filter "TestCategory=Perf"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --nologo --filter "TestCategory=Perf"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Quick cells only: handshake and small exchange. The bulk cells move 256 MiB per iteration and
+      # are the noisiest rows on a shared runner, so they stay out of the tripwire.
+      - name: Quick TLS benchmarks
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          dotnet run --project benchmarks/Titanium.Managed.Benchmarks/Titanium.Managed.Benchmarks.csproj `
+            --configuration Release -- `
+            --filter "*HandshakeBenchmarks*" "*SmallExchangeBenchmarks*" `
+            --artifacts artifacts/perf-tls --join
+          if ($LASTEXITCODE -ne 0) { "benchmark run exited $LASTEXITCODE; the export step uploads whatever was written" | Write-Warning }
+
+      - name: Quick QUIC benchmarks
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          dotnet run --project benchmarks/Titanium.Managed.Benchmarks/Titanium.Managed.Benchmarks.csproj `
+            --configuration Release -- `
+            --filter "*QuicHandshakeBenchmarks*" "*QuicSmallFlowBenchmarks*" `
+            --artifacts artifacts/perf-quic --join
+          if ($LASTEXITCODE -ne 0) { "benchmark run exited $LASTEXITCODE; the export step uploads whatever was written" | Write-Warning }
+
+      - name: Upload the benchmark exports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-stack-perf
+          path: |
+            artifacts/perf-tls/**
+            artifacts/perf-quic/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # One context for merge-gate. The perf job is advisory, so only the suites decide.
+  suite-gate:
+    name: managed-stack-gate
+    if: always()
+    needs: [suites]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every suite leg
+        env:
+          SUITES: ${{ needs.suites.result }}
+        run: |
+          set -euo pipefail
+          echo "suites=$SUITES"
+          if [[ "$SUITES" != "success" ]]; then
+            echo "::error::managed-stack needs success from the suites legs (got $SUITES)"
+            exit 1
+          fi
+          echo "managed-stack-gate passed"

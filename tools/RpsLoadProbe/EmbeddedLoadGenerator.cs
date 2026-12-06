@@ -178,7 +178,19 @@ internal static class EmbeddedLoadGenerator
                         if (response.IsSuccessStatusCode)
                             Interlocked.Increment(ref ok);
                         else
+                        {
+                            if (firstError == null)
+                            {
+                                // Diagnostic only (never on a publishable pass): name the status the origin leg returned.
+                                string body = string.Empty;
+                                try { body = await response.Content.ReadAsStringAsync(cts.Token); } catch { /* best effort */ }
+                                if (body.Length > 300) body = body[..300];
+                                firstError = $"non-2xx {(int)response.StatusCode} body={body}";
+                                ProbeLog.Error($"  [http] first error: {firstError}");
+                            }
+
                             Interlocked.Increment(ref errors);
+                        }
 
                         if (requestSw != null)
                         {

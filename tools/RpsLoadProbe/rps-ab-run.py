@@ -48,6 +48,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--order", choices=["alternate", "counterbalance"], default="alternate",
                     help="alternate = A,B,A,B...; counterbalance = A,B,B,A,A,B... (cancels linear drift)")
     ap.add_argument("--probe-arg", action="append", default=[], help="extra argument forwarded to the probe (repeatable)")
+    ap.add_argument("--baseline-probe-arg", action="append", default=[],
+                    help="extra argument forwarded to the baseline probe only (repeatable, after --probe-arg)")
+    ap.add_argument("--candidate-probe-arg", action="append", default=[],
+                    help="extra argument forwarded to the candidate probe only (repeatable, after --probe-arg)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -68,6 +72,8 @@ def main(argv: list[str]) -> int:
         "mode": args.mode, "arm_contains": args.arm_contains, "arm_shard": args.arm_shard,
         "concurrency": args.concurrency, "warmup_sec": args.warmup_sec, "duration_sec": args.duration_sec,
         "pairs": args.pairs, "order": args.order, "cooldown_sec": args.cooldown_sec,
+        "probe_args": args.probe_arg, "baseline_probe_args": args.baseline_probe_arg,
+        "candidate_probe_args": args.candidate_probe_arg,
         "cpus": os.cpu_count(), "runs": [],
     }
     failures = 0
@@ -85,6 +91,7 @@ def main(argv: list[str]) -> int:
             if args.arm_contains:
                 cmd += ["--arm-contains", args.arm_contains]
             cmd += args.probe_arg
+            cmd += args.baseline_probe_arg if side == "baseline" else args.candidate_probe_arg
             print(f"[pair {pair}/{args.pairs}] {side}: {' '.join(cmd)}", flush=True)
             with open(run_dir / "run.log", "w", encoding="utf-8") as log:
                 rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode

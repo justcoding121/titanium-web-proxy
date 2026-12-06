@@ -401,6 +401,12 @@ internal sealed class RampOptions
     public string? ArmNameExcludes { get; init; }
     /// <summary>Default workload when an arm does not override (preserves tiny-GET matrix).</summary>
     public WorkloadOptions Workload { get; init; } = WorkloadOptions.TinyGet;
+
+    /// <summary>
+    /// Ramp the proxy on the managed TLS and QUIC stacks. Managed TLS 1.3 does not use
+    /// <c>Network.framework</c>, so the macOS platform TCP TLS 1.3 skip does not apply.
+    /// </summary>
+    public bool UseManagedStack { get; init; }
 }
 
 internal static class RampOrchestrator
@@ -445,9 +451,13 @@ internal static class RampOrchestrator
     /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
     /// Cleartext TCP and cleartext HTTP/3 (<c>h3-h1c</c>, <c>h3-h2c</c>, <c>h3-h3</c>) arms keep running.
     /// HTTP/3 with a TCP-TLS origin (<c>h3-h1tls</c>, <c>h3-h2tls</c>) is still skipped.
+    /// Managed TLS 1.3 does not use that backend, so <see cref="RampOptions.UseManagedStack"/> keeps
+    /// the TCP TLS 1.3 arms.
     /// </summary>
-    internal static bool IsMacOsTcpTlsBlocked() =>
-        OperatingSystem.IsMacOS() && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
+    internal static bool IsMacOsTcpTlsBlocked(RampOptions options) =>
+        !options.UseManagedStack
+        && OperatingSystem.IsMacOS()
+        && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
 
     private static bool IsEnvTrue(string name)
     {
@@ -520,7 +530,8 @@ internal static class RampOrchestrator
         // TLS exclusion after --arm-shard / group key. Filtering first reindexes numeric shards and
         // makes an empty HTTP/3 shard (QUIC unavailable) look like the dotnet/runtime#138774 skip.
         // Log only when this selection had arms and the TLS filter removed some of them.
-        if (filterQuic && IsMacOsTcpTlsBlocked())
+        // A managed-stack run does not use the platform TLS backend, so those arms stay.
+        if (filterQuic && IsMacOsTcpTlsBlocked(options))
         {
             var beforeTls = arms.Count;
             var removed = RemoveMacOsTcpTlsArms(arms);
@@ -653,7 +664,7 @@ internal static class RampOrchestrator
         // reduced it to zero. An empty HTTP/3 shard (QUIC unavailable) must fail non-zero.
         var armsBeforeMacTls = arms.Count;
         var macTcpTlsSkipped = 0;
-        if (IsMacOsTcpTlsBlocked())
+        if (IsMacOsTcpTlsBlocked(options))
         {
             macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
             if (macTcpTlsSkipped > 0)
