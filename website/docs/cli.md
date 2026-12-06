@@ -185,8 +185,14 @@ titanium scripting-deps status|install
 
 ```shell
 titanium update --plus
+titanium update --plus --accept-license   # scripts and CI
 titanium update --remove-plus
 ```
+
+Plus is licensed under **PolyForm Noncommercial 1.0.0**, so installing it requires accepting those
+terms. On a terminal the CLI prints them and asks `y/N`; in a script or CI, where there is nothing to
+prompt, pass `--accept-license`. Without either, the install is refused and nothing is downloaded. The
+accepted version is recorded next to the CLI, so you are asked once per terms version.
 
 Enable in config (`plus.enabled: true` + control-plane shared secret); disable with `plus.enabled: false`. Use `--remove-plus` to delete Plus from disk. Details: [Plus](/docs/plus).
 

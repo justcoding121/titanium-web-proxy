@@ -489,6 +489,13 @@ internal static partial class UpdateCommand
         "TitaniumCli",
         "installed-release.json");
 
+    /// <summary>
+    ///     True when <c>--accept-license</c> was passed on this run. A process-wide flag because the
+    ///     Plus install happens several calls deep and threading it through every signature would
+    ///     touch unrelated update paths.
+    /// </summary>
+    internal static bool LicenseAcceptRequested { get; set; }
+
     public static async Task<int> ExecuteAsync(string[] args)
     {
         if (CliHelp.RequestsHelp(args.AsSpan(1)))
@@ -497,6 +504,7 @@ internal static partial class UpdateCommand
         }
 
         var plus = args.Contains("--plus", StringComparer.OrdinalIgnoreCase);
+        LicenseAcceptRequested = args.Contains(PlusLicense.AcceptFlag, StringComparer.OrdinalIgnoreCase);
         var removePlus = args.Contains("--remove-plus", StringComparer.OrdinalIgnoreCase);
         if (plus && removePlus)
         {
@@ -555,16 +563,20 @@ internal static partial class UpdateCommand
     internal static int PrintHelp()
     {
         AsyncConsole.WriteLine("""
-            titanium update [--plus] [--remove-plus] [--channel stable|beta]
+            titanium update [--plus] [--remove-plus] [--accept-license] [--channel stable|beta]
 
               (default)      Download and install a newer CLI zip when the feed is ahead.
               --plus         Install or update the Plus bundle beside the CLI.
               --remove-plus  Delete Plus files beside the CLI (no network).
+              --accept-license
+                             Accept the Plus license terms. Required to install Plus in a script or
+                             CI; on a terminal you are prompted instead.
               --channel      stable (default) or beta. Also: TITANIUM_UPDATE_CHANNEL.
 
             Does not use winget. If an OS service is running, stop it first so the exe can be replaced.
-            Plus is PolyForm Noncommercial — not for commercial use. Disable in config with
-            plus.enabled: false; use --remove-plus to delete the Plus files from disk.
+            Plus is PolyForm Noncommercial — not for commercial use. Installing it requires accepting
+            the terms (prompted, or --accept-license). Disable in config with plus.enabled: false; use
+            --remove-plus to delete the Plus files from disk.
             """);
         CliHelp.WriteDocsFooter();
         return 0;
@@ -730,6 +742,19 @@ internal static partial class UpdateCommand
             return 1;
         }
 
+        // Plus is PolyForm Noncommercial, so agreement is a condition of installing it. Gate before
+        // any download: a user who has not agreed must not receive a copy of the software.
+        var license = PlusLicense.Evaluate(
+            acceptFlag: LicenseAcceptRequested,
+            alreadyAccepted: PlusLicense.IsAccepted(CliIdentityPath),
+            interactive: PlusLicense.IsInteractive(),
+            write: AsyncConsole.WriteLine,
+            confirm: PlusLicense.Confirm);
+        if (!license.Proceed)
+        {
+            return 1;
+        }
+
         var bundle = plus.Bundle;
         var asset = plus.Asset;
         var useBundle = !string.IsNullOrWhiteSpace(bundle?.Url);
@@ -757,8 +782,24 @@ internal static partial class UpdateCommand
             : $"Updating Plus {ReleaseVersion.FormatDisplay(plusLocal)} → {remoteLabel} ({channelDisplay})…");
         AsyncConsole.WriteLine("Downloading…");
 
-        return await DownloadAndApplyPlusAsync(
+        var rc = await DownloadAndApplyPlusAsync(
             package, installDir, useBundle, remoteLabel, channelDisplay, installing).ConfigureAwait(false);
+
+        // Record agreement only after the files are in place: a failed download must not leave an
+        // identity file claiming the terms were accepted for Plus that is not installed.
+        if (rc == 0 && license.Recorded)
+        {
+            try
+            {
+                PlusLicense.Record(CliIdentityPath);
+            }
+            catch (Exception ex)
+            {
+                AsyncConsole.WriteError("Could not record the Plus license acceptance: " + ex.Message);
+            }
+        }
+
+        return rc;
     }
 
     private static bool ShouldSkipPlusUpdate(

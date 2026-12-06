@@ -147,6 +147,21 @@ RPM_OUT="${OUT_DIR}/${NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
 
 POSTINST=""
 PRERM=""
+
+# Ship the license text with the payload. PolyForm Noncommercial (Inspector, Plus) requires that
+# anyone who receives a copy also receives the terms; the MIT CLI needs its notice. Both live under
+# /usr/share/doc so they are present on disk, not only behind a URL.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+DOC_DIR="${STAGE}/usr/share/doc/${NAME}"
+mkdir -p "${DOC_DIR}"
+if [[ -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" ]]; then
+  cp -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" \
+    "${DOC_DIR}/PolyForm-Noncommercial-1.0.0.txt"
+fi
+if [[ "${PRODUCT}" == "cli" && -f "${REPO_ROOT}/LICENSE" ]]; then
+  cp -f "${REPO_ROOT}/LICENSE" "${DOC_DIR}/LICENSE"
+fi
+
 if [[ "${PRODUCT}" == "inspector" ]]; then
   POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postinst.sh"
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-prerm.sh"
