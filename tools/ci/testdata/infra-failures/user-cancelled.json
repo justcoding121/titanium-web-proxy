@@ -6,7 +6,15 @@
       "name": "unit",
       "conclusion": "cancelled",
       "steps": []
+    },
+    {
+      "id": 31,
+      "name": "release-dry-run",
+      "conclusion": "cancelled",
+      "steps": []
     }
   ],
-  "annotations": {}
+  "annotations": {
+    "30": [{ "message": "The operation was canceled." }]
+  }
 }

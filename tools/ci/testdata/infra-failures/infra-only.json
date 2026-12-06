@@ -18,10 +18,27 @@
       "name": "ui-portable (macos-latest)",
       "conclusion": "cancelled",
       "steps": [{ "name": "Set up job", "conclusion": null }]
+    },
+    {
+      "id": 4,
+      "name": "build-cli (linux-x64)",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Set up job", "conclusion": "success" },
+        { "name": "Publish", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "call",
+      "conclusion": "failure",
+      "steps": [{ "name": "Run", "conclusion": "failure" }]
     }
   ],
   "annotations": {
     "2": [{ "message": "The hosted runner was not acquired by Runner within the allotted time." }],
-    "3": [{ "message": "The runner has received a shutdown signal." }]
+    "3": [{ "message": "The runner has received a shutdown signal." }],
+    "4": [{ "message": "No space left on device" }],
+    "5": []
   }
 }

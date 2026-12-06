@@ -401,6 +401,12 @@ internal sealed class RampOptions
     public string? ArmNameExcludes { get; init; }
     /// <summary>Default workload when an arm does not override (preserves tiny-GET matrix).</summary>
     public WorkloadOptions Workload { get; init; } = WorkloadOptions.TinyGet;
+
+    /// <summary>
+    /// Ramp the proxy on the managed TLS and QUIC stacks. Managed TLS 1.3 does not use
+    /// <c>Network.framework</c>, so the macOS platform TCP TLS 1.3 skip does not apply.
+    /// </summary>
+    public bool UseManagedStack { get; init; }
 }
 
 internal static class RampOrchestrator
@@ -444,9 +450,13 @@ internal static class RampOrchestrator
     /// <c>SafeDeleteNwContext</c> on a TCP RST. Both are upstream: dotnet/runtime#138774. Setting
     /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
     /// Cleartext TCP and HTTP/3 (libmsquic) arms are unaffected and keep running.
+    /// Managed TLS 1.3 does not use that backend, so <see cref="RampOptions.UseManagedStack"/> keeps
+    /// the TCP TLS 1.3 arms.
     /// </summary>
-    internal static bool IsMacOsTcpTlsBlocked() =>
-        OperatingSystem.IsMacOS() && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
+    internal static bool IsMacOsTcpTlsBlocked(RampOptions options) =>
+        !options.UseManagedStack
+        && OperatingSystem.IsMacOS()
+        && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
 
     private static bool IsEnvTrue(string name)
     {
@@ -499,7 +509,7 @@ internal static class RampOrchestrator
 
         // Host capability filter (not --print-groups): the suite prep job must still list every
         // group, while a macOS leg drops the rows that cannot run on this host.
-        if (filterQuic && IsMacOsTcpTlsBlocked())
+        if (filterQuic && IsMacOsTcpTlsBlocked(options))
         {
             var removed = RemoveMacOsTcpTlsArms(arms);
             if (removed > 0)
@@ -616,7 +626,7 @@ internal static class RampOrchestrator
         }
 
         var macTcpTlsSkipped = 0;
-        if (IsMacOsTcpTlsBlocked())
+        if (IsMacOsTcpTlsBlocked(options))
         {
             macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
             if (macTcpTlsSkipped > 0)

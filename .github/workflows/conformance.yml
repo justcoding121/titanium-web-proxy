@@ -6,6 +6,7 @@ name: conformance
 #   h2spec            nightly + workflow_dispatch: h2spec against a prior-knowledge h2c reverse listener
 #   autobahn          nightly + workflow_dispatch: Autobahn|Testsuite client cases through a reverse listener
 #   real-peer         nightly + workflow_dispatch: the reverse listener in front of an external reference peer container
+#   bogo              nightly + workflow_dispatch: BoringSSL runner against the TLS 1.3 server shim
 #
 # The three heavy jobs follow the gateway-conformance precedent: they report from the first run on, but they only
 # fail the workflow once the repository variable CONFORMANCE_ENFORCE is 'true'. Until then the report (and the
@@ -303,4 +304,278 @@ jobs:
           name: real-peer-${{ matrix.peer }}
           path: |
             artifacts/real-peer/*.log
+          if-no-files-found: ignore
+
+  tlsfuzzer:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish the TLS probe
+        run: dotnet publish tools/managed-stack/TlsProbe/TlsProbe.csproj -c Release -o artifacts/tls-probe --nologo
+      - name: TLS 1.3 conversation script
+        id: suite
+        run: |
+          set +e
+          mkdir -p artifacts/tlsfuzzer
+          docker rm -f twp-tls-probe >/dev/null 2>&1 || true
+          docker run -d --name twp-tls-probe -v "$PWD/artifacts/tls-probe:/app" -w /app mcr.microsoft.com/dotnet/runtime:10.0 \
+            dotnet TlsProbe.dll 127.0.0.1 18443
+          docker run --rm --network container:twp-tls-probe -v "$PWD/tools/managed-stack/tlsfuzzer-conversation.sh:/run.sh:ro" \
+            python:3.12 bash /run.sh > artifacts/tlsfuzzer/conversation.log 2>&1
+          docker logs twp-tls-probe > artifacts/tlsfuzzer/probe.log 2>&1 || true
+          docker rm -f twp-tls-probe >/dev/null 2>&1 || true
+          if grep -q "Alert(fatal, unexpected_message)" artifacts/tlsfuzzer/conversation.log \
+            && grep -q "FAIL: 3" artifacts/tlsfuzzer/conversation.log \
+            && grep -q "first=160300" artifacts/tlsfuzzer/probe.log; then
+            echo "known: sanity ClientHello uses record version 0x0300 and the probe sends alert 10." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::tlsfuzzer conversation result did not match the recorded failure."
+          if [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
+          exit 0
+      - name: Upload the tlsfuzzer log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tlsfuzzer-conversation
+          path: artifacts/tlsfuzzer
+          if-no-files-found: ignore
+
+  tls-anvil:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish the TLS probe
+        run: dotnet publish tools/managed-stack/TlsProbe/TlsProbe.csproj -c Release -o artifacts/tls-probe --nologo
+      - name: Feature scan
+        run: |
+          set +e
+          mkdir -p artifacts/tls-anvil
+          docker rm -f twp-tls-anvil-probe >/dev/null 2>&1 || true
+          docker run -d --name twp-tls-anvil-probe -v "$PWD/artifacts/tls-probe:/app" -w /app mcr.microsoft.com/dotnet/runtime:10.0 \
+            dotnet TlsProbe.dll 127.0.0.1 18443
+          docker run --rm --network container:twp-tls-anvil-probe ghcr.io/tls-attacker/tlsanvil:latest \
+            -disableTcpDump -strength 1 -parallelHandshakes 1 -parallelTests 1 -connectionTimeout 3000 \
+            -identifier managed-probe \
+            -testPackage de.rub.nds.tlstest.suite.tests.both.tls13.statemachine \
+            server -connect 127.0.0.1:18443 > artifacts/tls-anvil/scan.log 2>&1
+          docker logs twp-tls-anvil-probe > artifacts/tls-anvil/probe.log 2>&1 || true
+          docker rm -f twp-tls-anvil-probe >/dev/null 2>&1 || true
+          if grep -q "Supported Protocol Versions: TLS13" artifacts/tls-anvil/scan.log \
+            && grep -q "TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256" artifacts/tls-anvil/scan.log \
+            && grep -q "ECDH_X25519" artifacts/tls-anvil/scan.log \
+            && grep -q "SECP256R1" artifacts/tls-anvil/scan.log \
+            && grep -q "SECP384R1" artifacts/tls-anvil/scan.log \
+            && grep -q "sendEmptyRecordFinished" artifacts/tls-anvil/scan.log \
+            && grep -q "0 test runs FULLY_FAILED" artifacts/tls-anvil/scan.log \
+            && grep -q "1 test runs STRICTLY_SUCCEEDED" artifacts/tls-anvil/scan.log; then
+            echo "known: feature scan matches. sendEmptyRecordFinished is scored succeeded. The tool still does not parse a fatal alert, and the probe sends alert 10." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::TLS-Anvil feature scan did not match the recorded result."
+          if [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
+          exit 0
+      - name: Upload the TLS-Anvil log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tls-anvil-scan
+          path: artifacts/tls-anvil
+          if-no-files-found: ignore
+
+  h3spec:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish the HTTP/3 probe
+        run: dotnet publish tools/managed-stack/H3Probe/H3Probe.csproj -c Release -o artifacts/h3-probe --nologo
+      - name: h3spec against the probe
+        run: |
+          mkdir -p artifacts/h3spec
+          if ! curl -fsSL -o artifacts/h3spec/h3spec https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64; then
+            echo "::notice::h3spec binary could not be downloaded."
+            exit 0
+          fi
+          echo "c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830  artifacts/h3spec/h3spec" | sha256sum -c
+          chmod +x artifacts/h3spec/h3spec
+          docker rm -f twp-h3-probe >/dev/null 2>&1 || true
+          docker run -d --name twp-h3-probe -v "$PWD/artifacts/h3-probe:/app" -w /app mcr.microsoft.com/dotnet/runtime:10.0 \
+            dotnet H3Probe.dll 127.0.0.1 18443
+          ready=0
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if docker logs twp-h3-probe 2>&1 | grep -q "port=18443"; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "::warning::The HTTP/3 probe did not listen."
+            docker logs twp-h3-probe > artifacts/h3spec/probe.log 2>&1 || true
+            docker rm -f twp-h3-probe >/dev/null 2>&1 || true
+            if [ "$ENFORCE" = "true" ]; then
+              exit 1
+            fi
+            exit 0
+          fi
+          set +e
+          docker run --rm --network container:twp-h3-probe -v "$PWD/artifacts/h3spec/h3spec:/h3spec:ro" debian:bookworm \
+            /h3spec -n 127.0.0.1 18443 > artifacts/h3spec/h3spec.log 2>&1
+          set -e
+          docker logs twp-h3-probe > artifacts/h3spec/probe.log 2>&1 || true
+          docker rm -f twp-h3-probe >/dev/null 2>&1 || true
+          if grep -F "86 examples, 77 failures, 5 pending" artifacts/h3spec/h3spec.log \
+            && grep -F "large offset is received [Transport 4.1] [v]" artifacts/h3spec/h3spec.log \
+            && grep -F "stream ID exceeds the limit [Transport 4.6] [v]" artifacts/h3spec/h3spec.log \
+            && grep -F "initial_source_connection_id is missing [Transport 7.3] [v]" artifacts/h3spec/h3spec.log \
+            && grep -F "original_destination_connection_id is received [Transport 18.2] [v]" artifacts/h3spec/h3spec.log; then
+            echo "known: h3spec 0.1.15 reports 86 examples, 77 failures, and 5 pending. Four transport checks passed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::h3spec result did not match the recorded run."
+          if [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
+          exit 0
+      - name: Upload the h3spec log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3spec
+          path: artifacts/h3spec
+          if-no-files-found: ignore
+
+  quic-interop:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Handshake case with the quic-go client
+        run: |
+          mkdir -p artifacts/quic-interop-run artifacts/quic-www
+          dotnet publish tools/managed-stack/QuicInterop/QuicInterop.csproj -c Release -o artifacts/quic-interop --nologo
+          dotnet artifacts/quic-interop/QuicInterop.dll self-test > artifacts/quic-interop-run/self-test.log 2>&1 || true
+          python3 -c "open('artifacts/quic-www/a.bin','wb').write(bytes(range(1,65))); open('artifacts/quic-www/b.bin','wb').write(bytes([7])*1000)"
+          docker rm -f twp-quic-interop >/dev/null 2>&1 || true
+          docker run -d --name twp-quic-interop \
+            -v "$PWD/artifacts/quic-interop:/app" -v "$PWD/artifacts/quic-www:/www:ro" -w /app \
+            mcr.microsoft.com/dotnet/runtime:10.0 \
+            dotnet QuicInterop.dll 127.0.0.1 18443 /www
+          ready=0
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if docker logs twp-quic-interop 2>&1 | grep -q "port=18443"; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "::warning::The QUIC interop server did not listen."
+            docker logs twp-quic-interop > artifacts/quic-interop-run/server.log 2>&1 || true
+            docker rm -f twp-quic-interop >/dev/null 2>&1 || true
+            if [ "$ENFORCE" = "true" ]; then
+              exit 1
+            fi
+            exit 0
+          fi
+          set +e
+          docker run --rm --network container:twp-quic-interop -e TESTCASE=handshake --entrypoint /bin/sh \
+            martenseemann/quic-go-interop@sha256:ae4b763aa4f6684d661248e475027d55b7bd72b33320aeaaccbc3a9c9fef8472 \
+            -c "mkdir -p /logs /downloads && ./client https://127.0.0.1:18443/a.bin https://127.0.0.1:18443/b.bin; echo CLIENT_EXIT:\$?; wc -c /downloads/a.bin /downloads/b.bin" \
+            > artifacts/quic-interop-run/client.log 2>&1
+          set -e
+          docker logs twp-quic-interop > artifacts/quic-interop-run/server.log 2>&1 || true
+          docker rm -f twp-quic-interop >/dev/null 2>&1 || true
+          if grep -F "quic-interop self-test ok" artifacts/quic-interop-run/self-test.log \
+            && grep -F "CLIENT_EXIT:0" artifacts/quic-interop-run/client.log \
+            && grep -F "64 /downloads/a.bin" artifacts/quic-interop-run/client.log \
+            && grep -F "1000 /downloads/b.bin" artifacts/quic-interop-run/client.log \
+            && grep -F "served a.bin" artifacts/quic-interop-run/server.log \
+            && grep -F "served b.bin" artifacts/quic-interop-run/server.log; then
+            echo "known: quic-go handshake downloaded a 64-byte file and a 1000-byte file. The rest of the interop matrix is not this job." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::QUIC interop handshake result did not match the recorded run."
+          if [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
+          exit 0
+      - name: Upload the QUIC interop log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: quic-interop
+          path: artifacts/quic-interop-run
+          if-no-files-found: ignore
+
+  bogo:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: TLS 1.3 server slice
+        run: |
+          set +e
+          mkdir -p artifacts/bogo-run
+          dotnet publish tools/managed-stack/BogoShim/BogoShim.csproj -c Release -r linux-x64 --self-contained true -o artifacts/bogo-shim --nologo
+          artifacts/bogo-shim/BogoShim self-test > artifacts/bogo-run/self-test.log 2>&1
+          rm -rf artifacts/boringssl
+          git clone --filter=blob:none --sparse --depth 1 https://github.com/google/boringssl.git artifacts/boringssl
+          if [ -d artifacts/boringssl/.git ]; then
+            git -C artifacts/boringssl sparse-checkout set --no-cone /go.mod /go.sum /ssl/test/runner /util/testresult
+            git -C artifacts/boringssl fetch --depth 1 origin a003590712db258f80de823b660ee788589c98cf
+            git -C artifacts/boringssl checkout --detach FETCH_HEAD
+            docker run --rm -v "$PWD:/work" -w /work/artifacts/boringssl/ssl/test/runner -e GOTOOLCHAIN=auto \
+              golang:1.25@sha256:699337d620559a59b4a2bb298ad59611e535d2ee755a34cf2d2a98f37578dc80 \
+              go test -c -o /work/artifacts/bogo-run/bogo
+            docker run --rm -v "$PWD:/work" -w /work \
+              golang:1.25@sha256:699337d620559a59b4a2bb298ad59611e535d2ee755a34cf2d2a98f37578dc80 \
+              /work/artifacts/bogo-run/bogo -shim-path /work/artifacts/bogo-shim/BogoShim -num-workers 4 -pipe -json-output /work/artifacts/bogo-run/bogo.json \
+              > artifacts/bogo-run/runner.log 2>&1
+          else
+            echo "::notice::BoringSSL could not be fetched."
+          fi
+          if grep -q "bogo-shim self-test ok" artifacts/bogo-run/self-test.log \
+            && python3 -c 'import json,sys; c=json.load(open("artifacts/bogo-run/bogo.json"))["num_failures_by_type"]; sys.exit(0 if c.get("PASS")==49 and c.get("FAIL")==248 and c.get("SKIP")==7821 else 1)'; then
+            echo "known: BoringSSL a003590712db, TLS 1.3 server slice, 49 passed, 248 failed, 7821 unimplemented." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning::BoGo result did not match the recorded run."
+          if [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
+          exit 0
+      - name: Upload the BoGo result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bogo
+          path: artifacts/bogo-run
           if-no-files-found: ignore

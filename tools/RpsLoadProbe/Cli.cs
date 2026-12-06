@@ -45,6 +45,7 @@ internal static class Cli
         var clientReadChunkBytes = 0;
         var clientReadSleepMs = 0;
         var stopOnSloFail = true;
+        var managedStack = false;
         int? armTimeoutMin = null;
         (int Index, int Count)? armShard = null;
         string? armNameContains = null;
@@ -229,6 +230,9 @@ internal static class Cli
                 case "--no-stop-on-slo-fail":
                     stopOnSloFail = false;
                     break;
+                case "--managed-stack":
+                    managedStack = true;
+                    break;
                 case "--print-arms":
                     printArms = true;
                     if (command == null)
@@ -253,6 +257,13 @@ internal static class Cli
                     PrintHelp();
                     return 2;
             }
+        }
+
+        // The managed-stack arm reaches the proxy children through the environment: both the library
+        // host and the CLI host read the same variable, and ChildProcessStack forwards it.
+        if (managedStack)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "1");
         }
 
         var workload = new WorkloadOptions
@@ -294,7 +305,7 @@ internal static class Cli
                     originHttpsExtraPorts, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "serve" => RunServe(modeText, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "ramp" => RunRamp(modeText, nginxPath, haproxyPath, envoyPath, resultsDir, concurrency, warmupSec, durationSec,
-                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, cts.Token),
+                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, managedStack, cts.Token),
                 _ => Fail("Required: --serve | --serve-origin | --serve-proxy | --ramp")
             };
         }
@@ -349,7 +360,7 @@ internal static class Cli
         string? resultsDir, List<int> concurrency, int warmupSec, int durationSec, int? maxCachedConnections,
         int repeats, WorkloadOptions workload, bool stopOnSloFail, (int Index, int Count)? armShard,
         string? armGroupKey, string? armNameContains, string? armNameExcludes, bool printArms, bool printGroups,
-        bool excludeMacOsTls13, string? forOs, int? armTimeoutMin, CancellationToken ct)
+        bool excludeMacOsTls13, string? forOs, int? armTimeoutMin, bool useManagedStack, CancellationToken ct)
     {
         if (modeText == null || !TryParseMode(modeText, out var mode))
             return Fail("Required: --ramp --mode <see --help>");
@@ -374,7 +385,8 @@ internal static class Cli
             ConcurrencySteps = concurrency.Count > 0
                 ? concurrency.ToArray()
                 : [8, 16, 24, 32, 48, 64, 128, 256, 512],
-            Workload = workload
+            Workload = workload,
+            UseManagedStack = useManagedStack
         };
         if (printGroups)
         {
@@ -1055,6 +1067,11 @@ internal static class Cli
               --early-response-after N  Origin starts response after N request bytes (0 = drain-then-write)
               --websocket             Origin /ws echo; client uses ClientWebSocket
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary
+              --stop-on-slo-fail / --no-stop-on-slo-fail   Default: stop an arm after the first SLO fail
+              --managed-stack         Turn on both UseManagedTlsStack and UseManagedQuicStack on the proxy under
+                                      test. Library arms set the two properties before Start; CLI arms add the
+                                      product's own --managed-stack flag to `titanium run`. Off by default, so
+                                      the same probe build reports the platform stack.
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
               --for-os macos          With --print-groups: omit rows that need macOS TCP TLS 1.3

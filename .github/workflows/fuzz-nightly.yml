@@ -21,3 +21,37 @@ jobs:
       - name: Crash-only parser mutations
         run: |
           dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj -c Release --filter "TestCategory=Fuzz-Nightly|FullyQualifiedName~ParserCorpusRunnerTests" --nologo
+
+  tls-corpus:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: TLS handshake corpus
+        run: dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj -c Release --filter "FullyQualifiedName~CorpusRunnerTests" --nologo
+
+  # The 10,000-handshake OpenSSL sample stays out of this workflow until the runner
+  # has OpenSSL 3.5. Without that oracle the test is inconclusive, and one local
+  # 10,000-handshake run already took 1 hour 44 minutes.
+
+  quic-corpus:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: QUIC packet and frame corpus
+        run: dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj -c Release --filter "FullyQualifiedName~QuicFuzzTests" --nologo

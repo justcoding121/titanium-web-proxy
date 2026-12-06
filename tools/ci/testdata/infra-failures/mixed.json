@@ -15,10 +15,17 @@
       "name": "integration (0)",
       "conclusion": "cancelled",
       "steps": []
+    },
+    {
+      "id": 12,
+      "name": "release-gate",
+      "conclusion": "failure",
+      "steps": [{ "name": "Check", "conclusion": "failure" }]
     }
   ],
   "annotations": {
     "10": [{ "message": "Assert.AreEqual failed" }],
-    "11": [{ "message": "The hosted runner was not acquired by Runner." }]
+    "11": [{ "message": "The self-hosted runner lost communication with the server." }],
+    "12": []
   }
 }

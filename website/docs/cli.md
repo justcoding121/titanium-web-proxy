@@ -28,7 +28,7 @@ Path-based routing and load balancing: [Configuration](/docs/configuration).
 ## Commands
 
 ```text
-titanium run -c <config> [-v|--verbose] [--watch] [--service]
+titanium run -c <config> [-v|--verbose] [--watch] [--service] [--managed-stack [true|false]]
 titanium reload -c <config>
 titanium restart -c <config>      # Linux hot restart, needs server.hotRestart
 titanium test -c <config>
@@ -57,7 +57,7 @@ Nested help: `titanium <command> --help` (and `titanium service install --help`,
 ### `run`
 
 ```text
-titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-name>]
+titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-name>] [--managed-stack [true|false]]
 ```
 
 | Flag | Meaning |
@@ -67,6 +67,7 @@ titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-n
 | `--watch` | Reload when the config (or a `*File` secret or certificate) changes, including Kubernetes ConfigMap and Secret `..data` symlink swaps. See [Kubernetes](/docs/kubernetes) |
 | `--service` | Service-worker mode (used by `titanium service install`; no “Press Ctrl+C” prompt; SIGTERM / SCM stop) |
 | `--name` | Windows SCM name when `--service` is set (default `titanium`) |
+| `--managed-stack` | Use the managed TLS and QUIC stacks. Also reads `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`). The flag wins, then the variable, then the config file. Fingerprint shaping and terminating QUIC from raw datagrams need these stacks, because the platform APIs do not expose the ClientHello layout or those datagrams. While FIPS mode is on, startup refuses the stacks unless `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`. They are not a FIPS-validated module. The default is off. |
 
 ### `test`
 

@@ -72,6 +72,7 @@ Requires .NET 10 or later for the library. CLI and Inspector downloads are self-
 - **Visual MITM traffic debugger** (Titanium Inspector) — Session grid, inspectors, AutoResponder, breakpoints, HAR export. [Download Inspector](https://titaniumproxy.com/download#stable-inspector) · [Inspector](https://titaniumproxy.com/docs/inspector)
 - **Benchmarked speed at scale** — Practical reverse RPS versus peers on the same harness. [Performance](#performance) · [Site charts](https://titaniumproxy.com/docs/performance)
 - **Optional control-plane add-ons** (`Titanium.Plus`) — xDS, GeoIP, caching, rate limiting, health probes, dashboard. `titanium update --plus` · [Plus](https://titaniumproxy.com/docs/plus)
+- **Managed TLS and QUIC** — Experimental libraries in this tree. The proxy, the CLI, and the charts leave them off. Inspector stays on the platform stack. [Managed TLS and QUIC](https://github.com/justcoding121/titanium-web-proxy/wiki/Managed-TLS-and-QUIC)
 
 ## Run the CLI
 
