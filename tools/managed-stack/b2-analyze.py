@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Reads one b2-ab.sh session directory and prints the per-side packet metrics.
 
-    b2-analyze.py OUTDIR [ARM]
+    b2-analyze.py OUTDIR [PAIRS]
 
-Per run it prints the measured rps, the datagrams the whole UDP stack took in over the window,
-datagrams per request, the share of captured datagrams at or below 64 bytes, and the kernel
-Udp6RcvbufErrors delta. The summary prints the paired platform/managed ratio.
+Every run directory is named ARM-SIDE-pN, where SIDE is A/B (two builds) or plat/mgd (two stacks).
+Per run this prints the measured rps, the datagrams the UDP stack took in over the window,
+datagrams per request, the share of the captured datagrams at or below 64 bytes, the median
+captured size, and the kernel Udp6RcvbufErrors delta. The summary prints each pair and its ratio.
 """
 import os
 import re
@@ -18,15 +19,13 @@ def read_snmp6(path):
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             parts = line.split()
-            if len(parts) == 2 and parts[0] in ("before", "after"):
-                key = "before" if parts[0] == "before" else "after"
-                values[key] = [int(x) for x in parts[1:]]
+            if len(parts) >= 4 and parts[0] in ("before", "after"):
+                values[parts[0]] = [int(x) for x in parts[1:4]]
     return values
 
 
 def read_rps(path):
-    rps = err = None
-    p99 = None
+    rps = err = p99 = None
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             match = re.search(r"rps=([0-9]+) err%=([0-9.]+)", line)
@@ -49,24 +48,20 @@ def pcap_sizes(path):
         if len(header) < 24:
             return sizes
         magic = struct.unpack("<I", header[:4])[0]
-        if magic == 0xA1B2C3D4:
-            endian, nano = "<", False
-        elif magic == 0xD4C3B2A1:
-            endian, nano = ">", False
-        elif magic == 0xA1B23C4D:
-            endian, nano = "<", True
-        elif magic == 0x4D3CB2A1:
-            endian, nano = ">", True
+        if magic in (0xA1B2C3D4, 0xA1B23C4D):
+            endian = "<"
+        elif magic in (0xD4C3B2A1, 0x4D3CB2A1):
+            endian = ">"
         else:
             return sizes
         linktype = struct.unpack(endian + "I", header[20:24])[0]
         while True:
-            rec = handle.read(16)
-            if len(rec) < 16:
+            record = handle.read(16)
+            if len(record) < 16:
                 break
-            ts, tu, incl, orig = struct.unpack(endian + "IIII", rec)
-            data = handle.read(incl)
-            if len(data) < incl:
+            _, _, included, _ = struct.unpack(endian + "IIII", record)
+            data = handle.read(included)
+            if len(data) < included:
                 break
             offset = 0
             if linktype == 113:  # LINUX_SLL
@@ -93,13 +88,20 @@ def pcap_sizes(path):
     return sizes
 
 
+def split_name(name):
+    """ARM-SIDE-pN -> (side, pair). ARM may itself contain hyphens."""
+    match = re.match(r"^(?P<arm>.*)-(?P<side>[A-Za-z0-9]+)-p(?P<pair>[0-9]+)$", name)
+    if match:
+        return match.group("side"), int(match.group("pair"))
+    return "?", 0
+
+
 def main():
     out = sys.argv[1]
-    arm = sys.argv[2] if len(sys.argv) > 2 else None
     rows = []
     for name in sorted(os.listdir(out)):
         directory = os.path.join(out, name)
-        if not os.path.isdir(directory) or "-p" not in name:
+        if not os.path.isdir(directory):
             continue
         snmp = os.path.join(directory, "snmp6.txt")
         probe = os.path.join(directory, "probe.log")
@@ -114,57 +116,63 @@ def main():
         datagrams = values["after"][0] - values["before"][0]
         rcvbuf = values["after"][1] - values["before"][1]
         inerr = values["after"][2] - values["before"][2]
-        requests = rps * 6
         sizes = pcap_sizes(os.path.join(directory, "packets.pcap"))
+        capped = sum(1 for size in sizes if size >= 96)
         tiny = sum(1 for size in sizes if size <= 64)
-        share = (100.0 * tiny / len(sizes)) if sizes else float("nan")
-        median = sorted(sizes)[len(sizes) // 2] if sizes else 0
+        side, pair = split_name(name)
         rows.append(
             {
                 "name": name,
-                "side": "mgd" if "mgd" in name else "plat",
-                "pair": int(name.rsplit("-p", 1)[1]),
+                "side": side,
+                "pair": pair,
                 "rps": rps,
                 "err": err,
                 "p99": p99,
                 "datagrams": datagrams,
-                "per_request": datagrams / requests,
-                "tiny": share,
-                "median": median,
+                "per_request": datagrams / (rps * 6),
+                "tiny": (100.0 * tiny / len(sizes)) if sizes else float("nan"),
+                "median": sorted(sizes)[len(sizes) // 2] if sizes else 0,
                 "captured": len(sizes),
+                "capped": capped,
                 "rcvbuf": rcvbuf,
                 "inerr": inerr,
             }
         )
 
-    print(f"{'run':34s} {'rps':>8s} {'err%':>6s} {'p99':>6s} {'dgram/req':>10s} {'<=64B%':>7s} {'medB':>5s} {'rcvbuf':>8s} {'inerr':>6s}")
+    print(f"{'run':36s} {'rps':>7s} {'err%':>6s} {'p99':>5s} {'d/req':>6s} {'<=64%':>6s} {'medB':>5s} {'cap':>7s} {'rcv':>6s} {'inerr':>6s}")
     for row in rows:
         print(
-            f"{row['name']:34s} {row['rps']:8d} {row['err']:6.3f} {row['p99']:6.1f} "
-            f"{row['per_request']:10.2f} {row['tiny']:7.1f} {row['median']:5d} {row['rcvbuf']:8d} {row['inerr']:6d}"
+            f"{row['name']:36s} {row['rps']:7d} {row['err']:6.3f} {row['p99']:5.1f} {row['per_request']:6.2f} "
+            f"{row['tiny']:6.1f} {row['median']:5d} {row['captured']:7d} {row['rcvbuf']:6d} {row['inerr']:6d}"
         )
 
-    print()
     pairs = {}
     for row in rows:
         pairs.setdefault(row["pair"], {})[row["side"]] = row
+    sides = sorted({row["side"] for row in rows})
+    if len(sides) != 2:
+        return
+    first, second = sides[0], sides[1]
+    print()
+    print(
+        f"{'pair':5s} {first + ' rps':>9s} {second + ' rps':>9s} {'ratio':>6s} "
+        f"{first + ' d/req':>11s} {second + ' d/req':>11s} {first + ' <=64':>10s} {second + ' <=64':>10s}"
+    )
     ratios = []
-    print(f"{'pair':6s} {'plat rps':>9s} {'mgd rps':>9s} {'ratio':>6s} {'plat d/req':>11s} {'mgd d/req':>10s} {'plat <=64':>10s} {'mgd <=64':>9s}")
     for pair in sorted(pairs):
-        sides = pairs[pair]
-        if "plat" not in sides or "mgd" not in sides:
+        both = pairs[pair]
+        if first not in both or second not in both:
             continue
-        plat, mgd = sides["plat"], sides["mgd"]
-        ratio = mgd["rps"] / plat["rps"] if plat["rps"] else float("nan")
+        left, right = both[first], both[second]
+        ratio = right["rps"] / left["rps"] if left["rps"] else float("nan")
         ratios.append(ratio)
         print(
-            f"{pair:<6d} {plat['rps']:9d} {mgd['rps']:9d} {ratio:6.3f} "
-            f"{plat['per_request']:11.2f} {mgd['per_request']:10.2f} {plat['tiny']:10.1f} {mgd['tiny']:9.1f}"
+            f"{pair:<5d} {left['rps']:9d} {right['rps']:9d} {ratio:6.3f} "
+            f"{left['per_request']:11.2f} {right['per_request']:11.2f} {left['tiny']:10.1f} {right['tiny']:10.1f}"
         )
     if ratios:
         ratios.sort()
-        median = ratios[len(ratios) // 2]
-        print(f"\nmedian ratio {median:.3f} from {len(ratios)} pair(s)")
+        print(f"\nmedian ratio {ratios[len(ratios) // 2]:.3f} from {len(ratios)} pair(s)")
 
 
 if __name__ == "__main__":

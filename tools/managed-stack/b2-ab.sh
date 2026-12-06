@@ -24,6 +24,12 @@ DOTNET="$HOME/.dotnet/dotnet"
 # same tree (a baseline worktree and the candidate). Both default to the current tree's Release probe.
 PROBE_A="${PROBE_A:-$HOME/work/twp/tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll}"
 PROBE_B="${PROBE_B:-$PROBE_A}"
+
+# ARGS_A / ARGS_B are extra probe arguments for that side. The default is the platform stack on the A side
+# against the managed stack on the B side; setting ARGS_A=--managed-stack as well pairs two builds of the
+# managed stack, which is the before/after of a managed-stack change.
+ARGS_A="${ARGS_A---managed-stack}"
+ARGS_B="${ARGS_B---managed-stack}"
 DUR=6
 WARM=2
 CONC=64
@@ -72,13 +78,11 @@ snmp6() {
   echo "$in $rcv $err"
 }
 
-run_one() { # SIDE PROBE DIR
-  local side="$1" probe="$2" dir="$3"
+run_one() { # SIDE PROBE ARGS DIR
+  local side="$1" probe="$2" args="$3" dir="$4"
   mkdir -p "$dir"
-  local extra=""
-  [ "$side" = mgd ] && extra="--managed-stack"
   # shellcheck disable=SC2086
-  "$DOTNET" "$probe" --ramp --mode "$ARM" $extra \
+  "$DOTNET" "$probe" --ramp --mode "$ARM" $args \
     --concurrency "$CONC" --warmup-sec "$WARM" --duration-sec "$DUR" \
     --repeats 1 --no-stop-on-slo-fail --results-dir "$dir/csv" > "$dir/probe.log" 2>&1 &
   local ppid=$! n=0
@@ -114,14 +118,13 @@ run_one() { # SIDE PROBE DIR
 }
 
 for pair in $(seq 1 "$PAIRS"); do
-  if [ $((pair % 2)) -eq 1 ]; then order="plat mgd"; else order="mgd plat"; fi
+  if [ $((pair % 2)) -eq 1 ]; then order="A B"; else order="B A"; fi
   for side in $order; do
+    if [ "$side" = A ]; then probe="$PROBE_A"; args="$ARGS_A"; else probe="$PROBE_B"; args="$ARGS_B"; fi
     dir="$OUT/$ARM-$side-p$pair"
     say "pair $pair side $side"
     idle_gate || continue
-    probe="$PROBE_A"
-    [ "$side" = mgd ] && probe="$PROBE_B"
-    run_one "$side" "$probe" "$dir"
+    run_one "$side" "$probe" "$args" "$dir"
     sleep 6
   done
 done
