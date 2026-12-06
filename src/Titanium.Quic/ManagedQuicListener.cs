@@ -1,0 +1,1315 @@
+#pragma warning disable CA1416 // QuicException is the BCL error type. This library does not start the platform QUIC stack.
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Quic;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Titanium.Quic;
+
+/// <summary>A UDP listener that accepts managed QUIC connections.</summary>
+public sealed class ManagedQuicListener : IAsyncDisposable
+{
+    // Datagrams one wake of the receive loop takes before it goes back to the timers.
+    private const int MaxBatch = 32;
+
+    // Every connection's first datagram, a padded 1200 byte Initial, arrives on this one socket. A burst of handshakes from many clients at once
+    // overflows the 64 KiB Windows default after about 48 of them, and the 208 KiB Linux default also overflows (UdpRcvbufErrors), and the operating
+    // system drops the rest without a trace. A dropped client Finished is resent and a dropped connection close is not, so the buffer is sized for a burst. The host clamps
+    // the request to its own limit (net.core.rmem_max on Linux), and the memory is used only while datagrams are queued.
+    private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
+
+    private readonly object _gate = new();
+
+    private readonly IUdpPacketTransport _transport;
+
+    private readonly ManagedQuicConnectionOptionsCallback _callback;
+
+    private readonly TimeSpan _handshakeTimeout;
+
+    private readonly CancellationTokenSource _stop = new();
+
+    private readonly Dictionary<string, Tracked> _connections = new(StringComparer.Ordinal);
+
+    private readonly Queue<ManagedQuicConnection> _ready = new();
+
+    private readonly Queue<TaskCompletionSource<ManagedQuicConnection>> _waiters = new();
+
+    private readonly Task _loop;
+
+    private readonly bool _injected;
+
+    private readonly bool _enableEarlyData;
+
+    private readonly QuicEarlyDataSession? _earlySession;
+
+    private ManagedQuicListener(IUdpPacketTransport transport, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected, bool enableEarlyData, QuicEarlyDataSession? earlySession)
+    {
+        _transport = transport;
+        _callback = callback;
+        _handshakeTimeout = handshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : handshakeTimeout;
+        _injected = injected;
+        _enableEarlyData = enableEarlyData;
+        _earlySession = earlySession;
+        LocalEndPoint = transport.LocalEndpoint;
+        _loop = injected ? Task.CompletedTask : RunAsync(_stop.Token);
+    }
+
+    /// <summary>Gets the bound local endpoint.</summary>
+    public IPEndPoint LocalEndPoint { get; }
+
+    /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
+    internal int ReceiveBufferBytes => (_transport as UdpSocketTransport)?.ReceiveBufferBytes ?? 0;
+
+    /// <summary>Binds a UDP socket and starts accepting.</summary>
+    /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
+    /// <param name="cancellationToken">A token that cancels binding.</param>
+    /// <returns>The listening socket.</returns>
+    public static ValueTask<ManagedQuicListener> ListenAsync(ManagedQuicListenerOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.ListenEndPoint);
+        ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
+        cancellationToken.ThrowIfCancellationRequested();
+        QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
+        var transport = new UdpSocketTransport(options.ListenEndPoint, ListenerReceiveBufferBytes);
+        try
+        {
+            // The listener loop is the only reader of this socket.
+            transport.EnableReceiveOffload();
+            return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false, options.EnableEarlyData, options.EarlyDataSession));
+        }
+        catch
+        {
+            transport.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Accepts datagrams from the caller. Each reply is handed to <paramref name="send"/> before the creating call returns.
+    /// The listener does not open a socket.
+    /// </summary>
+    /// <param name="options">The certificate callback and the FIPS switch. The listen endpoint is not bound.</param>
+    /// <param name="local">The virtual local address. Path checks use this tuple.</param>
+    /// <param name="send">Receives one outbound datagram and the virtual remote address.</param>
+    /// <param name="maximumDatagramSize">The largest payload <paramref name="send"/> will be offered. A tunnel lowers this.</param>
+    /// <returns>A listener that reads only through <see cref="HandleDatagramAsync"/>.</returns>
+    public static ManagedQuicListener CreateInjected(
+        ManagedQuicListenerOptions options,
+        IPEndPoint local,
+        Func<ReadOnlyMemory<byte>, IPEndPoint, CancellationToken, ValueTask> send,
+        int maximumDatagramSize = 65507)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(local);
+        ArgumentNullException.ThrowIfNull(send);
+        ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumDatagramSize, 1200);
+
+        QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
+        return new ManagedQuicListener(new CallbackTransport(local, send, maximumDatagramSize), options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: true, options.EnableEarlyData, options.EarlyDataSession);
+    }
+
+    /// <summary>Feeds one datagram from a relay. Replies leave through the callback passed to <see cref="CreateInjected"/>.</summary>
+    /// <param name="datagram">The UDP payload. The caller may reuse the buffer after this task completes.</param>
+    /// <param name="remote">The virtual remote address.</param>
+    /// <param name="cancellationToken">A token that cancels the certificate callback.</param>
+    /// <returns>A task that completes after the replies for this datagram have been offered.</returns>
+    public ValueTask HandleDatagramAsync(ReadOnlyMemory<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken = default)
+    {
+        if (!_injected)
+        {
+            throw new InvalidOperationException("This listener reads its own socket.");
+        }
+
+        ArgumentNullException.ThrowIfNull(remote);
+        cancellationToken.ThrowIfCancellationRequested();
+        var copy = new byte[datagram.Length];
+        datagram.Span.CopyTo(copy);
+        return new ValueTask(OnDatagramAsync(copy, remote, cancellationToken));
+    }
+
+    /// <summary>Runs handshake and loss timers for an injected listener. The caller supplies the clock tick.</summary>
+    /// <param name="cancellationToken">A token that cancels the flush.</param>
+    /// <returns>A task that completes after the replies for this tick have been offered.</returns>
+    public ValueTask DriveAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_injected)
+        {
+            throw new InvalidOperationException("This listener reads its own socket.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ValueTask(OnTimeoutAsync(TimeProvider.System.GetUtcNow()));
+    }
+
+    /// <summary>Waits for the next connection to finish its handshake.</summary>
+    /// <param name="cancellationToken">A token that cancels the wait.</param>
+    /// <returns>The accepted connection.</returns>
+    public async ValueTask<ManagedQuicConnection> AcceptConnectionAsync(CancellationToken cancellationToken = default)
+    {
+        TaskCompletionSource<ManagedQuicConnection> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (_ready.Count > 0)
+            {
+                return _ready.Dequeue();
+            }
+
+            _waiters.Enqueue(created);
+        }
+
+        try
+        {
+            return await created.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_gate)
+            {
+                var kept = new Queue<TaskCompletionSource<ManagedQuicConnection>>();
+                while (_waiters.Count > 0)
+                {
+                    TaskCompletionSource<ManagedQuicConnection> waiter = _waiters.Dequeue();
+                    if (!ReferenceEquals(waiter, created))
+                    {
+                        kept.Enqueue(waiter);
+                    }
+                }
+
+                while (kept.Count > 0)
+                {
+                    _waiters.Enqueue(kept.Dequeue());
+                }
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Stops the socket and the connections it accepted.</summary>
+    /// <returns>A task that completes when the socket is closed.</returns>
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        _transport.Dispose();
+        try
+        {
+            await _loop.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        Tracked[] tracked;
+        TaskCompletionSource<ManagedQuicConnection>[] waiters;
+        lock (_gate)
+        {
+            tracked = new Tracked[_connections.Count];
+            _connections.Values.CopyTo(tracked, 0);
+            _connections.Clear();
+            waiters = _waiters.ToArray();
+            _waiters.Clear();
+        }
+
+        for (int i = 0; i < waiters.Length; i++)
+        {
+            waiters[i].TrySetCanceled();
+        }
+
+        for (int i = 0; i < tracked.Length; i++)
+        {
+            tracked[i].Queue?.Close();
+            tracked[i].Session.Dispose();
+        }
+
+        _stop.Dispose();
+    }
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        using var receiveRace = new QuicReceiveRace(cancellationToken);
+        int immediate = 0;
+        ValueTask<UdpReceived> carried = default;
+        bool hasCarried = false;
+        var touched = new List<Tracked>(4);
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                DateTimeOffset now = TimeProvider.System.GetUtcNow();
+                TimeSpan waitFor = NextDelay(now);
+
+                // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                // read drops a datagram the socket already queued, and that datagram is often the
+                // acknowledgement that would open the congestion window.
+                if (!hasCarried)
+                {
+                    carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+                    hasCarried = true;
+                }
+
+                TimeSpan? race = null;
+                if (carried.IsCompleted)
+                {
+                    // The read already finished. Take it. A timer must not win that race.
+                    immediate = 0;
+                }
+                else if (waitFor <= TimeSpan.Zero)
+                {
+                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
+                    {
+                        // Each session moves its next deadline past now, so the next pass reads a future one.
+                        // The receive stays posted, so a datagram that arrives during the timeout is taken next.
+                        immediate++;
+                        await OnTimeoutAsync(now).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // A deadline that never advances would spin here. The receive stays posted.
+                    race = QuicConnectionSession.StuckTimerRetry;
+                }
+                else if (waitFor < TimeSpan.MaxValue)
+                {
+                    immediate = 0;
+                    race = waitFor;
+                }
+
+                if (race is TimeSpan delay)
+                {
+                    Task<UdpReceived> posted = carried.AsTask();
+                    carried = new ValueTask<UdpReceived>(posted);
+                    if (!await receiveRace.DataArrivedFirstAsync(posted, delay, cancellationToken).ConfigureAwait(false)
+                        && !posted.IsCompleted
+                        && !_transport.DatagramPending)
+                    {
+                        await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+
+                try
+                {
+                    ValueTask<UdpReceived> next = carried;
+                    carried = default;
+                    hasCarried = false;
+
+                    // A receive that finished before it was awaited found a datagram already queued, so more are probably queued behind it.
+                    // That is the only case worth a batch read. A loop that was idle takes its one datagram and waits again without the extra call.
+                    bool backlog = next.IsCompleted;
+                    UdpReceived received = await next.ConfigureAwait(false);
+                    immediate = 0;
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
+#endif
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ListenerPass(1);
+                    }
+
+                    // The datagrams of one wake form a batch: each goes to its connection's core as it arrives, and each connection that took
+                    // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
+                    // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
+                    // timer check, and what the cores staged is sent before that receive is posted.
+                    touched.Clear();
+                    Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+                    if (!backlog)
+                    {
+                        // Nothing was queued behind this datagram, so the batch is this one connection. Send before the next receive is posted.
+                        if (first is not null)
+                        {
+                            await CompleteAsync(first).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        NoteTouched(touched, first);
+                    }
+
+                    int taken = 1;
+                    while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
+                    {
+                        if (backlog)
+                        {
+#if QUIC_TRACE
+                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
+                            // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
+                            // datagrams on this socket, so a short handshake flight does not take that path.
+                            int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
+#if QUIC_TRACE
+                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
+                            if (queued > 0)
+                            {
+                                if (QuicPathCounters.Enabled)
+                                {
+                                    QuicPathCounters.ListenerDrained(queued);
+                                }
+
+                                try
+                                {
+                                    for (int i = 0; i < queued; i++)
+                                    {
+                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+                                    }
+                                }
+                                finally
+                                {
+                                    _transport.ReleaseQueued();
+                                }
+
+                                taken += queued;
+                                continue;
+                            }
+
+                            backlog = false;
+                        }
+
+                        await CompleteBatchAsync(touched).ConfigureAwait(false);
+                        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+                        if (!more.IsCompleted)
+                        {
+                            carried = more;
+                            hasCarried = true;
+                            break;
+                        }
+
+                        backlog = true;
+                        UdpReceived again = await more.ConfigureAwait(false);
+                        if (QuicPathCounters.Enabled)
+                        {
+                            QuicPathCounters.ListenerDrained(1);
+                        }
+
+                        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
+                        taken++;
+                    }
+
+                    await CompleteBatchAsync(touched).ConfigureAwait(false);
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
+#endif
+                }
+                catch (SocketException)
+                {
+                    // An unreachable peer is reported on the next receive. The listener stays up.
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+        finally
+        {
+            // A kept receive still owns the buffer, so that buffer is left to the collector instead of going back to the pool.
+            if (!hasCarried)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+    }
+
+    // The datagram is read straight from the pooled receive buffer. The loop posts its next receive into that buffer only after this
+    // call has returned its synchronous part, and nothing below keeps the span: the cores copy what they retain.
+    private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
+    {
+        return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
+    }
+
+    // A fake transport has no socket history. Linux decides inside ReceiveQueued. Windows and macOS drain only once
+    // the socket has taken a run of datagrams, so a handshake does not take that path.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool ShouldDrainQueued()
+    {
+        if (_transport is not UdpSocketTransport udp)
+        {
+            return true;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            return true;
+        }
+
+        return udp.PlainDrainArmed;
+    }
+
+    private static void NoteTouched(List<Tracked> touched, Tracked? tracked)
+    {
+        if (tracked is not null && !touched.Contains(tracked))
+        {
+            touched.Add(tracked);
+        }
+    }
+
+    private Task CompleteBatchAsync(List<Tracked> touched)
+    {
+        if (touched.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        return CompleteBatchSlowAsync(touched);
+    }
+
+    private async Task CompleteBatchSlowAsync(List<Tracked> touched)
+    {
+        for (int i = 0; i < touched.Count; i++)
+        {
+            await CompleteAsync(touched[i]).ConfigureAwait(false);
+        }
+
+        touched.Clear();
+    }
+
+    private async Task OnDatagramAsync(byte[] datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    {
+        Tracked? tracked = await AcceptDatagramAsync(datagram, remote, cancellationToken).ConfigureAwait(false);
+        if (tracked is not null)
+        {
+            await CompleteAsync(tracked).ConfigureAwait(false);
+        }
+    }
+
+    // Routes one datagram to its connection by the connection ID and hands it to that connection's core, with the source address the
+    // socket reported for this datagram. Nothing is sent and no reader is woken here, so a batch of datagrams can share one flush.
+    // The datagram span is used only before this method returns. The one step that waits (the unknown-version reply, or the certificate
+    // callback) runs in a helper that never sees the span, so the caller's buffer is free again as soon as the call returns.
+    private ValueTask<Tracked?> AcceptDatagramAsync(ReadOnlySpan<byte> datagram, IPEndPoint remote, CancellationToken cancellationToken)
+    {
+        if (!TryDestination(datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial))
+        {
+            byte[] reply = new byte[64];
+            if (!QuicDatagramReader.TryVersionNegotiation(datagram, reply, out int written))
+            {
+                return new ValueTask<Tracked?>((Tracked?)null);
+            }
+
+            return ReplyToUnknownVersionAsync(reply, written, remote, cancellationToken);
+        }
+
+        // A short-header datagram was matched to its connection by the scan in TryDestination, so it needs no key. A long-header
+        // datagram is looked up by its hex ID built in a stack buffer and used as a span key, so no string is allocated per datagram.
+        Tracked? tracked = known;
+        bool created = false;
+        if (tracked is null)
+        {
+            Span<char> hex = id.Length <= 128 ? stackalloc char[id.Length * 2] : new char[id.Length * 2];
+            Convert.TryToHexString(id, hex, out int hexLength);
+            lock (_gate)
+            {
+                if (!_connections.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hex[..hexLength], out tracked) && initial)
+                {
+                    tracked = StartServer(id.ToArray(), remote);
+                    _connections.Add(Convert.ToHexString(id), tracked);
+                    created = true;
+                }
+            }
+        }
+
+        if (tracked is null)
+        {
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        if (tracked.Session.IsDisposed)
+        {
+            // The owner disposed this connection. A late datagram for it is dropped, and it must
+            // not reach a core whose keys are gone, or the exception ends the receive loop.
+            Forget(Convert.ToHexString(tracked.LocalId), tracked);
+            tracked.Queue?.Close();
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        if (created)
+        {
+            tracked.Session.SetRemote(remote);
+        }
+
+        // A long-header datagram, or the one that finishes the handshake, stays on the listener: the certificate callback and the
+        // handshake deadline are the listener's. An established short-header datagram goes to the connection's own queue so one
+        // connection that is slow to decrypt or send cannot delay the next receive for every other connection. An injected
+        // listener has no receive loop to keep responsive, and its caller expects the replies before the handle call returns.
+        if (_injected || TrackHandshakeOnListener(tracked))
+        {
+            return HandleHereAsync(tracked, datagram, cancellationToken);
+        }
+
+        return AcceptShortHeaderAsync(tracked, datagram, cancellationToken);
+    }
+
+    // True while the connection still has work only the listener can do: a handshake in progress, or a server hello waiting for
+    // the certificate callback.
+    private static bool TrackHandshakeOnListener(Tracked tracked) =>
+        !tracked.Connection.HandshakeCompleted || tracked.Session.HasPendingHello;
+    private ValueTask<Tracked?> HandleHereAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
+    {
+        PathInfo path = tracked.Session.CurrentPath();
+        tracked.Session.Handle(datagram, path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+        if (tracked.Session.TakePendingHello(out string serverName))
+        {
+            return AcceptHelloAsync(tracked, serverName, cancellationToken);
+        }
+
+        return new ValueTask<Tracked?>(tracked);
+    }
+
+    // Copies the datagram onto the connection's queue and returns at once, so the listener posts its next receive without waiting
+    // for this connection. The copy is the price of leaving the listener thread: the receive buffer is reused by the next read.
+    // An established short-header datagram is copied onto the connection's bounded queue and drained on the thread pool, so one
+    // connection that is slow to decrypt or send cannot hold the listener for every other connection. Handshake datagrams, the
+    // certificate callback and the injected listener path stay on the listener, which is where their ordering and replies belong.
+    private ValueTask<Tracked?> AcceptShortHeaderAsync(Tracked tracked, ReadOnlySpan<byte> datagram, CancellationToken cancellationToken)
+    {
+        ShortHeaderQueue queue = tracked.Queue ??= NewQueue(tracked);
+        ValueTask<bool> reserved = queue.ReserveAsync(cancellationToken);
+        byte[] copy = ArrayPool<byte>.Shared.Rent(datagram.Length);
+        datagram.CopyTo(copy);
+        int length = datagram.Length;
+        if (reserved.IsCompletedSuccessfully)
+        {
+            if (!reserved.Result)
+            {
+                ArrayPool<byte>.Shared.Return(copy);
+                return new ValueTask<Tracked?>((Tracked?)null);
+            }
+
+            queue.Post(copy, length);
+            return new ValueTask<Tracked?>((Tracked?)null);
+        }
+
+        return ReserveThenQueueAsync(reserved, queue, copy, length);
+    }
+    private static async ValueTask<Tracked?> ReserveThenQueueAsync(ValueTask<bool> reserved, ShortHeaderQueue queue, byte[] copy, int length)
+    {
+        if (!await reserved.ConfigureAwait(false))
+        {
+            ArrayPool<byte>.Shared.Return(copy);
+            return null;
+        }
+
+        queue.Post(copy, length);
+        return null;
+    }
+
+    private ShortHeaderQueue NewQueue(Tracked tracked)
+    {
+        var queue = new ShortHeaderQueue { Owner = this, Session = tracked.Session };
+        return queue;
+    }
+
+    // The most datagrams one drain pass handles before it completes and goes back for more. The same bound the listener's batch
+    // used: one wake and one flush cover the burst, so the number of notifications and flushes per transfer does not grow when
+    // the work moved off the listener thread.
+    private const int DrainBatch = 32;
+
+    private static void DrainQueue(ShortHeaderQueue queue)
+    {
+        byte[][] batch = queue.Batch;
+        int[] lengths = queue.Lengths;
+        while (true)
+        {
+            int taken = 0;
+            while (taken < DrainBatch)
+            {
+                ShortHeaderQueue.Queued datagram = queue.Take();
+                if (datagram.Buffer is null)
+                {
+                    break;
+                }
+
+                batch[taken] = datagram.Buffer;
+                lengths[taken] = datagram.Length;
+                taken++;
+            }
+
+            if (taken == 0)
+            {
+                // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
+                // runs two drains over the same scratch.
+                if (queue.Stop())
+                {
+                    return;
+                }
+
+                continue;
+            }
+
+            bool held = false;
+            try
+            {
+                if (!queue.Session.IsDisposed)
+                {
+                    // One hold and one release for the batch, then one flush, as the listener did for the datagrams it read in
+                    // one pass. One notification covers the batch, so a reader is woken once for a burst.
+                    for (int i = 0; i < taken && !queue.Session.IsDisposed; i++)
+                    {
+                        PathInfo path = queue.Session.CurrentPath();
+                        queue.Session.Handle(batch[i].AsSpan(0, lengths[i]), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+                        held = true;
+                    }
+
+                    if (!queue.Session.IsDisposed)
+                    {
+                        queue.Session.ReleaseAcknowledgement();
+                        held = false;
+                        ValueTask flush = queue.Session.FlushAsync();
+                        if (flush.IsCompletedSuccessfully)
+                        {
+                            flush.GetAwaiter().GetResult();
+                        }
+                        else
+                        {
+                            DrainAfterFlush(queue, batch, taken, flush);
+                            return;
+                        }
+
+                        queue.Session.NotifyStreams();
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // A connection that faults on its own thread must not take the drain down: the next datagram is still the
+                // listener's to route, and the connection's own close path reports the fault to its reader.
+            }
+
+            if (held)
+            {
+                TryRelease(queue);
+            }
+
+            ReturnBatch(queue, batch, taken);
+            if (taken < DrainBatch)
+            {
+                if (queue.Stop())
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void TryRelease(ShortHeaderQueue queue)
+    {
+        try
+        {
+            queue.Session.ReleaseAcknowledgement();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+        }
+    }
+
+    private static void ReturnBatch(ShortHeaderQueue queue, byte[][] batch, int taken)
+    {
+        for (int i = 0; i < taken; i++)
+        {
+            ArrayPool<byte>.Shared.Return(batch[i]);
+            batch[i] = null!;
+            queue.Release();
+        }
+    }
+
+    // A flush that had to wait finishes its own pass off the pool. A cancelled flush is a closing connection, and it ends the
+    // drain: nothing more is handled for a session whose socket is gone.
+    private static void DrainAfterFlush(ShortHeaderQueue queue, byte[][] batch, int taken, ValueTask flush)
+    {
+        _ = flush.AsTask().ContinueWith(
+            static (task, state) =>
+            {
+                var (owner, buffers, count) = ((ShortHeaderQueue, byte[][], int))state!;
+                _ = task.Exception;
+                ReturnBatch(owner, buffers, count);
+                owner.Session.NotifyStreams();
+                if (task.Exception?.InnerException is OperationCanceledException)
+                {
+                    owner.Stop();
+                    return;
+                }
+
+                DrainQueue(owner);
+            },
+            (queue, batch, taken),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private async ValueTask<Tracked?> AcceptHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
+    {
+        await FinishHelloAsync(tracked, serverName, cancellationToken).ConfigureAwait(false);
+        return tracked;
+    }
+
+    // The part of a datagram's work that waits for the end of a batch: send what the core staged, wake the readers once, and check the
+    // handshake deadline.
+    private async Task CompleteAsync(Tracked tracked)
+    {
+        tracked.Session.ReleaseAcknowledgement();
+        await tracked.Session.FlushAsync().ConfigureAwait(false);
+        tracked.Session.NotifyStreams();
+        if (Expire(tracked))
+        {
+            await tracked.Session.FlushAsync().ConfigureAwait(false);
+            return;
+        }
+
+        Publish(tracked);
+    }
+
+    private Tracked StartServer(byte[] localId, IPEndPoint remote)
+    {
+        var core = new QuicConnectionCore();
+        if (_enableEarlyData && _earlySession is not null)
+        {
+            _earlySession.Apply(core, default, fingerprintProfile: false);
+        }
+
+        core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId));
+        var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
+        return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
+    }
+
+    private async Task FinishHelloAsync(Tracked tracked, string serverName, CancellationToken cancellationToken)
+    {
+        ManagedQuicServerConnectionOptions chosen;
+        try
+        {
+            chosen = await _callback(tracked.Connection, new SslClientHelloInfo(serverName, SslProtocols.Tls13), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            tracked.Session.Close(0);
+            await tracked.Session.FlushAsync().ConfigureAwait(false);
+            Fail(tracked, new QuicException(QuicError.CallbackError, null, exception.Message));
+            return;
+        }
+
+        try
+        {
+            QuicConnectionSession.RejectFips(chosen.AllowManagedStackUnderFips);
+            tracked.Session.ConfigureAcknowledgementExperiment(chosen.AcknowledgeEveryFourthInOrderPacket, chosen.FingerprintProfile is not null);
+            if (chosen.FingerprintProfile is not null)
+            {
+                tracked.Session.DisableEarlyData();
+            }
+            else if (chosen.EnableEarlyData && chosen.EarlyDataSession is not null)
+            {
+                tracked.Session.ApplyEarlyData(chosen.EarlyDataSession, default, fingerprintProfile: false);
+            }
+            X509Certificate2 certificate = Certificate(chosen);
+            if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
+            {
+                Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            Fail(tracked, exception as QuicException ?? new QuicException(QuicError.CallbackError, null, exception.Message));
+        }
+    }
+
+    private async Task OnTimeoutAsync(DateTimeOffset now)
+    {
+        Tracked[] tracked;
+        lock (_gate)
+        {
+            tracked = new Tracked[_connections.Count];
+            _connections.Values.CopyTo(tracked, 0);
+        }
+
+        for (int i = 0; i < tracked.Length; i++)
+        {
+            if (tracked[i].Session.IsDisposed)
+            {
+                Forget(Convert.ToHexString(tracked[i].LocalId), tracked[i]);
+                continue;
+            }
+
+            tracked[i].Session.Timeout(now);
+            await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+            tracked[i].Session.NotifyStreams();
+            if (Expire(tracked[i]))
+            {
+                await tracked[i].Session.FlushAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                Publish(tracked[i]);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void Forget(string key, Tracked tracked)
+    {
+        lock (_gate)
+        {
+            if (_connections.TryGetValue(key, out Tracked? current) && ReferenceEquals(current, tracked))
+            {
+                _connections.Remove(key);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private TimeSpan NextDelay(DateTimeOffset now)
+    {
+        TimeSpan waitFor = TimeSpan.MaxValue;
+        lock (_gate)
+        {
+            foreach (Tracked tracked in _connections.Values)
+            {
+                if (tracked.Session.NextTimeout() is not DateTimeOffset due)
+                {
+                    continue;
+                }
+
+                TimeSpan delay = due - now;
+                if (delay < waitFor)
+                {
+                    waitFor = delay;
+                }
+            }
+        }
+
+        return waitFor;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool Expire(Tracked tracked)
+    {
+        if (tracked.Published || tracked.Connection.HandshakeCompleted || TimeProvider.System.GetUtcNow() <= tracked.Deadline)
+        {
+            return false;
+        }
+
+        tracked.Session.Close(0);
+        Fail(tracked, new QuicException(QuicError.ConnectionTimeout, null, "The handshake timed out."));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void Publish(Tracked tracked)
+    {
+        if (!tracked.Connection.HandshakeCompleted || tracked.Published)
+        {
+            if (tracked.Session.Handshake.IsFaulted && !tracked.Published)
+            {
+                tracked.Published = true;
+                Exception error = tracked.Session.Handshake.Exception?.InnerException
+                    ?? new QuicException(QuicError.ConnectionAborted, null, "The handshake failed.");
+                Fail(tracked, error);
+            }
+
+            return;
+        }
+
+        tracked.Published = true;
+        TaskCompletionSource<ManagedQuicConnection>? waiter = null;
+        lock (_gate)
+        {
+            if (_waiters.Count > 0)
+            {
+                waiter = _waiters.Dequeue();
+            }
+            else
+            {
+                _ready.Enqueue(tracked.Connection);
+            }
+        }
+
+        waiter?.TrySetResult(tracked.Connection);
+    }
+
+    private void Fail(Tracked tracked, Exception error)
+    {
+        tracked.Published = true;
+        TaskCompletionSource<ManagedQuicConnection>? waiter;
+        lock (_gate)
+        {
+            waiter = _waiters.Count > 0 ? _waiters.Dequeue() : null;
+        }
+
+        waiter?.TrySetException(error);
+    }
+
+    private static X509Certificate2 Certificate(ManagedQuicServerConnectionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        X509Certificate? certificate = options.ServerAuthenticationOptions?.ServerCertificate
+            ?? options.ServerAuthenticationOptions?.ServerCertificateContext?.TargetCertificate;
+        if (certificate is not X509Certificate2 concrete)
+        {
+            throw new QuicException(QuicError.CallbackError, null, "The server certificate is missing.");
+        }
+
+        return concrete;
+    }
+
+    private async ValueTask<Tracked?> ReplyToUnknownVersionAsync(byte[] reply, int written, IPEndPoint remote, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _transport.SendAsync(reply.AsMemory(0, written), remote, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SocketException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return null;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryDestination(ReadOnlySpan<byte> datagram, out ReadOnlySpan<byte> id, out Tracked? known, out bool initial)
+    {
+        id = default;
+        known = null;
+        initial = false;
+        if (datagram.IsEmpty)
+        {
+            return false;
+        }
+
+        if ((datagram[0] & 0x80) == 0)
+        {
+            Tracked? match = null;
+            lock (_gate)
+            {
+                foreach (Tracked tracked in _connections.Values)
+                {
+                    if (datagram.Length > 1 + tracked.LocalId.Length
+                        && datagram.Slice(1, tracked.LocalId.Length).SequenceEqual(tracked.LocalId)
+                        && (match is null || tracked.LocalId.Length > match.LocalId.Length))
+                    {
+                        match = tracked;
+                    }
+                }
+            }
+
+            if (match is null)
+            {
+                return false;
+            }
+
+            id = match.LocalId;
+            known = match;
+            return true;
+        }
+
+        if (!QuicDatagramReader.TryParse(datagram, 0, out QuicPacket packet)
+            || packet.DestinationConnectionId.IsEmpty)
+        {
+            return false;
+        }
+
+        id = packet.DestinationConnectionId;
+        initial = packet.Kind == QuicPacketKind.Initial;
+        return true;
+    }
+
+    private sealed class Tracked
+    {
+        internal Tracked(QuicConnectionSession session, ManagedQuicConnection connection, byte[] localId, DateTimeOffset deadline, ManagedQuicListener owner)
+        {
+            Session = session;
+            Connection = connection;
+            LocalId = localId;
+            Deadline = deadline;
+            Owner = owner;
+        }
+
+        internal ManagedQuicListener Owner { get; }
+
+        internal byte[] LocalId { get; }
+
+        internal DateTimeOffset Deadline { get; }
+
+        internal QuicConnectionSession Session { get; }
+
+        internal ManagedQuicConnection Connection { get; }
+
+        internal bool Published { get; set; }
+
+        /// <summary>
+        /// Established short-header datagrams for this connection, handled off the listener thread. Created the first time one
+        /// arrives, so a handshake never pays for it.
+        /// </summary>
+        internal ShortHeaderQueue? Queue { get; set; }
+    }
+
+    /// <summary>
+    /// An ordered, bounded queue of established short-header datagrams for one connection, drained on the thread pool.
+    /// A connection that stalls while it decrypts or sends cannot hold up the listener, which is what a single receive loop with
+    /// every connection on it did: one slow worker stopped the next datagram from being read for every other connection.
+    /// </summary>
+    private sealed class ShortHeaderQueue
+    {
+        // Datagrams in flight for one connection: queued plus the batch being handled. Past this the listener waits for a slot,
+        // which is backpressure on the socket, not a drop and not a reorder.
+        internal const int Capacity = 128;
+
+        private readonly Queue<Queued> _items = new();
+
+        private readonly List<TaskCompletionSource<bool>> _waiters = [];
+
+        private readonly object _gate = new();
+
+        internal int _reserved;
+
+        private bool _running;
+
+        private bool _closed;
+
+        /// <summary>The one work item this queue's drain runs on, kept so a burst does not allocate one per pass.</summary>
+        internal IThreadPoolWorkItem Work { get; }
+
+        /// <summary>
+        /// Scratch for one drain pass. Only one drain runs for a queue at a time (the slot is claimed in <see cref="Post"/> and
+        /// released by <see cref="Stop"/> under the same gate), so the pass owns these arrays for its whole life.
+        /// </summary>
+        internal byte[][] Batch { get; } = new byte[ManagedQuicListener.DrainBatch][];
+
+        internal int[] Lengths { get; } = new int[ManagedQuicListener.DrainBatch];
+
+        internal ShortHeaderQueue() => Work = new DrainItem(this);
+
+        internal int Count
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _items.Count;
+                }
+            }
+        }
+
+        /// <summary>Takes one of the connection's slots, waiting when the connection is at its cap.</summary>
+        internal ValueTask<bool> ReserveAsync(CancellationToken cancellationToken)
+        {
+            TaskCompletionSource<bool> waiter;
+            lock (_gate)
+            {
+                if (_closed)
+                {
+                    return new ValueTask<bool>(false);
+                }
+
+                if (_reserved < Capacity)
+                {
+                    _reserved++;
+                    return new ValueTask<bool>(true);
+                }
+
+                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Add(waiter);
+            }
+
+            return WaitForSlotAsync(waiter, cancellationToken);
+        }
+
+        private async ValueTask<bool> WaitForSlotAsync(TaskCompletionSource<bool> waiter, CancellationToken cancellationToken)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return await waiter.Task.ConfigureAwait(false);
+            }
+
+            try
+            {
+                return await waiter.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_gate)
+                {
+                    _waiters.Remove(waiter);
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>Queues a datagram whose slot the caller already reserved, and starts a drain if none is running.</summary>
+        internal void Post(byte[] datagram, int length)
+        {
+            lock (_gate)
+            {
+                if (_closed)
+                {
+                    _reserved--;
+                    ArrayPool<byte>.Shared.Return(datagram);
+                    return;
+                }
+
+                _items.Enqueue(new Queued(datagram, length));
+                if (_running)
+                {
+                    // A drain is already taking items. It rechecks the queue under the gate before it leaves, so this one is seen.
+                    return;
+                }
+
+                _running = true;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: false);
+        }
+
+        /// <summary>Takes the next datagram. An empty queue does not end the drain: <see cref="Stop"/> does, under the same gate.</summary>
+        internal Queued Take()
+        {
+            lock (_gate)
+            {
+                return _items.Count == 0 ? default : _items.Dequeue();
+            }
+        }
+
+        /// <summary>
+        /// Ends the drain if the queue is empty, atomically with respect to <see cref="Post"/>. A datagram that arrived while
+        /// the last pass was running keeps the drain alive, so a queue never has two drains at once.
+        /// </summary>
+        internal bool Stop()
+        {
+            lock (_gate)
+            {
+                if (_items.Count > 0)
+                {
+                    return false;
+                }
+
+                _running = false;
+                return true;
+            }
+        }
+
+        /// <summary>Gives a slot back once its datagram has been handled.</summary>
+        internal void Release()
+        {
+            TaskCompletionSource<bool>? waiter = null;
+            lock (_gate)
+            {
+                _reserved--;
+                if (_waiters.Count > 0 && _reserved < Capacity)
+                {
+                    _reserved++;
+                    waiter = _waiters[0];
+                    _waiters.RemoveAt(0);
+                }
+            }
+
+            waiter?.TrySetResult(true);
+        }
+
+        internal void Close()
+        {
+            Queued[] leftover;
+            TaskCompletionSource<bool>[] waiters;
+            lock (_gate)
+            {
+                _closed = true;
+                leftover = _items.ToArray();
+                _items.Clear();
+                waiters = _waiters.ToArray();
+                _waiters.Clear();
+                _running = false;
+            }
+
+            for (int i = 0; i < leftover.Length; i++)
+            {
+                ArrayPool<byte>.Shared.Return(leftover[i].Buffer!);
+            }
+
+            for (int i = 0; i < waiters.Length; i++)
+            {
+                waiters[i].TrySetResult(false);
+            }
+        }
+
+        /// <summary>One queued datagram: a pooled buffer and the bytes of it that are the datagram.</summary>
+        internal readonly struct Queued(byte[] buffer, int length)
+        {
+            internal byte[]? Buffer { get; } = buffer;
+
+            internal int Length { get; } = length;
+        }
+
+        private sealed class DrainItem(ShortHeaderQueue queue) : IThreadPoolWorkItem        {
+            void IThreadPoolWorkItem.Execute() => DrainQueue(queue);
+        }
+
+        internal ManagedQuicListener Owner { get; set; } = null!;
+
+        internal QuicConnectionSession Session { get; set; } = null!;
+    }
+
+    private sealed class CallbackTransport : IUdpPacketTransport
+    {
+        private readonly Func<ReadOnlyMemory<byte>, IPEndPoint, CancellationToken, ValueTask> _send;
+
+        internal CallbackTransport(IPEndPoint local, Func<ReadOnlyMemory<byte>, IPEndPoint, CancellationToken, ValueTask> send, int maximumDatagramSize)
+        {
+            LocalEndpoint = local;
+            _send = send;
+            MaximumDatagramSize = maximumDatagramSize;
+        }
+
+        public IPEndPoint LocalEndpoint { get; }
+
+        public int MaximumDatagramSize { get; }
+
+        public bool DatagramPending => false;
+
+        public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            if (datagram.Length > MaximumDatagramSize)
+            {
+                throw new ArgumentOutOfRangeException(nameof(datagram));
+            }
+
+            await _send(datagram, destination, cancellationToken).ConfigureAwait(false);
+            return datagram.Length;
+        }
+
+        public async ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            int bytes = 0;
+            for (int i = 0; i < datagrams.Length; i++)
+            {
+                bytes += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
+            }
+
+            return bytes;
+        }
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("An injected listener does not read a socket.");
+
+        public void Dispose()
+        {
+        }
+    }
+}

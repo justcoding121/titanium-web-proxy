@@ -1,0 +1,883 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+
+namespace Titanium.Quic;
+
+internal readonly struct QuicRetransmit
+{
+    internal QuicPacketKind Kind { get; init; }
+
+    internal byte[] Payload { get; init; }
+
+    /// <summary>Bytes of <see cref="Payload"/> that belong to the packet. A pooled buffer is longer than its payload.</summary>
+    internal int Length { get; init; }
+}
+
+/// <summary>
+/// Retransmission copies of 1-RTT payloads. A copy is rented from the shared pool when the packet is staged and goes back
+/// (cleared over the used prefix, because it holds plaintext) when the packet is acknowledged or never sent.
+/// A copy that a lost packet or a probe hands to the retransmit list is not returned; the garbage collector takes it.
+/// </summary>
+internal static class QuicPayloadCopies
+{
+    internal static byte[] Copy(ReadOnlySpan<byte> payload, bool pool, out bool pooled)
+    {
+        if (!pool || payload.IsEmpty)
+        {
+            pooled = false;
+            return payload.ToArray();
+        }
+
+        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(payload.Length);
+        payload.CopyTo(rented);
+        pooled = true;
+        return rented;
+    }
+
+    internal static void Release(byte[]? copy, int length, bool pooled)
+    {
+        if (!pooled || copy is null)
+        {
+            return;
+        }
+
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(copy.AsSpan(0, length));
+        System.Buffers.ArrayPool<byte>.Shared.Return(copy);
+    }
+}
+
+/// <summary>
+/// RFC 9002 loss detection on one clock. The caller supplies time and sends the payloads this class returns.
+/// </summary>
+internal sealed class QuicLossRecovery
+{
+    internal static readonly TimeSpan InitialRtt = TimeSpan.FromMilliseconds(333);
+
+    internal static readonly TimeSpan Granularity = TimeSpan.FromMilliseconds(1);
+
+    internal static readonly TimeSpan MaxAckDelay = TimeSpan.FromMilliseconds(25);
+
+    private readonly ICongestionController _controller;
+
+    private readonly QuicNumberRanges[] _sent = [new(), new(), new(), new()];
+
+    private readonly List<Flight>[] _flight = [[], [], [], []];
+
+    private readonly List<DateTimeOffset> _ackedSendTimes = [];
+
+    // Scratch lists for one acknowledgement. The loss detector is driven by one caller at a time, and none of these is
+    // held across a call, so each is cleared and reused instead of allocated (with a growing array) for every ACK.
+    private readonly List<Flight> _newlyAcked = [];
+
+    private readonly List<Flight> _lostScratch = [];
+
+    private readonly List<Flight> _congestionScratch = [];
+
+    private readonly DateTimeOffset?[] _lossTime = new DateTimeOffset?[4];
+
+    private readonly DateTimeOffset?[] _lastAckEliciting = new DateTimeOffset?[4];
+
+    private readonly ulong?[] _largestAcked = new ulong?[4];
+
+    private TimeSpan _smoothed = InitialRtt;
+
+    private TimeSpan _rttvar = TimeSpan.FromTicks(InitialRtt.Ticks / 2);
+
+    private TimeSpan _latest = InitialRtt;
+
+    private TimeSpan _minRtt = InitialRtt;
+
+    private bool _hasSample;
+
+    private DateTimeOffset? _firstSample;
+
+    private int _ptoCount;
+
+    internal QuicLossRecovery(ICongestionController controller)
+    {
+        _controller = controller;
+    }
+
+    internal ICongestionController Controller => _controller;
+
+    internal bool HandshakeConfirmed { get; set; }
+
+    internal ulong? LargestAcked(QuicPacketKind kind) => _largestAcked[Space(kind)];
+
+    internal int PtoCount => _ptoCount;
+
+    internal int DeclaredLost { get; private set; }
+
+    internal int InFlight
+    {
+        get
+        {
+            int count = 0;
+            for (int i = 0; i < _flight.Length; i++)
+            {
+                count += _flight[i].Count;
+            }
+
+            return count;
+        }
+    }
+
+    internal DateTimeOffset? Timeout { get; private set; }
+
+    internal TimeSpan SmoothedRtt => _smoothed;
+
+    internal long CongestionWindow => _controller.CongestionWindow;
+
+    internal long BytesInFlight => _controller.BytesInFlight;
+
+    internal TimeSpan CurrentProbeTimeout() => PtoPeriod(HandshakeConfirmed);
+
+    internal List<ulong> AckedPmtu { get; } = [];
+
+    internal List<ulong> LostPmtu { get; } = [];
+
+    // A gap above a CRYPTO buffer's cap closes the connection, so Initial and Handshake flight stays inside that cap.
+    // Application data is bounded by the stream and connection windows the peer advertised, and by the cap below.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool Allows(long bytes, QuicPacketKind kind = QuicPacketKind.OneRtt)
+    {
+        long window = _controller.CongestionWindow;
+        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.ApplicationFlightCap : QuicFlow.ReassemblyCap;
+        if (window > cap)
+        {
+            window = cap;
+        }
+
+        return _controller.BytesInFlight + bytes <= window;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false, int payloadLength = -1, bool pooled = false)
+    {
+        int space = Space(kind);
+        _sent[space].Add(number);
+        int length = payloadLength < 0 ? payload.Length : payloadLength;
+        if (bytes == 0)
+        {
+            QuicPayloadCopies.Release(payload, length, pooled);
+            return;
+        }
+
+        _flight[space].Add(new Flight
+        {
+            Number = number,
+            Sent = sent,
+            Bytes = bytes,
+            Kind = kind,
+            Payload = payload,
+            PayloadLength = length,
+            Pooled = pooled,
+            Pmtu = pmtu,
+        });
+        if (!pmtu)
+        {
+            _lastAckEliciting[space] = sent;
+            _controller.OnSent(bytes);
+        }
+
+        Arm(sent);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal bool OnAck(QuicPacketKind kind, ulong largest, TimeSpan ackDelay, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, DateTimeOffset now, bool grow = true)
+    {
+        int space = Space(kind);
+        if (rangeCount < 1 || AcksUnsent(space, largest, ranges, rangeCount))
+        {
+            return false;
+        }
+
+        if (_largestAcked[space] is null || largest > _largestAcked[space])
+        {
+            _largestAcked[space] = largest;
+        }
+
+        List<Flight> newly = _newlyAcked;
+        newly.Clear();
+        RemoveAcked(space, largest, ranges, rangeCount, newly);
+        if (newly.Count == 0)
+        {
+            Arm(now);
+            return true;
+        }
+
+        // RemoveAcked walks the flight forward. The flight is already in packet-number order, so newly is too.
+        if (newly[^1].Number == largest)
+        {
+            _latest = now - newly[^1].Sent;
+            UpdateRtt(ackDelay, now);
+        }
+
+        foreach (Flight packet in newly)
+        {
+            ReleasePayload(in packet);
+            if (packet.Pmtu)
+            {
+                AckedPmtu.Add(packet.Number);
+                continue;
+            }
+
+            _ackedSendTimes.Add(packet.Sent);
+            _controller.OnAcked(packet.Bytes, packet.Sent, now, grow);
+        }
+
+        DeclareLost(space, now);
+        PruneAckedSendTimes();
+        newly.Clear();
+        _ptoCount = 0;
+        Arm(now);
+        return true;
+    }
+
+    // The send times of acknowledged packets are read only by the persistent-congestion check, which asks whether an
+    // acknowledged packet was sent between the earliest and the latest of the packets just declared lost. Those packets are in
+    // flight now or are sent later, so no send time older than the oldest packet still in flight can ever fall between them.
+    // Without this trim the list grew by one entry per acknowledged packet for the life of the connection. The scan over the
+    // packets in flight is paid once the list passes AckedSendTimesLimit, not on every acknowledgement (a first version that
+    // scanned from 32 entries read +1.7% on bulk time).
+    private const int AckedSendTimesLimit = 256;
+
+    private void PruneAckedSendTimes()
+    {
+        if (_ackedSendTimes.Count <= AckedSendTimesLimit)
+        {
+            return;
+        }
+
+        DateTimeOffset? oldest = null;
+        for (int space = 0; space < _flight.Length; space++)
+        {
+            List<Flight> flight = _flight[space];
+            for (int i = 0; i < flight.Count; i++)
+            {
+                if (oldest is null || flight[i].Sent < oldest)
+                {
+                    oldest = flight[i].Sent;
+                }
+            }
+        }
+
+        if (oldest is not DateTimeOffset floor)
+        {
+            _ackedSendTimes.Clear();
+            return;
+        }
+
+        int kept = 0;
+        for (int i = 0; i < _ackedSendTimes.Count; i++)
+        {
+            if (_ackedSendTimes[i] >= floor)
+            {
+                _ackedSendTimes[kept++] = _ackedSendTimes[i];
+            }
+        }
+
+        _ackedSendTimes.RemoveRange(kept, _ackedSendTimes.Count - kept);
+    }
+
+    /// <summary>
+    /// Returns an acknowledged packet's payload copy to the pool. A copy that the retransmit list still names stays out of the pool:
+    /// a list from an earlier timeout or loss is replayed by the next acknowledgement that clears nothing.
+    /// </summary>
+    private void ReleasePayload(in Flight packet)
+    {
+        if (!packet.Pooled)
+        {
+            return;
+        }
+
+        for (int i = 0; i < Pending.Count; i++)
+        {
+            if (ReferenceEquals(Pending[i].Payload, packet.Payload))
+            {
+                return;
+            }
+        }
+
+        QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, pooled: true);
+    }
+
+    internal void OnTimeout(DateTimeOffset now)
+    {
+        Pending.Clear();
+        if (HandshakeConfirmed)
+        {
+            // The peer has dropped Initial and Handshake keys, so another copy only fills the window.
+            DiscardInitial();
+            DiscardHandshake();
+        }
+
+        if (EarliestLoss() is int space)
+        {
+            DeclareLost(space, now);
+            AddFinalFrame(space);
+            Arm(now);
+            return;
+        }
+
+        // A lost Handshake packet must be resent even while an Initial packet is still in flight.
+        for (int probe = 0; probe < _flight.Length; probe++)
+        {
+            if (HandshakeConfirmed && probe <= 1)
+            {
+                continue;
+            }
+
+            if (Oldest(probe) is not Flight packet)
+            {
+                continue;
+            }
+
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            AddFinalFrame(probe);
+            _lastAckEliciting[probe] = now;
+        }
+
+        _ptoCount++;
+        Arm(now);
+    }
+
+    internal List<QuicRetransmit> Pending { get; } = [];
+
+    internal void DiscardInitial() => Discard(0);
+
+    internal void DiscardHandshake() => Discard(1);
+
+    private void Discard(int space)
+    {
+        int bytes = 0;
+        foreach (Flight packet in _flight[space])
+        {
+            bytes += packet.Bytes;
+        }
+
+        _flight[space].Clear();
+        _lossTime[space] = null;
+        _lastAckEliciting[space] = null;
+        if (bytes > 0)
+        {
+            _controller.OnDiscarded(bytes);
+        }
+
+        if (InFlight == 0)
+        {
+            Timeout = null;
+        }
+    }
+
+    private void DeclareLost(int space, DateTimeOffset now)
+    {
+        Pending.Clear();
+        if (_largestAcked[space] is not ulong largest)
+        {
+            return;
+        }
+
+        TimeSpan delay = LossDelay();
+        DateTimeOffset lostBefore = now - delay;
+        DateTimeOffset? next = null;
+        List<Flight> lost = _lostScratch;
+        lost.Clear();
+        for (int i = _flight[space].Count - 1; i >= 0; i--)
+        {
+            Flight packet = _flight[space][i];
+            if (packet.Number > largest)
+            {
+                continue;
+            }
+
+            bool byTime = packet.Sent <= lostBefore;
+            bool byCount = largest >= packet.Number + 3;
+            if (!byTime && !byCount)
+            {
+                DateTimeOffset due = packet.Sent + delay;
+                if (next is null || due < next)
+                {
+                    next = due;
+                }
+
+                continue;
+            }
+
+            lost.Add(packet);
+            _flight[space].RemoveAt(i);
+        }
+
+        _lossTime[space] = next;
+        if (lost.Count == 0)
+        {
+            return;
+        }
+
+        DeclaredLost += lost.Count;
+        List<Flight> congestion = _congestionScratch;
+        congestion.Clear();
+        DateTimeOffset newest = default;
+        int bytes = 0;
+        foreach (Flight packet in lost)
+        {
+            if (packet.Pmtu)
+            {
+                LostPmtu.Add(packet.Number);
+                continue;
+            }
+
+            bytes += packet.Bytes;
+            if (congestion.Count == 0 || packet.Sent > newest)
+            {
+                newest = packet.Sent;
+            }
+
+            congestion.Add(packet);
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+        }
+
+        if (bytes > 0)
+        {
+            _controller.OnLost(bytes, newest, now, InPersistentCongestion(congestion));
+        }
+
+        lost.Clear();
+        congestion.Clear();
+    }
+
+    private bool InPersistentCongestion(List<Flight> lost)
+    {
+        if (_firstSample is not DateTimeOffset sample)
+        {
+            return false;
+        }
+
+        DateTimeOffset? earliest = null;
+        DateTimeOffset? latest = null;
+        int count = 0;
+        foreach (Flight packet in lost)
+        {
+            if (packet.Sent <= sample)
+            {
+                continue;
+            }
+
+            count++;
+            if (earliest is null || packet.Sent < earliest)
+            {
+                earliest = packet.Sent;
+            }
+
+            if (latest is null || packet.Sent > latest)
+            {
+                latest = packet.Sent;
+            }
+        }
+
+        if (count < 2 || earliest is null || latest is null || latest.Value - earliest.Value <= PersistentDuration())
+        {
+            return false;
+        }
+
+        foreach (DateTimeOffset acked in _ackedSendTimes)
+        {
+            if (acked > earliest.Value && acked < latest.Value)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private TimeSpan PersistentDuration()
+    {
+        long pto = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks) + MaxAckDelay.Ticks;
+        return TimeSpan.FromTicks(pto * 3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void UpdateRtt(TimeSpan ackDelay, DateTimeOffset now)
+    {
+        if (!_hasSample)
+        {
+            _minRtt = _latest;
+            _smoothed = _latest;
+            _rttvar = TimeSpan.FromTicks(_latest.Ticks / 2);
+            _firstSample = now;
+            _hasSample = true;
+            return;
+        }
+
+        if (_latest < _minRtt)
+        {
+            _minRtt = _latest;
+        }
+
+        if (HandshakeConfirmed && ackDelay > MaxAckDelay)
+        {
+            ackDelay = MaxAckDelay;
+        }
+        else if (!HandshakeConfirmed)
+        {
+            ackDelay = TimeSpan.Zero;
+        }
+
+        TimeSpan adjusted = _latest;
+        if (_latest >= _minRtt + ackDelay)
+        {
+            adjusted = _latest - ackDelay;
+        }
+
+        long variance = _rttvar.Ticks * 3 / 4;
+        long delta = _smoothed.Ticks - adjusted.Ticks;
+        if (delta < 0)
+        {
+            delta = -delta;
+        }
+
+        _rttvar = TimeSpan.FromTicks(variance + (delta / 4));
+        _smoothed = TimeSpan.FromTicks((_smoothed.Ticks * 7 / 8) + (adjusted.Ticks / 8));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void Arm(DateTimeOffset now)
+    {
+        _ = now;
+        if (EarliestLoss() is int)
+        {
+            DateTimeOffset? soonest = null;
+            for (int i = 0; i < _lossTime.Length; i++)
+            {
+                if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
+                {
+                    soonest = due;
+                }
+            }
+
+            Timeout = soonest;
+            return;
+        }
+
+        DateTimeOffset? pto = null;
+        for (int i = 0; i < _flight.Length; i++)
+        {
+            if (_flight[i].Count == 0 || _lastAckEliciting[i] is not DateTimeOffset sent)
+            {
+                continue;
+            }
+
+            bool application = i == 2 && HandshakeConfirmed;
+            DateTimeOffset due = sent + PtoPeriod(application);
+            if (pto is null || due < pto)
+            {
+                pto = due;
+            }
+        }
+
+        Timeout = pto;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private TimeSpan PtoPeriod(bool includeAckDelay)
+    {
+        long duration = _smoothed.Ticks + Math.Max(4 * _rttvar.Ticks, Granularity.Ticks);
+        if (includeAckDelay)
+        {
+            duration += MaxAckDelay.Ticks;
+        }
+
+        int shift = _ptoCount > 16 ? 16 : _ptoCount;
+        return TimeSpan.FromTicks(duration << shift);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private TimeSpan LossDelay()
+    {
+        long larger = Math.Max(_latest.Ticks, _smoothed.Ticks);
+        long scaled = larger * 9 / 8;
+        if (scaled < Granularity.Ticks)
+        {
+            scaled = Granularity.Ticks;
+        }
+
+        return TimeSpan.FromTicks(scaled);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int? EarliestLoss()
+    {
+        int? space = null;
+        DateTimeOffset? soonest = null;
+        for (int i = 0; i < _lossTime.Length; i++)
+        {
+            if (_lossTime[i] is DateTimeOffset due && (soonest is null || due < soonest))
+            {
+                soonest = due;
+                space = i;
+            }
+        }
+
+        return space;
+    }
+
+    internal bool TryOldestPayload(int space, out QuicPacketKind kind, out byte[] payload, out int length)
+    {
+        if (Oldest(space) is not Flight packet || packet.PayloadLength == 0)
+        {
+            kind = default;
+            payload = [];
+            length = 0;
+            return false;
+        }
+
+        kind = packet.Kind;
+        payload = packet.Payload;
+        length = packet.PayloadLength;
+        return true;
+    }
+
+    private void AddFinalFrame(int space)
+    {
+        // A keepalive sent after the file becomes the newest packet. The final frame sits
+        // in the middle of the flight and would otherwise wait there until the peer gives up.
+        ulong? oldest = Oldest(space)?.Number;
+        foreach (Flight packet in _flight[space])
+        {
+            if (packet.Pmtu || packet.Number == oldest || !IsFinalStream(packet.Payload, packet.PayloadLength))
+            {
+                continue;
+            }
+
+            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            return;
+        }
+    }
+
+    private static bool IsFinalStream(byte[] payload, int length) =>
+        length > 0 && (payload[0] & 0xF8) == 0x08 && (payload[0] & 0x01) != 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private Flight? Oldest(int space)
+    {
+        Flight? oldest = null;
+        foreach (Flight packet in _flight[space])
+        {
+            if (packet.Pmtu)
+            {
+                continue;
+            }
+
+            if (oldest is null || packet.Number < oldest.Value.Number)
+            {
+                oldest = packet;
+            }
+        }
+
+        return oldest;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool AcksUnsent(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount)
+    {
+        if (!_sent[space].ContainsAll(largest, largest))
+        {
+            return true;
+        }
+
+        ulong end = largest;
+        ulong start = largest - ranges[0].Length;
+        if (start <= end && !_sent[space].ContainsAll(start, end))
+        {
+            return true;
+        }
+
+        ulong smallest = start;
+        for (int i = 1; i < rangeCount; i++)
+        {
+            if (ranges[i].Gap + 2 > smallest)
+            {
+                return true;
+            }
+
+            ulong rangeEnd = smallest - ranges[i].Gap - 2;
+            if (ranges[i].Length > rangeEnd)
+            {
+                return true;
+            }
+
+            ulong rangeStart = rangeEnd - ranges[i].Length;
+            if (!_sent[space].ContainsAll(rangeStart, rangeEnd))
+            {
+                return true;
+            }
+
+            smallest = rangeStart;
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void RemoveAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
+    {
+        Span<ulong> wanted = stackalloc ulong[64];
+        int count = 0;
+        if (!Remember(largest, ranges, rangeCount, wanted, ref count))
+        {
+            CompactAcked(space, largest, ranges, rangeCount, wanted, 0, byRange: true, newly);
+            return;
+        }
+
+        CompactAcked(space, largest, ranges, rangeCount, wanted, count, byRange: false, newly);
+    }
+
+    // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void CompactAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ReadOnlySpan<ulong> wanted, int wantedCount, bool byRange, List<Flight> newly)
+    {
+        List<Flight> flight = _flight[space];
+        int write = 0;
+        for (int read = 0; read < flight.Count; read++)
+        {
+            Flight packet = flight[read];
+            bool acked = byRange
+                ? Covers(largest, ranges, rangeCount, packet.Number)
+                : Wanted(wanted, wantedCount, packet.Number);
+            if (acked)
+            {
+                newly.Add(packet);
+                continue;
+            }
+
+            if (write != read)
+            {
+                flight[write] = packet;
+            }
+
+            write++;
+        }
+
+        if (write < flight.Count)
+        {
+            flight.RemoveRange(write, flight.Count - write);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Wanted(ReadOnlySpan<ulong> wanted, int count, ulong number)
+    {
+        for (int n = 0; n < count; n++)
+        {
+            if (wanted[n] == number)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool Remember(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, Span<ulong> wanted, ref int count)
+    {
+        ulong end = largest;
+        ulong start = largest - ranges[0].Length;
+        for (ulong number = start; number <= end; number++)
+        {
+            if (count == wanted.Length)
+            {
+                return false;
+            }
+
+            wanted[count++] = number;
+        }
+
+        ulong smallest = start;
+        for (int i = 1; i < rangeCount; i++)
+        {
+            ulong rangeEnd = smallest - ranges[i].Gap - 2;
+            ulong rangeStart = rangeEnd - ranges[i].Length;
+            for (ulong number = rangeStart; number <= rangeEnd; number++)
+            {
+                if (count == wanted.Length)
+                {
+                    return false;
+                }
+
+                wanted[count++] = number;
+            }
+
+            smallest = rangeStart;
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool Covers(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ulong number)
+    {
+        ulong end = largest;
+        ulong start = largest - ranges[0].Length;
+        if (number >= start && number <= end)
+        {
+            return true;
+        }
+
+        ulong smallest = start;
+        for (int i = 1; i < rangeCount; i++)
+        {
+            ulong rangeEnd = smallest - ranges[i].Gap - 2;
+            ulong rangeStart = rangeEnd - ranges[i].Length;
+            if (number >= rangeStart && number <= rangeEnd)
+            {
+                return true;
+            }
+
+            smallest = rangeStart;
+        }
+
+        return false;
+    }
+
+    private static int Space(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.Handshake)
+        {
+            return 1;
+        }
+
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return 2;
+        }
+
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return 3;
+        }
+
+        return 0;
+    }
+
+    private struct Flight
+    {
+        internal ulong Number;
+
+        internal DateTimeOffset Sent;
+
+        internal int Bytes;
+
+        internal QuicPacketKind Kind;
+
+        internal byte[] Payload;
+
+        internal int PayloadLength;
+
+        internal bool Pooled;
+
+        internal bool Pmtu;
+    }
+}
