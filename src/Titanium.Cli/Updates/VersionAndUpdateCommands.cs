@@ -742,8 +742,19 @@ internal static partial class UpdateCommand
             return 1;
         }
 
+        var bundle = plus.Bundle;
+        var asset = plus.Asset;
+        var useBundle = !string.IsNullOrWhiteSpace(bundle?.Url);
+        var package = useBundle ? bundle : asset;
+        if (package is null || string.IsNullOrWhiteSpace(package.Url))
+        {
+            AsyncConsole.WriteError($"No Plus package on channel {channelDisplay}.");
+            return 1;
+        }
+
         // Plus is PolyForm Noncommercial, so agreement is a condition of installing it. Gate before
-        // any download: a user who has not agreed must not receive a copy of the software.
+        // any download, and only once a package exists: a user who has not agreed must not receive
+        // a copy of the software, and a missing package is reported on its own.
         var license = PlusLicense.Evaluate(
             acceptFlag: LicenseAcceptRequested,
             alreadyAccepted: PlusLicense.IsAccepted(CliIdentityPath),
@@ -752,16 +763,6 @@ internal static partial class UpdateCommand
             confirm: PlusLicense.Confirm);
         if (!license.Proceed)
         {
-            return 1;
-        }
-
-        var bundle = plus.Bundle;
-        var asset = plus.Asset;
-        var useBundle = !string.IsNullOrWhiteSpace(bundle?.Url);
-        var package = useBundle ? bundle : asset;
-        if (package is null || string.IsNullOrWhiteSpace(package.Url))
-        {
-            AsyncConsole.WriteError($"No Plus package on channel {channelDisplay}.");
             return 1;
         }
 

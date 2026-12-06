@@ -444,7 +444,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), new string('f', 64), bytes.Length));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "SHA256 mismatch — aborting Plus update.");
@@ -468,7 +468,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), Sha(bytes), bytes.Length + 7));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "Plus download size mismatch");
@@ -491,7 +491,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), Sha(bytes), bytes.Length));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreNotEqual(0, code, stderr);
         Assert.IsFalse(string.IsNullOrWhiteSpace(stderr), "the failure must be explained to the operator");
@@ -516,7 +516,7 @@ public class VersionAndUpdateCommandBehaviorTests
             + feed.Url("/Titanium.Plus.dll") + "\",\"sha256\":\"" + new string('1', 64) + "\"}}}}");
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "SHA256 mismatch — aborting Plus update.");
