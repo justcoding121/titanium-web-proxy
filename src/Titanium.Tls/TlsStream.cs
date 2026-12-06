@@ -1,0 +1,1738 @@
+using System;
+using System.Buffers;
+using System.IO;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Titanium.Tls;
+
+/// <summary>A TLS 1.3 stream with the same shape as <see cref="SslStream"/>.</summary>
+public sealed class TlsStream : Stream
+{
+    private const string AuthenticatedContext = "This operation is only allowed using a successfully authenticated context.";
+    private const string ShutdownWrite = "Write operations are not allowed after the channel was shutdown.";
+
+    private readonly Stream _inner;
+    private readonly bool _batchWrites;
+    private readonly bool _leaveInnerOpen;
+    private readonly TlsStreamOptions _options;
+    private readonly SemaphoreSlim _readLock = new(1, 1);
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private byte[]? _encryptStorage;
+    private byte[] _encrypt => _encryptStorage ??= new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength];
+    private const int MaxRecordLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength;
+    private const int RecordsPerTransportWrite = 4;
+    private const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
+    private readonly TlsOutput _pull = new();
+    private TlsOutput? _resume;
+    private TlsEngine? _engine;
+    private SslClientAuthenticationOptions? _clientOptions;
+    private SslServerAuthenticationOptions? _serverOptions;
+    private byte[]? _inboundStorage;
+    private byte[] _inbound => _inboundStorage ??= InboundBufferPool.Rent();
+    private int _inboundCount;
+    private int _inboundUsed;
+    private bool _authenticated;
+    private bool _server;
+    private bool _shutdown;
+    private bool _readClosed;
+    private bool _disposed;
+    private bool _broken;
+    private int _disposeStarted;
+
+    /// <summary>Creates a stream that closes <paramref name="inner"/> on dispose.</summary>
+    /// <param name="inner">The transport.</param>
+    public TlsStream(Stream inner)
+        : this(inner, false, null)
+    {
+    }
+
+    /// <summary>Creates a stream and chooses whether dispose closes <paramref name="inner"/>.</summary>
+    /// <param name="inner">The transport.</param>
+    /// <param name="leaveInnerStreamOpen">True to leave <paramref name="inner"/> open.</param>
+    public TlsStream(Stream inner, bool leaveInnerStreamOpen)
+        : this(inner, leaveInnerStreamOpen, null)
+    {
+    }
+
+    /// <summary>Creates a stream that closes <paramref name="inner"/> on dispose.</summary>
+    /// <param name="inner">The transport.</param>
+    /// <param name="options">Extra options. Null uses the defaults.</param>
+    public TlsStream(Stream inner, TlsStreamOptions? options)
+        : this(inner, false, options)
+    {
+    }
+
+    /// <summary>Creates a stream.</summary>
+    /// <param name="inner">The transport.</param>
+    /// <param name="leaveInnerStreamOpen">True to leave <paramref name="inner"/> open.</param>
+    /// <param name="options">Extra options. Null uses the defaults.</param>
+    public TlsStream(Stream inner, bool leaveInnerStreamOpen, TlsStreamOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _inner = inner;
+        _batchWrites = inner is NetworkStream;
+        _leaveInnerOpen = leaveInnerStreamOpen;
+        _options = options ?? new TlsStreamOptions();
+    }
+
+    /// <summary>True after a finished handshake.</summary>
+    public bool IsAuthenticated => _authenticated && !_disposed;
+
+    /// <summary>True after a finished handshake. The record layer is always encrypted.</summary>
+    public bool IsEncrypted => IsAuthenticated;
+
+    /// <summary>True after a finished handshake. TLS 1.3 authenticates the transcript.</summary>
+    public bool IsSigned => IsAuthenticated;
+
+    /// <summary>True when this side authenticated as the server.</summary>
+    public bool IsServer => _server;
+
+    /// <summary>True when a client certificate was authenticated.</summary>
+    public bool IsMutuallyAuthenticated => _engine?.IsMutuallyAuthenticated == true;
+
+    /// <summary>The negotiated protocol. This stack speaks TLS 1.3 only.</summary>
+    public SslProtocols SslProtocol => _authenticated ? SslProtocols.Tls13 : SslProtocols.None;
+
+    /// <summary>The negotiated cipher suite.</summary>
+    public TlsCipherSuite NegotiatedCipherSuite => _authenticated ? (TlsCipherSuite)_engine!.SelectedCipher : TlsCipherSuite.TLS_AES_128_GCM_SHA256;
+
+    /// <summary>The negotiated application protocol, or the empty protocol.</summary>
+    public SslApplicationProtocol NegotiatedApplicationProtocol
+    {
+        get
+        {
+            string? protocol = _engine?.SelectedApplicationProtocol;
+            return string.IsNullOrEmpty(protocol) ? default : new SslApplicationProtocol(protocol);
+        }
+    }
+
+    /// <summary>The peer leaf, or null before the handshake produces one.</summary>
+    public X509Certificate? RemoteCertificate => _engine?.RemoteCertificate;
+
+    /// <summary>The local leaf used for authentication, or null.</summary>
+    public X509Certificate? LocalCertificate => _engine?.LocalCertificate;
+
+    /// <summary>The name passed to client authentication, or the server name from the ClientHello.</summary>
+    public string TargetHostName => _clientOptions?.TargetHost ?? _engine?.ClientHello?.ServerName ?? string.Empty;
+
+    /// <summary>True when the peer accepted 0-RTT early data on this handshake.</summary>
+    public bool EarlyDataAccepted => _engine?.EarlyDataAccepted == true;
+
+    /// <summary>
+    /// True when this connection put 0-RTT bytes on the wire or accepted them.
+    /// Those bytes are encrypted under the resumption PSK and are not forward secret.
+    /// </summary>
+    public bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
+
+    /// <summary>The fingerprint profile's fidelity, or the built-in hello's fidelity when no profile is set. FIPS policy reports <see cref="TlsFingerprintFidelity.ReducedFipsPolicy"/>.</summary>
+    public TlsFingerprintFidelity FingerprintFidelity =>
+        EffectivePolicy == TlsAlgorithmPolicy.FipsApprovedOnly
+            ? TlsFingerprintFidelity.ReducedFipsPolicy
+            : _options.FingerprintProfile?.Fidelity ?? TlsFingerprintFidelity.ReducedNoPostQuantum;
+
+    internal bool AcceptedResumption => _engine?.AcceptedResumption == true;
+
+    /// <inheritdoc />
+    public override bool CanRead => !_disposed && _inner.CanRead;
+
+    /// <inheritdoc />
+    public override bool CanWrite => !_disposed && !_shutdown && _inner.CanWrite;
+
+    /// <inheritdoc />
+    public override bool CanSeek => false;
+
+    /// <inheritdoc />
+    public override long Length => throw new NotSupportedException();
+
+    /// <inheritdoc />
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    /// <summary>Authenticates as the client.</summary>
+    /// <param name="options">The client authentication options.</param>
+    public void AuthenticateAsClient(SslClientAuthenticationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        LockBoth();
+        try
+        {
+            PrepareClient(options);
+            DriveSync();
+        }
+        finally
+        {
+            UnlockBoth();
+        }
+    }
+
+    /// <summary>Authenticates as the client.</summary>
+    /// <param name="options">The client authentication options.</param>
+    /// <param name="cancellationToken">Cancels the transport reads and writes.</param>
+    /// <returns>A task that completes when the handshake finishes.</returns>
+    public Task AuthenticateAsClientAsync(SslClientAuthenticationOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return AuthenticateClientAsync(options, cancellationToken);
+    }
+
+    /// <summary>Authenticates as the server with one set of options.</summary>
+    /// <param name="options">The server authentication options.</param>
+    public void AuthenticateAsServer(SslServerAuthenticationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        LockBoth();
+        try
+        {
+            PrepareServer(options);
+            DriveSync();
+        }
+        finally
+        {
+            UnlockBoth();
+        }
+    }
+
+    /// <summary>Authenticates as the server with one set of options.</summary>
+    /// <param name="options">The server authentication options.</param>
+    /// <returns>A task that completes when the handshake finishes.</returns>
+    public Task AuthenticateAsServerAsync(SslServerAuthenticationOptions options)
+    {
+        return AuthenticateAsServerAsync(options, default);
+    }
+
+    /// <summary>Authenticates as the server with one set of options.</summary>
+    /// <param name="options">The server authentication options.</param>
+    /// <param name="cancellationToken">Cancels the transport reads and writes.</param>
+    /// <returns>A task that completes when the handshake finishes.</returns>
+    public Task AuthenticateAsServerAsync(SslServerAuthenticationOptions options, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return AuthenticateServerAsync(options, null, null, cancellationToken);
+    }
+
+    /// <summary>Authenticates as the server and selects options after the ClientHello.</summary>
+    /// <param name="callback">The selection callback.</param>
+    /// <param name="state">State passed to <paramref name="callback"/>.</param>
+    /// <param name="cancellationToken">Cancels the transport reads and writes.</param>
+    /// <returns>A task that completes when the handshake finishes.</returns>
+    public Task AuthenticateAsServerAsync(TlsServerOptionsSelectionCallback callback, object? state, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        return AuthenticateServerAsync(null, callback, state, cancellationToken);
+    }
+
+    /// <summary>Sends <c>close_notify</c> and refuses further writes.</summary>
+    /// <returns>A task that completes when the alert has been written.</returns>
+    public async Task ShutdownAsync()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            EnsureAuthenticated();
+            if (_shutdown)
+            {
+                return;
+            }
+
+            int written = _engine!.ProtectAlert(1, 0, _encrypt);
+            await _inner.WriteAsync(_encrypt.AsMemory(0, written)).ConfigureAwait(false);
+            _shutdown = true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>Post-handshake client authentication is not supported.</summary>
+    /// <param name="cancellationToken">Unused.</param>
+    /// <returns>This method does not return.</returns>
+    public Task NegotiateClientCertificateAsync(CancellationToken cancellationToken = default)
+    {
+        throw new NotSupportedException("Post-handshake client authentication is not supported.");
+    }
+
+    /// <summary>Exports keying material from the TLS 1.3 exporter master secret.</summary>
+    /// <param name="destination">The buffer that receives the material.</param>
+    /// <param name="label">The exporter label.</param>
+    /// <param name="context">The exporter context. Empty is allowed.</param>
+    public void ExportKeyingMaterial(Span<byte> destination, string label, ReadOnlySpan<byte> context)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(label);
+        EnsureAuthenticated();
+        _engine!.ExportKeyingMaterial(label, context, destination);
+    }
+
+    /// <inheritdoc />
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        return Read(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc />
+    public override int Read(Span<byte> buffer)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _readLock.Wait();
+        try
+        {
+            EnsureAuthenticated();
+            if (buffer.Length == 0)
+            {
+                WaitForRecordSync();
+                return 0;
+            }
+
+            while (_engine!.PlaintextAvailable == 0)
+            {
+                if (_readClosed)
+                {
+                    return 0;
+                }
+
+                PullSync();
+            }
+
+            return _engine.ReadPlaintext(buffer);
+        }
+        finally
+        {
+            _readLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        }
+
+        if (buffer.Length > 0 && _authenticated && !_disposed && !_broken && _readLock.Wait(0, CancellationToken.None))
+        {
+            try
+            {
+                if (_engine!.PlaintextAvailable > 0)
+                {
+                    return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
+                }
+            }
+            finally
+            {
+                _readLock.Release();
+            }
+        }
+
+        return ReadAsyncSlow(buffer, cancellationToken);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            EnsureAuthenticated();
+            ThrowIfBroken();
+            while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
+            {
+                if (_inboundUsed >= _inboundCount)
+                {
+                    int read;
+                    try
+                    {
+                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
+                }
+
+                _pull.Clear();
+                _engine.Advance(Unconsumed(), out int consumed, _pull);
+                _inboundUsed += consumed;
+                if (_pull.Bytes.Length > 0)
+                {
+                    await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (_engine.HasDeferredAlert)
+                {
+                    await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                NoteReadEvents(_pull);
+                if (_engine.KeyUpdateResponseNeeded)
+                {
+                    await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
+                {
+                    int read;
+                    try
+                    {
+                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
+                }
+            }
+
+            if (buffer.Length == 0 || _engine!.PlaintextAvailable == 0)
+            {
+                return 0;
+            }
+
+            return _engine.ReadPlaintext(buffer.Span);
+        }
+        finally
+        {
+            _readLock.Release();
+        }
+    }
+
+    private ValueTask<int> BeginSocketRead(CancellationToken cancellationToken)
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException("The TLS record is larger than the receive buffer.");
+        }
+
+        return _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken);
+    }
+
+    private void NoteSocketRead(int read)
+    {
+        if (read == 0)
+        {
+            throw EndWithoutNotify();
+        }
+
+        _inboundCount += read;
+    }
+
+    /// <inheritdoc />
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        Write(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc />
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _writeLock.Wait();
+        try
+        {
+            WriteLocked(buffer);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
+        if (buffer.Length == 0 && !_disposed && _authenticated && !_shutdown && !_broken)
+        {
+            return default;
+        }
+
+        if (buffer.Length is > 0 and <= TlsRecordProtector.MaxPlaintext
+            && _authenticated
+            && !_disposed
+            && !_broken
+            && !_shutdown
+            && _writeLock.Wait(0, CancellationToken.None))
+        {
+            try
+            {
+                WriteLocked(buffer.Span);
+                return default;
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        return WriteAsyncSlow(buffer, cancellationToken);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private async ValueTask WriteAsyncSlow(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            EnsureAuthenticated();
+            if (_shutdown)
+            {
+                throw new InvalidOperationException(ShutdownWrite);
+            }
+
+            if (buffer.Length == 0)
+            {
+                return;
+            }
+
+            if (_batchWrites && buffer.Length > TlsRecordProtector.MaxPlaintext)
+            {
+                await WriteBatchedAsync(buffer, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            ReadOnlyMemory<byte> rest = buffer;
+            while (rest.Length > 0)
+            {
+                await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
+                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+                int written = _engine!.ProtectApplication(rest.Span[..count], _encrypt);
+                try
+                {
+                    await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    _broken = true;
+                    throw;
+                }
+
+                rest = rest[count..];
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        int used = 0;
+        try
+        {
+            ReadOnlyMemory<byte> rest = buffer;
+            while (rest.Length > 0)
+            {
+                if (KeyUpdatePending())
+                {
+                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+                    await SendPendingKeyUpdateAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+                if (used + MaxRecordLength > BatchCapacity)
+                {
+                    used = await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+                }
+
+                used += _engine!.ProtectApplication(rest.Span[..count], batch.AsSpan(used));
+                rest = rest[count..];
+            }
+
+            await FlushBatchAsync(batch, used, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
+    }
+
+    private async ValueTask<int> FlushBatchAsync(byte[] batch, int used, CancellationToken cancellationToken)
+    {
+        if (used > 0)
+        {
+            try
+            {
+                await _inner.WriteAsync(batch.AsMemory(0, used), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _broken = true;
+                throw;
+            }
+        }
+
+        return 0;
+    }
+    /// <inheritdoc />
+    public override void Flush()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _inner.Flush();
+    }
+
+    /// <inheritdoc />
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _inner.FlushAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    /// <inheritdoc />
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <inheritdoc />
+    public override async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)
+        {
+            _disposed = true;
+            if (!_leaveInnerOpen)
+            {
+                await _inner.DisposeAsync().ConfigureAwait(false);
+            }
+
+            await _readLock.WaitAsync().ConfigureAwait(false);
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            _engine?.Dispose();
+            ReleaseInbound();
+            _readLock.Release();
+            _writeLock.Release();
+            _readLock.Dispose();
+            _writeLock.Dispose();
+        }
+
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposeStarted, 1) == 0)
+        {
+            _disposed = true;
+            if (!_leaveInnerOpen)
+            {
+                _inner.Dispose();
+            }
+
+            _readLock.Wait();
+            _writeLock.Wait();
+            _engine?.Dispose();
+            ReleaseInbound();
+            _readLock.Release();
+            _writeLock.Release();
+            _readLock.Dispose();
+            _writeLock.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    internal void UpdateKeys()
+    {
+        if (_engine is not null)
+        {
+            _engine.SendKeyUpdate = true;
+        }
+    }
+
+    private async Task AuthenticateClientAsync(SslClientAuthenticationOptions options, CancellationToken cancellationToken)
+    {
+        await LockBothAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            PrepareClient(options);
+            await DriveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            UnlockBoth();
+        }
+    }
+
+    private async Task AuthenticateServerAsync(SslServerAuthenticationOptions? options, TlsServerOptionsSelectionCallback? callback, object? state, CancellationToken cancellationToken)
+    {
+        await LockBothAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            PrepareServer(options ?? new SslServerAuthenticationOptions());
+            _selectionCallback = callback;
+            _selectionState = state;
+            await DriveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _selectionCallback = null;
+            UnlockBoth();
+        }
+    }
+
+    private TlsServerOptionsSelectionCallback? _selectionCallback;
+    private object? _selectionState;
+
+    private void PrepareClient(SslClientAuthenticationOptions options)
+    {
+        if (_engine is not null)
+        {
+            throw new InvalidOperationException("The stream is already authenticated.");
+        }
+
+        TlsAlgorithmPolicy policy = RequirePolicy();
+        RequireTls13(options.EnabledSslProtocols);
+        if (options.CipherSuitesPolicy is not null && !AllowsAes128(options.CipherSuitesPolicy))
+        {
+            throw new AuthenticationException("The cipher suite policy does not include TLS_AES_128_GCM_SHA256.");
+        }
+
+        _clientOptions = options;
+        _engine = new TlsEngine(TlsRole.Client, serverName: options.TargetHost, entropy: _options.Entropy, cache: _options.SessionCache)
+        {
+            TrustAnchors = _options.TrustAnchors,
+            LocalCertificate = FirstCertificate(options.ClientCertificates),
+            ApplicationProtocols = ProtocolNames(options.ApplicationProtocols),
+            OfferStatusRequest = true,
+            AlgorithmPolicy = policy,
+            DeferSealedAlerts = true,
+            FingerprintProfile = _options.FingerprintProfile,
+            EnableEarlyData = _options.EnableEarlyData && _options.FingerprintProfile is null,
+            EarlyDataReplay = _options.EarlyDataReplay,
+            EarlyApplicationData = _options.EnableEarlyData && _options.FingerprintProfile is null ? _options.EarlyData : null,
+            SendOversizedEarlyData = _options.SendOversizedEarlyData,
+        };
+        if (options.LocalCertificateSelectionCallback is { } select)
+        {
+            TlsEngine engine = _engine;
+            X509CertificateCollection localCertificates = options.ClientCertificates ?? new X509CertificateCollection();
+            string targetHost = options.TargetHost ?? string.Empty;
+            engine.ChooseLocalCertificate = issuers =>
+            {
+                X509Certificate? chosen = select(this, targetHost, localCertificates, engine.RemoteCertificate, issuers ?? []);
+                return chosen as X509Certificate2;
+            };
+        }
+    }
+
+    private void PrepareServer(SslServerAuthenticationOptions options)
+    {
+        if (_engine is not null)
+        {
+            throw new InvalidOperationException("The stream is already authenticated.");
+        }
+
+        TlsAlgorithmPolicy policy = RequirePolicy();
+        RequireTls13(options.EnabledSslProtocols);
+        _serverOptions = options;
+        _server = true;
+        _engine = new TlsEngine(TlsRole.Server, entropy: _options.Entropy, cache: _options.SessionCache)
+        {
+            AlgorithmPolicy = policy,
+            DeferSealedAlerts = true,
+            EnableEarlyData = _options.EnableEarlyData && _options.EarlyDataReplay is not null,
+            EarlyDataReplay = _options.EarlyDataReplay,
+        };
+    }
+
+    private TlsAlgorithmPolicy EffectivePolicy =>
+        FipsEnvironment.IsEnabled() || _options.AlgorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly
+            ? TlsAlgorithmPolicy.FipsApprovedOnly
+            : TlsAlgorithmPolicy.Default;
+
+    private TlsAlgorithmPolicy RequirePolicy()
+    {
+        if (FipsEnvironment.IsEnabled() && !_options.AllowManagedStackUnderFips && !FipsEnvironment.OverrideIsSet())
+        {
+            throw new NotSupportedException(
+                "The managed TLS stack is disabled while FIPS mode is on. Set TlsStreamOptions.AllowManagedStackUnderFips or TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1.");
+        }
+
+        return EffectivePolicy;
+    }
+
+    private void DriveSync()
+    {
+        while (_engine!.State != TlsEngineState.Connected)
+        {
+            int consumed = Pump(WriteSync);
+            if (_engine.State == TlsEngineState.Connected)
+            {
+                return;
+            }
+
+            if (consumed == 0 || _inboundUsed >= _inboundCount)
+            {
+                FillSync();
+            }
+        }
+    }
+
+    private async Task DriveAsync(CancellationToken cancellationToken)
+    {
+        while (_engine!.State != TlsEngineState.Connected)
+        {
+            int consumed = await PumpAsync(cancellationToken).ConfigureAwait(false);
+            if (_engine.State == TlsEngineState.Connected)
+            {
+                return;
+            }
+
+            if (consumed == 0 || _inboundUsed >= _inboundCount)
+            {
+                await FillAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private int Pump(Action<ReadOnlySpan<byte>> write)
+    {
+        TlsOutput output = _pull;
+        _engine!.Advance(Unconsumed(), out int consumed, output);
+        _inboundUsed += consumed;
+        if (output.Bytes.Length > 0)
+        {
+            write(output.Bytes);
+        }
+
+        WriteDeferredAlert();
+        Apply(output, write);
+        WriteDeferredAlert();
+        FinishDrive();
+        return consumed;
+    }
+
+    private async Task<int> PumpAsync(CancellationToken cancellationToken)
+    {
+        TlsOutput output = _pull;
+        _engine!.Advance(Unconsumed(), out int consumed, output);
+        _inboundUsed += consumed;
+        if (output.Bytes.Length > 0)
+        {
+            await _inner.WriteAsync(output.WrittenMemory, cancellationToken).ConfigureAwait(false);
+        }
+
+        await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        await ApplyAsync(output, cancellationToken).ConfigureAwait(false);
+        await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        FinishDrive();
+        return consumed;
+    }
+
+    private bool _releasedAfterHandshake;
+
+    // The output of a decision the handshake paused for. It is separate from the pump output because
+    // the pump events are still being walked while the engine resumes. Reused across decisions and
+    // dropped with the other handshake scratch.
+    private TlsOutput ResumeOutput() => _resume ??= new TlsOutput();
+
+    private void FinishDrive()
+    {
+        if (_engine!.State == TlsEngineState.Connected)
+        {
+            if (!_authenticated)
+            {
+                _authenticated = true;
+                if (_options.KeyLog is not null)
+                {
+                    _engine.WriteKeyLog(_options.KeyLog);
+                }
+            }
+
+            // Once, after the handshake record has been consumed. Later records keep
+            // the receive and encrypt buffers they rent on first use.
+            if (!_releasedAfterHandshake)
+            {
+                _releasedAfterHandshake = true;
+                _pull.Release();
+                _resume?.Release();
+                _resume = null;
+                _engine.ReleaseIdleBuffers();
+                if (_inboundUsed >= _inboundCount)
+                {
+                    ReleaseInbound();
+                }
+
+                _encryptStorage = null;
+            }
+
+            return;
+        }
+
+        if (_engine.State == TlsEngineState.Closed)
+        {
+            throw new TlsAlertException(_engine.LastLocalAlert, sent: true);
+        }
+    }
+
+    private ReadOnlySpan<byte> Unconsumed()
+    {
+        if (_inboundStorage is null || _inboundUsed >= _inboundCount)
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
+        return _inboundStorage.AsSpan(_inboundUsed, _inboundCount - _inboundUsed);
+    }
+
+    private void FillSync()
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException("The TLS record is larger than the receive buffer.");
+        }
+
+        int read = _inner.Read(_inbound.AsSpan(_inboundCount));
+        if (read == 0)
+        {
+            throw EndWithoutNotify();
+        }
+
+        _inboundCount += read;
+    }
+
+    private async Task FillAsync(CancellationToken cancellationToken)
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException("The TLS record is larger than the receive buffer.");
+        }
+
+        int read;
+        try
+        {
+            read = await _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _broken = true;
+            throw;
+        }
+        if (read == 0)
+        {
+            throw EndWithoutNotify();
+        }
+
+        _inboundCount += read;
+    }
+
+    private void ReleaseInbound()
+    {
+        byte[]? storage = _inboundStorage;
+        _inboundStorage = null;
+        if (storage is not null)
+        {
+            InboundBufferPool.Return(storage);
+        }
+
+        _inboundCount = 0;
+        _inboundUsed = 0;
+    }
+
+    private void CompactInbound()
+    {
+        if (_inboundUsed >= _inboundCount)
+        {
+            _inboundCount = 0;
+            _inboundUsed = 0;
+            return;
+        }
+
+        if (_inboundUsed == 0)
+        {
+            return;
+        }
+
+        int rest = _inboundCount - _inboundUsed;
+        if (rest > 0)
+        {
+            Buffer.BlockCopy(_inbound, _inboundUsed, _inbound, 0, rest);
+        }
+
+        _inboundCount = rest;
+        _inboundUsed = 0;
+    }
+
+    private void Apply(TlsOutput output, Action<ReadOnlySpan<byte>> write)
+    {
+        for (int i = 0; i < output.EventCount; i++)
+        {
+            TlsEvent ev = output.Event(i);
+            if (ev.Kind == TlsEventKind.ServerCertificateReceived)
+            {
+                TlsOutput resumed = ResumeOutput();
+                try
+                {
+                    TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
+                    _engine.Resume(true, resumed);
+                }
+                catch (AuthenticationException)
+                {
+                    _engine!.Resume(false, resumed);
+                    if (resumed.Bytes.Length > 0)
+                    {
+                        write(resumed.Bytes);
+                    }
+
+                    WriteDeferredAlert();
+                    _engine.ReleaseServerCheck();
+                    throw;
+                }
+
+                _engine.ReleaseServerCheck();
+                if (resumed.Bytes.Length > 0)
+                {
+                    write(resumed.Bytes);
+                }
+
+                WriteDeferredAlert();
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
+            {
+                TlsOutput resumed = ResumeOutput();
+                try
+                {
+                    TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
+                    _engine.Resume(true, resumed);
+                }
+                catch (AuthenticationException)
+                {
+                    _engine!.Resume(false, resumed);
+                    if (resumed.Bytes.Length > 0)
+                    {
+                        write(resumed.Bytes);
+                    }
+
+                    WriteDeferredAlert();
+                    _engine.ReleaseClientCheck();
+                    throw;
+                }
+
+                _engine.ReleaseClientCheck();
+                if (resumed.Bytes.Length > 0)
+                {
+                    write(resumed.Bytes);
+                }
+
+                WriteDeferredAlert();
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.ClientHelloReceived)
+            {
+                if (_selectionCallback is not null)
+                {
+                    throw new InvalidOperationException("The selection callback requires AuthenticateAsServerAsync.");
+                }
+
+                TlsOutput resumed = ResumeOutput();
+                _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
+                if (resumed.Bytes.Length > 0)
+                {
+                    write(resumed.Bytes);
+                }
+
+                WriteDeferredAlert();
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.PeerAlert)
+            {
+                throw new TlsAlertException(ev.Alert, sent: false);
+            }
+        }
+    }
+
+    private async Task ApplyAsync(TlsOutput output, CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < output.EventCount; i++)
+        {
+            TlsEvent ev = output.Event(i);
+            if (ev.Kind == TlsEventKind.ServerCertificateReceived)
+            {
+                TlsOutput resumed = ResumeOutput();
+                try
+                {
+                    TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
+                    _engine.Resume(true, resumed);
+                }
+                catch (AuthenticationException)
+                {
+                    _engine!.Resume(false, resumed);
+                    if (resumed.Bytes.Length > 0)
+                    {
+                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                    _engine.ReleaseServerCheck();
+                    throw;
+                }
+
+                _engine.ReleaseServerCheck();
+                if (resumed.Bytes.Length > 0)
+                {
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
+            {
+                TlsOutput resumed = ResumeOutput();
+                try
+                {
+                    TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
+                    _engine.Resume(true, resumed);
+                }
+                catch (AuthenticationException)
+                {
+                    _engine!.Resume(false, resumed);
+                    if (resumed.Bytes.Length > 0)
+                    {
+                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                    _engine.ReleaseClientCheck();
+                    throw;
+                }
+
+                _engine.ReleaseClientCheck();
+                if (resumed.Bytes.Length > 0)
+                {
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.ClientHelloReceived)
+            {
+                if (_selectionCallback is not null)
+                {
+                    string name = _engine!.ClientHello?.ServerName ?? string.Empty;
+                    SslServerAuthenticationOptions chosen = await _selectionCallback(this, new SslClientHelloInfo(name, SslProtocols.Tls13), _selectionState, cancellationToken).ConfigureAwait(false);
+                    _serverOptions = chosen;
+                }
+
+                TlsOutput resumed = ResumeOutput();
+                _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
+                if (resumed.Bytes.Length > 0)
+                {
+                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                }
+
+                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                NoteCompleted(resumed);
+            }
+            else if (ev.Kind == TlsEventKind.PeerAlert)
+            {
+                throw new TlsAlertException(ev.Alert, sent: false);
+            }
+        }
+    }
+
+    private void SealDeferredAlertSync()
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        _writeLock.Wait();
+        try
+        {
+            WriteDeferredAlert();
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task SealDeferredAlertAsync(CancellationToken cancellationToken)
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    // The handshake already holds the write lock. Taking it again deadlocks,
+    // so the alert never reaches the socket.
+    private void WriteDeferredAlert()
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
+        _engine.ClearDeferredAlert();
+        _inner.Write(_encrypt.AsSpan(0, written));
+    }
+
+    private async Task WriteDeferredAlertAsync(CancellationToken cancellationToken)
+    {
+        if (_engine is not { HasDeferredAlert: true })
+        {
+            return;
+        }
+
+        int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
+        _engine.ClearDeferredAlert();
+        try
+        {
+            await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _broken = true;
+            throw;
+        }
+    }
+
+    private void NoteCompleted(TlsOutput output)
+    {
+        for (int i = 0; i < output.EventCount; i++)
+        {
+            if (output.Event(i).Kind == TlsEventKind.HandshakeCompleted)
+            {
+                _authenticated = true;
+                if (_options.KeyLog is not null)
+                {
+                    _engine!.WriteKeyLog(_options.KeyLog);
+                }
+
+                _engine!.ReleaseIdleBuffers();
+            }
+        }
+    }
+
+    private void PullSync()
+    {
+        ThrowIfBroken();
+        while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
+        {
+            if (_inboundUsed >= _inboundCount)
+            {
+                FillSync();
+            }
+
+            _pull.Clear();
+            _engine.Advance(Unconsumed(), out int consumed, _pull);
+            _inboundUsed += consumed;
+            if (_pull.Bytes.Length > 0)
+            {
+                _inner.Write(_pull.Bytes);
+            }
+
+            SealDeferredAlertSync();
+            NoteReadEvents(_pull);
+            TrySendKeyUpdateFromReaderSync();
+            if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
+            {
+                FillSync();
+            }
+        }
+    }
+
+    private async Task PullAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfBroken();
+        while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
+        {
+            if (_inboundUsed >= _inboundCount)
+            {
+                await FillAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            _pull.Clear();
+            _engine.Advance(Unconsumed(), out int consumed, _pull);
+            _inboundUsed += consumed;
+            if (_pull.Bytes.Length > 0)
+            {
+                await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (_engine.HasDeferredAlert)
+            {
+                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            NoteReadEvents(_pull);
+            if (_engine.KeyUpdateResponseNeeded)
+            {
+                await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
+            {
+                await FillAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void WaitForRecordSync()
+    {
+        if (_engine!.PlaintextAvailable > 0 || _readClosed)
+        {
+            return;
+        }
+
+        PullSync();
+    }
+
+    private async Task WaitForRecordAsync(CancellationToken cancellationToken)
+    {
+        if (_engine!.PlaintextAvailable > 0 || _readClosed)
+        {
+            return;
+        }
+
+        await PullAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void NoteReadEvents(TlsOutput output)
+    {
+        for (int i = 0; i < output.EventCount; i++)
+        {
+            TlsEvent ev = output.Event(i);
+            if (ev.Kind == TlsEventKind.PeerAlert)
+            {
+                if (ev.Alert == 0)
+                {
+                    _readClosed = true;
+                    return;
+                }
+
+                throw new IOException("The remote party sent TLS alert " + ev.Alert + ".", new TlsAlertException(ev.Alert, sent: false));
+            }
+        }
+
+        if (_engine!.State == TlsEngineState.Closed && !_readClosed)
+        {
+            throw ClosedAlert(output);
+        }
+    }
+
+    private void WriteLocked(ReadOnlySpan<byte> buffer)
+    {
+        EnsureAuthenticated();
+        if (_shutdown)
+        {
+            throw new InvalidOperationException(ShutdownWrite);
+        }
+
+        if (buffer.Length == 0)
+        {
+            return;
+        }
+
+        if (_batchWrites && buffer.Length > TlsRecordProtector.MaxPlaintext)
+        {
+            WriteBatchedLocked(buffer);
+            return;
+        }
+
+        ReadOnlySpan<byte> rest = buffer;
+        while (rest.Length > 0)
+        {
+            SendPendingKeyUpdateSync();
+            int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+            int written = _engine!.ProtectApplication(rest[..count], _encrypt);
+            _inner.Write(_encrypt.AsSpan(0, written));
+            rest = rest[count..];
+        }
+    }
+
+    /// <summary>
+    /// A write that spans several records over a socket stream, where each transport write is a system call, seals up to <see cref="RecordsPerTransportWrite"/> of them into one rented buffer and hands that to the transport in one call.
+    /// A pending key update flushes the batch first, so the records leave in the order they were sealed.
+    /// </summary>
+    private void WriteBatchedLocked(ReadOnlySpan<byte> buffer)
+    {
+        byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
+        int used = 0;
+        try
+        {
+            ReadOnlySpan<byte> rest = buffer;
+            while (rest.Length > 0)
+            {
+                if (KeyUpdatePending())
+                {
+                    FlushBatchSync(batch, ref used);
+                    SendPendingKeyUpdateSync();
+                }
+
+                int count = rest.Length < TlsRecordProtector.MaxPlaintext ? rest.Length : TlsRecordProtector.MaxPlaintext;
+                if (used + MaxRecordLength > BatchCapacity)
+                {
+                    FlushBatchSync(batch, ref used);
+                }
+
+                used += _engine!.ProtectApplication(rest[..count], batch.AsSpan(used));
+                rest = rest[count..];
+            }
+
+            FlushBatchSync(batch, ref used);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
+    }
+
+    private void FlushBatchSync(byte[] batch, ref int used)
+    {
+        if (used > 0)
+        {
+            int length = used;
+            used = 0;
+            _inner.Write(batch.AsSpan(0, length));
+        }
+    }
+
+    private bool KeyUpdatePending() => _engine!.KeyUpdateResponseNeeded || _engine.WriteKeyUpdateDue || _engine.SendKeyUpdate;
+
+    private void SendPendingKeyUpdateSync()
+    {
+        if (_engine!.KeyUpdateResponseNeeded || _engine.WriteKeyUpdateDue || _engine.SendKeyUpdate)
+        {
+            byte request = _engine.KeyUpdateResponseNeeded ? (byte)0 : (byte)1;
+            int written = _engine.ProtectKeyUpdate(request, _encrypt);
+            _engine.SendKeyUpdate = false;
+            _inner.Write(_encrypt.AsSpan(0, written));
+        }
+    }
+
+    private async Task SendPendingKeyUpdateAsync(CancellationToken cancellationToken)
+    {
+        if (_engine!.KeyUpdateResponseNeeded || _engine.WriteKeyUpdateDue || _engine.SendKeyUpdate)
+        {
+            byte request = _engine.KeyUpdateResponseNeeded ? (byte)0 : (byte)1;
+            int written = _engine.ProtectKeyUpdate(request, _encrypt);
+            _engine.SendKeyUpdate = false;
+            try
+            {
+                await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _broken = true;
+                throw;
+            }
+        }
+    }
+
+    private void TrySendKeyUpdateFromReaderSync()
+    {
+        if (!_engine!.KeyUpdateResponseNeeded)
+        {
+            return;
+        }
+
+        _writeLock.Wait();
+        try
+        {
+            if (_shutdown || !_engine.KeyUpdateResponseNeeded)
+            {
+                return;
+            }
+
+            int written = _engine.ProtectKeyUpdate(0, _encrypt);
+            _inner.Write(_encrypt.AsSpan(0, written));
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task TrySendKeyUpdateFromReaderAsync(CancellationToken cancellationToken)
+    {
+        if (!_engine!.KeyUpdateResponseNeeded)
+        {
+            return;
+        }
+
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_shutdown || !_engine.KeyUpdateResponseNeeded)
+            {
+                return;
+            }
+
+            int written = _engine.ProtectKeyUpdate(0, _encrypt);
+            try
+            {
+                await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                _broken = true;
+                throw;
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void WriteSync(ReadOnlySpan<byte> bytes)
+    {
+        _inner.Write(bytes);
+    }
+
+    private TlsServerSelection BuildSelection(SslServerAuthenticationOptions options)
+    {
+        X509Certificate2 certificate = CertificateOf(options) ?? throw new InvalidOperationException("A server certificate is required.");
+        string[]? protocols = ProtocolNames(options.ApplicationProtocols);
+        ushort[]? ciphers = _options.CipherSuites ?? CipherIds(options.CipherSuitesPolicy);
+        return new TlsServerSelection
+        {
+            Certificate = certificate,
+            ApplicationProtocols = protocols,
+            RequireApplicationProtocol = protocols is { Length: > 0 },
+            RequestClientCertificate = options.ClientCertificateRequired || _options.RequestClientCertificate,
+            RequireClientCertificate = options.ClientCertificateRequired,
+            ClientCertificateCallback = options.RemoteCertificateValidationCallback,
+            ClientTrustAnchors = _options.ClientTrustAnchors,
+            Groups = _options.Groups,
+            CipherSuites = ciphers,
+            PreferServerCipherOrder = _options.CipherSuites is not null,
+            Tickets = _options.Tickets,
+        };
+    }
+
+    private static X509Certificate2? CertificateOf(SslServerAuthenticationOptions options)
+    {
+        if (options.ServerCertificate is X509Certificate2 certificate)
+        {
+            return certificate;
+        }
+
+        return options.ServerCertificateContext?.TargetCertificate;
+    }
+
+    private static X509Certificate2? FirstCertificate(X509CertificateCollection? certificates)
+    {
+        if (certificates is null)
+        {
+            return null;
+        }
+
+        foreach (X509Certificate certificate in certificates)
+        {
+            if (certificate is X509Certificate2 current && current.HasPrivateKey)
+            {
+                return current;
+            }
+        }
+
+        return null;
+    }
+
+    private static string[]? ProtocolNames(System.Collections.Generic.List<SslApplicationProtocol>? protocols)
+    {
+        if (protocols is null || protocols.Count == 0)
+        {
+            return null;
+        }
+
+        var names = new string[protocols.Count];
+        for (int i = 0; i < protocols.Count; i++)
+        {
+            names[i] = System.Text.Encoding.ASCII.GetString(protocols[i].Protocol.Span);
+        }
+
+        return names;
+    }
+
+    private static ushort[]? CipherIds(CipherSuitesPolicy? policy)
+    {
+        if (policy is null)
+        {
+            return null;
+        }
+
+        var ids = new System.Collections.Generic.List<ushort>();
+        try
+        {
+#pragma warning disable CA1416
+            foreach (TlsCipherSuite suite in policy.AllowedCipherSuites)
+            {
+                ushort id = (ushort)suite;
+                if (id is 0x1301 or 0x1302 or 0x1303)
+                {
+                    ids.Add(id);
+                }
+            }
+#pragma warning restore CA1416
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return null;
+        }
+
+        return ids.ToArray();
+    }
+
+    private static bool AllowsAes128(CipherSuitesPolicy policy)
+    {
+        try
+        {
+#pragma warning disable CA1416
+            foreach (TlsCipherSuite suite in policy.AllowedCipherSuites)
+            {
+                if (suite == TlsCipherSuite.TLS_AES_128_GCM_SHA256)
+                {
+                    return true;
+                }
+            }
+#pragma warning restore CA1416
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void RequireTls13(SslProtocols protocols)
+    {
+        if (protocols != SslProtocols.None && (protocols & SslProtocols.Tls13) == 0)
+        {
+            throw new TlsVersionNotSupportedException();
+        }
+    }
+
+    private void EnsureAuthenticated()
+    {
+        ThrowIfBroken();
+        if (!_authenticated || _engine is null)
+        {
+            throw new InvalidOperationException(AuthenticatedContext);
+        }
+    }
+
+    private void ThrowIfBroken()
+    {
+        if (_broken)
+        {
+            throw new IOException("The stream can no longer be used after a cancelled operation.");
+        }
+    }
+
+    private IOException EndWithoutNotify()
+    {
+        _broken = true;
+        return new IOException(_options.StrictCloseNotify
+            ? "The remote party closed the connection without a close_notify alert."
+            : "The remote party closed the connection without a close_notify alert.");
+    }
+
+    private IOException ClosedAlert(TlsOutput output)
+    {
+        for (int i = 0; i < output.EventCount; i++)
+        {
+            TlsEvent ev = output.Event(i);
+            if (ev.Kind == TlsEventKind.PeerAlert)
+            {
+                if (ev.Alert == 0)
+                {
+                    _readClosed = true;
+                    return new IOException("The remote party closed the connection.");
+                }
+
+                return new IOException("The remote party sent TLS alert " + ev.Alert + ".", new TlsAlertException(ev.Alert, sent: false));
+            }
+        }
+
+        if (_engine!.LastLocalAlert != 0)
+        {
+            return new IOException("The handshake failed.", new TlsAlertException(_engine.LastLocalAlert, sent: true));
+        }
+
+        return new IOException("The handshake failed.");
+    }
+
+    private void LockBoth()
+    {
+        _readLock.Wait();
+        try
+        {
+            _writeLock.Wait();
+        }
+        catch
+        {
+            _readLock.Release();
+            throw;
+        }
+    }
+
+    private async Task LockBothAsync(CancellationToken cancellationToken)
+    {
+        await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _readLock.Release();
+            throw;
+        }
+    }
+
+    private void UnlockBoth()
+    {
+        _writeLock.Release();
+        _readLock.Release();
+    }
+}
