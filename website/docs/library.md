@@ -131,3 +131,7 @@ Behavior:
 - Does **not** replace `MitmExclusionDefaults` pinning/SSO lists. Does not auto-learn browser-leg pinning aborts.
 - Not a `twp.yaml` key in v1 — set on `ProxyServer` (or use Inspector). Use `ShouldBypassDecryptForLearnedHost` for O(1) consults (avoid snapshotting the full list on hot paths).
 - Automation/CDP browsers may still see Akamai-style captchas **after** a successful tunnel (site bot score), which is outside MITM recovery.
+
+## Managed stack without the proxy
+
+`Titanium.Net.Http` is a separate library for `HttpClient` on the managed TLS and QUIC stacks. It is prepared in this repository and is not published. The handler has no flag. See [Managed stack without the proxy](/docs/managed-stack).

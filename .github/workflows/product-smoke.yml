@@ -899,3 +899,21 @@ jobs:
           set -euo pipefail
           bash tools/packaging/smoke/enforce.sh chart-lifecycle-${{ matrix.chart }} -- \
             bash tools/packaging/smoke/kind-chart-lifecycle.sh "${{ matrix.chart }}"
+
+  managed-stack:
+    name: managed stack (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    continue-on-error: ${{ github.event_name != 'schedule' && inputs.advisory == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: CLI with --managed-stack
+        shell: pwsh
+        run: ./tools/packaging/smoke/cli-managed-stack.ps1

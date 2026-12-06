@@ -360,6 +360,10 @@ jobs:
         $projects = @(
           'tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj',
           'tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj',
+          'tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj',
+          'tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj',
+          'tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj',
+          'tests/Titanium.Net.Http.Tests/Titanium.Net.Http.Tests.csproj',
           'tests/Titanium.Web.Proxy.Configuration.Tests/Titanium.Web.Proxy.Configuration.Tests.csproj',
           'tests/Titanium.Manager.Tests/Titanium.Manager.Tests.csproj',
           'tests/Titanium.Web.Proxy.Scripting.Tests/Titanium.Web.Proxy.Scripting.Tests.csproj',
@@ -433,6 +437,15 @@ jobs:
         # --blame-hang: ADS fake-server suites have timed out at 30s once (#1301);
         # dump the hung test instead of a silent job timeout.
         dotnet test tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/xds
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/tls --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/quic --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/compat
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Net.Http.Tests/Titanium.Net.Http.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/nethttp
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $unitJobs = @(
@@ -1079,6 +1092,16 @@ jobs:
           **/playwright-report/**
         if-no-files-found: ignore
 
+  # Managed TLS and QUIC suites, the OpenSSL oracle, and the advisory benchmark-regression job.
+  # The workflow is reusable (managed-stack.yml); this job is the dotnetcore.yml context for it.
+  managed-stack:
+    name: managed-stack
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/managed-stack.yml
+    permissions:
+      contents: read
+
   # One context for branch protection. Docs-only pull requests skip the code jobs;
   # a code change requires each of them to succeed.
   lint-workflows:
@@ -1110,7 +1133,7 @@ jobs:
   merge-gate:
     name: merge-gate
     if: always()
-    needs: [changes, lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e]
+    needs: [changes, lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e, managed-stack]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1133,24 +1156,25 @@ jobs:
           REDIS: ${{ needs.redis-fleet.result }}
           UI: ${{ needs.ui-portable.result }}
           CLI: ${{ needs.cli-e2e.result }}
+          MANAGED: ${{ needs.managed-stack.result }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES lint-workflows=$LINT sonar-build=$SONAR_BUILD lint-build=$LINT_BUILD unit=$UNIT heavy-suites=$HEAVY regression=$REGRESSION integration=$INTEGRATION coverage=$COVERAGE redis-fleet=$REDIS ui-portable=$UI cli-e2e=$CLI code=$CODE infra=$INFRA skipped_by_evidence=$SKIPPED_BY_EVIDENCE"
+          echo "changes=$CHANGES lint-workflows=$LINT sonar-build=$SONAR_BUILD lint-build=$LINT_BUILD unit=$UNIT heavy-suites=$HEAVY regression=$REGRESSION integration=$INTEGRATION coverage=$COVERAGE redis-fleet=$REDIS ui-portable=$UI cli-e2e=$CLI managed-stack=$MANAGED code=$CODE infra=$INFRA skipped_by_evidence=$SKIPPED_BY_EVIDENCE"
           if [[ "$SKIPPED_BY_EVIDENCE" == "true" ]]; then
             echo "merge-gate passed (skipped by tree evidence)"
             exit 0
           fi
-          for result in "$CHANGES" "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI"; do
+          for result in "$CHANGES" "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI" "$MANAGED"; do
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "::error::a required job finished as $result"
               exit 1
             fi
           done
           if [[ "$CODE" == "true" ]]; then
-            for result in "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI"; do
+            for result in "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI" "$MANAGED"; do
               if [[ "$result" != "success" ]]; then
-                echo "::error::a code change needs success from lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, and cli-e2e (got $result)"
+                echo "::error::a code change needs success from lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e, and managed-stack (got $result)"
                 exit 1
               fi
             done

@@ -16,6 +16,17 @@ internal sealed class TitaniumCliHost : IDisposable
     public const string ControlPlaneSharedSecret = "changeme";
     public const string JwtAuthorityHost = "http://127.0.0.1";
 
+    /// <summary>
+    ///     Set to <c>1</c> by the probe's <c>--managed-stack</c> argument. Both hosts read it: this one adds the
+    ///     product's own <c>--managed-stack</c> flag to <c>titanium run</c>, and <see cref="TwpProxyHost"/> sets
+    ///     <c>UseManagedTlsStack</c> and <c>UseManagedQuicStack</c> on the library proxy before it starts.
+    /// </summary>
+    public const string ManagedStackEnvironmentVariable = "TWP_RPS_MANAGED_STACK";
+
+    /// <summary>True when the probe was started with <c>--managed-stack</c>.</summary>
+    public static bool ManagedStackRequested =>
+        string.Equals(Environment.GetEnvironmentVariable(ManagedStackEnvironmentVariable), "1", StringComparison.Ordinal);
+
     private readonly Process process;
     private readonly string workDir;
     private readonly StringBuilder stdout = new();
@@ -323,6 +334,9 @@ internal sealed class TitaniumCliHost : IDisposable
         psi.ArgumentList.Add("run");
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(configPath);
+        // --managed-stack is the shipped product flag: it wins over the file's server.* settings.
+        if (ManagedStackRequested)
+            psi.ArgumentList.Add("--managed-stack");
         if (NeedsPlusDll(kind))
             psi.Environment["TITANIUM_PLUS_ALLOW_DEV_SECRET"] = "1";
 
