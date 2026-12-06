@@ -20,8 +20,7 @@ export interface ChannelDownloads {
   /** GitHub release tag, or null when no product zip/MSI/DMG release exists for the channel. */
   tag: string | null
   cli: Partial<Record<CliRid, DownloadAsset>> & {
-    /** Prefer AppImage / deb / rpm when present (glibc). */
-    appimage?: Partial<Record<'linux-x64' | 'linux-arm64', DownloadAsset>>
+    /** Prefer deb / rpm or a portable zip on Linux. */
     deb?: Partial<Record<'linux-x64' | 'linux-arm64', DownloadAsset>>
     rpm?: Partial<Record<'linux-x64' | 'linux-arm64', DownloadAsset>>
   }
@@ -132,10 +131,6 @@ function assignAsset(out: ChannelDownloads, asset: DownloadAsset, name: string):
   for (const rid of ['linux-x64', 'linux-arm64'] as const) {
     if (name === `TitaniumInspector-${rid}.AppImage`) {
       const m = ensureNested(out, 'inspector', 'appimage')
-      if (!m[rid]) m[rid] = asset
-    }
-    if (name === `Titanium.Cli-${rid}.AppImage`) {
-      const m = ensureNested(out, 'cli', 'appimage')
       if (!m[rid]) m[rid] = asset
     }
     if (name === `TitaniumInspector-${rid}.deb`) {

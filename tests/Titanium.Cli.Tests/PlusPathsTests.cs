@@ -5,8 +5,7 @@ using Titanium.Cli.Config;
 namespace Titanium.Cli.Tests;
 
 /// <summary>
-/// Plus must live outside the CLI install directory: an AppImage mount is read-only and a
-/// deb/rpm install belongs to the package manager.
+/// Plus must live outside the CLI install directory: a deb/rpm install belongs to the package manager.
 /// </summary>
 [TestClass]
 public class PlusPathsTests

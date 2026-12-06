@@ -161,7 +161,7 @@ public class CliMetaAndUpdateE2ETests
         Assert.AreEqual(0, code, stdout + stderr);
 
         // Linux installs Plus into the plugin directory, never into the CLI install directory,
-        // because an AppImage mount is read-only and /opt belongs to the package manager.
+        // because /opt belongs to the package manager.
         var plusDir = harness.PlusDirectory;
         Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.dll")), "Plus.dll should be installed");
         Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.files")), "bundle file list should be installed");

@@ -702,26 +702,20 @@ jobs:
           rm -f "Titanium.Cli-$rid.zip"
           (cd "$out" && zip -r "../../../Titanium.Cli-$rid.zip" .)
           ./tools/packaging/osx/sign-and-notarize.sh "Titanium.Cli-$rid.zip"
-      - name: Linux packages (AppImage + deb/rpm)
+      - name: Linux packages (deb/rpm)
         if: matrix.rid == 'linux-x64' || matrix.rid == 'linux-arm64'
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
           rid="${{ matrix.rid }}"
-          ver="${RELEASE_VERSION%%-*}"
           # Keep the prerelease suffix so 8.0.4-beta sorts below 8.0.4 in apt/rpm.
           pkg_ver="$RELEASE_VERSION"
-          arch=x86_64
-          [[ "$rid" == *arm64* ]] && arch=aarch64
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rsync imagemagick ruby ruby-dev build-essential rpm squashfs-tools file || true
+          sudo apt-get install -y -qq rsync ruby ruby-dev build-essential rpm file || true
           sudo gem install --no-document fpm
           command -v fpm >/dev/null
-          chmod +x tools/packaging/linux/build-appimage.sh tools/packaging/linux/build-deb-rpm.sh
-          # AppImage is required for glibc RIDs (fail hard — no soft-fail).
-          ./tools/packaging/linux/build-appimage.sh cli "artifacts/cli/$rid" \
-            "Titanium.Cli-$rid.AppImage" "$ver" "$arch"
+          chmod +x tools/packaging/linux/build-deb-rpm.sh
           ./tools/packaging/linux/build-deb-rpm.sh cli "artifacts/cli/$rid" . "$pkg_ver" "$rid"
       - name: Stage CLI artifacts
         shell: bash
@@ -730,7 +724,7 @@ jobs:
           rid="${{ matrix.rid }}"
           mkdir -p "staged-cli-$rid"
           cp "Titanium.Cli-$rid.zip" "staged-cli-$rid/"
-          for ext in AppImage deb rpm; do
+          for ext in deb rpm; do
             f="Titanium.Cli-$rid.$ext"
             [[ -f "$f" ]] && cp "$f" "staged-cli-$rid/" || true
           done

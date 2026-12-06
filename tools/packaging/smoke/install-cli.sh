@@ -35,20 +35,6 @@ case "$base" in
     test -x /opt/titanium-cli/titanium
     echo /opt/titanium-cli/titanium >&3
     ;;
-  *.AppImage)
-    chmod +x "$pkg"
-    export APPIMAGE_EXTRACT_AND_RUN=1
-    work="$dest/extract"
-    rm -rf "$work"
-    mkdir -p "$work"
-    pkg="$(cd "$(dirname "$pkg")" && pwd)/$(basename "$pkg")"
-    (cd "$work" && "$pkg" --appimage-extract >/dev/null)
-    bin="$work/squashfs-root/usr/bin/titanium"
-    if [[ ! -f "$bin" ]]; then bin="$work/squashfs-root/titanium"; fi
-    test -x "$bin" || chmod +x "$bin"
-    "$bin" version
-    echo "$bin" >&3
-    ;;
   *)
     echo "ASSERT: unsupported cli package $base" >&2
     exit 1

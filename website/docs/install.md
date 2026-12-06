@@ -11,8 +11,8 @@ Prefer the [Download](/download) page for buttons. This page is a short install 
 
 ## CLI (reverse proxy)
 
-1. [Download](/download) the CLI for your OS.
-2. Extract if needed so `titanium` (and `twp`) are on your PATH or in the current folder.
+1. [Download](/download) the CLI for your OS. On Linux, use `.deb` or `.rpm` for a system install, or the portable zip. AppImage, MSI, and DMG are Inspector desktop formats.
+2. Extract a zip if needed so `titanium` (and `twp`) are on your PATH or in the current folder.
 3. Create a config and run — see [Getting started](/docs/getting-started).
 
 **macOS optional:** if you use Homebrew, `brew tap justcoding121/titanium && brew install titanium`.
@@ -74,11 +74,10 @@ curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli
 curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- inspector --channel beta
 ```
 
-Pick a package instead when you need system-wide install, dependency resolution, or fleet management:
+Pick a package instead when you need system-wide install, dependency resolution, or fleet management. AppImage, MSI, and DMG are Inspector formats. The CLI ships:
 
 - **`.deb` / `.rpm`:** Debian, Ubuntu, Fedora, RHEL, openSUSE. Integrates with the system and has a proper uninstall hook.
-- **AppImage:** any other glibc distribution, immutable systems such as Fedora Silverblue or SteamOS, machines where you cannot install software, or trying the app without installing.
-- **`linux-x64` / `linux-arm64` zip:** portable or scripted installs. This is also what `titanium update` uses.
+- **`linux-x64` / `linux-arm64` zip:** portable or scripted installs. This is also what `titanium update` uses for a directory install. `install.sh cli` verifies the signature and unpacks this zip.
 - **musl zip (`linux-musl-*`):** Alpine and containers. No AppImage is published for musl.
 - HTTP/3 support is bundled in the platform packages — see [HTTP/3](/docs/http3).
 - Lua / WASM scripting natives ship in the same CLI RID zip (and in the default glibc GHCR image). On musl, take the musl zip so both HTTP/3 and scripting natives match. Verify with `titanium scripting-deps status` — see [Scripting](/docs/scripting).
@@ -119,7 +118,7 @@ So the one case that needs a command is a `.deb` / `.rpm` install, and that is d
 
 ### Updates
 
-Help → Check for updates works for every install kind. An AppImage replaces itself in place when its folder is writable, a deb/rpm install goes through your package manager and may ask for your password, and a zip install unpacks over itself. The CLI behaves the same way through `titanium update`.
+Help → Check for updates works for every Inspector install kind. An AppImage replaces itself in place when its folder is writable, a deb/rpm install goes through your package manager and may ask for your password, and a zip install unpacks over itself. `titanium update` updates a CLI `.deb` or `.rpm` through the package manager and overlays a `.zip` install in place. The CLI does not ship an AppImage.
 
 No install kind requires a typed command to update: deb and rpm raise a graphical password prompt (`pkexec`) and finish on their own, and AppImage/zip need no prompt unless the AppImage's folder is read-only.
 

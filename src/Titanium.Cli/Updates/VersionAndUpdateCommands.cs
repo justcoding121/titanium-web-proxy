@@ -621,9 +621,9 @@ internal static partial class UpdateCommand
         // otherwise apt/dnf refuse the package outright.
         var downgrade = ReleaseVersion.ParseComparable(remoteText) < ReleaseVersion.ToComparable(local);
 
-        // AppImage and package installs are not a directory overlay.
-        if (kind is CliInstallKind.AppImage or CliInstallKind.Deb or CliInstallKind.Rpm)
-            return await UpdateNonZipAsync(kind, asset, remoteText, channelDisplay, downgrade).ConfigureAwait(false);
+        // Package installs are not a directory overlay.
+        if (kind is CliInstallKind.Deb or CliInstallKind.Rpm)
+            return await UpdatePackageAsync(kind, asset, channelDisplay, downgrade).ConfigureAwait(false);
 
         AsyncConsole.WriteLine("Downloading…");
 
@@ -766,8 +766,8 @@ internal static partial class UpdateCommand
         }
 
         var remoteLabel = ReleaseVersion.NormalizeTag(plus.Version ?? manifest.Version ?? "unknown");
-        // On Linux, Plus lives in a plugin directory outside the install dir: an AppImage
-        // mount is read-only and /opt belongs to the package manager.
+        // On Linux, Plus lives in a plugin directory outside the install dir: /opt belongs
+        // to the package manager.
         var installDir = PlusPaths.Directory();
         var plusLocal = VersionCommand.TryGetLocalPlusVersion();
         var plusInfo = VersionCommand.TryGetLocalPlusInformationalVersion();
@@ -1016,74 +1016,10 @@ internal static partial class UpdateCommand
     /// <summary>Manifest key for the asset that matches how this copy was installed.</summary>
     internal static string AssetKeyFor(CliInstallKind kind, string rid) => kind switch
     {
-        CliInstallKind.AppImage => rid + ".AppImage",
         CliInstallKind.Deb => rid + ".deb",
         CliInstallKind.Rpm => rid + ".rpm",
         _ => rid,
     };
-
-    /// <summary>
-    /// Replaces the running AppImage, or installs the matching package through the
-    /// distribution tool. Neither path writes into the install directory.
-    /// </summary>
-    private static async Task<int> UpdateNonZipAsync(
-        CliInstallKind kind, AssetBlock asset, string remoteText, string channelDisplay, bool downgrade)
-    {
-        if (kind == CliInstallKind.AppImage)
-            return await UpdateAppImageAsync(asset, remoteText, channelDisplay).ConfigureAwait(false);
-
-        return await UpdatePackageAsync(kind, asset, channelDisplay, downgrade).ConfigureAwait(false);
-    }
-
-    private static async Task<int> UpdateAppImageAsync(
-        AssetBlock asset, string remoteText, string channelDisplay)
-    {
-        var appImage = CliInstallKindDetector.RunningAppImage();
-        if (string.IsNullOrEmpty(appImage))
-        {
-            AsyncConsole.WriteError("APPIMAGE is not set; cannot replace the running image.");
-            return 1;
-        }
-
-        var dir = Path.GetDirectoryName(Path.GetFullPath(appImage));
-        if (string.IsNullOrEmpty(dir) || !DirectoryIsWritable(dir))
-        {
-            AsyncConsole.WriteError(
-                $"Cannot replace {appImage}: its folder is not writable. " +
-                "Move the AppImage to a folder you own, or use the installer: " +
-                "curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli");
-            return 1;
-        }
-
-        var staged = Path.Combine(dir, Path.GetFileName(appImage) + ".new");
-        var rc = await DownloadVerifiedAssetAsync(asset, staged, "SHA256 mismatch — aborting update.")
-            .ConfigureAwait(false);
-        if (rc != 0)
-            return rc;
-
-        try
-        {
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(staged,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-
-            // Renaming over a running AppImage is safe on Linux: the old inode stays mapped.
-            File.Move(staged, appImage, overwrite: true);
-        }
-        catch (Exception ex)
-        {
-            try { File.Delete(staged); } catch { /* best-effort */ }
-            AsyncConsole.WriteError($"Could not replace {appImage}: {ex.Message}");
-            return 1;
-        }
-
-        RestartServiceIfInstalled();
-        AsyncConsole.WriteLine(
-            $"Updated {appImage} to {remoteText} ({channelDisplay}). Restart it to use the new version.");
-        return 0;
-    }
 
     private static async Task<int> UpdatePackageAsync(
         CliInstallKind kind, AssetBlock asset, string channelDisplay, bool downgrade = false)
@@ -1229,21 +1165,6 @@ internal static partial class UpdateCommand
         catch
         {
             // best-effort
-        }
-    }
-
-    private static bool DirectoryIsWritable(string dir)
-    {
-        try
-        {
-            var probe = Path.Combine(dir, ".ti-probe-" + Guid.NewGuid().ToString("N"));
-            // Opening with DeleteOnClose is the whole probe: if this succeeds the folder is writable.
-            using var _ = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
         }
     }
 }

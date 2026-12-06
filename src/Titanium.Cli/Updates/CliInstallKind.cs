@@ -6,9 +6,6 @@ internal enum CliInstallKind
     /// <summary>Plain directory (zip, or the installer's ~/.local payload).</summary>
     Zip,
 
-    /// <summary>Running from an AppImage mount; only the image file can be replaced.</summary>
-    AppImage,
-
     /// <summary>Installed by the deb package under /opt/titanium-cli.</summary>
     Deb,
 
@@ -24,15 +21,6 @@ internal static class CliInstallKindDetector
 {
     /// <summary>Package-managed install root written by the deb/rpm packaging.</summary>
     internal const string PackageRoot = "/opt/titanium-cli";
-
-    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPIMAGE.</summary>
-    internal static string? AppImageEnvForTests { get; set; }
-
-    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPDIR.</summary>
-    internal static string? AppDirForTests { get; set; }
-
-    /// <summary>Test hook: replaces the AppImage existence probe.</summary>
-    internal static Func<string, bool> AppImageExistsForTests { get; set; } = File.Exists;
 
     /// <summary>Test hook: overrides <c>AppContext.BaseDirectory</c>.</summary>
     internal static string? BaseDirectoryForTests { get; set; }
@@ -67,45 +55,12 @@ internal static class CliInstallKindDetector
         (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-    /// <summary>
-    ///     The running AppImage path, or null when not AppImage-hosted.
-    /// </summary>
-    /// <remarks>
-    ///     <c>APPIMAGE</c> is inherited by every child process, so a deb or zip CLI started from
-    ///     an AppImage app's terminal would otherwise believe it is that AppImage and replace the
-    ///     wrong file. Require <c>APPDIR</c> to be the mount this process runs from.
-    /// </remarks>
-    internal static string? RunningAppImage()
-    {
-        var value = AppImageEnvForTests ?? Environment.GetEnvironmentVariable("APPIMAGE");
-        if (string.IsNullOrWhiteSpace(value))
-            return null;
+    internal static CliInstallKind Detect() => Detect(BaseDirectory, PackageOwnedProbeForTests);
 
-        var appDir = AppDirForTests ?? Environment.GetEnvironmentVariable("APPDIR");
-        if (string.IsNullOrWhiteSpace(appDir))
-            return null;
-
-        // Compare on one separator so the decision matches on every host (the coverage host is
-        // Windows, where the separator differs from the Linux paths in the tests).
-        static string Normalize(string path) => path.Replace('\\', '/').TrimEnd('/');
-
-        var mount = Normalize(appDir);
-        var baseDir = Normalize(BaseDirectory);
-        if (!baseDir.StartsWith(mount + "/", StringComparison.Ordinal))
-            return null;
-
-        return AppImageExistsForTests(value) ? value : null;
-    }
-
-    internal static CliInstallKind Detect() => Detect(BaseDirectory, RunningAppImage(), PackageOwnedProbeForTests);
-
-    internal static CliInstallKind Detect(string baseDirectory, string? appImage, Func<string, bool> packageOwned)
+    internal static CliInstallKind Detect(string baseDirectory, Func<string, bool> packageOwned)
     {
         if (!IsLinux)
             return CliInstallKind.Zip;
-
-        if (appImage is not null)
-            return CliInstallKind.AppImage;
 
         var full = Path.GetFullPath(baseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -126,30 +81,6 @@ internal static class CliInstallKindDetector
         // A writable /opt copy that no package owns behaves like a plain directory.
         return CliInstallKind.Zip;
     }
-
-    /// <summary>True when installing a service from here would point at a temporary path.</summary>
-    internal static bool ServiceInstallIsUnsafe(string? programPath)
-    {
-        if (string.IsNullOrWhiteSpace(programPath))
-            return false;
-
-        // Build the mount prefix from the platform temp path rather than a hardcoded /tmp, so the
-        // check is the same on every host and does not name a publicly writable directory.
-        var tempRoot = NormalizeSlashes(Path.GetTempPath()).TrimEnd('/');
-        var normalized = NormalizeSlashes(Path.GetFullPath(programPath));
-        if (normalized.StartsWith(tempRoot + "/.mount_", StringComparison.Ordinal)
-            || normalized.Contains("/.mount_", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        // Anywhere else under the temp root can be cleared by the system at any time, which
-        // would leave the service pointing at a path that no longer exists.
-        return normalized.StartsWith(tempRoot + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
-    }
-
-    private static string NormalizeSlashes(string path) =>
-        path.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
 
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
     internal static string PackageManagerFor(CliInstallKind kind) => kind switch

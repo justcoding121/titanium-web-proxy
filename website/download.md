@@ -89,7 +89,7 @@ const pickGroups = [
 ]
 
 const linuxNote =
-  'Pick the package for your distribution: .deb opens your software centre and installs in one click; .rpm is for Fedora, RHEL and openSUSE; AppImage runs on any glibc distro but needs chmod +x first; musl zip for Alpine.'
+  'Inspector: .deb opens your software centre; .rpm is for Fedora, RHEL and openSUSE; AppImage runs on any glibc distro but needs chmod +x first. CLI: .deb or .rpm for a system install, or the portable zip. Alpine uses the musl zip.'
 
 const pickTargets = {
   windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
@@ -165,7 +165,7 @@ const detectedRow = computed(() => {
 })
 </script>
 
-Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Prefer the primary installer when available: **Windows MSI**, **macOS DMG**, **Linux .deb (one click) / .rpm / AppImage**. Portable zips work everywhere and are what `titanium update` uses.
+Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Inspector prefers **Windows MSI**, **macOS DMG**, and **Linux .deb / .rpm / AppImage**. The CLI prefers a portable **zip** on every OS, plus **Linux .deb / .rpm**. Portable zips are what `titanium update` uses for a directory install.
 
 Pick **Stable** for production or **Beta** for the newest builds. Then choose Inspector or CLI below.
 
@@ -303,38 +303,38 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-if="detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-x64' }">
-      <strong>Linux (64-bit) AppImage</strong>
-      <a v-if="ch.data.cli.appimage && ch.data.cli.appimage['linux-x64']" :href="ch.data.cli.appimage['linux-x64'].url">{{ ch.data.cli.appimage['linux-x64'].name }}</a>
-      <a v-else-if="ch.data.cli['linux-x64']" :href="ch.data.cli['linux-x64'].url">{{ ch.data.cli['linux-x64'].name }} (zip)</a>
-      <span v-else class="vp-muted">Not published yet</span>
-      <span class="vp-muted">terminal tool: chmod +x, run with no arguments for help</span>
-      <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
-    </div>
-    <div class="download-row">
       <strong>Linux (64-bit) .deb</strong>
       <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-x64']" :href="ch.data.cli.deb['linux-x64'].url">{{ ch.data.cli.deb['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Debian, Ubuntu, Mint</span>
+      <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .rpm</strong>
       <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-x64']" :href="ch.data.cli.rpm['linux-x64'].url">{{ ch.data.cli.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+    </div>
+    <div class="download-row">
+      <strong>Linux (64-bit) .zip</strong>
+      <a v-if="ch.data.cli['linux-x64']" :href="ch.data.cli['linux-x64'].url">{{ ch.data.cli['linux-x64'].name }}</a>
+      <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">portable binary + twp alias</span>
     </div>
     <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-arm' }">
-      <strong>Linux (ARM) AppImage</strong>
-      <a v-if="ch.data.cli.appimage && ch.data.cli.appimage['linux-arm64']" :href="ch.data.cli.appimage['linux-arm64'].url">{{ ch.data.cli.appimage['linux-arm64'].name }}</a>
-      <a v-else-if="ch.data.cli['linux-arm64']" :href="ch.data.cli['linux-arm64'].url">{{ ch.data.cli['linux-arm64'].name }} (zip)</a>
+      <strong>Linux (ARM) .deb</strong>
+      <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-arm64']" :href="ch.data.cli.deb['linux-arm64'].url">{{ ch.data.cli.deb['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span v-if="detectedRow === 'linux-arm'" class="badge-pre">Detected</span>
     </div>
     <div class="download-row">
-      <strong>Linux (ARM) .deb</strong>
-      <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-arm64']" :href="ch.data.cli.deb['linux-arm64'].url">{{ ch.data.cli.deb['linux-arm64'].name }}</a>
+      <strong>Linux (ARM) .rpm</strong>
+      <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-arm64']" :href="ch.data.cli.rpm['linux-arm64'].url">{{ ch.data.cli.rpm['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
     </div>
     <div class="download-row">
-      <strong>Linux (ARM) .rpm</strong>
-      <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-arm64']" :href="ch.data.cli.rpm['linux-arm64'].url">{{ ch.data.cli.rpm['linux-arm64'].name }}</a>
+      <strong>Linux (ARM) .zip</strong>
+      <a v-if="ch.data.cli['linux-arm64']" :href="ch.data.cli['linux-arm64'].url">{{ ch.data.cli['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
     </div>
     <div class="download-row">

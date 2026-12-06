@@ -9,13 +9,13 @@ a subclass of `application/vnd.squashfs`, so double-click shows "Disk Image Moun
 does nothing. That cannot be fixed from our side. The flow we support is: install once,
 then launch from the application menu.
 
-All published formats stay. Each one exists for a different reader:
+All published formats stay. Each one exists for a different reader. AppImage is Inspector only. The CLI ships `.deb`, `.rpm`, and `.zip`; `install.sh cli` unpacks the verified CLI zip.
 
 | Format | Who it is for |
 | --- | --- |
-| `.deb` / `.rpm` | Debian, Ubuntu, Fedora, RHEL, openSUSE. Installs dependencies, has uninstall hooks, suits managed fleets. |
-| AppImage | Arch and other glibc distros, immutable distros (Silverblue, SteamOS), machines without root, trying the app without installing. |
-| `linux-x64` / `linux-arm64` zip | Portable or scripted installs. Also what `titanium update` uses. |
+| `.deb` / `.rpm` | Debian, Ubuntu, Fedora, RHEL, openSUSE. Installs dependencies, has uninstall hooks, suits managed fleets. CLI and Inspector. |
+| AppImage | Inspector on Arch and other glibc distros, immutable distros (Silverblue, SteamOS), machines without root, trying the app without installing. |
+| `linux-x64` / `linux-arm64` zip | Portable or scripted installs. Also what `titanium update` uses for a directory install. |
 | musl zip | Alpine and containers. No AppImage is published for musl. |
 
 This matches common practice: Bitwarden, Insomnia and Obsidian ship an AppImage beside a
@@ -54,8 +54,7 @@ flowchart TD
 - **T06** Refuse to apply an update whose release asset has no SHA256.
 - **T07** Make Inspector in-app update work from an AppImage (atomic replace) and install
   deb/rpm updates through apt/dnf/zypper so new dependencies resolve.
-- **T08** Teach the CLI to detect how it was installed and update AppImage and deb/rpm
-  correctly. Refuse `service install` from an AppImage mount.
+- **T08** Teach the CLI to detect a deb, rpm, or zip install and update deb/rpm through the package manager.
 - **T09** Install and load Plus from a plugin directory outside the CLI install
   directory, with a version check.
 - **T10** Ship `install.sh`, a POSIX shell installer that verifies `SHA256SUMS` and

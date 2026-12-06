@@ -37,7 +37,7 @@ Usage: install.sh [inspector|cli] [options]
   --channel stable|beta   Release channel (default: stable)
   --version X             Install a specific version, for example 8.0.9
   --uninstall             Remove the installed copy from your home folder
-  --from-file PATH        Install from a local AppImage (skips download and GPG)
+  --from-file PATH        Install from a local .zip (cli) or .AppImage (inspector) (skips download and GPG)
   -h, --help              Show this help
 
 Examples:
@@ -47,7 +47,17 @@ EOF
 }
 
 require_tools() {
-    if [ "$UNINSTALL" = "1" ] || [ -n "$FROM_FILE" ]; then
+    if [ "$UNINSTALL" = "1" ]; then
+        return 0
+    fi
+
+    if [ "$PRODUCT" = "cli" ]; then
+        if ! command -v unzip >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+            die "unzip (or python3) is required to unpack the CLI zip."
+        fi
+    fi
+
+    if [ -n "$FROM_FILE" ]; then
         return 0
     fi
 
@@ -75,7 +85,7 @@ require_glibc() {
 
 asset_name() {
     if [ "$2" = "cli" ]; then
-        echo "Titanium.Cli-$1.AppImage"
+        echo "Titanium.Cli-$1.zip"
     else
         echo "TitaniumInspector-$1.AppImage"
     fi
@@ -148,6 +158,18 @@ verify_download() {
 extract_payload() {
     work="$1"
     asset="$2"
+    if [ "$PRODUCT" = "cli" ]; then
+        payload="$work/payload"
+        mkdir -p "$payload"
+        if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$work/$asset" -d "$payload" || die "could not extract $asset"
+        else
+            python3 -m zipfile -e "$work/$asset" "$payload" || die "could not extract $asset"
+        fi
+        [ -f "$payload/titanium" ] || die "unexpected CLI zip layout"
+        echo "$payload"
+        return 0
+    fi
     chmod +x "$work/$asset"
     ( cd "$work" && "./$asset" --appimage-extract >/dev/null 2>&1 ) \
         || die "could not extract $asset"
@@ -256,11 +278,15 @@ install_cli() {
     cli_dir="$HOME/.local/lib/titanium-cli"
     mkdir -p "$cli_dir"
     find "$cli_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    cp -a "$root/usr/bin/." "$cli_dir/"
+    cp -a "$root/." "$cli_dir/"
     chmod +x "$cli_dir/titanium" 2>/dev/null || true
 
     mkdir -p "$HOME/.local/bin"
     ln -sfn "$cli_dir/titanium" "$HOME/.local/bin/titanium"
+    if [ -f "$cli_dir/twp" ]; then
+        chmod +x "$cli_dir/twp" 2>/dev/null || true
+        ln -sfn "$cli_dir/twp" "$HOME/.local/bin/twp"
+    fi
 }
 
 path_hint() {
@@ -326,7 +352,7 @@ clear_loopback_proxy() {
 
 do_uninstall() {
     if [ "$PRODUCT" = "cli" ]; then
-        rm -f "$HOME/.local/bin/titanium"
+        rm -f "$HOME/.local/bin/titanium" "$HOME/.local/bin/twp"
         rm -rf "$HOME/.local/lib/titanium-cli"
         say "Removed the Titanium CLI from $HOME/.local/lib/titanium-cli"
         say "Settings and Plus files in $HOME/.local/share/TitaniumCli were kept."
