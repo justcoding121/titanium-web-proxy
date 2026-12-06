@@ -2390,14 +2390,23 @@ public sealed class CertificateManager : IDisposable
     /// <returns>True when a policy file was removed.</returns>
     public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
     {
-        if (!RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
+        var sandboxed = !string.IsNullOrWhiteSpace(home);
+        // No home means the real profile, which is a Linux trust-store operation. A named home is a
+        // sandbox: uninstall tests run on the Windows coverage host and only delete files under that
+        // directory. TreatAsLinuxForTests lets a test that passes no home opt in explicitly.
+        if (!sandboxed && !RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
             return false;
 
-        // Resolve policy directories against the supplied home. Uninstall runs this for the user
-        // whose home it is cleaning; a test passes its scratch home so it cannot touch the real one.
-        var previous = Helpers.CoverageOs.HomeForTests;
-        if (!string.IsNullOrWhiteSpace(home))
+        var previousHome = Helpers.CoverageOs.HomeForTests;
+        var previousLinux = Helpers.CoverageOs.TreatAsLinuxForTests;
+        if (sandboxed)
+        {
             Helpers.CoverageOs.HomeForTests = home;
+            // RemoveCaCertificatesPolicy refuses to run unless CoverageOs reports Linux.
+            // The named home already bounds the delete, so opt in for this call only.
+            Helpers.CoverageOs.TreatAsLinuxForTests = true;
+        }
+
         try
         {
             return Helpers.LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy();
@@ -2409,8 +2418,11 @@ public sealed class CertificateManager : IDisposable
         }
         finally
         {
-            if (!string.IsNullOrWhiteSpace(home))
-                Helpers.CoverageOs.HomeForTests = previous;
+            if (sandboxed)
+            {
+                Helpers.CoverageOs.HomeForTests = previousHome;
+                Helpers.CoverageOs.TreatAsLinuxForTests = previousLinux;
+            }
         }
     }
 

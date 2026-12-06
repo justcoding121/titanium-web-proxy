@@ -142,6 +142,19 @@ internal static class ChunkedTrailerHelper
         await writer.WriteLineAsync(cancellationToken);
     }
 
+    /// <summary>True when <paramref name="trailingHeaders" /> has at least one header to emit after the zero-length chunk; when it does not, the whole terminator is the fixed 5-byte <c>"0\r\n\r\n"</c> and one write suffices.</summary>
+    internal static bool HasAny(HeaderCollection? trailingHeaders)
+    {
+        if (trailingHeaders is null) return false;
+
+        // Enumerator-based, not Count: HeaderCollection keeps unique and non-unique maps separately,
+        // and its struct enumerator allocates nothing.
+        var enumerator = trailingHeaders.GetEnumerator();
+        var any = enumerator.MoveNext();
+        enumerator.Dispose();
+        return any;
+    }
+
     private static void EnsureTrailerFieldPermitted(string headerName)
     {
         if (ForbiddenTrailerFields.Contains(headerName))

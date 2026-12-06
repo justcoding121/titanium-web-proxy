@@ -167,6 +167,52 @@ public class Http2OriginAndH2H1BridgeFatGapTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task H2ToH1_StreamedChunkedUpload_ArrivesIntactAndChunkedOnTheWire()
+    {
+        const int totalBytes = 64 * 1024;
+        var seen = 0;
+        using var suite = new TestSuite(sharedServer);
+        var server = suite.GetServer();
+        server.HandleRequest(async ctx =>
+        {
+            // Counting rather than buffering keeps the assertion independent of request buffering.
+            var counted = 0;
+            var buffer = new byte[16 * 1024];
+            int read;
+            while ((read = await ctx.Request.Body.ReadAsync(buffer)) > 0) counted += read;
+            seen = counted;
+            await ctx.Response.WriteAsync($"len={seen}");
+        });
+        var (_, endpoint) = CreateH2ToH1(suite);
+
+        using var raw = await Http2RawClient.ConnectAsync(endpoint.Port, "localhost", server.HttpsListeningPort);
+        // No content-length: the bridge must frame the request as HTTP/1.1 chunked and drain it through
+        // BodyStreamWriter.PumpAsync, coalescing the DATA frames it has already queued.
+        var block = raw.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/stream")],
+            [("content-type", "application/octet-stream")]);
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: false);
+
+        var payload = new byte[totalBytes];
+        for (var i = 0; i < payload.Length; i++) payload[i] = (byte)i;
+        const int dataFrameBytes = 8 * 1024;
+        for (var offset = 0; offset < payload.Length; offset += dataFrameBytes)
+        {
+            var last = offset + dataFrameBytes >= payload.Length;
+            await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1,
+                last ? Http2FrameFlag.EndStream : 0,
+                payload.AsMemory(offset, dataFrameBytes).ToArray());
+        }
+
+        var (_, headers, endStream) = await raw.Connection.ReadHeaderBlockAsync();
+        Assert.AreEqual("200", headers.Single(h => h.Name == ":status").Value);
+        var body = endStream ? Array.Empty<byte>() : await ReadDataUntilEndAsync(raw);
+        Assert.AreEqual($"len={totalBytes}", Encoding.UTF8.GetString(body));
+        Assert.AreEqual(totalBytes, seen);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task H2ToH1_Origin204_NoBody()
     {
         using var suite = new TestSuite(sharedServer);
