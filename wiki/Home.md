@@ -58,7 +58,6 @@ Short catalog: [Features](Features) · full tables: [website Features](https://t
 ### For contributors
 
 - [Performance profiling](Performance-Profiling) — how throughput hotspots are found
-- [Performance local lab](Performance-Local-Lab) — laptop cool A/B tables (not publishable)
 
 ## Getting started
 
