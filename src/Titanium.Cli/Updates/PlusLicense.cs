@@ -55,12 +55,16 @@ internal static class PlusLicense
     /// <param name="confirm">
     ///     Asks the user on a terminal; returns true for yes. Null when not interactive.
     /// </param>
-    /// <param name="write">Receives the notice the user reads before deciding.</param>
+    /// <param name="write">Receives the notice the user reads before deciding (stdout).</param>
+    /// <param name="writeError">
+    ///     Receives refusals (stderr): a script piping stdout still has to see why nothing installed.
+    /// </param>
     internal static Decision Evaluate(
         bool acceptFlag,
         bool alreadyAccepted,
         bool interactive,
         Action<string> write,
+        Action<string> writeError,
         Func<bool>? confirm)
     {
         if (alreadyAccepted)
@@ -73,9 +77,9 @@ internal static class PlusLicense
         {
             // No terminal and no flag: refuse instead of assuming agreement. The message names the
             // exact command so a CI failure is actionable rather than mysterious.
-            write("Plus is licensed under PolyForm Noncommercial 1.0.0, which requires agreement.");
-            write("Re-run with " + AcceptFlag + " to accept the terms, or read them at " + Url + ".");
-            write("Nothing was installed.");
+            writeError("Plus is licensed under PolyForm Noncommercial 1.0.0, which requires agreement.");
+            writeError("Re-run with " + AcceptFlag + " to accept the terms, or read them at " + Url + ".");
+            writeError("Nothing was installed.");
             return new Decision(Proceed: false, Recorded: false);
         }
 
@@ -83,7 +87,7 @@ internal static class PlusLicense
         write("commercial use needs a separate license. Full terms: " + Url);
         if (!confirm())
         {
-            write("Plus was not installed because the terms were not accepted.");
+            writeError("Plus was not installed because the terms were not accepted.");
             return new Decision(Proceed: false, Recorded: false);
         }
 

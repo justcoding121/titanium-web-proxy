@@ -32,17 +32,20 @@ public class PlusLicenseTests
     {
         // CI and piped installs must fail closed. "Nobody said no" is not agreement.
         var lines = new List<string>();
+        var errors = new List<string>();
         var decision = PlusLicense.Evaluate(
             acceptFlag: false,
             alreadyAccepted: false,
             interactive: false,
             write: lines.Add,
+            writeError: errors.Add,
             confirm: null);
 
         Assert.IsFalse(decision.Proceed, "a non-interactive install without the flag must be refused");
         Assert.IsFalse(decision.Recorded);
-        Assert.IsTrue(lines.Exists(l => l.Contains(PlusLicense.AcceptFlag, StringComparison.Ordinal)),
-            "the message must name the flag so the failure is actionable: " + string.Join(" | ", lines));
+        Assert.IsTrue(errors.Exists(l => l.Contains(PlusLicense.AcceptFlag, StringComparison.Ordinal)),
+            "the refusal must name the flag on stderr so it is actionable in a script: " +
+            string.Join(" | ", errors));
     }
 
     [TestMethod]
@@ -53,6 +56,7 @@ public class PlusLicenseTests
             alreadyAccepted: false,
             interactive: false,
             write: _ => { },
+            writeError: _ => { },
             confirm: null);
 
         Assert.IsTrue(decision.Proceed);
@@ -68,6 +72,7 @@ public class PlusLicenseTests
             alreadyAccepted: true,
             interactive: true,
             write: _ => { },
+            writeError: _ => { },
             confirm: () => { prompted = true; return true; });
 
         Assert.IsTrue(decision.Proceed);
@@ -84,6 +89,7 @@ public class PlusLicenseTests
             alreadyAccepted: false,
             interactive: true,
             write: output.Add,
+            writeError: _ => { },
             confirm: () => true);
 
         Assert.IsTrue(decision.Proceed);
@@ -101,6 +107,7 @@ public class PlusLicenseTests
             alreadyAccepted: false,
             interactive: true,
             write: _ => { },
+            writeError: _ => { },
             confirm: () => false);
 
         Assert.IsFalse(decision.Proceed);
