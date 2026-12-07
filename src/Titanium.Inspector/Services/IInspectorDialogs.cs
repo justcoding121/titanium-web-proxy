@@ -123,9 +123,9 @@ public sealed class AvaloniaInspectorDialogs : IInspectorDialogs
     ///     First-launch license gate. Shown once per accepted terms version on every platform.
     /// </summary>
     /// <remarks>
-    ///     A tall dialog because the body carries the noncommercial restriction, which the user has to
-    ///     be able to read before agreeing. Declining closes the app rather than continuing without
-    ///     agreement, because the license makes agreement a condition of use.
+    ///     The body carries the noncommercial restriction, which the user has to read before
+    ///     agreeing. The window sizes to that text. Declining closes the app rather than
+    ///     continuing without agreement, because the license makes agreement a condition of use.
     /// </remarks>
     public Task<bool> ShowLicenseTermsAsync(Window? owner) =>
         SimpleConfirmDialog.ShowAsync(

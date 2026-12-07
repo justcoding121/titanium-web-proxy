@@ -33,8 +33,9 @@ public partial class SimpleConfirmDialog : Window
         string cancel,
         double height)
     {
+        _ = height;
         var (accepted, _) = await ShowWithOptionAsync(
-            owner, title, message, accept, cancel, optionLabel: null, height).ConfigureAwait(false);
+            owner, title, message, accept, cancel, optionLabel: null).ConfigureAwait(false);
         return accepted;
     }
 
@@ -55,8 +56,11 @@ public partial class SimpleConfirmDialog : Window
         var dialog = new SimpleConfirmDialog
         {
             Title = title,
-            Height = height,
         };
+        // Callers still pass a height. Applying it leaves empty space between a short message
+        // and the buttons, which is what the AppImage install prompt and the uninstall choice
+        // both showed. The window sizes to the text instead.
+        _ = height;
         dialog.MessageText.Text = message;
         dialog.AcceptButton.Content = accept;
         dialog.CancelButton.Content = cancel;
@@ -70,6 +74,16 @@ public partial class SimpleConfirmDialog : Window
 
         await dialog.ShowDialog(owner);
         return (dialog._accepted, dialog._accepted && dialog.OptionBox.IsChecked == true);
+    }
+
+    /// <summary>
+    ///     Drops the fixed height so the checkbox sits under the message instead of at the
+    ///     bottom of a tall window.
+    /// </summary>
+    internal void UseContentHeight()
+    {
+        Height = double.NaN;
+        SizeToContent = SizeToContent.Height;
     }
 
     /// <summary>

@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Views;
@@ -17,14 +18,11 @@ public class SimpleConfirmDialogOptionTests
         using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
-            var dialog = new SimpleConfirmDialog
-            {
-                Width = 440,
-                Height = 280,
-            };
+            var dialog = new SimpleConfirmDialog { Width = 440 };
             dialog.MessageText.Text =
                 "Removes the system proxy setting and the trusted root certificate. Settings and captured sessions are kept.";
             dialog.ConfigureOption("Also delete settings and captured sessions");
+            dialog.UseContentHeight();
             dialog.Show();
             try
             {
@@ -34,6 +32,14 @@ public class SimpleConfirmDialogOptionTests
                 Assert.IsTrue(
                     dialog.OptionBox.Bounds.Width > 40,
                     $"Checkbox width was {dialog.OptionBox.Bounds.Width}.");
+
+                var textBottom = dialog.MessageText.TranslatePoint(
+                    new Point(0, dialog.MessageText.Bounds.Height), dialog);
+                var boxTop = dialog.OptionBox.TranslatePoint(new Point(0, 0), dialog);
+                Assert.IsNotNull(textBottom);
+                Assert.IsNotNull(boxTop);
+                var gap = boxTop!.Value.Y - textBottom!.Value.Y;
+                Assert.IsTrue(gap < 24, $"Gap between the message and the checkbox was {gap}.");
             }
             finally
             {

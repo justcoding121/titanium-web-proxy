@@ -16,7 +16,7 @@ public sealed class CommentPrompt : Window
     {
         Title = LanguageService.Get("comment.title");
         Width = 440;
-        Height = 240;
+        SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         CanResize = false;
         _box = new TextBox
