@@ -44,6 +44,64 @@ public class ClientProcessIdTests
 
         Assert.AreEqual(Environment.ProcessId, pid);
     }
+
+    /// <summary>
+    ///     The proxy listens on <see cref="System.Net.IPAddress.Any" />, so the lookup asks for
+    ///     <see cref="System.Net.Sockets.AddressFamily.InterNetwork" />. Browsers and .NET's own
+    ///     <c>HttpClient</c> open dual-mode IPv6 sockets, whose connection is listed only in
+    ///     <c>/proc/net/tcp6</c> as an IPv4-mapped address. Reading just the family's own table made every
+    ///     CONNECT resolve to no owner, which left the process column blank for the Inspector's own
+    ///     example.com check on Linux.
+    /// </summary>
+    [TestMethod]
+    public async Task GetProcessIdByLocalPort_ResolvesDualStackClientSeenInTcp6_WhenSupported()
+    {
+        if (!ClientProcessId.IsSupported || !OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Linux-only dual-stack socket table behaviour.");
+            return;
+        }
+
+        if (!System.Net.Sockets.Socket.OSSupportsIPv6)
+        {
+            Assert.Inconclusive("IPv6 is unavailable; a dual-mode client cannot be created.");
+            return;
+        }
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        // Dual-mode IPv6 client to an IPv4 destination: the connection appears only in /proc/net/tcp6.
+        using var client = new System.Net.Sockets.TcpClient
+        {
+            Client = new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetworkV6,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp)
+            {
+                DualMode = true,
+            },
+        };
+
+        var connect = client.ConnectAsync(System.Net.IPAddress.Loopback, port);
+        using var accepted = await listener.AcceptSocketAsync();
+        await connect;
+        var clientPort = ((System.Net.IPEndPoint)client.Client.LocalEndPoint!).Port;
+
+        var pid = 0;
+        for (var attempt = 0; attempt < 20 && pid <= 0; attempt++)
+        {
+            pid = TcpHelper.GetProcessIdByLocalPort(System.Net.Sockets.AddressFamily.InterNetwork, clientPort);
+            if (pid <= 0)
+            {
+                await Task.Delay(25);
+            }
+        }
+
+        accepted.Dispose();
+        Assert.AreEqual(Environment.ProcessId, pid);
+    }
 }
 
 [TestClass]

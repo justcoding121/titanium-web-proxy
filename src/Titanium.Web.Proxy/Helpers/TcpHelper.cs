@@ -91,7 +91,23 @@ internal static class TcpHelper
 
     private static int GetProcessIdByLocalPortLinux(AddressFamily addressFamily, int localPort)
     {
-        var path = addressFamily == AddressFamily.InterNetwork ? "/proc/net/tcp" : "/proc/net/tcp6";
+        // A listener bound to IPAddress.Any is usually a dual-stack IPv6 socket, so an IPv4 browser
+        // connection appears in /proc/net/tcp6 as an IPv4-mapped address (::ffff:127.0.0.1) while the
+        // accepted socket still reports AddressFamily.InterNetwork. Reading only the family's own table
+        // then never finds the port and the Process column stays empty for every CONNECT. Try the
+        // matching table first, then the other one.
+        var v4 = ReadProcessIdByLocalPortLinux("/proc/net/tcp", localPort);
+        if (addressFamily == AddressFamily.InterNetwork)
+        {
+            return v4 > 0 ? v4 : ReadProcessIdByLocalPortLinux("/proc/net/tcp6", localPort);
+        }
+
+        var v6 = ReadProcessIdByLocalPortLinux("/proc/net/tcp6", localPort);
+        return v6 > 0 ? v6 : v4;
+    }
+
+    private static int ReadProcessIdByLocalPortLinux(string path, int localPort)
+    {
         string contents;
         try
         {
