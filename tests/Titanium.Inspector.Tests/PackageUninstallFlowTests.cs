@@ -89,7 +89,7 @@ public sealed class PackageUninstallFlowTests
     {
         var vm = Create();
         var ran = false;
-        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(false);
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((false, false));
 
         await vm.UninstallPackageInstallCoreAsync(
             owner: null,
@@ -105,7 +105,7 @@ public sealed class PackageUninstallFlowTests
     {
         var vm = Create();
         MainWindowViewModel.PackageRemoval? seen = null;
-        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, false));
 
         await vm.UninstallPackageInstallCoreAsync(
             owner: null,
@@ -121,7 +121,7 @@ public sealed class PackageUninstallFlowTests
     public async Task DismissedPasswordPrompt_IsReportedAsCancelledNotFailed()
     {
         var vm = Create();
-        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, false));
 
         await vm.UninstallPackageInstallCoreAsync(
             owner: null,
@@ -135,7 +135,7 @@ public sealed class PackageUninstallFlowTests
     public async Task RealFailure_IsReportedAsAnError()
     {
         var vm = Create();
-        vm.ConfirmPackageRemovalForTests = () => Task.FromResult(true);
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, false));
 
         await vm.UninstallPackageInstallCoreAsync(
             owner: null,
@@ -143,5 +143,47 @@ public sealed class PackageUninstallFlowTests
             runRemoval: _ => Task.FromResult(100)); // dpkg: failed
 
         StringAssert.Contains(vm.StatusText, "failed");
+    }
+
+    [TestMethod]
+    public void PackageRemoval_UsesDnfWhenTheHostHasRpmAndNotDpkg()
+    {
+        var removal = MainWindowViewModel.PackageRemovalForManagers(hasDpkg: false, hasRpm: true);
+
+        Assert.IsNotNull(removal);
+        Assert.AreEqual("/usr/bin/dnf", removal.Tool);
+        CollectionAssert.Contains(removal.Arguments, "remove");
+        StringAssert.Contains(removal.CommandLine, "dnf remove");
+    }
+
+    [TestMethod]
+    public void PackageRemoval_PrefersAptWhenBothManagersExist()
+    {
+        var removal = MainWindowViewModel.PackageRemovalForManagers(hasDpkg: true, hasRpm: true);
+
+        Assert.IsNotNull(removal);
+        Assert.AreEqual("/usr/bin/apt-get", removal.Tool);
+    }
+
+    [TestMethod]
+    public async Task ConfirmingWithPurge_DeletesCapturedDataAndDoesNotWriteItBack()
+    {
+        var vm = Create();
+        var purged = false;
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, true));
+        vm.PurgeCapturedDataForTests = () =>
+        {
+            purged = true;
+            File.Delete(_settingsPath);
+        };
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => Task.FromResult(0));
+
+        Assert.IsTrue(purged, "the checkbox must delete settings and captured sessions");
+        Assert.IsFalse(File.Exists(_settingsPath), "closing the window must not write settings back");
+        StringAssert.Contains(vm.StatusText, "removed");
     }
 }

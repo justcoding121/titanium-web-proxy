@@ -277,8 +277,20 @@ public sealed class SettingsService
 
     public static SettingsService Load() => new();
 
+    /// <summary>
+    ///     Once set, <see cref="Save"/> does nothing. Uninstall with "also delete settings" sets this
+    ///     so closing the window cannot write the file back after it was removed.
+    /// </summary>
+    private bool _suppressSaves;
+
+    /// <summary>Stops later saves from restoring settings a purge just deleted.</summary>
+    internal void SuppressSaves() => _suppressSaves = true;
+
     public void Save()
     {
+        if (_suppressSaves)
+            return;
+
         File.WriteAllText(_path, JsonSerializer.Serialize(Current, JsonOptions));
     }
 

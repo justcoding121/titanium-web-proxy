@@ -125,6 +125,13 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
+            if (purgeData)
+            {
+                // The child already deleted the files. Closing saves settings from memory, which
+                // would put them back, so further saves have to stop before the window closes.
+                _settings.SuppressSaves();
+            }
+
             SetOutcomeStatus(
                 LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
                 StatusSeverity.Success,
@@ -164,8 +171,15 @@ public sealed partial class MainWindowViewModel
     /// </remarks>
     /// <summary>
     ///     Test hook: replaces the confirmation dialog, so the flow is drivable without a window.
+    ///     The second value is the "also delete settings and captured sessions" checkbox.
     /// </summary>
-    internal Func<Task<bool>>? ConfirmPackageRemovalForTests { get; set; }
+    internal Func<Task<(bool Confirmed, bool PurgeData)>>? ConfirmPackageRemovalForTests { get; set; }
+
+    /// <summary>
+    ///     Test hook: replaces the user-data purge. Production deletes the real config and session
+    ///     cache; a test must not do that to the developer's home.
+    /// </summary>
+    internal Action? PurgeCapturedDataForTests { get; set; }
 
     private async Task UninstallPackageInstallAsync(Window? owner)
     {
@@ -195,15 +209,19 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        var confirmed = ConfirmPackageRemovalForTests is { } confirm
+        // Deb and rpm share this dialog. Both install under /opt, so neither can delete its own
+        // files; the package manager does that. The checkbox only covers settings and sessions,
+        // which the package manager does not own.
+        var (confirmed, purgeData) = ConfirmPackageRemovalForTests is { } confirm
             ? await confirm().ConfigureAwait(true)
-            : await SimpleConfirmDialog.ShowAsync(
+            : await SimpleConfirmDialog.ShowWithOptionAsync(
                 owner,
                 LanguageService.Get("menu.uninstall"),
                 LanguageService.Get("uninstall.packageConfirm"),
                 accept: LanguageService.Get("uninstall.accept"),
                 cancel: LanguageService.Get("common.cancel"),
-                height: 260).ConfigureAwait(true);
+                optionLabel: LanguageService.Get("uninstall.purgeOption"),
+                height: 320).ConfigureAwait(true);
         if (!confirmed)
         {
             // Declined the offer: leave the command for anyone who would rather run it themselves.
@@ -226,10 +244,15 @@ public sealed partial class MainWindowViewModel
 
         if (exitCode == 0)
         {
+            if (purgeData)
+                PurgeCapturedData();
+
             SetOutcomeStatus(
-                LanguageService.Get("uninstall.packageDone"),
+                LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.packageDone"),
                 StatusSeverity.Success,
                 toastImportant: true);
+            if (purgeData)
+                await ExitAsync().ConfigureAwait(true);
             return;
         }
 
@@ -258,21 +281,54 @@ public sealed partial class MainWindowViewModel
         if (!OperatingSystem.IsLinux())
             return null;
 
+        return PackageRemovalForManagers(
+            File.Exists("/usr/bin/dpkg-query"),
+            File.Exists("/usr/bin/rpm"));
+    }
+
+    /// <summary>
+    ///     Picks apt when dpkg is present, otherwise dnf when rpm is. A host that has both (some
+    ///     Debian systems install rpm) must stay on apt, because that is the manager that owns
+    ///     the installed deb.
+    /// </summary>
+    internal static PackageRemoval? PackageRemovalForManagers(bool hasDpkg, bool hasRpm)
+    {
         const string packageName = "titanium-inspector";
 
-        if (File.Exists("/usr/bin/dpkg-query"))
+        if (hasDpkg)
             return new PackageRemoval(
                 "/usr/bin/apt-get",
                 ["remove", "-y", packageName],
                 $"sudo apt-get remove {packageName}");
 
-        if (File.Exists("/usr/bin/rpm"))
+        if (hasRpm)
             return new PackageRemoval(
                 "/usr/bin/dnf",
                 ["remove", "-y", packageName],
                 $"sudo dnf remove {packageName}");
 
         return null;
+    }
+
+    /// <summary>
+    ///     Deletes settings and captured sessions after the package manager has removed the app.
+    ///     Further saves are stopped first so closing the window cannot write the files back.
+    /// </summary>
+    private void PurgeCapturedData()
+    {
+        _settings.SuppressSaves();
+        if (PurgeCapturedDataForTests is { } injected)
+        {
+            injected();
+            return;
+        }
+
+        if (!OperatingSystem.IsLinux())
+            return;
+
+#pragma warning disable CA1416 // LinuxUninstall is linux-only; the caller already checked the OS
+        LinuxUninstall.Run(new LinuxUninstallOptions { PurgeData = true });
+#pragma warning restore CA1416
     }
 
     /// <summary>
