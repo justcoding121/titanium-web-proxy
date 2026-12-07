@@ -149,6 +149,7 @@ RPM_OUT="${OUT_DIR}/${NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
 
 POSTINST=""
 PRERM=""
+POSTRM=""
 
 # Ship the license text with the payload. PolyForm Noncommercial (Inspector, Plus) requires that
 # anyone who receives a copy also receives the terms; the MIT CLI needs its notice. Both live under
@@ -167,7 +168,8 @@ fi
 if [[ "${PRODUCT}" == "inspector" ]]; then
   POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postinst.sh"
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-prerm.sh"
-  chmod 755 "${POSTINST}" "${PRERM}"
+  POSTRM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postrm.sh"
+  chmod 755 "${POSTINST}" "${PRERM}" "${POSTRM}"
 elif [[ "${PRODUCT}" == "cli" ]]; then
   # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
@@ -182,20 +184,26 @@ fi
 if command -v fpm >/dev/null 2>&1; then
   fpm_post=()
   fpm_pre=()
+  fpm_postrm=()
   if [[ -n "${POSTINST}" ]]; then
     fpm_post=(--after-install "${POSTINST}")
   fi
   if [[ -n "${PRERM}" ]]; then
     fpm_pre=(--before-remove "${PRERM}")
   fi
+  if [[ -n "${POSTRM}" ]]; then
+    fpm_postrm=(--after-remove "${POSTRM}")
+  fi
   fpm -s dir -t deb -n "${NAME}" -v "${VERSION}" -a "${DEB_ARCH}" \
     --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libnuma1" \
     --depends "libssl3t64 | libssl3" \
+    --depends "zenity" \
     --deb-no-default-config-files \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
+    "${fpm_postrm[@]}" \
     -C "${STAGE}" -p "${DEB_OUT}" \
     "${pkg_dirs[@]}"
   # --deb-no-default-config-files: the only file this package puts under /etc is the autostart
@@ -210,8 +218,10 @@ if command -v fpm >/dev/null 2>&1; then
     --url "https://github.com/justcoding121/titanium-web-proxy" \
     --depends "libssl.so.3()(64bit)" \
     --depends "libnuma.so.1()(64bit)" \
+    --depends "zenity" \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
+    "${fpm_postrm[@]}" \
     -C "${STAGE}" -p "${RPM_OUT}" \
     "${pkg_dirs[@]}"
 else
@@ -241,6 +251,10 @@ EOF
   if [[ -n "${PRERM}" ]]; then
     cp "${PRERM}" "${DEB_ROOT}/DEBIAN/prerm"
     chmod 755 "${DEB_ROOT}/DEBIAN/prerm"
+  fi
+  if [[ -n "${POSTRM}" ]]; then
+    cp "${POSTRM}" "${DEB_ROOT}/DEBIAN/postrm"
+    chmod 755 "${DEB_ROOT}/DEBIAN/postrm"
   fi
   dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${DEB_OUT}"
   rm -rf "${DEB_ROOT}"

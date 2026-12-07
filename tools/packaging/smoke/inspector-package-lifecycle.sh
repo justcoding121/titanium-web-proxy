@@ -155,6 +155,7 @@ case "$kind" in
     cp -f "$candidate" "$stage/candidate.rpm"
     docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
       bash -c "set -euo pipefail
+        export TITANIUM_SKIP_POSTINSTALL_LAUNCH=1
         dnf install -y -q libicu /pkg/prev.rpm
         prev_i=\$(rpm -q --queryformat '%{VERSION}' titanium-inspector)
         test -n \"\$prev_i\"

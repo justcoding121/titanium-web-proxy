@@ -162,7 +162,7 @@ if ins_rpm="$(first "${irpms[@]}")"; then
     stage="$(mktemp -d)"
     cp -f "$ins_rpm" "$stage/"
     docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
-      bash -c "dnf install -y '/pkg/$(basename "$ins_rpm")' && test -x /opt/titanium-inspector/TitaniumInspector && rpm -e titanium-inspector && ! test -x /opt/titanium-inspector/TitaniumInspector && echo 'inspector rpm uninstall ok'"
+      bash -c "TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dnf install -y '/pkg/$(basename "$ins_rpm")' && test -x /opt/titanium-inspector/TitaniumInspector && rpm -e titanium-inspector && ! test -x /opt/titanium-inspector/TitaniumInspector && echo 'inspector rpm uninstall ok'"
     if [[ -n "${LIFECYCLE_PROOF:-}" ]]; then
       bash "$here/append-lifecycle-proof.sh" "$LIFECYCLE_PROOF" inspector "$rid" rpm uninstall "" "" "" true
     fi

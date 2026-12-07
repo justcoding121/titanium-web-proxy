@@ -43,10 +43,12 @@ case "$base" in
     echo /opt/titanium-inspector/TitaniumInspector >&3
     ;;
   *.rpm)
+    # Same opt-out as the .deb branch: the postinst launches the app on a fresh install and this
+    # harness drives the binary itself, so a launched window would be a second one.
     if command -v dnf >/dev/null 2>&1; then
-      sudo dnf install -y "$pkg" >&2
+      sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dnf install -y "$pkg" >&2
     else
-      sudo rpm -Uvh "$pkg" >&2
+      sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 rpm -Uvh "$pkg" >&2
     fi
     test -x /opt/titanium-inspector/TitaniumInspector
     echo /opt/titanium-inspector/TitaniumInspector >&3
