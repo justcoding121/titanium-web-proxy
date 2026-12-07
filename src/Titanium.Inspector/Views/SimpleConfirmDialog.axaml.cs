@@ -60,16 +60,7 @@ public partial class SimpleConfirmDialog : Window
         dialog.MessageText.Text = message;
         dialog.AcceptButton.Content = accept;
         dialog.CancelButton.Content = cancel;
-
-        if (string.IsNullOrWhiteSpace(optionLabel))
-        {
-            dialog.OptionBox.IsVisible = false;
-        }
-        else
-        {
-            dialog.OptionBox.Content = optionLabel;
-            dialog.OptionBox.IsChecked = false;
-        }
+        dialog.ConfigureOption(optionLabel);
 
         if (owner is null)
         {
@@ -79,6 +70,24 @@ public partial class SimpleConfirmDialog : Window
 
         await dialog.ShowDialog(owner);
         return (dialog._accepted, dialog._accepted && dialog.OptionBox.IsChecked == true);
+    }
+
+    /// <summary>
+    ///     Shows the checkbox only when <paramref name="optionLabel"/> has text. The box starts
+    ///     hidden in XAML, so a caller that sets the label and forgets visibility leaves the
+    ///     uninstall purge choice off the dialog.
+    /// </summary>
+    internal void ConfigureOption(string? optionLabel)
+    {
+        if (string.IsNullOrWhiteSpace(optionLabel))
+        {
+            OptionBox.IsVisible = false;
+            return;
+        }
+
+        OptionBox.Content = optionLabel;
+        OptionBox.IsChecked = false;
+        OptionBox.IsVisible = true;
     }
 
     private void OnAccept(object? sender, RoutedEventArgs e)

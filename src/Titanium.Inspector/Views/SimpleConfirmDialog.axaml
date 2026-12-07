@@ -15,12 +15,14 @@
       <Button x:Name="CancelButton" MinWidth="88" IsCancel="True"
               AutomationProperties.AutomationId="ConfirmCancel" />
     </StackPanel>
-    <ScrollViewer Classes="dialogBody">
-    <TextBlock x:Name="MessageText" TextWrapping="Wrap" VerticalAlignment="Center"
-               AutomationProperties.AutomationId="ConfirmMessage" />
-    </ScrollViewer>
-    <!-- Hidden unless the caller supplies a label. Unticked by default: only destructive choices use it. -->
+    <!-- Docked before the message. The message is the last child and fills the rest; docking the
+         checkbox last gives it no width, because a wrapping message measured as a left dock
+         consumes the row. Hidden unless the caller supplies a label. Unticked by default. -->
     <CheckBox x:Name="OptionBox" DockPanel.Dock="Bottom" IsVisible="False" Margin="0,12,0,0"
               AutomationProperties.AutomationId="ConfirmOption" />
+    <ScrollViewer Classes="dialogBody">
+      <TextBlock x:Name="MessageText" TextWrapping="Wrap" VerticalAlignment="Top"
+                 AutomationProperties.AutomationId="ConfirmMessage" />
+    </ScrollViewer>
   </DockPanel>
 </Window>
