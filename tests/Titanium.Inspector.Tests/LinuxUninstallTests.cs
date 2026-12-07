@@ -186,8 +186,10 @@ public class LinuxUninstallTests
 #pragma warning restore CA1416
 
         Assert.IsFalse(Directory.Exists(config), "Purge must delete the sandboxed config directory.");
-        // Recursive delete removes session-cache itself; its TitaniumInspector parent may remain empty.
         Assert.IsFalse(Directory.Exists(cache), "Purge must delete the sandboxed session cache.");
+        Assert.IsFalse(
+            Directory.Exists(Path.GetDirectoryName(cache)!),
+            "Purge must delete the empty TitaniumInspector cache folder.");
     }
 
     [TestMethod]

@@ -490,11 +490,14 @@ internal static class LinuxUninstall
     private static void RemoveUserData(string home, LinuxUninstallOptions options, Action<string> log)
     {
         TryDeleteDirectory(ConfigDirectory(home, options), log);
-        TryDeleteDirectory(SessionCacheDirectory(home, options), log);
-        TryDeleteDirectory(
-            Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
-                LinuxAppRelocation.SessionCacheFolderName),
-            log);
+        var sessionCache = SessionCacheDirectory(home, options);
+        TryDeleteDirectory(sessionCache, log);
+        RemoveEmptyParent(sessionCache, log);
+        var legacyCache = Path.Combine(
+            home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
+            LinuxAppRelocation.SessionCacheFolderName);
+        TryDeleteDirectory(legacyCache, log);
+        RemoveEmptyParent(legacyCache, log);
     }
 
     /// <summary>Config directory for <paramref name="home"/>, honouring the override in tests.</summary>
@@ -523,6 +526,31 @@ internal static class LinuxUninstall
         {
             log($"Could not remove {path}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    ///     Deletes <paramref name="path"/>'s parent when the purge left it empty. Session files live
+    ///     in <c>TitaniumInspector/session-cache</c>, so removing only that folder leaves
+    ///     <c>~/.cache/TitaniumInspector</c> behind.
+    /// </summary>
+    private static void RemoveEmptyParent(string path, Action<string> log)
+    {
+        var parent = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+            return;
+
+        try
+        {
+            if (Directory.EnumerateFileSystemEntries(parent).Any())
+                return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log("Could not inspect " + parent + ": " + ex.Message);
+            return;
+        }
+
+        TryDeleteDirectory(parent, log);
     }
 
     private static void TryDeleteDirectory(string path, Action<string> log)
