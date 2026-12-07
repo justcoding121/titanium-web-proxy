@@ -8,6 +8,12 @@ public partial class SimpleConfirmDialog : Window
 {
     private bool _accepted;
 
+    /// <summary>
+    ///     When set, confirm dialogs return this answer instead of showing a window.
+    ///     Tests use it to prove which dialog ran, and in which order, without a real modal.
+    /// </summary>
+    internal static Func<string, (bool Accepted, bool OptionChecked)?>? AnswerForTests { get; set; }
+
     public SimpleConfirmDialog()
     {
         InitializeComponent();
@@ -53,6 +59,9 @@ public partial class SimpleConfirmDialog : Window
         string? optionLabel,
         double height = 240)
     {
+        if (AnswerForTests is { } answer && answer(title) is { } scripted)
+            return scripted;
+
         var dialog = new SimpleConfirmDialog
         {
             Title = title,

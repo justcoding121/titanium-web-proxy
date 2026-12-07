@@ -21,6 +21,14 @@ using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Inspector.ViewModels;
 
+/// <summary>What the first-launch prompts decided. Decline never falls through into an install.</summary>
+internal enum StartupPromptOutcome
+{
+    Continue,
+    Declined,
+    Relocate,
+}
+
 public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotifyDataErrorInfo
 {
     private const string ZipFileFilter = "*.zip";
@@ -728,6 +736,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         if (!LinuxAppRelocation.ShouldOfferInstall(_settings.Current))
             return false;
 
+        // Agreement is a condition of use. Copying into the home folder is an install, so a
+        // decline has to exit before that copy exists. The window-open path asks first as well;
+        // this covers Check for updates, which can offer the same dialog on its own.
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return false;
+
         // A deb/rpm install already provides a system launcher. Writing ~/.local files here
         // would shadow it with a copy the package manager does not track.
         if (LinuxAppRelocation.IsPackageInstallPresent())
@@ -818,6 +832,61 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     }
 
     /// <summary>
+    ///     Accept or decline, then the platform install offer. Decline stops startup before an
+    ///     AppImage is copied into the home folder or a DMG is copied into Applications.
+    /// </summary>
+    internal async Task<StartupPromptOutcome> RunStartupPromptsAsync()
+    {
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return StartupPromptOutcome.Declined;
+
+        try
+        {
+            if (await TryOfferMacDmgMoveAsync().ConfigureAwait(true)
+                || await TryOfferLinuxAppImageInstallAsync().ConfigureAwait(true))
+            {
+                return StartupPromptOutcome.Relocate;
+            }
+        }
+        catch
+        {
+            // never block startup on DMG / AppImage relocate failure
+        }
+
+        return StartupPromptOutcome.Continue;
+    }
+
+    /// <summary>
+    ///     Asks for the license once. Returns false when the user declines, after closing the window.
+    ///     No window (headless host, unit tests) counts as not asked, so startup is not blocked.
+    /// </summary>
+    internal async Task<bool> EnsureLicenseAcceptedAsync()
+    {
+        if (LicenseTerms.IsAccepted(_settings.Current))
+            return true;
+
+        // Skipped when there is no window to attach the dialog to: the gate is a user-facing
+        // consent step, and blocking startup with no way to answer would leave the app unusable.
+        if (TryGetMainWindow() is not { } licenseOwner)
+            return true;
+
+        var accepted = await AwaitDialogAsync(_dialogs.ShowLicenseTermsAsync(licenseOwner))
+            .ConfigureAwait(true);
+        InspectorUxTrace.Event("License.Accept", $"accepted={accepted}");
+        if (!accepted)
+        {
+            // The license makes agreement a condition of use, so declining exits instead of
+            // continuing in a restricted mode.
+            await ExitAsync().ConfigureAwait(true);
+            return false;
+        }
+
+        _settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
+        _settings.Save();
+        return true;
+    }
+
+    /// <summary>
     /// After the main window is shown: optionally start capture and system proxy.
     /// Idempotent if already running.
     /// </summary>
@@ -825,29 +894,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     {
         InspectorUxTrace.Event("Session.Open", $"uxTrace={InspectorUxTrace.LogFilePath}");
 
-        // License gate first, before capture or a system-proxy takeover: a user who has not accepted
-        // the terms must not have the machine routed through the proxy, and declining has to stop the
-        // process rather than leave a half-started session running.
-        //
-        // Skipped when there is no window to attach the dialog to (headless host, unit tests): the
-        // gate is a user-facing consent step, and blocking startup with no way to answer would leave
-        // the app unusable rather than merely unconsented.
-        if (!LicenseTerms.IsAccepted(_settings.Current) && TryGetMainWindow() is { } licenseOwner)
-        {
-            var accepted = await AwaitDialogAsync(_dialogs.ShowLicenseTermsAsync(licenseOwner))
-                .ConfigureAwait(true);
-            InspectorUxTrace.Event("License.Accept", $"accepted={accepted}");
-            if (!accepted)
-            {
-                // The license makes agreement a condition of use, so declining exits instead of
-                // continuing in a restricted mode.
-                await ExitAsync().ConfigureAwait(true);
-                return;
-            }
-
-            _settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
-            _settings.Save();
-        }
+        // The window-open path asks before the AppImage install offer. This second check covers
+        // callers that start capture without that path, and is a no-op once the terms are stored.
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return;
 
         // MenuItem CheckBox TwoWay bindings can write false during init and PersistSettings.
         // Prefer the disk snapshot from LoadFromSettings for this first-start decision.
@@ -4488,8 +4538,14 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         return true;
     }
 
+    /// <summary>Tests supply the owner window without making it the process main window.</summary>
+    internal static Func<Window?>? MainWindowForTests { get; set; }
+
     private static Window? TryGetMainWindow()
     {
+        if (MainWindowForTests is { } probe)
+            return probe();
+
         if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             return desktop.MainWindow;

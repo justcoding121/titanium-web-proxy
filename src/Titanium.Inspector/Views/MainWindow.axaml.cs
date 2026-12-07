@@ -330,24 +330,15 @@ public partial class MainWindow : Window
         }
 
         _autoStartStarted = true;
-        try
+        switch (await vm.RunStartupPromptsAsync())
         {
-            if (await vm.TryOfferMacDmgMoveAsync())
-            {
-                // Installed copy is launching — exit this DMG-hosted process.
+            case StartupPromptOutcome.Declined:
+                // The license dialog already closed the window. Nothing may be installed after a decline.
+                return;
+            case StartupPromptOutcome.Relocate:
+                // Installed copy is launching — exit this DMG- or AppImage-hosted process.
                 ExitAfterInstallOffer();
                 return;
-            }
-
-            if (await vm.TryOfferLinuxAppImageInstallAsync())
-            {
-                ExitAfterInstallOffer();
-                return;
-            }
-        }
-        catch
-        {
-            // never block startup on DMG / AppImage relocate failure
         }
 
         try
