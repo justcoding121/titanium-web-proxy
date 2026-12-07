@@ -1,5 +1,6 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:notify="using:Avalonia.Controls.Notifications"
              xmlns:loc="using:Titanium.Inspector.Localization"
              xmlns:conv="using:Titanium.Inspector.Converters"
              x:Class="Titanium.Inspector.App"
@@ -73,6 +74,58 @@
       <conv:RunLogLevelBrushConverter x:Key="RunLogLevelBrushConverter" />
       <conv:BodyInspectNoticeBrushConverter x:Key="BodyInspectNoticeBrushConverter" />
       <conv:RunLogLevelFontWeightConverter x:Key="RunLogLevelFontWeightConverter" />
+      <!-- Toast title and body are selectable. Stock cards use TextBlock, which cannot be copied. -->
+      <ControlTheme x:Key="SelectableToastTheme" TargetType="notify:WindowNotificationManager">
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <ReversibleStackPanel Name="PART_Items">
+              <ReversibleStackPanel.DataTemplates>
+                <DataTemplate DataType="notify:INotification">
+                  <StackPanel Margin="12" Spacing="8"
+                              TextElement.Foreground="{DynamicResource SystemControlForegroundBaseHighBrush}">
+                    <SelectableTextBlock FontWeight="Medium" Text="{Binding Title}" />
+                    <SelectableTextBlock MaxHeight="80" Margin="0,0,12,0"
+                                         Text="{Binding Message}" TextWrapping="Wrap" />
+                  </StackPanel>
+                </DataTemplate>
+                <DataTemplate DataType="x:String">
+                  <SelectableTextBlock Margin="12"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseHighBrush}"
+                                       Text="{Binding}" TextWrapping="Wrap" />
+                </DataTemplate>
+              </ReversibleStackPanel.DataTemplates>
+            </ReversibleStackPanel>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:topleft /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="VerticalAlignment" Value="Top" />
+          <Setter Property="HorizontalAlignment" Value="Left" />
+        </Style>
+        <Style Selector="^:topright /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="VerticalAlignment" Value="Top" />
+          <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+        <Style Selector="^:topcenter /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="VerticalAlignment" Value="Top" />
+          <Setter Property="HorizontalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="^:bottomleft /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="ReverseOrder" Value="True" />
+          <Setter Property="VerticalAlignment" Value="Bottom" />
+          <Setter Property="HorizontalAlignment" Value="Left" />
+        </Style>
+        <Style Selector="^:bottomright /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="ReverseOrder" Value="True" />
+          <Setter Property="VerticalAlignment" Value="Bottom" />
+          <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+        <Style Selector="^:bottomcenter /template/ ReversibleStackPanel#PART_Items">
+          <Setter Property="ReverseOrder" Value="True" />
+          <Setter Property="VerticalAlignment" Value="Bottom" />
+          <Setter Property="HorizontalAlignment" Value="Center" />
+        </Style>
+      </ControlTheme>
     </ResourceDictionary>
   </Application.Resources>
   <Application.Styles>

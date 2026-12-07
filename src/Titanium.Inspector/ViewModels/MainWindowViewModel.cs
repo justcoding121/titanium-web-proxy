@@ -73,6 +73,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     private int _statusAttentionTick;
     private int _themeRefreshTick;
     private bool _settingStatus;
+    private bool _statusCopyHold;
     private CancellationTokenSource? _statusRevertCts;
     private CancellationToken StatusCancelToken => _statusRevertCts?.Token ?? CancellationToken.None;
     private const int GuardStatusRevertMs = 3000;
@@ -628,10 +629,20 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             await Task.Delay(revertMs, token).ConfigureAwait(false);
             await MarshalToUiAsync(() =>
             {
-                if (!token.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                 {
-                    RestoreBaselineStatus();
+                    return;
                 }
+
+                // Pointer, focus, or the copy menu is on the status text. Keep the same
+                // message and check again after this interval. Does not cancel StatusCancelToken.
+                if (_statusCopyHold)
+                {
+                    _ = RevertStatusAfterDelayAsync(revertMs, token);
+                    return;
+                }
+
+                RestoreBaselineStatus();
             }, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -639,6 +650,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             // superseded by a newer status message
         }
     }
+
+    /// <summary>
+    /// While true, a transient status message is not replaced by the idle baseline.
+    /// Set from the status bar while the user is selecting or copying that text.
+    /// </summary>
+    internal void SetStatusCopyHold(bool hold) => _statusCopyHold = hold;
 
     /// <summary>
     ///     macOS DMG: offer to copy into Applications. Returns true when this process

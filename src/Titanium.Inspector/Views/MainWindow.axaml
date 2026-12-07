@@ -1414,7 +1414,8 @@
                      IsVisible="{Binding IsStatusBusy}"
                      AutomationProperties.AutomationId="StatusBusyProgress" />
         <Border Grid.Column="1" x:Name="StatusTextHost" Background="Transparent" CornerRadius="3" Padding="4,2">
-          <TextBlock x:Name="StatusTextBlock" Text="{Binding StatusText}" TextWrapping="Wrap" VerticalAlignment="Center"
+          <!-- Selectable so the message can be highlighted and copied (mouse, Ctrl/Cmd+C, context menu) on every OS. -->
+          <SelectableTextBlock x:Name="StatusTextBlock" Text="{Binding StatusText}" TextWrapping="Wrap" VerticalAlignment="Center"
                      Foreground="{Binding StatusSeverity, Converter={StaticResource StatusSeverityBrushConverter}}"
                      AutomationProperties.AutomationId="StatusText" />
         </Border>
