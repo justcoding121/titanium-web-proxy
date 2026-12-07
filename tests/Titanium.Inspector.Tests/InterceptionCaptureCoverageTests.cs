@@ -402,6 +402,9 @@ public class InterceptionCaptureCoverageTests
         interception.DecryptHttps = false;
         ((Task)beforeTunnel.Invoke(interception, [interception, tunnel])!).GetAwaiter().GetResult();
         ((Task)afterTunnel.Invoke(interception, [interception, tunnel])!).GetAwaiter().GetResult();
+        var ensure = typeof(InterceptionService).GetMethod("EnsureLiveSnapshotForResponse", flags)!;
+        var ensured = (SessionSnapshot)ensure.Invoke(interception, [session])!;
+        Assert.IsTrue(ensured.Id > 0);
         var afterResponse = typeof(InterceptionService).GetMethod("OnAfterResponse", flags)!;
         ((Task)afterResponse.Invoke(interception, [interception, session])!).GetAwaiter().GetResult();
         Assert.AreEqual(200, tunnel.HttpClient.Response.StatusCode == 0 ? 200 : tunnel.HttpClient.Response.StatusCode);
@@ -489,6 +492,20 @@ public class InterceptionCaptureCoverageTests
 
         var flags = BindingFlags.NonPublic | BindingFlags.Instance;
         var snap = new SessionSnapshot { Id = 7, Url = "http://x.test/" };
+        var stamp = typeof(InterceptionService).GetMethod(
+            "StampClientProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
+        stamp.Invoke(null, [snap, new Lazy<int>(() => 0)]);
+        Assert.AreEqual(0, snap.ProcessId);
+        Assert.IsNull(snap.ProcessName);
+        stamp.Invoke(null, [snap, new Lazy<int>(() => throw new InvalidOperationException("lookup failed"))]);
+        Assert.AreEqual(0, snap.ProcessId);
+        Assert.IsNull(snap.ProcessName);
+        stamp.Invoke(null, [snap, new Lazy<int>(() => int.MaxValue)]);
+        Assert.AreEqual(int.MaxValue, snap.ProcessId);
+        Assert.IsNull(snap.ProcessName);
+        stamp.Invoke(null, [snap, new Lazy<int>(() => Environment.ProcessId)]);
+        Assert.AreEqual(Environment.ProcessId, snap.ProcessId);
+        Assert.AreEqual(System.Diagnostics.Process.GetProcessById(Environment.ProcessId).ProcessName, snap.ProcessName);
         typeof(InterceptionService).GetMethod("ScheduleProcessResolve", flags)!.Invoke(
             interception, [snap, new Lazy<int>(() => 0)]);
 

@@ -1985,6 +1985,9 @@ public sealed class InterceptionService : IDisposable
 
             AttachTunnelByteCounters(e, snap);
             _live[e.HttpClient] = snap;
+            // The client socket is still established here. Reading the owner now is what lets a
+            // short CONNECT, including Inspector's own decrypt check, show its process in the grid.
+            StampClientProcess(snap, e.HttpClient.ProcessId);
             SessionCaptured?.Invoke(this, snap);
             ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
         }
@@ -2161,6 +2164,7 @@ public sealed class InterceptionService : IDisposable
 
             var snap = CreatePreviewSnapshot(e, assignId: true);
             _live[e.HttpClient] = snap;
+            StampClientProcess(snap, e.HttpClient.ProcessId);
             SessionCaptured?.Invoke(this, snap);
             ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
             await PaceBufferedUploadAsync(e).ConfigureAwait(false);
@@ -2297,6 +2301,7 @@ public sealed class InterceptionService : IDisposable
 
         snap = CreatePreviewSnapshot(e, assignId: true);
         _live[e.HttpClient] = snap;
+        StampClientProcess(snap, e.HttpClient.ProcessId);
         SessionCaptured?.Invoke(this, snap);
         ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
         return snap;
@@ -2562,6 +2567,42 @@ public sealed class InterceptionService : IDisposable
         }
 
         cts?.Dispose();
+    }
+
+    /// <summary>
+    ///     Records the client process while its socket is still in the OS TCP table.
+    ///     Windows, Linux, and macOS all resolve through <see cref="ClientProcessId"/>;
+    ///     the result is cached on the connection, so later requests on it do not scan again.
+    /// </summary>
+    private static void StampClientProcess(SessionSnapshot snap, Lazy<int> processId)
+    {
+        int pid;
+        try
+        {
+            pid = processId.Value;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (pid <= 0)
+        {
+            return;
+        }
+
+        string? processName = null;
+        try
+        {
+            processName = System.Diagnostics.Process.GetProcessById(pid).ProcessName;
+        }
+        catch
+        {
+            // The process exited between the table lookup and the name query. Keep the pid.
+        }
+
+        snap.ProcessId = pid;
+        snap.ProcessName = processName;
     }
 
     private void ScheduleProcessResolve(SessionSnapshot snap, Lazy<int> processId)
