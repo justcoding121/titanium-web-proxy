@@ -52,8 +52,7 @@ public sealed partial class MainWindowViewModel
             LanguageService.Get("uninstall.confirm"),
             accept: LanguageService.Get("uninstall.accept"),
             cancel: LanguageService.Get("common.cancel"),
-            optionLabel: LanguageService.Get("uninstall.purgeOption"),
-            height: 280).ConfigureAwait(true);
+            optionLabel: LanguageService.Get("uninstall.purgeOption")).ConfigureAwait(true);
         if (!confirmed)
             return;
 
@@ -220,8 +219,7 @@ public sealed partial class MainWindowViewModel
                 LanguageService.Get("uninstall.packageConfirm"),
                 accept: LanguageService.Get("uninstall.accept"),
                 cancel: LanguageService.Get("common.cancel"),
-                optionLabel: LanguageService.Get("uninstall.purgeOption"),
-                height: 320).ConfigureAwait(true);
+                optionLabel: LanguageService.Get("uninstall.purgeOption")).ConfigureAwait(true);
         if (!confirmed)
         {
             // Declined the offer: leave the command for anyone who would rather run it themselves.
