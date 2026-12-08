@@ -1,5 +1,6 @@
 using System.Net.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Manager.Api;
 
 namespace Titanium.Manager.Tests;
 
@@ -53,6 +54,47 @@ public class ManagerDisposeRaceTests
 
             Assert.IsNull(disposeEx, "dispose must finish without throwing while store requests are in flight: "
                 + disposeEx);
+        }
+    }
+
+    [TestMethod]
+    public async Task WaitForInFlightHandlers_Empty_Completes()
+    {
+        await ManagerHttpServer.WaitForInFlightHandlersAsync([], TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task WaitForInFlightHandlers_CompletedAndCanceled_DoesNotThrow()
+    {
+        // The race: some handlers finished, and one queued on the stop token completed
+        // as canceled before its delegate ran. WhenAll is canceled; dispose must not throw.
+        var canceled = Task.FromCanceled(new CancellationToken(canceled: true));
+        await ManagerHttpServer.WaitForInFlightHandlersAsync(
+            [Task.CompletedTask, canceled],
+            TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task WaitForInFlightHandlers_Faulted_Throws()
+    {
+        var faulted = Task.FromException(new InvalidOperationException("store failed"));
+        var ex = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            ManagerHttpServer.WaitForInFlightHandlersAsync([faulted], TimeSpan.FromSeconds(5)));
+        Assert.AreEqual("store failed", ex.Message);
+    }
+
+    [TestMethod]
+    public async Task WaitForInFlightHandlers_Timeout_Throws()
+    {
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+                ManagerHttpServer.WaitForInFlightHandlersAsync([pending.Task], TimeSpan.FromMilliseconds(50)));
+        }
+        finally
+        {
+            pending.TrySetResult();
         }
     }
 
