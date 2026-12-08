@@ -202,9 +202,10 @@ public sealed class InspectorSettings
     ///     Version of the license terms the user accepted, or null when they have not accepted any.
     /// </summary>
     /// <remarks>
-    ///     Stored as the terms version rather than a bool so raising the terms later (a new major
-    ///     version) can re-prompt without a second flag. Inspector is PolyForm Noncommercial, which
-    ///     requires accepting the terms, and every platform must ask exactly once.
+    ///     Stored as the terms version rather than a bool. An app update keeps this value, so the
+    ///     dialog is not shown again. Raising <c>LicenseTerms.CurrentVersion</c> when the legal text
+    ///     changes re-prompts on every platform. Inspector is PolyForm Noncommercial, which requires
+    ///     accepting the terms once per terms version.
     /// </remarks>
     public string? AcceptedLicenseVersion { get; set; }
 

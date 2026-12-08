@@ -57,6 +57,12 @@
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <UI>
+      <!-- One click-through on every OS: the app asks on first launch of a terms version.
+           This skips the installer license page so Windows is not asked a second time.
+           The PolyForm text still ships in the package. Order 2 overrides the built-in
+           WelcomeDlg to LicenseAgreementDlg publish. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="NOT Installed" />
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"

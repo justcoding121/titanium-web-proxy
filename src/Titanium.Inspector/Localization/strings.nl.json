@@ -120,7 +120,7 @@
   "pane.closeTip": "Deelvenster sluiten",
   "inspect.empty": "Selecteer een sessie in het raster om headervelden en inhoud van aanvraag en antwoord te bekijken.",
   "license.accept.title": "Licentievoorwaarden",
-  "license.accept.body": "Titanium Inspector is gelicentieerd onder PolyForm Noncommercial 1.0.0. Niet-commercieel gebruik is gratis; commercieel gebruik vereist een aparte licentie.\n\nDoor Ik ga akkoord te kiezen accepteert u deze voorwaarden. De volledige tekst staat op polyformproject.org/licenses/noncommercial/1.0.0 en wordt ook getoond bij installatie op Windows.",
+  "license.accept.body": "Titanium Inspector is gelicentieerd onder PolyForm Noncommercial 1.0.0. Niet-commercieel gebruik is gratis; commercieel gebruik vereist een aparte licentie.\n\nDe software wordt aangeboden zoals deze is. Voor zover de wet dat toestaat, is de licentiegever niet aansprakelijk voor schade die voortvloeit uit deze voorwaarden of uit het gebruik van de software.\n\nDoor Ik ga akkoord te kiezen accepteert u deze voorwaarden. U wordt alleen opnieuw gevraagd als deze voorwaarden wijzigen. De volledige tekst staat op polyformproject.org/licenses/noncommercial/1.0.0 en wordt meegeleverd met de app.",
   "license.accept.button": "Ik ga akkoord",
   "license.accept.decline": "Weigeren en afsluiten",
   "common.ok": "OK",

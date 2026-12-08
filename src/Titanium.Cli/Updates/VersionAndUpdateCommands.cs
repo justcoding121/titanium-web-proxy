@@ -484,10 +484,7 @@ internal static partial class UpdateCommand
         }
     }
 
-    private static readonly string CliIdentityPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "TitaniumCli",
-        "installed-release.json");
+    private static string CliIdentityPath => CliLicenseNotice.IdentityPath;
 
     /// <summary>
     ///     True when <c>--accept-license</c> was passed on this run. A process-wide flag because the
@@ -574,8 +571,10 @@ internal static partial class UpdateCommand
               --channel      stable (default) or beta. Also: TITANIUM_UPDATE_CHANNEL.
 
             Does not use winget. If an OS service is running, stop it first so the exe can be replaced.
-            Plus is PolyForm Noncommercial — not for commercial use. Installing it requires accepting
-            the terms (prompted, or --accept-license). Disable in config with plus.enabled: false; use
+            Plus is PolyForm Noncommercial — not for commercial use. The software is provided as is;
+            as far as the law allows, the licensor is not liable for damages arising out of the terms
+            or the use of the software. Installing it requires accepting the terms once per terms
+            version (prompted, or --accept-license). Disable in config with plus.enabled: false; use
             --remove-plus to delete the Plus files from disk.
             """);
         CliHelp.WriteDocsFooter();
@@ -1334,8 +1333,24 @@ internal static class CliUpdateApplyHelper
         {
             sb.AppendLine("$idDir = Split-Path -Parent $identityPath");
             sb.AppendLine("if ($idDir) { New-Item -ItemType Directory -Force -Path $idDir | Out-Null }");
-            sb.AppendLine(
-                $"Set-Content -LiteralPath $identityPath -Value '{{\"tag\":\"{EscapePs(version)}\",\"channel\":\"{EscapePs(channel)}\"}}' -Encoding utf8");
+            // Keep license acceptance across an app update. Replacing the file used to drop it,
+            // which asked for Plus again and reprinted the CLI notice after every upgrade.
+            sb.AppendLine($"$tag = '{EscapePs(version)}'");
+            sb.AppendLine($"$channel = '{EscapePs(channel)}'");
+            sb.AppendLine("$plus = $null");
+            sb.AppendLine("$cli = $null");
+            sb.AppendLine("if (Test-Path -LiteralPath $identityPath) {");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    $prev = Get-Content -LiteralPath $identityPath -Raw | ConvertFrom-Json");
+            sb.AppendLine("    if ($prev.plusLicenseVersion) { $plus = [string]$prev.plusLicenseVersion }");
+            sb.AppendLine("    if ($prev.cliLicenseVersion) { $cli = [string]$prev.cliLicenseVersion }");
+            sb.AppendLine("  } catch { }");
+            sb.AppendLine("}");
+            sb.AppendLine("$json = '{\"tag\":\"' + $tag + '\",\"channel\":\"' + $channel + '\"'");
+            sb.AppendLine("if ($plus) { $json += ',\"plusLicenseVersion\":\"' + $plus + '\"' }");
+            sb.AppendLine("if ($cli) { $json += ',\"cliLicenseVersion\":\"' + $cli + '\"' }");
+            sb.AppendLine("$json += '}'");
+            sb.AppendLine("Set-Content -LiteralPath $identityPath -Value $json -Encoding utf8");
         }
 
         sb.AppendLine($"Write-Host 'Updated to {EscapePs(version)} ({EscapePs(channel)}).'");
@@ -1435,8 +1450,18 @@ internal static class CliUpdateApplyHelper
         if (!string.IsNullOrEmpty(identityPath))
         {
             sb.AppendLine("mkdir -p \"$(dirname \"$identity_path\")\"");
-            sb.AppendLine(
-                $"printf '%s\\n' '{{\"tag\":\"{version}\",\"channel\":\"{channel}\"}}' >\"$identity_path\"");
+            // Keep license acceptance across an app update. Replacing the file used to drop it.
+            sb.AppendLine("plus_ver=\"\"");
+            sb.AppendLine("cli_ver=\"\"");
+            sb.AppendLine("if [[ -f \"$identity_path\" ]]; then");
+            sb.AppendLine("  plus_ver=$(sed -n 's/.*\"plusLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
+            sb.AppendLine("  cli_ver=$(sed -n 's/.*\"cliLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
+            sb.AppendLine("fi");
+            sb.AppendLine($"json=\"{{\\\"tag\\\":\\\"{version}\\\",\\\"channel\\\":\\\"{channel}\\\"\"");
+            sb.AppendLine("if [[ -n \"$plus_ver\" ]]; then json=\"$json,\\\"plusLicenseVersion\\\":\\\"$plus_ver\\\"\"; fi");
+            sb.AppendLine("if [[ -n \"$cli_ver\" ]]; then json=\"$json,\\\"cliLicenseVersion\\\":\\\"$cli_ver\\\"\"; fi");
+            sb.AppendLine("json=\"$json}\"");
+            sb.AppendLine("printf '%s\\n' \"$json\" >\"$identity_path\"");
         }
 
         sb.AppendLine($"echo 'Updated to {version} ({channel}).'");

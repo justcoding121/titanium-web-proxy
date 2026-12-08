@@ -124,7 +124,7 @@
   "pane.closeTip": "Close pane",
   "inspect.empty": "Select a session in the grid to inspect request and response headers and bodies.",
   "license.accept.title": "License terms",
-  "license.accept.body": "Titanium Inspector is licensed under PolyForm Noncommercial 1.0.0. It is free to use for noncommercial purposes; commercial use needs a separate license.\n\nBy choosing I Agree you accept these terms. The full text is at polyformproject.org/licenses/noncommercial/1.0.0, and is also shown during a Windows install.",
+  "license.accept.body": "Titanium Inspector is licensed under PolyForm Noncommercial 1.0.0. It is free to use for noncommercial purposes; commercial use needs a separate license.\n\nThe software is provided as is. As far as the law allows, the licensor is not liable for damages arising out of these terms or the use of the software.\n\nChoosing I Agree accepts these terms. You will be asked again only if these terms change. The full text is at polyformproject.org/licenses/noncommercial/1.0.0 and is included with the app.",
   "license.accept.button": "I Agree",
   "license.accept.decline": "Decline and Exit",
   "common.ok": "OK",

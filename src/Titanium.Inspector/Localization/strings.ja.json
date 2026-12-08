@@ -120,7 +120,7 @@
   "pane.closeTip": "ペインを閉じる",
   "inspect.empty": "グリッドでセッションを選ぶと、リクエストとレスポンスのヘッダーと本文を検査できます。",
   "license.accept.title": "ライセンス条項",
-  "license.accept.body": "Titanium Inspector は PolyForm Noncommercial 1.0.0 でライセンスされています。非商用利用は無償です。商用利用には別途ライセンスが必要です。\n\n「同意する」を選ぶと、これらの条項に同意したものとみなされます。全文は polyformproject.org/licenses/noncommercial/1.0.0 にあり、Windows でのインストール時にも表示されます。",
+  "license.accept.body": "Titanium Inspector は PolyForm Noncommercial 1.0.0 でライセンスされています。非商用利用は無償です。商用利用には別途ライセンスが必要です。\n\nこのソフトウェアは現状有姿で提供されます。法律が許す範囲で、ライセンサーはこれらの条項またはソフトウェアの使用から生じる損害について責任を負いません。\n\n「同意する」を選ぶと、これらの条項に同意したことになります。再表示されるのは、これらの条項が変わったときだけです。全文は polyformproject.org/licenses/noncommercial/1.0.0 にあり、アプリにも含まれています。",
   "license.accept.button": "同意する",
   "license.accept.decline": "拒否して終了",
   "common.ok": "了解",

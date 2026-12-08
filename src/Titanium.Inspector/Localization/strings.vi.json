@@ -120,7 +120,7 @@
   "pane.closeTip": "Đóng ngăn",
   "inspect.empty": "Chọn một phiên trong lưới để kiểm tra tiêu đề và nội dung của yêu cầu và phản hồi.",
   "license.accept.title": "Điều khoản giấy phép",
-  "license.accept.body": "Titanium Inspector được cấp phép theo PolyForm Noncommercial 1.0.0. Sử dụng phi thương mại là miễn phí; sử dụng thương mại cần giấy phép riêng.\n\nKhi chọn Tôi đồng ý, bạn chấp nhận các điều khoản này. Toàn văn có tại polyformproject.org/licenses/noncommercial/1.0.0 và cũng được hiển thị khi cài đặt trên Windows.",
+  "license.accept.body": "Titanium Inspector được cấp phép theo PolyForm Noncommercial 1.0.0. Sử dụng phi thương mại là miễn phí; sử dụng thương mại cần giấy phép riêng.\n\nPhần mềm được cung cấp nguyên trạng. Trong phạm vi pháp luật cho phép, bên cấp phép không chịu trách nhiệm về thiệt hại phát sinh từ các điều khoản này hoặc từ việc sử dụng phần mềm.\n\nKhi chọn Tôi đồng ý, bạn chấp nhận các điều khoản này. Bạn chỉ được hỏi lại nếu các điều khoản này thay đổi. Toàn văn có tại polyformproject.org/licenses/noncommercial/1.0.0 và được đính kèm với ứng dụng.",
   "license.accept.button": "Tôi đồng ý",
   "license.accept.decline": "Từ chối và thoát",
   "common.ok": "Đồng ý",

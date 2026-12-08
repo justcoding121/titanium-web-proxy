@@ -120,7 +120,7 @@
   "pane.closeTip": "Sulje ruutu",
   "inspect.empty": "Valitse istunto ruudukosta, niin näet pyynnön ja vastauksen otsakkeet ja rungot.",
   "license.accept.title": "Lisenssiehdot",
-  "license.accept.body": "Titanium Inspector on lisensoitu PolyForm Noncommercial 1.0.0 -lisenssillä. Ei-kaupallinen käyttö on maksutonta; kaupallinen käyttö vaatii erillisen lisenssin.\n\nValitsemalla Hyväksyn hyväksyt nämä ehdot. Koko teksti on osoitteessa polyformproject.org/licenses/noncommercial/1.0.0, ja se näytetään myös Windows-asennuksen yhteydessä.",
+  "license.accept.body": "Titanium Inspector on lisensoitu PolyForm Noncommercial 1.0.0 -lisenssillä. Ei-kaupallinen käyttö on maksutonta; kaupallinen käyttö vaatii erillisen lisenssin.\n\nOhjelmisto toimitetaan sellaisenaan. Sikäli kuin laki sallii, lisenssinantaja ei ole vastuussa vahingoista, jotka johtuvat näistä ehdoista tai ohjelmiston käytöstä.\n\nValitsemalla Hyväksyn hyväksyt nämä ehdot. Sinulta kysytään uudelleen vain, jos nämä ehdot muuttuvat. Koko teksti on osoitteessa polyformproject.org/licenses/noncommercial/1.0.0 ja sisältyy sovellukseen.",
   "license.accept.button": "Hyväksyn",
   "license.accept.decline": "Hylkää ja poistu",
   "common.ok": "OK",

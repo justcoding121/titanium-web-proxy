@@ -120,7 +120,7 @@
   "pane.closeTip": "Zavřít panel",
   "inspect.empty": "Vyberte relaci v mřížce a prohlédněte si hlavičky a těla požadavku a odpovědi.",
   "license.accept.title": "Licenční podmínky",
-  "license.accept.body": "Titanium Inspector je licencován pod PolyForm Noncommercial 1.0.0. Pro nekomerční účely je zdarma; komerční použití vyžaduje samostatnou licenci.\n\nVolbou „Souhlasím\" přijímáte tyto podmínky. Úplné znění je na polyformproject.org/licenses/noncommercial/1.0.0 a zobrazuje se také při instalaci ve Windows.",
+  "license.accept.body": "Titanium Inspector je licencován pod PolyForm Noncommercial 1.0.0. Pro nekomerční účely je zdarma; komerční použití vyžaduje samostatnou licenci.\n\nSoftware se poskytuje tak, jak je. V rozsahu povoleném zákonem poskytovatel licence neodpovídá za škody vzniklé z těchto podmínek nebo z používání softwaru.\n\nVolbou „Souhlasím“ přijímáte tyto podmínky. Znovu budete dotázáni jen tehdy, když se tyto podmínky změní. Úplné znění je na polyformproject.org/licenses/noncommercial/1.0.0 a je součástí aplikace.",
   "license.accept.button": "Souhlasím",
   "license.accept.decline": "Odmítnout a ukončit",
   "common.ok": "OK",

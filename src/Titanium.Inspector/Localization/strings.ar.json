@@ -120,7 +120,7 @@
   "pane.closeTip": "إغلاق الجزء",
   "inspect.empty": "حدد جلسة في الشبكة لفحص ترويسات وأجسام الطلب والاستجابة.",
   "license.accept.title": "شروط الترخيص",
-  "license.accept.body": "Titanium Inspector مرخّص بموجب PolyForm Noncommercial 1.0.0. الاستخدام مجاني للأغراض غير التجارية؛ الاستخدام التجاري يتطلب ترخيصًا منفصلًا.\n\nباختيار \"أوافق\" فإنك تقبل هذه الشروط. النص الكامل متاح على polyformproject.org/licenses/noncommercial/1.0.0، ويُعرض أيضًا أثناء التثبيت على Windows.",
+  "license.accept.body": "Titanium Inspector مرخّص بموجب PolyForm Noncommercial 1.0.0. الاستخدام مجاني للأغراض غير التجارية؛ الاستخدام التجاري يتطلب ترخيصًا منفصلًا.\n\nيُقدَّم البرنامج كما هو. بالقدر الذي يسمح به القانون، لا يتحمل المرخِّص المسؤولية عن الأضرار الناشئة عن هذه الشروط أو عن استخدام البرنامج.\n\nباختيار \"أوافق\" فإنك تقبل هذه الشروط. لن تُسأل مرة أخرى إلا إذا تغيرت هذه الشروط. النص الكامل متاح على polyformproject.org/licenses/noncommercial/1.0.0 ومرفق مع التطبيق.",
   "license.accept.button": "أوافق",
   "license.accept.decline": "رفض والخروج",
   "common.ok": "موافق",

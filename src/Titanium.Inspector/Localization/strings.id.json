@@ -120,7 +120,7 @@
   "pane.closeTip": "Tutup panel",
   "inspect.empty": "Pilih satu sesi di kisi untuk memeriksa header dan isi permintaan serta respons.",
   "license.accept.title": "Ketentuan lisensi",
-  "license.accept.body": "Titanium Inspector dilisensikan di bawah PolyForm Noncommercial 1.0.0. Gratis untuk penggunaan nonkomersial; penggunaan komersial memerlukan lisensi terpisah.\n\nDengan memilih Saya Setuju, Anda menerima ketentuan ini. Teks lengkap ada di polyformproject.org/licenses/noncommercial/1.0.0 dan juga ditampilkan saat pemasangan di Windows.",
+  "license.accept.body": "Titanium Inspector dilisensikan di bawah PolyForm Noncommercial 1.0.0. Gratis untuk penggunaan nonkomersial; penggunaan komersial memerlukan lisensi terpisah.\n\nPerangkat lunak disediakan apa adanya. Sepanjang diizinkan hukum, pemberi lisensi tidak bertanggung jawab atas kerugian yang timbul dari ketentuan ini atau dari penggunaan perangkat lunak.\n\nDengan memilih Saya Setuju, Anda menerima ketentuan ini. Anda hanya akan ditanya lagi jika ketentuan ini berubah. Teks lengkap ada di polyformproject.org/licenses/noncommercial/1.0.0 dan disertakan bersama aplikasi.",
   "license.accept.button": "Saya Setuju",
   "license.accept.decline": "Tolak dan Keluar",
   "common.ok": "Oke",

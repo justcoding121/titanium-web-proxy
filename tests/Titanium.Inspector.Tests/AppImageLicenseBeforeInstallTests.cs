@@ -85,6 +85,35 @@ public sealed class AppImageLicenseBeforeInstallTests
     }
 
     [TestMethod]
+    public async Task SameTerms_AreNotShownAgainAfterAnUpdate()
+    {
+        // Settings survive an app update. The same terms version must not interrupt that launch.
+        using var session = HeadlessSession.Start(typeof(InspectorDispatcherCoverageBootstrap));
+        await session.Dispatch(async () =>
+        {
+            var dialogs = new ScriptedInspectorDialogs { LicenseTermsResult = false };
+            var vm = Create(dialogs);
+            _settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
+            _settings.Save();
+            var owner = new Window();
+            MainWindowViewModel.MainWindowForTests = () => owner;
+            try
+            {
+                var accepted = await vm.EnsureLicenseAcceptedAsync();
+
+                Assert.IsTrue(accepted);
+                Assert.AreEqual(0, dialogs.LicenseTermsCalls,
+                    "an update that does not change the terms must not show the dialog");
+            }
+            finally
+            {
+                if (owner.IsVisible)
+                    owner.Close();
+            }
+        }, CancellationToken.None);
+    }
+
+    [TestMethod]
     public async Task Accept_ShowsTheLocalInstallPromptAfterAgreement()
     {
         if (!OperatingSystem.IsLinux())

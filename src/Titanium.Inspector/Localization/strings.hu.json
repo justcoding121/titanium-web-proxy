@@ -120,7 +120,7 @@
   "pane.closeTip": "Panel bezárása",
   "inspect.empty": "Válasszon egy munkamenetet a rácsban a kérés és a válasz fejléceinek és törzseinek megtekintéséhez.",
   "license.accept.title": "Licencfeltételek",
-  "license.accept.body": "A Titanium Inspector a PolyForm Noncommercial 1.0.0 licenc alatt érhető el. Nem kereskedelmi célra ingyenes; kereskedelmi használathoz külön licenc szükséges.\n\nAz „Elfogadom\" választásával elfogadja ezeket a feltételeket. A teljes szöveg a polyformproject.org/licenses/noncommercial/1.0.0 oldalon található, és a Windows-telepítés során is megjelenik.",
+  "license.accept.body": "A Titanium Inspector a PolyForm Noncommercial 1.0.0 licenc alatt érhető el. Nem kereskedelmi célra ingyenes; kereskedelmi használathoz külön licenc szükséges.\n\nA szoftvert adott állapotban biztosítjuk. A törvény által megengedett mértékig a licencadó nem felel az ezekből a feltételekből vagy a szoftver használatából eredő károkért.\n\nAz „Elfogadom” választásával elfogadja ezeket a feltételeket. Csak akkor kérdezzük meg újra, ha ezek a feltételek megváltoznak. A teljes szöveg a polyformproject.org/licenses/noncommercial/1.0.0 oldalon található, és az alkalmazás része.",
   "license.accept.button": "Elfogadom",
   "license.accept.decline": "Elutasítás és kilépés",
   "common.ok": "OK",

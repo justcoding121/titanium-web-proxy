@@ -174,6 +174,10 @@ public class UpdateCommandTests
 
             var donePath = Path.Combine(root, "apply.done");
             var identityPath = Path.Combine(root, "identity", "installed-release.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(identityPath)!);
+            File.WriteAllText(
+                identityPath,
+                """{"tag":"0.0.1","channel":"stable","plusLicenseVersion":"PolyForm-Noncommercial-1.0.0","cliLicenseVersion":"MIT"}""");
             var script = CliUpdateApplyHelper.BuildWindowsScript(
                 2147483646,
                 new CliUpdateApplyHelper.ApplyScriptTarget(
@@ -215,7 +219,10 @@ public class UpdateCommandTests
             StringAssert.Contains(doneText, "ok version=99.0.0-smoke");
             Assert.IsFalse(doneText.Contains("fail ", StringComparison.Ordinal));
             Assert.IsTrue(File.Exists(Path.Combine(root, "apply.log")));
-            StringAssert.Contains(File.ReadAllText(identityPath), "99.0.0-smoke");
+            var identity = File.ReadAllText(identityPath);
+            StringAssert.Contains(identity, "99.0.0-smoke");
+            StringAssert.Contains(identity, "PolyForm-Noncommercial-1.0.0");
+            StringAssert.Contains(identity, "\"cliLicenseVersion\":\"MIT\"");
         }
         finally
         {
@@ -247,6 +254,17 @@ public class UpdateCommandTests
                 "beta"));
         StringAssert.Contains(script, "unzip");
         StringAssert.Contains(script, "beta");
+        var withIdentity = CliUpdateApplyHelper.BuildUnixScript(
+            3,
+            new CliUpdateApplyHelper.ApplyScriptTarget(
+                "/tmp/cli.zip",
+                "/opt/titanium",
+                "/opt/titanium/titanium",
+                "7.0.4-beta",
+                "beta",
+                IdentityPath: "/tmp/installed-release.json"));
+        StringAssert.Contains(withIdentity, "plusLicenseVersion");
+        StringAssert.Contains(withIdentity, "cliLicenseVersion");
         StringAssert.Contains(script, "chmod -R u+w \"$install_dir\"");
         StringAssert.Contains(script, "rm -f \"$target\"");
         StringAssert.Contains(script, "cp -Pp \"$f\" \"$target\"");

@@ -120,7 +120,7 @@
   "pane.closeTip": "Stäng panel",
   "inspect.empty": "Välj en session i rutnätet för att granska förfrågans och svarets rubriker och innehåll.",
   "license.accept.title": "Licensvillkor",
-  "license.accept.body": "Titanium Inspector är licensierad under PolyForm Noncommercial 1.0.0. Icke-kommersiell användning är gratis; kommersiell användning kräver en separat licens.\n\nGenom att välja Jag godkänner godkänner du dessa villkor. Den fullständiga texten finns på polyformproject.org/licenses/noncommercial/1.0.0 och visas även vid installation i Windows.",
+  "license.accept.body": "Titanium Inspector är licensierad under PolyForm Noncommercial 1.0.0. Icke-kommersiell användning är gratis; kommersiell användning kräver en separat licens.\n\nProgramvaran tillhandahålls i befintligt skick. I den mån lagen tillåter det ansvarar licensgivaren inte för skador som uppstår på grund av dessa villkor eller användningen av programvaran.\n\nGenom att välja Jag godkänner godkänner du dessa villkor. Du tillfrågas igen bara om dessa villkor ändras. Den fullständiga texten finns på polyformproject.org/licenses/noncommercial/1.0.0 och ingår i appen.",
   "license.accept.button": "Jag godkänner",
   "license.accept.decline": "Avböj och avsluta",
   "common.ok": "OK",

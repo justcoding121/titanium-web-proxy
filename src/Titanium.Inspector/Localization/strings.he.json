@@ -120,7 +120,7 @@
   "pane.closeTip": "סגירת החלונית",
   "inspect.empty": "בחרו הפעלה ברשת כדי לבחון כותרות וגופים של בקשה ותשובה.",
   "license.accept.title": "תנאי רישיון",
-  "license.accept.body": "Titanium Inspector מופץ תחת PolyForm Noncommercial 1.0.0. השימוש ללא תשלום למטרות לא מסחריות; שימוש מסחרי מחייב רישיון נפרד.\n\nבבחירה ב״אני מסכים״ אתה מקבל תנאים אלה. הנוסח המלא נמצא בכתובת polyformproject.org/licenses/noncommercial/1.0.0 ומוצג גם במהלך התקנה ב-Windows.",
+  "license.accept.body": "Titanium Inspector מופץ תחת PolyForm Noncommercial 1.0.0. השימוש ללא תשלום למטרות לא מסחריות; שימוש מסחרי מחייב רישיון נפרד.\n\nהתוכנה מסופקת כמות שהיא. ככל שהחוק מתיר, נותן הרישיון אינו אחראי לנזקים הנובעים מתנאים אלה או משימוש בתוכנה.\n\nבבחירה ב״אני מסכים״ אתה מקבל תנאים אלה. תתבקש שוב רק אם תנאים אלה ישתנו. הנוסח המלא נמצא בכתובת polyformproject.org/licenses/noncommercial/1.0.0 ומצורף ליישום.",
   "license.accept.button": "אני מסכים",
   "license.accept.decline": "דחייה ויציאה",
   "common.ok": "אישור",

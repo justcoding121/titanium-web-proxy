@@ -120,7 +120,7 @@
   "pane.closeTip": "Luk rude",
   "inspect.empty": "Vælg en session i gitteret for at se anmodningens og svarets headere og brødtekster.",
   "license.accept.title": "Licensbetingelser",
-  "license.accept.body": "Titanium Inspector er licenseret under PolyForm Noncommercial 1.0.0. Det er gratis til ikke-kommerciel brug; kommerciel brug kræver en separat licens.\n\nVed at vælge Jeg accepterer accepterer du disse betingelser. Den fulde tekst findes på polyformproject.org/licenses/noncommercial/1.0.0 og vises også under installation på Windows.",
+  "license.accept.body": "Titanium Inspector er licenseret under PolyForm Noncommercial 1.0.0. Det er gratis til ikke-kommerciel brug; kommerciel brug kræver en separat licens.\n\nSoftwaren leveres, som den er. I det omfang loven tillader det, er licensgiveren ikke ansvarlig for skader, der opstår som følge af disse vilkår eller brugen af softwaren.\n\nVed at vælge Jeg accepterer accepterer du disse betingelser. Du bliver kun spurgt igen, hvis disse betingelser ændres. Den fulde tekst findes på polyformproject.org/licenses/noncommercial/1.0.0 og følger med appen.",
   "license.accept.button": "Jeg accepterer",
   "license.accept.decline": "Afvis og afslut",
   "common.ok": "OK",

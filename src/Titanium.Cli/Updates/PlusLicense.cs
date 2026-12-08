@@ -39,6 +39,13 @@ internal static class PlusLicense
     internal const string AcceptFlag = "--accept-license";
 
     /// <summary>
+    ///     Short form of PolyForm's No Liability clause. The shipped license file remains the full text.
+    ///     Shown when the user is asked, and when <c>--accept-license</c> records agreement.
+    /// </summary>
+    internal const string AsIsSentence =
+        "The software is provided as is. As far as the law allows, the licensor is not liable for damages arising out of these terms or the use of the software.";
+
+    /// <summary>
     ///     Outcome of the gate. <see cref="Proceed"/> is false when the user declined or could not be
     ///     asked, in which case nothing was installed.
     /// </summary>
@@ -71,20 +78,24 @@ internal static class PlusLicense
             return new Decision(Proceed: true, Recorded: false);
 
         if (acceptFlag)
+        {
+            // The flag is the agreement. Say what was accepted so a script log still has the notice.
+            WriteNotice(write);
             return new Decision(Proceed: true, Recorded: true);
+        }
 
         if (!interactive || confirm is null)
         {
             // No terminal and no flag: refuse instead of assuming agreement. The message names the
             // exact command so a CI failure is actionable rather than mysterious.
             writeError("Plus is licensed under PolyForm Noncommercial 1.0.0, which requires agreement.");
+            writeError(AsIsSentence);
             writeError("Re-run with " + AcceptFlag + " to accept the terms, or read them at " + Url + ".");
             writeError("Nothing was installed.");
             return new Decision(Proceed: false, Recorded: false);
         }
 
-        write("Plus is licensed under PolyForm Noncommercial 1.0.0: free for noncommercial use,");
-        write("commercial use needs a separate license. Full terms: " + Url);
+        WriteNotice(write);
         if (!confirm())
         {
             writeError("Plus was not installed because the terms were not accepted.");
@@ -92,6 +103,15 @@ internal static class PlusLicense
         }
 
         return new Decision(Proceed: true, Recorded: true);
+    }
+
+    /// <summary>The terms the user is agreeing to: noncommercial grant, the existing no-liability sentence, and where the full text is.</summary>
+    private static void WriteNotice(Action<string> write)
+    {
+        write("Plus is licensed under PolyForm Noncommercial 1.0.0: free for noncommercial use,");
+        write("commercial use needs a separate license.");
+        write(AsIsSentence);
+        write("You will be asked again only if these terms change. Full terms: " + Url);
     }
 
     /// <summary>

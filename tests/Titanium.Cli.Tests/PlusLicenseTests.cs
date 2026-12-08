@@ -43,6 +43,8 @@ public class PlusLicenseTests
 
         Assert.IsFalse(decision.Proceed, "a non-interactive install without the flag must be refused");
         Assert.IsFalse(decision.Recorded);
+        Assert.IsTrue(errors.Exists(l => l.Contains(PlusLicense.AsIsSentence, StringComparison.Ordinal)),
+            "the refusal must state the existing no-liability sentence: " + string.Join(" | ", errors));
         Assert.IsTrue(errors.Exists(l => l.Contains(PlusLicense.AcceptFlag, StringComparison.Ordinal)),
             "the refusal must name the flag on stderr so it is actionable in a script: " +
             string.Join(" | ", errors));
@@ -61,6 +63,22 @@ public class PlusLicenseTests
 
         Assert.IsTrue(decision.Proceed);
         Assert.IsTrue(decision.Recorded, "a fresh acceptance must be persisted");
+    }
+
+    [TestMethod]
+    public void Flag_PrintsTheNoLiabilitySentence()
+    {
+        var lines = new List<string>();
+        PlusLicense.Evaluate(
+            acceptFlag: true,
+            alreadyAccepted: false,
+            interactive: false,
+            write: lines.Add,
+            writeError: _ => { },
+            confirm: null);
+
+        Assert.IsTrue(lines.Exists(l => l.Contains(PlusLicense.AsIsSentence, StringComparison.Ordinal)),
+            "accepting with the flag must still show the existing no-liability sentence");
     }
 
     [TestMethod]
@@ -94,9 +112,27 @@ public class PlusLicenseTests
 
         Assert.IsTrue(decision.Proceed);
         Assert.IsTrue(decision.Recorded);
-        Assert.IsTrue(output.Exists(l => l.Contains("noncommercial", StringComparison.OrdinalIgnoreCase) ||
-                                         l.Contains("noncommercial", StringComparison.OrdinalIgnoreCase)),
+        Assert.IsTrue(output.Exists(l => l.Contains("noncommercial", StringComparison.OrdinalIgnoreCase)),
             "the prompt must state the restriction before asking: " + string.Join(" | ", output));
+        Assert.IsTrue(output.Exists(l => l.Contains(PlusLicense.AsIsSentence, StringComparison.Ordinal)),
+            "the prompt must state the existing no-liability sentence before asking");
+    }
+
+    [TestMethod]
+    public void CliNotice_IsShownOnceAndKeepsPlusAcceptance()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_identity)!);
+        File.WriteAllText(_identity, """{"plusLicenseVersion":"PolyForm-Noncommercial-1.0.0","tag":"8.0.11"}""");
+        var lines = new List<string>();
+
+        CliLicenseNotice.ShowOnce(lines.Add, _identity);
+        CliLicenseNotice.ShowOnce(lines.Add, _identity);
+
+        Assert.AreEqual(1, lines.Count, "the MIT notice is once per terms version");
+        StringAssert.Contains(lines[0], "AS IS");
+        Assert.IsTrue(CliLicenseNotice.IsRecorded(_identity));
+        Assert.IsTrue(PlusLicense.IsAccepted(_identity), "recording the CLI notice must not drop Plus acceptance");
+        StringAssert.Contains(File.ReadAllText(_identity), "8.0.11");
     }
 
     [TestMethod]

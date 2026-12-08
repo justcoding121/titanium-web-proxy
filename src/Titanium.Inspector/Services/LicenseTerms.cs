@@ -1,25 +1,20 @@
 namespace Titanium.Inspector.Services;
 
 /// <summary>
-///     The license terms Inspector asks the user to accept once, on first launch.
+///     The license terms Inspector asks the user to accept once per terms version, on every OS.
 /// </summary>
 /// <remarks>
 ///     <para>
 ///         Inspector ships under PolyForm Noncommercial 1.0.0, whose Acceptance clause makes agreeing
-///         to the terms a condition of the license. A Windows MSI has shown the license page for a
-///         while, but the deb, rpm, AppImage and zip installs had no acceptance step at all, so the
-///         same product asked for agreement on one platform and not the others. The first launch now
-///         asks once on every platform.
+///         to the terms a condition of the license. The same dialog runs on Windows, macOS, and Linux.
+///         Installers do not ask again: a second Windows license page would make that OS the only one
+///         with two prompts for one set of terms. The full text still ships beside the app, which is
+///         what the Notices clause requires.
 ///     </para>
 ///     <para>
-///         The gate runs in the app rather than in each installer: a deb/rpm maintainer script cannot
-///         show a window, AppImage and zip installs are user-local, and a first-launch dialog behaves
-///         the same in all of them. The accepted version is stored in settings, so raising
-///         <see cref="CurrentVersion" /> re-prompts and nothing else has to change.
-///     </para>
-///     <para>
-///         The CLI and Plus need no separate gate. The CLI is MIT, and Plus is distributed inside the
-///         CLI/Inspector the user already accepted.
+///         Agreement is stored as <see cref="CurrentVersion" />. An ordinary app update keeps settings,
+///         so it does not ask again. Bump <see cref="CurrentVersion" /> only when the legal terms
+///         change; that is the re-prompt, not a new product version.
 ///     </para>
 /// </remarks>
 internal static class LicenseTerms

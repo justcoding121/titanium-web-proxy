@@ -120,7 +120,7 @@
   "pane.closeTip": "Chiudi riquadro",
   "inspect.empty": "Seleziona una sessione nella griglia per ispezionare intestazioni e corpi di richiesta e risposta.",
   "license.accept.title": "Termini di licenza",
-  "license.accept.body": "Titanium Inspector è distribuito con licenza PolyForm Noncommercial 1.0.0. È gratuito per uso non commerciale; l’uso commerciale richiede una licenza separata.\n\nScegliendo Accetto, accetti questi termini. Il testo completo è su polyformproject.org/licenses/noncommercial/1.0.0 ed è mostrato anche durante l’installazione su Windows.",
+  "license.accept.body": "Titanium Inspector è distribuito con licenza PolyForm Noncommercial 1.0.0. È gratuito per uso non commerciale; l’uso commerciale richiede una licenza separata.\n\nIl software è fornito così com’è. Nei limiti consentiti dalla legge, il licenziante non è responsabile dei danni derivanti da queste condizioni o dall’uso del software.\n\nScegliendo Accetto, accetti questi termini. Ti verranno richiesti di nuovo solo se queste condizioni cambiano. Il testo completo è su polyformproject.org/licenses/noncommercial/1.0.0 ed è incluso con l’app.",
   "license.accept.button": "Accetto",
   "license.accept.decline": "Rifiuta ed esci",
   "common.ok": "OK",
