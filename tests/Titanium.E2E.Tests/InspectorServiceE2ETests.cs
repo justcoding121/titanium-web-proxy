@@ -49,8 +49,12 @@ public class InspectorServiceE2ETests
         Assert.AreEqual(1, captured!.Id, "First published session should be Id 1");
         StringAssert.Contains(captured.Url, "mitm-e2e");
 
+        // StatusCode is published from BeforeResponse, while the response is still being
+        // written. DurationMs is the finished mark and is set in AfterResponse, which the
+        // HTTP/1 keep-alive loop runs in the same request's finally — before it blocks for
+        // the next request — so the row must not stay in progress on an idle connection.
         deadline = DateTime.UtcNow.AddSeconds(5);
-        while ((updated?.StatusCode is null) && DateTime.UtcNow < deadline)
+        while ((updated?.DurationMs is null) && DateTime.UtcNow < deadline)
         {
             await Task.Delay(50, cts.Token);
         }
