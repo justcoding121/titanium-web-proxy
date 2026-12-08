@@ -134,18 +134,21 @@ public sealed partial class MainWindowViewModel
             // The MSI owns the program files. A success toast here used to say "Uninstalled"
             // and quit while Apps still listed the product. Hand the files to msiexec instead.
             // A portable folder is not that product and keeps the in-app result below.
-            switch (WindowsMsiProduct.HandOff(Environment.ProcessPath))
+            var handoff = WindowsMsiProduct.HandOff(Environment.ProcessPath);
+            switch (handoff.Outcome)
             {
                 case WindowsMsiProduct.Handoff.Started:
                     SetOutcomeStatus(
-                        LanguageService.Get(purgeData ? "uninstall.msiRemoving.purged" : "uninstall.msiRemoving"),
+                        LanguageService.Get(RemovingMessageKey(handoff.Owner, purgeData)),
                         StatusSeverity.Success,
                         toastImportant: true);
                     await ExitAsync().ConfigureAwait(true);
                     return;
                 case WindowsMsiProduct.Handoff.FailedToStart:
                     SetOutcomeStatus(
-                        LanguageService.Get("uninstall.msiHandoffFailed"),
+                        LanguageService.Get(handoff.Owner == WindowsMsiProduct.PackageOwner.Chocolatey
+                            ? "uninstall.chocoHandoffFailed"
+                            : "uninstall.msiHandoffFailed"),
                         StatusSeverity.Error,
                         toastImportant: true);
                     return;
@@ -162,6 +165,12 @@ public sealed partial class MainWindowViewModel
             SetOutcomeStatus("Could not uninstall: " + ex.Message, StatusSeverity.Error, toastImportant: true);
         }
     }
+
+    /// <summary>Toast key for a Windows removal that has been handed to its owner.</summary>
+    private static string RemovingMessageKey(WindowsMsiProduct.PackageOwner owner, bool purgeData) =>
+        owner == WindowsMsiProduct.PackageOwner.Chocolatey
+            ? purgeData ? "uninstall.chocoRemoving.purged" : "uninstall.chocoRemoving"
+            : purgeData ? "uninstall.msiRemoving.purged" : "uninstall.msiRemoving";
 
     /// <summary>Test hook: overrides the package-install decision.</summary>
     internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
@@ -299,9 +308,29 @@ public sealed partial class MainWindowViewModel
         if (!OperatingSystem.IsLinux())
             return null;
 
-        return PackageRemovalForManagers(
-            File.Exists("/usr/bin/dpkg-query"),
-            File.Exists("/usr/bin/rpm"));
+        if (File.Exists("/usr/bin/dpkg-query"))
+            return PackageRemovalForManagers(hasDpkg: true, hasRpm: false);
+
+        if (!File.Exists("/usr/bin/rpm"))
+            return null;
+
+        // dnf is not installed on openSUSE, and older Enterprise Linux has yum only.
+        var rpmTool = FirstExistingRpmTool(File.Exists);
+        return rpmTool is null
+            ? null
+            : RpmRemoval(rpmTool, "titanium-inspector");
+    }
+
+    /// <summary>The first rpm-family manager that is actually installed, in preference order.</summary>
+    internal static string? FirstExistingRpmTool(Func<string, bool> exists)
+    {
+        foreach (var candidate in new[] { "/usr/bin/dnf", "/usr/bin/yum", "/usr/bin/zypper" })
+        {
+            if (exists(candidate))
+                return candidate;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -309,7 +338,11 @@ public sealed partial class MainWindowViewModel
     ///     Debian systems install rpm) must stay on apt, because that is the manager that owns
     ///     the installed deb.
     /// </summary>
-    internal static PackageRemoval? PackageRemovalForManagers(bool hasDpkg, bool hasRpm)
+    internal static PackageRemoval? PackageRemovalForManagers(bool hasDpkg, bool hasRpm) =>
+        PackageRemovalForManagers(hasDpkg, hasRpm, hasRpm ? "/usr/bin/dnf" : null);
+
+    /// <summary>Same decision, with the rpm manager chosen by the caller.</summary>
+    internal static PackageRemoval? PackageRemovalForManagers(bool hasDpkg, bool hasRpm, string? rpmTool)
     {
         const string packageName = "titanium-inspector";
 
@@ -319,13 +352,28 @@ public sealed partial class MainWindowViewModel
                 ["remove", "-y", packageName],
                 $"sudo apt-get remove {packageName}");
 
-        if (hasRpm)
-            return new PackageRemoval(
-                "/usr/bin/dnf",
-                ["remove", "-y", packageName],
-                $"sudo dnf remove {packageName}");
+        if (hasRpm && !string.IsNullOrEmpty(rpmTool))
+            return RpmRemoval(rpmTool, packageName);
 
         return null;
+    }
+
+    /// <summary>Removal command for one rpm-family manager.</summary>
+    internal static PackageRemoval RpmRemoval(string tool, string packageName)
+    {
+        if (tool.EndsWith("zypper", StringComparison.Ordinal))
+        {
+            return new PackageRemoval(
+                tool,
+                ["--non-interactive", "remove", packageName],
+                $"sudo zypper --non-interactive remove {packageName}");
+        }
+
+        var name = Path.GetFileName(tool);
+        return new PackageRemoval(
+            tool,
+            ["remove", "-y", packageName],
+            $"sudo {name} remove -y {packageName}");
     }
 
     /// <summary>
@@ -466,7 +514,11 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        SetStatus("Downloading update…", StatusSeverity.Busy);
+        SetStatus(
+            result.ApplyKind == UpdateApplyKind.Chocolatey
+                ? "Starting Chocolatey…"
+                : "Downloading update…",
+            StatusSeverity.Busy);
         var (ok, message) = await _updates.DownloadAndStartApplyAsync(result, _statusRevertCts?.Token ?? CancellationToken.None);
         SetOutcomeStatus(message, ok ? StatusSeverity.Success : StatusSeverity.Error, toastImportant: true);
         if (!ok)

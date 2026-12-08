@@ -157,6 +157,43 @@ public sealed class PackageUninstallFlowTests
     }
 
     [TestMethod]
+    public void PackageRemoval_UsesZypperWhenThatIsTheRpmManager()
+    {
+        var removal = MainWindowViewModel.PackageRemovalForManagers(
+            hasDpkg: false, hasRpm: true, rpmTool: "/usr/bin/zypper");
+
+        Assert.IsNotNull(removal);
+        Assert.AreEqual("/usr/bin/zypper", removal.Tool);
+        CollectionAssert.Contains(removal.Arguments, "--non-interactive");
+        CollectionAssert.Contains(removal.Arguments, "titanium-inspector");
+        StringAssert.Contains(removal.CommandLine, "zypper --non-interactive remove");
+    }
+
+    [TestMethod]
+    public void PackageRemoval_UsesYumWhenThatIsTheRpmManager()
+    {
+        var removal = MainWindowViewModel.PackageRemovalForManagers(
+            hasDpkg: false, hasRpm: true, rpmTool: "/usr/bin/yum");
+
+        Assert.IsNotNull(removal);
+        Assert.AreEqual("/usr/bin/yum", removal.Tool);
+        CollectionAssert.Contains(removal.Arguments, "-y");
+        StringAssert.Contains(removal.CommandLine, "yum remove -y");
+    }
+
+    [TestMethod]
+    public void RpmTool_PrefersDnfThenYumThenZypper()
+    {
+        Assert.AreEqual(
+            "/usr/bin/zypper",
+            MainWindowViewModel.FirstExistingRpmTool(path => path.EndsWith("zypper", StringComparison.Ordinal)));
+        Assert.AreEqual(
+            "/usr/bin/dnf",
+            MainWindowViewModel.FirstExistingRpmTool(_ => true));
+        Assert.IsNull(MainWindowViewModel.FirstExistingRpmTool(_ => false));
+    }
+
+    [TestMethod]
     public void PackageRemoval_PrefersAptWhenBothManagersExist()
     {
         var removal = MainWindowViewModel.PackageRemovalForManagers(hasDpkg: true, hasRpm: true);

@@ -46,16 +46,62 @@ internal static class WindowsMsiProduct
     internal static Func<string, bool>? StartRemovalForTests { get; set; }
 
     /// <summary>
-    ///     Starts <c>msiexec /x</c> when <paramref name="processPath"/> is the per-machine install.
+    ///     Test hook: whether the Chocolatey package is registered. When set, the lib folder is not read.
+    /// </summary>
+    internal static Func<bool>? ChocolateyRegisteredForTests { get; set; }
+
+    /// <summary>
+    ///     Test hook: starts <c>choco uninstall</c> and reports whether it launched. When set, <c>choco.exe</c> is not started.
+    /// </summary>
+    internal static Func<bool>? StartChocolateyForTests { get; set; }
+
+    /// <summary>Chocolatey package id. It installs the same MSI and must be removed with it.</summary>
+    internal const string ChocolateyPackageId = "titanium-inspector";
+
+    /// <summary>Who was asked to remove the program files.</summary>
+    internal enum PackageOwner
+    {
+        /// <summary>Nothing was asked. This process is not the installed MSI.</summary>
+        None,
+
+        /// <summary>Windows Installer. A winget install is this same product.</summary>
+        WindowsInstaller,
+
+        /// <summary>Chocolatey, which removes its registration and then the MSI.</summary>
+        Chocolatey,
+    }
+
+    /// <summary>Result of <see cref="HandOff"/>.</summary>
+    /// <param name="Outcome">Whether removal was started.</param>
+    /// <param name="Owner">Which manager was asked.</param>
+    internal readonly record struct HandoffResult(Handoff Outcome, PackageOwner Owner)
+    {
+        /// <summary>This process is not the per-machine install.</summary>
+        internal static HandoffResult NotInstalled { get; } = new(Handoff.NotInstalledHere, PackageOwner.None);
+    }
+
+    /// <summary>
+    ///     Starts removal when <paramref name="processPath"/> is the per-machine install.
+    ///     Chocolatey is used when that package is registered, because <c>msiexec</c> alone leaves
+    ///     <c>choco list</c> showing the app and the next upgrade puts it back.
     ///     A portable copy returns <see cref="Handoff.NotInstalledHere"/> and starts nothing.
     /// </summary>
-    internal static Handoff HandOff(string? processPath)
+    internal static HandoffResult HandOff(string? processPath)
     {
         var code = ProductCodeForProcess(processPath);
         if (string.IsNullOrEmpty(code))
-            return Handoff.NotInstalledHere;
+            return HandoffResult.NotInstalled;
 
-        return TryStartRemoval(code) ? Handoff.Started : Handoff.FailedToStart;
+        if (ChocolateyPackageIsRegistered())
+        {
+            return new HandoffResult(
+                StartChocolatey() ? Handoff.Started : Handoff.FailedToStart,
+                PackageOwner.Chocolatey);
+        }
+
+        return new HandoffResult(
+            TryStartRemoval(code) ? Handoff.Started : Handoff.FailedToStart,
+            PackageOwner.WindowsInstaller);
     }
 
     /// <summary>Product code whose install directory contains this executable, or null.</summary>
@@ -113,6 +159,91 @@ internal static class WindowsMsiProduct
             return false;
 
         return StartMsiexec(productCode);
+    }
+
+    /// <summary>
+    ///     True when Chocolatey still has <c>titanium-inspector</c> in its lib folder.
+    ///     That folder is the registration <c>msiexec</c> does not remove.
+    /// </summary>
+    internal static bool ChocolateyPackageIsRegistered()
+    {
+        if (ChocolateyRegisteredForTests is { } injected)
+            return injected();
+
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        var lib = Path.Combine(ChocolateyInstallRoot(), "lib", ChocolateyPackageId);
+        return Directory.Exists(lib);
+    }
+
+    /// <summary>
+    ///     Test hook: starts a Chocolatey command and reports whether it launched.
+    ///     The argument is the full <c>choco</c> argument string.
+    /// </summary>
+    internal static Func<string, bool>? StartChocolateyCommandForTests { get; set; }
+
+    /// <summary>Starts <c>choco uninstall titanium-inspector -y</c>. False when it did not launch.</summary>
+    internal static bool StartChocolatey()
+    {
+        if (StartChocolateyForTests is { } injected)
+            return injected();
+
+        return StartChocolateyCommand("uninstall " + ChocolateyPackageId + " -y");
+    }
+
+    /// <summary>
+    ///     Starts <c>choco upgrade titanium-inspector</c>. <paramref name="prerelease"/> adds
+    ///     <c>--pre</c> so a Beta channel can see a prerelease package.
+    /// </summary>
+    internal static bool StartChocolateyUpgrade(bool prerelease) =>
+        StartChocolateyCommand(ChocolateyUpgradeArguments(prerelease));
+
+    /// <summary>Arguments passed to <c>choco.exe</c> for an in-app upgrade.</summary>
+    internal static string ChocolateyUpgradeArguments(bool prerelease) =>
+        "upgrade " + ChocolateyPackageId + " -y" + (prerelease ? " --pre" : "");
+
+    private static bool StartChocolateyCommand(string arguments)
+    {
+        if (StartChocolateyCommandForTests is { } injected)
+            return injected(arguments);
+
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        var exe = Path.Combine(ChocolateyInstallRoot(), "bin", "choco.exe");
+        if (!File.Exists(exe))
+            return false;
+
+        try
+        {
+            // runas shows the consent prompt. Chocolatey's own script then runs msiexec.
+            var info = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = arguments,
+                UseShellExecute = true,
+                Verb = "runas",
+            };
+            return Process.Start(info) is not null;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static string ChocolateyInstallRoot()
+    {
+        var root = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            root = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "chocolatey");
+        }
+
+        return root;
     }
 
     [SupportedOSPlatform("windows")]
@@ -176,8 +307,10 @@ internal static class WindowsMsiProduct
         }
     }
 
+    // msi.dll exports the Unicode and ANSI names only. ExactSpelling stops the runtime
+    // from appending W, so the unsuffixed name fails with EntryPointNotFoundException.
     [SupportedOSPlatform("windows")]
-    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, EntryPoint = "MsiEnumRelatedProductsW")]
     private static extern uint MsiEnumRelatedProducts(
         string lpUpgradeCode,
         uint dwReserved,
@@ -185,7 +318,7 @@ internal static class WindowsMsiProduct
         StringBuilder lpProductBuf);
 
     [SupportedOSPlatform("windows")]
-    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, EntryPoint = "MsiGetProductInfoW")]
     private static extern uint MsiGetProductInfo(
         string szProduct,
         string szAttribute,

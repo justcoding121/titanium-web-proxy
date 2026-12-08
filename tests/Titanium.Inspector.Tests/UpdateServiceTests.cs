@@ -164,6 +164,44 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
+    public void ChocolateyManaged_IsTheProgramFilesCopyOnly()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var pf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Titanium Inspector");
+        var portable = Path.Combine(Path.GetTempPath(), "TitaniumInspector-portable");
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        try
+        {
+            Assert.IsTrue(UpdateService.IsChocolateyManagedInspector(pf));
+            Assert.IsFalse(UpdateService.IsChocolateyManagedInspector(portable));
+            Assert.AreEqual(
+                "upgrade titanium-inspector -y --pre",
+                WindowsMsiProduct.ChocolateyUpgradeArguments(prerelease: true));
+            Assert.AreEqual(
+                "upgrade titanium-inspector -y",
+                WindowsMsiProduct.ChocolateyUpgradeArguments(prerelease: false));
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+        }
+
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => false;
+        try
+        {
+            Assert.IsFalse(
+                UpdateService.IsChocolateyManagedInspector(pf),
+                "a direct MSI install keeps the Windows Installer update");
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+        }
+    }
+
+    [TestMethod]
     public void BuildWindowsScript_RefusesAppBundleTarget()
     {
         // Same class of bug as the macOS zip overlay: never write publish output into a bundle.

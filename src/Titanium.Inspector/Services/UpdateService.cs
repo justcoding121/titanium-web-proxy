@@ -15,6 +15,13 @@ namespace Titanium.Inspector.Services;
 public enum UpdateApplyKind
 {
     Msi,
+
+    /// <summary>
+    ///     Chocolatey installed the MSI. The upgrade runs <c>choco upgrade</c> so Chocolatey's
+    ///     version record stays in step. A direct MSI install does not use this kind.
+    /// </summary>
+    Chocolatey,
+
     Zip,
     Deb,
     Rpm,
@@ -137,6 +144,32 @@ public sealed class UpdateService
 
             var offerKind = ClassifyOfferKind(
                 local, remoteText, channelDisplay, installedTag, installedChannel, localInfo);
+
+            // Chocolatey owns the Program Files copy. Downloading a GitHub MSI and running
+            // msiexec would move the files ahead of the package record, and the next
+            // `choco upgrade` would put the old package back.
+            if (IsChocolateyManagedInspector(AppContext.BaseDirectory))
+            {
+                var chocoMessage = offerKind switch
+                {
+                    UpdateOfferKind.Upgrade => $"Update available: {remoteText} ({channelDisplay})",
+                    UpdateOfferKind.Downgrade =>
+                        $"Install older {channelDisplay} {remoteText} (replaces your current build)",
+                    _ => $"Switch to {channelDisplay} {remoteText} (replaces your current build)",
+                };
+                return new UpdateCheckResult
+                {
+                    UpdateAvailable = true,
+                    RemoteVersion = remoteText,
+                    ChannelDisplay = channelDisplay,
+                    IsDowngrade = offerKind == UpdateOfferKind.Downgrade,
+                    OfferKind = offerKind,
+                    ApplyKind = UpdateApplyKind.Chocolatey,
+                    AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                    Message = chocoMessage + " Chocolatey manages this install.",
+                };
+            }
+
             var (kind, asset) = ResolveAsset(manifest);
             if (asset?.Url is null)
             {
@@ -685,6 +718,19 @@ public sealed class UpdateService
         if (refuse is not null)
             return (false, refuse);
 
+        if (check.ApplyKind == UpdateApplyKind.Chocolatey)
+        {
+            var prerelease = check.ChannelDisplay.Equals("Beta", StringComparison.OrdinalIgnoreCase);
+            if (!WindowsMsiProduct.StartChocolateyUpgrade(prerelease))
+            {
+                return (false,
+                    "Chocolatey could not start. Run: choco " +
+                    WindowsMsiProduct.ChocolateyUpgradeArguments(prerelease));
+            }
+
+            return (true, "Chocolatey is updating Titanium Inspector…");
+        }
+
         // Install only what we can verify. A manifest without a digest cannot be checked.
         if (string.IsNullOrWhiteSpace(check.AssetSha256))
         {
@@ -867,6 +913,26 @@ public sealed class UpdateService
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     True when this directory is the per-machine MSI and Chocolatey registered
+    ///     <c>titanium-inspector</c>. A portable folder is not that install, even if Chocolatey
+    ///     is present for another copy.
+    /// </summary>
+    public static bool IsChocolateyManagedInspector(string baseDirectory)
+    {
+        if (!OperatingSystem.IsWindows() || !WindowsMsiProduct.ChocolateyPackageIsRegistered())
+            return false;
+
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrEmpty(pf))
+            return false;
+
+        var full = Path.GetFullPath(baseDirectory);
+        var root = Path.GetFullPath(pf).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return full.Equals(root, StringComparison.OrdinalIgnoreCase)
+            || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool HasInspectorInstallMarker(RegistryKey hive)

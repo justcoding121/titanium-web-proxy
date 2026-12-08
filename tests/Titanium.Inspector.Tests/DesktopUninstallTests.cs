@@ -467,7 +467,7 @@ public class DesktopUninstallTests
         // A Windows flow cannot delete its own MSI files, so the user is told where to finish.
         var steps = DesktopUninstall.CreateWindowsSteps();
         StringAssert.Contains(steps.FinishHint, "Settings > Apps");
-        StringAssert.Contains(steps.FinishHint, "winget uninstall");
+        StringAssert.Contains(steps.FinishHint, "winget uninstall justcoding121.TitaniumInspector");
         Assert.IsFalse(steps.FinishFiles(), "the MSI owns the files, so the app cannot remove them");
     }
 

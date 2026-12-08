@@ -570,7 +570,8 @@ internal static partial class UpdateCommand
                              CI; on a terminal you are prompted instead.
               --channel      stable (default) or beta. Also: TITANIUM_UPDATE_CHANNEL.
 
-            Does not use winget. If an OS service is running, stop it first so the exe can be replaced.
+            A winget, Chocolatey, or Homebrew install is upgraded with that manager, not by
+            replacing files. If an OS service is running, stop it first so the exe can be replaced.
             Plus is PolyForm Noncommercial — not for commercial use. The software is provided as is;
             as far as the law allows, the licensor is not liable for damages arising out of the terms
             or the use of the software. Installing it requires accepting the terms once per terms
@@ -601,6 +602,17 @@ internal static partial class UpdateCommand
 
         var rid = ResolveRid();
         var kind = CliInstallKindDetector.Detect();
+        var external = CliInstallKindDetector.ExternalUpdateCommand(kind);
+        if (external is not null)
+        {
+            // The manager recorded its own version. Overlaying the feed zip leaves that record
+            // behind, and the next upgrade puts the old files back.
+            AsyncConsole.WriteError(
+                "This install is managed by " + CliInstallKindDetector.PackageManagerFor(kind) +
+                ". Titanium will not replace its files. Update with: " + external);
+            return 1;
+        }
+
         var assetKey = AssetKeyFor(kind, rid);
         var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(assetKey);
         if (asset?.Url is null)
@@ -1085,6 +1097,11 @@ internal static partial class UpdateCommand
                 return downgrade
                     ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
                     : ("/usr/bin/dnf", ["install", "-y", packagePath]);
+            }
+
+            if (File.Exists("/usr/bin/yum"))
+            {
+                return ("/usr/bin/yum", ["install", "-y", packagePath]);
             }
 
             if (File.Exists("/usr/bin/zypper"))

@@ -311,7 +311,7 @@ internal static class DesktopUninstall
         // An MSI cannot delete its own files from inside the process; msiexec owns them.
         FinishFiles: static () => false,
         FinishHint: "To finish removing Titanium Inspector, open Settings > Apps > Installed apps and " +
-                    "uninstall it, or run: winget uninstall TitaniumInspector",
+                    "uninstall it, or run: winget uninstall justcoding121.TitaniumInspector",
         // The Start menu shortcut and the uninstall key belong to the MSI, so it removes them when
         // the user finishes the uninstall it was pointed at.
         RemoveLaunchers: null);

@@ -11,6 +11,15 @@ internal enum CliInstallKind
 
     /// <summary>Installed by the rpm package under /opt/titanium-cli.</summary>
     Rpm,
+
+    /// <summary>winget portable package. The manifest owns the version, so a zip overlay would be replaced on the next upgrade.</summary>
+    Winget,
+
+    /// <summary>Chocolatey zip package under the Chocolatey lib folder.</summary>
+    Chocolatey,
+
+    /// <summary>Homebrew formula. The cellar copy is replaced by <c>brew upgrade</c>.</summary>
+    Homebrew,
 }
 
 /// <summary>
@@ -59,6 +68,12 @@ internal static class CliInstallKindDetector
 
     internal static CliInstallKind Detect(string baseDirectory, Func<string, bool> packageOwned)
     {
+        // These managers keep their own copy of the files. A directory overlay desyncs them
+        // on every OS, so the path is checked before the Linux package-root decision.
+        var external = DetectExternalManager(baseDirectory);
+        if (external is not null)
+            return external.Value;
+
         if (!IsLinux)
             return CliInstallKind.Zip;
 
@@ -82,11 +97,65 @@ internal static class CliInstallKindDetector
         return CliInstallKind.Zip;
     }
 
+    /// <summary>
+    ///     Winget, Chocolatey, or Homebrew when <paramref name="baseDirectory"/> is inside that
+    ///     install. Null for a direct zip, deb, or rpm.
+    /// </summary>
+    internal static CliInstallKind? DetectExternalManager(string baseDirectory)
+    {
+        var path = baseDirectory.Replace('\\', '/');
+        if (ContainsSegment(path, "chocolatey") && HasConsecutive(path, "lib", "titanium-cli"))
+            return CliInstallKind.Chocolatey;
+
+        if (HasConsecutive(path, "WinGet", "Packages") || HasConsecutive(path, "WinGet", "Links"))
+            return CliInstallKind.Winget;
+
+        // Cellar/titanium is the formula layout on macOS and Linux. A direct /opt/titanium-cli
+        // install does not use that directory.
+        if (HasConsecutive(path, "Cellar", "titanium"))
+            return CliInstallKind.Homebrew;
+
+        return null;
+    }
+
+    /// <summary>
+    ///     The command that updates a manager-owned install. Null when this copy updates itself.
+    /// </summary>
+    internal static string? ExternalUpdateCommand(CliInstallKind kind) => kind switch
+    {
+        CliInstallKind.Chocolatey => "choco upgrade titanium-cli",
+        CliInstallKind.Winget => "winget upgrade --id justcoding121.TitaniumCli",
+        CliInstallKind.Homebrew => "brew upgrade titanium",
+        _ => null,
+    };
+
+    private static bool ContainsSegment(string path, string segment) =>
+        path.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Any(part => part.Equals(segment, StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasConsecutive(string path, string first, string second)
+    {
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            if (parts[i].Equals(first, StringComparison.OrdinalIgnoreCase)
+                && parts[i + 1].Equals(second, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
     internal static string PackageManagerFor(CliInstallKind kind) => kind switch
     {
         CliInstallKind.Deb => "apt",
         CliInstallKind.Rpm => "dnf",
+        CliInstallKind.Winget => "winget",
+        CliInstallKind.Chocolatey => "chocolatey",
+        CliInstallKind.Homebrew => "homebrew",
         _ => "",
     };
 

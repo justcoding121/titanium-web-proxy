@@ -27,6 +27,46 @@ public class CliInstallKindTests
     }
 
     [TestMethod]
+    public void ExternalManager_IsSeparateFromADirectInstall()
+    {
+        Assert.AreEqual(
+            CliInstallKind.Chocolatey,
+            CliInstallKindDetector.DetectExternalManager(
+                @"C:\ProgramData\chocolatey\lib\titanium-cli\tools"));
+        Assert.AreEqual(
+            CliInstallKind.Winget,
+            CliInstallKindDetector.DetectExternalManager(
+                @"C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\justcoding121.TitaniumCli_x"));
+        Assert.AreEqual(
+            CliInstallKind.Winget,
+            CliInstallKindDetector.DetectExternalManager(
+                @"C:\Users\u\AppData\Local\Microsoft\WinGet\Links"));
+        Assert.AreEqual(
+            CliInstallKind.Homebrew,
+            CliInstallKindDetector.DetectExternalManager(
+                "/opt/homebrew/Cellar/titanium/8.0.11/libexec"));
+        Assert.AreEqual(
+            CliInstallKind.Homebrew,
+            CliInstallKindDetector.DetectExternalManager(
+                "/home/linuxbrew/.linuxbrew/Cellar/titanium/8.0.11/libexec"));
+        Assert.IsNull(CliInstallKindDetector.DetectExternalManager("/opt/titanium-cli"));
+        Assert.IsNull(CliInstallKindDetector.DetectExternalManager(@"D:\Tools\titanium"));
+
+        Assert.AreEqual("choco upgrade titanium-cli", CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Chocolatey));
+        Assert.AreEqual(
+            "winget upgrade --id justcoding121.TitaniumCli",
+            CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Winget));
+        Assert.AreEqual("brew upgrade titanium", CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Homebrew));
+        Assert.IsNull(CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Zip));
+        Assert.IsNull(CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Deb));
+        Assert.IsNull(CliInstallKindDetector.ExternalUpdateCommand(CliInstallKind.Rpm));
+
+        CliInstallKindDetector.IsLinuxForTests = false;
+        CliInstallKindDetector.BaseDirectoryForTests = @"C:\ProgramData\chocolatey\lib\titanium-cli\tools";
+        Assert.AreEqual(CliInstallKind.Chocolatey, CliInstallKindDetector.Detect());
+    }
+
+    [TestMethod]
     public void Detect_Deb_UnderThePackageRoot()
     {
         CliInstallKindDetector.IsLinuxForTests = true;
@@ -113,7 +153,10 @@ public class CliInstallKindTests
 
         var (rpmTool, rpmArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Rpm, "/tmp/a.rpm", downgrade: false);
         Assert.IsTrue(
-            rpmTool.EndsWith("dnf", StringComparison.Ordinal) || rpmTool.EndsWith("rpm", StringComparison.Ordinal),
+            rpmTool.EndsWith("dnf", StringComparison.Ordinal)
+            || rpmTool.EndsWith("yum", StringComparison.Ordinal)
+            || rpmTool.EndsWith("zypper", StringComparison.Ordinal)
+            || rpmTool.EndsWith("rpm", StringComparison.Ordinal),
             "unexpected rpm tool: " + rpmTool);
         Assert.IsTrue(rpmArgs.Length > 0);
         CollectionAssert.Contains(rpmArgs, "/tmp/a.rpm");
@@ -177,6 +220,10 @@ public class CliInstallKindTests
         if (rpmTool.EndsWith("dnf", StringComparison.Ordinal))
         {
             CollectionAssert.Contains(rpmArgs, "downgrade");
+        }
+        else if (rpmTool.EndsWith("yum", StringComparison.Ordinal))
+        {
+            CollectionAssert.Contains(rpmArgs, "install");
         }
         else if (rpmTool.EndsWith("zypper", StringComparison.Ordinal))
         {

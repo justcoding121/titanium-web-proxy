@@ -15,6 +15,9 @@ public sealed class WindowsMsiProductTests
     {
         WindowsMsiProduct.ProductCodeForTests = null;
         WindowsMsiProduct.StartRemovalForTests = null;
+        WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+        WindowsMsiProduct.StartChocolateyForTests = null;
+        WindowsMsiProduct.StartChocolateyCommandForTests = null;
     }
 
     [TestMethod]
@@ -54,14 +57,83 @@ public sealed class WindowsMsiProductTests
         var installed = WindowsMsiProduct.HandOff(
             Path.Combine("C", "Program Files", "Titanium Inspector", "TitaniumInspector.exe"));
 
-        Assert.AreEqual(WindowsMsiProduct.Handoff.Started, installed);
+        Assert.AreEqual(WindowsMsiProduct.Handoff.Started, installed.Outcome);
+        Assert.AreEqual(WindowsMsiProduct.PackageOwner.WindowsInstaller, installed.Owner);
         Assert.AreEqual("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", started);
 
         started = null;
         var portable = WindowsMsiProduct.HandOff(Path.Combine("D", "portable", "TitaniumInspector.exe"));
 
-        Assert.AreEqual(WindowsMsiProduct.Handoff.NotInstalledHere, portable);
+        Assert.AreEqual(WindowsMsiProduct.Handoff.NotInstalledHere, portable.Outcome);
         Assert.IsNull(started, "a portable copy must not start msiexec");
+    }
+
+    [TestMethod]
+    public void HandOff_UsesChocolateyWhenThatPackageIsRegistered()
+    {
+        var msiexecStarted = false;
+        var chocoStarted = false;
+        WindowsMsiProduct.ProductCodeForTests = _ => "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}";
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.StartRemovalForTests = _ =>
+        {
+            msiexecStarted = true;
+            return true;
+        };
+        WindowsMsiProduct.StartChocolateyForTests = () =>
+        {
+            chocoStarted = true;
+            return true;
+        };
+
+        var result = WindowsMsiProduct.HandOff(
+            Path.Combine("C", "Program Files", "Titanium Inspector", "TitaniumInspector.exe"));
+
+        Assert.AreEqual(WindowsMsiProduct.Handoff.Started, result.Outcome);
+        Assert.AreEqual(WindowsMsiProduct.PackageOwner.Chocolatey, result.Owner);
+        Assert.IsTrue(chocoStarted);
+        Assert.IsFalse(msiexecStarted, "msiexec alone would leave the Chocolatey package registered");
+    }
+
+    [TestMethod]
+    public void HandOff_DoesNotAskChocolateyForAPortableCopy()
+    {
+        var chocoStarted = false;
+        WindowsMsiProduct.ProductCodeForTests = _ => null;
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.StartChocolateyForTests = () =>
+        {
+            chocoStarted = true;
+            return true;
+        };
+
+        var result = WindowsMsiProduct.HandOff(Path.Combine("D", "portable", "TitaniumInspector.exe"));
+
+        Assert.AreEqual(WindowsMsiProduct.Handoff.NotInstalledHere, result.Outcome);
+        Assert.IsFalse(chocoStarted);
+    }
+
+    [TestMethod]
+    public void ProductCodeLookup_UsesTheWindowsInstallerExports()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        // The test host is not the MSI. Null is the expected answer. The failure this guards
+        // is EntryPointNotFoundException from the unsuffixed msi.dll names.
+        var code = WindowsMsiProduct.ProductCodeForProcess(Environment.ProcessPath);
+        Assert.IsNull(code);
+
+        var installed = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "Titanium Inspector",
+            "TitaniumInspector.exe");
+        if (!File.Exists(installed))
+            return;
+
+        var product = WindowsMsiProduct.ProductCodeForProcess(installed);
+        StringAssert.StartsWith(product, "{");
+        Assert.AreEqual(38, product!.Length);
     }
 
     [TestMethod]
@@ -72,6 +144,6 @@ public sealed class WindowsMsiProductTests
 
         Assert.AreEqual(
             WindowsMsiProduct.Handoff.FailedToStart,
-            WindowsMsiProduct.HandOff("TitaniumInspector.exe"));
+            WindowsMsiProduct.HandOff("TitaniumInspector.exe").Outcome);
     }
 }
