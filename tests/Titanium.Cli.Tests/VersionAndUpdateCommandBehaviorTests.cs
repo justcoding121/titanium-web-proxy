@@ -592,6 +592,76 @@ public class VersionAndUpdateCommandBehaviorTests
         Assert.IsFalse(stdout.Contains("Downloading", StringComparison.Ordinal), stdout);
     }
 
+    // Bug class: a winget/choco/brew install was overwritten with the feed zip, then the manager put the old files back.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenInstallIsOwnedByAPackageManager_RefusesToReplaceFiles()
+    {
+        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/chocolatey/lib/titanium-cli/tools";
+
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", """{"version":"99.0.0"}""");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "managed by chocolatey");
+        StringAssert.Contains(stderr, "choco upgrade titanium-cli");
+        Assert.IsFalse(stdout.Contains("Downloading", StringComparison.Ordinal), stdout);
+    }
+
+    // Bug class: a successful Plus update whose identity path cannot be created reported success and hid the write failure.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UpdatePlus_WhenAcceptanceCannotBeWritten_ReportsTheFailureAndStillSucceeds()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "twp-plus-record-" + Guid.NewGuid().ToString("N"));
+        var blocker = Path.Combine(root, "not-a-directory");
+        Directory.CreateDirectory(root);
+        File.WriteAllText(blocker, "x");
+        var identity = Path.Combine(blocker, "installed-release.json");
+        try
+        {
+            PlusPaths.HomeForTests = root;
+            PlusPaths.IsLinuxForTests = true;
+            PlusPaths.IsRootForTests = false;
+            var plugin = PlusPaths.Directory();
+            Directory.CreateDirectory(plugin);
+            File.Copy(
+                typeof(PlusLicense).Assembly.Location,
+                Path.Combine(plugin, "Titanium.Plus.dll"),
+                overwrite: true);
+
+            var plusLocal = VersionCommand.TryGetLocalPlusVersion();
+            Assert.IsNotNull(plusLocal);
+            var label = ReleaseVersion.ResolveLocalReleaseLabel(
+                plusLocal,
+                VersionCommand.TryGetLocalPlusInformationalVersion(),
+                null);
+
+            CliLicenseNotice.IdentityPathForTests = identity;
+            await using var feed = await FeedServer.StartAsync();
+            feed.Json(
+                "/feed.json",
+                "{\"version\":\"0.0.1\",\"products\":{\"plus\":{\"version\":\"" + label +
+                "\",\"bundle\":{\"url\":\"" + feed.Url("/plus.zip") + "\",\"sha256\":\"" +
+                new string('a', 64) + "\",\"size\":1}}}}");
+            Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+            var (code, stdout, stderr) = await RunAsync(() =>
+                UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
+
+            Assert.AreEqual(0, code, stderr + stdout);
+            StringAssert.Contains(stderr, "Could not record the Plus license acceptance");
+            Assert.IsFalse(File.Exists(identity));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
     // Bug class: a Plus bundle with a wrong checksum is extracted next to the CLI.
     [TestMethod]
     [Timeout(30000)]

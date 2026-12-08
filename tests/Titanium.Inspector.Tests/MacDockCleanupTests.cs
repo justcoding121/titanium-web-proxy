@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 
@@ -428,6 +429,146 @@ public class MacDockCleanupTests
         var lines = new List<string>();
         Assert.AreEqual(0, MacDockCleanup.Run(lines.Add));
         StringAssert.Contains(string.Join(" | ", lines), "macOS");
+    }
+
+    [TestMethod]
+    public void RemoveStaleTiles_IgnoresNonXmlAndNonArrayLists()
+    {
+        MacDockCleanup.RunForTests = (_, _) => throw new AssertFailedException("must not write");
+        MacDockCleanup.RunCaptureForTests = (_, _) => (true, "this is not a plist");
+        Assert.AreEqual(0, MacDockCleanup.RemoveStaleTiles());
+
+        MacDockCleanup.RunCaptureForTests = (_, _) => (true, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <plist version="1.0">
+            <dict>
+                <key>persistent-apps</key>
+                <string>not-an-array</string>
+                <key>recent-apps</key>
+                <integer>1</integer>
+            </dict>
+            </plist>
+            """);
+        Assert.AreEqual(0, MacDockCleanup.RemoveStaleTiles());
+    }
+
+    [TestMethod]
+    public void UnregisterFromLaunchServices_EmptyOrFailedRuns_ClearNothing()
+    {
+        var calls = 0;
+        MacDockCleanup.RunForTests = (_, _) =>
+        {
+            calls++;
+            return false;
+        };
+
+        Assert.IsFalse(MacDockCleanup.UnregisterFromLaunchServices([]));
+        Assert.IsFalse(MacDockCleanup.UnregisterFromLaunchServices(["", "   "]));
+        Assert.AreEqual(0, calls);
+
+        Assert.IsFalse(MacDockCleanup.UnregisterFromLaunchServices(
+            ["/Applications/Titanium Inspector.app"]));
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
+    public void RealCommandSeams_ReturnFalseWhenTheToolIsMissingOrExitsNonZero()
+    {
+        var missing = Path.Combine(_root, "no-such-tool");
+        var (captured, stdout) = MacDockCleanup.DefaultRunCapture(missing, []);
+        Assert.IsFalse(captured);
+        Assert.AreEqual(string.Empty, stdout);
+        Assert.IsFalse(MacDockCleanup.DefaultRunQuiet(missing, []));
+
+        var (tool, args) = FailingShell();
+        Assert.IsFalse(MacDockCleanup.DefaultRunQuiet(tool, args));
+        var (again, text) = MacDockCleanup.DefaultRunCapture(tool, args);
+        Assert.IsFalse(again);
+        Assert.AreEqual(string.Empty, text.Trim());
+    }
+
+    [TestMethod]
+    public void CandidatePaths_UnreadableTrash_AddsNoEnumeratedBundles()
+    {
+        var home = Path.Combine(_root, "home");
+        Directory.CreateDirectory(home);
+        var trash = Path.Combine(home, ".Trash");
+        try
+        {
+            MakeUnreadableTrash(home, trash);
+            Assert.IsTrue(Directory.Exists(trash));
+            Assert.IsTrue(TrashEnumerationFails(trash));
+
+            MacDockCleanup.HomeForTests = home;
+            var candidates = MacDockCleanup.CandidateBundlePaths(null).ToList();
+            Assert.AreEqual(MacDockCleanup.BundleFileNames.Count * 2, candidates.Count);
+        }
+        finally
+        {
+            RestoreTrash(trash);
+        }
+    }
+
+    private static (string Tool, string[] Args) FailingShell()
+    {
+        if (OperatingSystem.IsWindows())
+            return (Path.Combine(Environment.SystemDirectory, "cmd.exe"), ["/c", "exit 1"]);
+
+        return ("/bin/sh", ["-c", "exit 1"]);
+    }
+
+    private static void MakeUnreadableTrash(string home, string trash)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var missing = Path.Combine(home, "missing-trash-target");
+            var info = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add("mklink");
+            info.ArgumentList.Add("/J");
+            info.ArgumentList.Add(trash);
+            info.ArgumentList.Add(missing);
+            using var process = Process.Start(info);
+            Assert.IsNotNull(process);
+            var stdout = process.StandardOutput.ReadToEnd();
+            var stderr = process.StandardError.ReadToEnd();
+            Assert.IsTrue(process.WaitForExit(5_000));
+            Assert.AreEqual(0, process.ExitCode, stdout + stderr);
+            return;
+        }
+
+        Directory.CreateDirectory(trash);
+        File.SetUnixFileMode(trash, UnixFileMode.None);
+    }
+
+    private static void RestoreTrash(string trash)
+    {
+        if (OperatingSystem.IsWindows() || !Directory.Exists(trash))
+            return;
+
+        File.SetUnixFileMode(
+            trash,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static bool TrashEnumerationFails(string trash)
+    {
+        try
+        {
+            _ = Directory.GetDirectories(trash);
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     /// <summary>

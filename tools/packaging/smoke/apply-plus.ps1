@@ -41,7 +41,7 @@ try {
     }
     if (-not $ok) { throw "ASSERT: local Plus feed did not start" }
     $env:TITANIUM_UPDATE_FEED = "http://127.0.0.1:$port/release-manifest.json"
-    & $Titanium update --plus --channel beta
+    & $Titanium update --plus --accept-license --channel beta
     if ($LASTEXITCODE -ne 0) { throw "ASSERT: titanium update --plus failed $LASTEXITCODE" }
     if (-not (Test-Path (Join-Path $CliDir 'Titanium.Plus.dll'))) {
         throw "ASSERT: Titanium.Plus.dll was not applied beside the CLI"

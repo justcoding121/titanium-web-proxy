@@ -467,4 +467,17 @@ public class BoundedBodyPipeTests
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
             async () => await pipe.WriteAsync(new byte[] { 1 }));
     }
+
+    [TestMethod]
+    public async Task Dispose_WhenBothEndsAreAlreadyComplete_SwallowsInvalidOperation()
+    {
+        var pipe = new BoundedBodyPipe(maxBytes: 0);
+        pipe.CompleteWriter();
+        pipe.CompleteReader();
+        pipe.Dispose();
+        pipe.Dispose();
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            async () => await pipe.WriteAsync(new byte[] { 1 }));
+    }
 }

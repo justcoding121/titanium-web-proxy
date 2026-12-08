@@ -638,6 +638,40 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
+    public void RunningAppImagePath_AcceptsOnlyTheMountThisProcessRunsFrom()
+    {
+        var previousImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        var previousDir = Environment.GetEnvironmentVariable("APPDIR");
+        var previousInjected = UpdateService.AppImagePathForTests;
+        var previousAppDir = UpdateService.AppDirForTests;
+        var image = Path.Combine(Path.GetTempPath(), "TitaniumInspector.AppImage");
+        try
+        {
+            UpdateService.AppImagePathForTests = null;
+            UpdateService.AppDirForTests = null;
+            Environment.SetEnvironmentVariable("APPIMAGE", image);
+            Environment.SetEnvironmentVariable("APPDIR", AppContext.BaseDirectory);
+            Assert.AreEqual(image, UpdateService.RunningAppImagePath());
+
+            var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+            var parent = Path.GetDirectoryName(baseDir);
+            Assert.IsFalse(string.IsNullOrEmpty(parent));
+            UpdateService.AppDirForTests = parent;
+            Assert.AreEqual(image, UpdateService.RunningAppImagePath());
+
+            UpdateService.AppDirForTests = "x\0y";
+            Assert.IsNull(UpdateService.RunningAppImagePath());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previousImage);
+            Environment.SetEnvironmentVariable("APPDIR", previousDir);
+            UpdateService.AppImagePathForTests = previousInjected;
+            UpdateService.AppDirForTests = previousAppDir;
+        }
+    }
+
+    [TestMethod]
     public void PackageFileName_UsesTheKindExtension()
     {
         Assert.AreEqual("TitaniumInspector-7.1.0.deb", UpdateService.PackageFileName(UpdateApplyKind.Deb, "7.1.0"));

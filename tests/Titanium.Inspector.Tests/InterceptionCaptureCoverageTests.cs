@@ -14,6 +14,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Inspector.Tests;
@@ -1052,6 +1053,215 @@ public class InterceptionCaptureCoverageTests
         {
             try { Directory.Delete(dir, true); } catch { /* ignore */ }
         }
+    }
+
+    [TestMethod]
+    public void DecryptProbe_EmptyUrl_IsNotTheCheckTarget()
+    {
+        var probe = typeof(InterceptionService).GetMethod(
+            "IsDecryptProbeTarget", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var snap = new SessionSnapshot { Host = "other.test", Url = "" };
+        Assert.IsFalse((bool)probe.Invoke(null, [snap])!);
+    }
+
+    [TestMethod]
+    public void FaultedProcessLookup_IsTreatedAsUnknown()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var lazy = new Lazy<int>(() => throw new InvalidOperationException("lookup failed"));
+        try
+        {
+            _ = lazy.Value;
+        }
+        catch (InvalidOperationException)
+        {
+            // A failed factory stays uncreated; a later read would rethrow.
+        }
+
+        Assert.IsFalse(lazy.IsValueCreated);
+        object?[] args = [lazy, 0];
+        var known = (bool)typeof(InterceptionService).GetMethod(
+            "IsCreatedProcess", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, args)!;
+        Assert.IsFalse(known);
+        Assert.AreEqual(0, (int)args[1]!);
+
+        var snap = new SessionSnapshot { ConnectionId = 4 };
+        var stamped = (bool)typeof(InterceptionService).GetMethod(
+            "TryStampCachedClientProcess", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(interception, [snap, lazy])!;
+        Assert.IsFalse(stamped);
+        Assert.AreEqual(0, snap.ProcessId);
+    }
+
+    [TestMethod]
+    public void CachedProcessName_StampsTheSessionWithoutAnotherLookup()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        typeof(InterceptionService).GetMethod("RememberProcessName", flags)!
+            .Invoke(interception, [4242, "browser"]);
+        var lazy = new Lazy<int>(() => 4242);
+        _ = lazy.Value;
+        var snap = new SessionSnapshot { ConnectionId = 9 };
+        var stamped = (bool)typeof(InterceptionService).GetMethod("TryStampCachedClientProcess", flags)!
+            .Invoke(interception, [snap, lazy])!;
+        Assert.IsTrue(stamped);
+        Assert.AreEqual(4242, snap.ProcessId);
+        Assert.AreEqual("browser", snap.ProcessName);
+    }
+
+    [TestMethod]
+    public void ApplyResolvedProcess_UsesAPresetPidAndSwallowsAThrowingNameQuery()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+            ProcessNameQuery = _ => throw new InvalidOperationException("name lookup failed"),
+        };
+        var snap = new SessionSnapshot { ConnectionId = 11, ProcessId = 5150 };
+        var lazy = new Lazy<int>(() => throw new InvalidOperationException("must not evaluate"));
+        var workType = typeof(InterceptionService).GetNestedType("ProcessResolveWork", BindingFlags.NonPublic)!;
+        var work = Activator.CreateInstance(workType, snap, lazy)!;
+        typeof(InterceptionService).GetMethod(
+            "ApplyResolvedProcess", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(interception, [work]);
+        Assert.IsFalse(lazy.IsValueCreated);
+        Assert.AreEqual(5150, snap.ProcessId);
+        Assert.IsNull(snap.ProcessName);
+    }
+
+    [TestMethod]
+    public void ConnectionProcessCache_StopsStoringOnceItIsFull()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var remember = typeof(InterceptionService).GetMethod("RememberConnectionProcess", flags)!;
+        const int capacity = 4096;
+        for (var id = 1; id <= capacity; id++)
+            remember.Invoke(interception, [(long)id, id]);
+
+        remember.Invoke(interception, [(long)(capacity + 1), 7]);
+        var cache = typeof(InterceptionService).GetField("_connectionProcessIds", flags)!.GetValue(interception)!;
+        var count = (int)cache.GetType().GetProperty("Count")!.GetValue(cache)!;
+        var contains = (bool)cache.GetType().GetMethod("ContainsKey")!.Invoke(cache, [(long)(capacity + 1)])!;
+        Assert.AreEqual(capacity, count);
+        Assert.IsFalse(contains);
+    }
+
+    [TestMethod]
+    public void ProcessNameCache_DropsTheOverflowWhenEntriesAreStillFresh()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var remember = typeof(InterceptionService).GetMethod("RememberProcessName", flags)!;
+        const int capacity = 256;
+        for (var pid = 1; pid <= capacity + 1; pid++)
+            remember.Invoke(interception, [pid, "p" + pid]);
+
+        var cache = typeof(InterceptionService).GetField("_processNames", flags)!.GetValue(interception)!;
+        var count = (int)cache.GetType().GetProperty("Count")!.GetValue(cache)!;
+        Assert.AreEqual(capacity, count);
+    }
+
+    [TestMethod]
+    public void BufferedBodyRules_SkipWebSockets_AndReadMapRemoteGraphQl()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var needsRequest = typeof(InterceptionService).GetMethod("NeedsBufferedRequestBody", flags)!;
+        var needsResponse = typeof(InterceptionService).GetMethod("NeedsBufferedResponseBody", flags)!;
+        var map = new MapRemoteViewModel { Enabled = true };
+        map.AddRule(new MapRemoteRule { Enabled = true, GraphQlOperationName = "GetUser" });
+        interception.MapRemote = map;
+
+        var (proxy, session, cts) = CreateBareSession();
+        using (proxy)
+        using (cts)
+        using (session)
+        {
+            Assert.IsTrue((bool)needsRequest.Invoke(interception, [session])!);
+        }
+
+        interception.Breakpoints = new BreakpointViewModel { Enabled = true };
+        interception.BreakpointOnResponse = true;
+        var (wsProxy, ws, wsCts) = CreateBareSession();
+        using (wsProxy)
+        using (wsCts)
+        using (ws)
+        {
+            ws.HttpClient.Request.Headers.AddHeader("Upgrade", "websocket");
+            Assert.IsTrue(ws.HttpClient.Request.UpgradeToWebSocket);
+            Assert.IsFalse((bool)needsRequest.Invoke(interception, [ws])!);
+            Assert.IsFalse((bool)needsResponse.Invoke(interception, [ws])!);
+        }
+    }
+
+    [TestMethod]
+    public void PassiveKnownLength_SkipsOversizedAndAlreadyCapturedBodies()
+    {
+        var flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var markRequest = typeof(InterceptionService).GetMethod("MarkPassiveKnownLengthRequest", flags)!;
+        var markResponse = typeof(InterceptionService).GetMethod("MarkPassiveKnownLengthResponse", flags)!;
+        var oversize = InspectorBodyLimits.MaxMapLocalFileBytes + 1;
+
+        var oversizedRequest = new SessionSnapshot();
+        var bigReq = new Request { Method = "POST" };
+        bigReq.ContentLength = oversize;
+        Assert.IsTrue(bigReq.HasBody);
+        markRequest.Invoke(null, [oversizedRequest, bigReq]);
+        Assert.AreEqual(BodyCaptureState.None, oversizedRequest.RequestBodyCapture);
+
+        var complete = new SessionSnapshot { RequestBodyCapture = BodyCaptureState.Complete };
+        var smallReq = new Request { Method = "POST" };
+        smallReq.ContentLength = 32;
+        Assert.IsTrue(smallReq.HasBody);
+        Assert.IsTrue(smallReq.ContentLength <= InspectorBodyLimits.MaxMapLocalFileBytes);
+        markRequest.Invoke(null, [complete, smallReq]);
+        Assert.AreEqual(BodyCaptureState.Complete, complete.RequestBodyCapture);
+
+        var oversizedResponse = new SessionSnapshot();
+        var bigResp = new Response { StatusCode = 200 };
+        bigResp.ContentLength = oversize;
+        Assert.IsTrue(bigResp.HasBody);
+        markResponse.Invoke(null, [oversizedResponse, bigResp]);
+        Assert.IsFalse(oversizedResponse.ResponseBodyStreamOpen);
+        Assert.AreEqual(BodyCaptureState.None, oversizedResponse.ResponseBodyCapture);
+
+        var streaming = new SessionSnapshot { ResponseBodyCapture = BodyCaptureState.Streaming };
+        var smallResp = new Response { StatusCode = 200 };
+        smallResp.ContentLength = 32;
+        Assert.IsTrue(smallResp.HasBody);
+        markResponse.Invoke(null, [streaming, smallResp]);
+        Assert.AreEqual(BodyCaptureState.Streaming, streaming.ResponseBodyCapture);
+        Assert.IsFalse(streaming.ResponseBodyStreamOpen);
+    }
+
+    private static (ProxyServer Proxy, SessionEventArgs Session, CancellationTokenSource Cts) CreateBareSession()
+    {
+        var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false);
+        var connection = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        var cts = new CancellationTokenSource();
+        var clientStream = new HttpClientStream(proxy, connection, Stream.Null, proxy.BufferPool, cts.Token);
+        var session = new SessionEventArgs(proxy, endPoint, clientStream, null, cts);
+        session.HttpClient.Request.Method = "GET";
+        return (proxy, session, cts);
     }
 
     private static void OverrideRootPfx(InterceptionService interception, string path)

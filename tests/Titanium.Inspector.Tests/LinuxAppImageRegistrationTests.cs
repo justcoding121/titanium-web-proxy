@@ -99,4 +99,16 @@ public sealed class LinuxAppImageRegistrationTests
             .First(l => l.StartsWith("Exec=", StringComparison.Ordinal));
         StringAssert.Contains(execLine, Path.GetFileName(exe));
     }
+
+    [TestMethod]
+    public void Registration_SwallowsIoFailuresWhenTheHomeIsNotADirectory()
+    {
+        var blocker = Path.Combine(_home, "not-a-directory");
+        File.WriteAllText(blocker, "x");
+
+        LinuxAppRelocation.RegisterRunningAppImageForTests(blocker, exePath: "titanium", appImagePath: "app.img");
+
+        Assert.AreEqual("x", File.ReadAllText(blocker));
+        Assert.IsFalse(File.Exists(Path.Combine(blocker, ".local", "share", "applications", "titanium-inspector.desktop")));
+    }
 }

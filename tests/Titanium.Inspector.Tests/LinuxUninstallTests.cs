@@ -609,4 +609,55 @@ public class LinuxUninstallTests
             File.Exists(Path.Combine(apps, "titanium-inspector.desktop")),
             "the app-menu shortcut must be gone after uninstall");
     }
+
+    [TestMethod]
+    public void Run_WhenSettingsFileIsReadOnly_LogsThatThePromptCouldNotBeRearmed()
+    {
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        Directory.CreateDirectory(config);
+        var path = Path.Combine(config, "settings.json");
+        var settings = new SettingsService(path);
+        settings.Current.LinuxAppImageInstallPromptDismissed = true;
+        settings.Save();
+        MakeReadOnly(path);
+        try
+        {
+            var lines = new List<string>();
+#pragma warning disable CA1416
+            var code = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+            Assert.AreEqual(0, code);
+            Assert.IsTrue(lines.Exists(line =>
+                line.Contains("Could not re-arm the AppImage install prompt", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            ClearReadOnly(path);
+        }
+    }
+
+    private static void MakeReadOnly(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+            return;
+        }
+
+        File.SetUnixFileMode(path, UnixFileMode.UserRead);
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+            return;
+        }
+
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
 }

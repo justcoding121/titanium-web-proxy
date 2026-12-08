@@ -216,6 +216,20 @@ public class LinuxProcNetTcpTests
     }
 
     [TestMethod]
+    public void TryFindPreferredInode_TreatsANonEstablishedLiveStateAsLive()
+    {
+        // ESTABLISHED returns before the accumulator. SYN_SENT is live and is not state 01.
+        const string table = """
+            sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+             0: 0100007F:1F90 00000000:0000 02 00000000:00000000 00:00000000 00000000     0        0 333 1 0000000000000000 100 0 0 10 0
+            """;
+
+        Assert.IsTrue(LinuxProcNetTcp.TryFindPreferredInode(table, 0x1F90, out var inode, out var live));
+        Assert.AreEqual(333L, inode);
+        Assert.IsTrue(live);
+    }
+
+    [TestMethod]
     public void ResolveLinuxProcessId_UsesTheOtherTableOnlyWhenThePreferredTableHasNoLiveRow()
     {
         const string timeWaitV4 = """

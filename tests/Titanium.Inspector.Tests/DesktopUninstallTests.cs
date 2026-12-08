@@ -710,6 +710,31 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
+    public void TryTrashBundleAndCleanShortcuts_OutsideAnAppBundle_ReturnsFalse()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        var capture = MacDockCleanup.RunCaptureForTests;
+        var quiet = MacDockCleanup.RunForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (_, _) =>
+                throw new AssertFailedException("osascript must not run outside a bundle");
+            MacDockCleanup.RunCaptureForTests = (_, _) =>
+                throw new AssertFailedException("defaults must not run outside a bundle");
+            MacDockCleanup.RunForTests = (_, _) =>
+                throw new AssertFailedException("lsregister must not run outside a bundle");
+
+            Assert.IsFalse(DesktopUninstall.TryTrashBundleAndCleanShortcuts());
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+            MacDockCleanup.RunCaptureForTests = capture;
+            MacDockCleanup.RunForTests = quiet;
+        }
+    }
+
+    [TestMethod]
     public void Linux_IsNotThisUninstallersJob()
     {
         // Force the "neither family" branch that production hits on Linux only.

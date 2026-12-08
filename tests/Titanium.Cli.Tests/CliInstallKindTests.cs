@@ -270,6 +270,32 @@ public class CliInstallKindTests
     }
 
     [TestMethod]
+    public void PackageInstall_SelectsDnfZypperAndAptWhenThoseToolsExist()
+    {
+        const string package = "/tmp/a.pkg";
+        UpdateCommand.PackageToolExistsForTests = path => path.EndsWith("/dnf", StringComparison.Ordinal);
+        var (dnf, dnfArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Rpm, package, downgrade: false);
+        Assert.AreEqual("/usr/bin/dnf", dnf);
+        CollectionAssert.Contains(dnfArgs, "install");
+        CollectionAssert.DoesNotContain(dnfArgs, "downgrade");
+        CollectionAssert.Contains(dnfArgs, package);
+
+        UpdateCommand.PackageToolExistsForTests = path => path.EndsWith("/zypper", StringComparison.Ordinal);
+        var (zypper, zypperArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Rpm, package, downgrade: false);
+        Assert.AreEqual("/usr/bin/zypper", zypper);
+        CollectionAssert.Contains(zypperArgs, "--non-interactive");
+        CollectionAssert.Contains(zypperArgs, "--oldpackage");
+        CollectionAssert.Contains(zypperArgs, package);
+
+        UpdateCommand.PackageToolExistsForTests = path => path.EndsWith("/apt-get", StringComparison.Ordinal);
+        var (apt, aptArgs) = UpdateCommand.PackageInstallCommand(CliInstallKind.Deb, package, downgrade: false);
+        Assert.AreEqual("/usr/bin/apt-get", apt);
+        CollectionAssert.Contains(aptArgs, "install");
+        CollectionAssert.Contains(aptArgs, "--allow-downgrades");
+        CollectionAssert.Contains(aptArgs, package);
+    }
+
+    [TestMethod]
     public void DetectExternalManager_UsesChocolateyInstallWhenThePathHasNoChocolateySegment()
     {
         var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");

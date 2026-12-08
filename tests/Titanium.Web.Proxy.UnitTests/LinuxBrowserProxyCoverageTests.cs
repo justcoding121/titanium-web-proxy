@@ -69,6 +69,32 @@ public class LinuxBrowserProxyCoverageTests
     }
 
     [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_WithoutAHome_UsesTheSandboxWhenTreatedAsLinux()
+    {
+        var linux = CoverageOs.TreatAsLinuxForTests;
+        var hook = CertificateManager.OnRemoveLinuxBrowserCaPolicyException;
+        try
+        {
+            CoverageOs.TreatAsLinuxForTests = true;
+            CertificateManager.OnRemoveLinuxBrowserCaPolicyException = static _ => { };
+            Assert.AreEqual(_home, CoverageOs.HomeForTests);
+            Assert.IsFalse(CertificateManager.RemoveLinuxBrowserCaPolicy());
+
+            Assert.IsFalse(LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy(" "));
+            if (!OperatingSystem.IsLinux())
+            {
+                CoverageOs.TreatAsLinuxForTests = false;
+                Assert.IsFalse(LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy());
+            }
+        }
+        finally
+        {
+            CoverageOs.TreatAsLinuxForTests = linux;
+            CertificateManager.OnRemoveLinuxBrowserCaPolicyException = hook;
+        }
+    }
+
+    [TestMethod]
     public void RemoveLinuxBrowserCaPolicy_NamedHome_DoesNotMutateProcessGlobals()
     {
         var other = Path.Combine(Path.GetTempPath(), "twp-ca-home-" + Guid.NewGuid().ToString("N"));
