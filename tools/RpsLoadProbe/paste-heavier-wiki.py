@@ -361,7 +361,9 @@ def main() -> None:
     for mode in RUNS:
         ap.add_argument(f"--{mode}", help="Run id or comma-separated shard ids")
     args = ap.parse_args()
-    HEAD = (args.head_sha or HEAD)[:8]
+    HEAD = (args.head_sha or HEAD).strip()
+    if len(HEAD) > 12:
+        HEAD = HEAD[:12]
 
     runs: Dict[str, RunIds] = dict(RUNS)
     for mode in RUNS:
@@ -599,8 +601,10 @@ def main() -> None:
         f"Calibration for the shared 4 vCPU loopback shape: how close client + origin are to saturated before ranking reverse peers. "
         f"Tiny keep-alive GET. Median of **3** repeats @ `{HEAD}` — [{rid_s}]({run_url(rid_s)}). "
         f"Warmup 2s / measure 8s; concurrency 8, 16, 32, 64. Block A **% of origin-HttpClient** uses median **peak** RPS. "
-        f"Blocks B/C use peer÷YARP / ÷nginx on median peak (not % of H1 origin). **RPS cells** embed median RSS / CPU for the **proxy child** plus its **full descendant tree** "
-        f"(serve-proxy → nginx master → workers); origin-direct samples the **origin** child. Product matrices below use matched `dotnet-httpclient` only (not bombardier).\n"
+        f"Blocks B/C use peer÷YARP / ÷nginx on median peak (not % of H1 origin). **RPS cells** embed median memory / CPU for the **proxy child** plus its **full descendant tree** "
+        f"(serve-proxy → nginx master → workers); origin-direct samples the **origin** child. "
+        f"Linux memory is PSS from `smaps_rollup` (VmRSS when that file is unavailable); macOS and Windows sum Working Set. "
+        f"Product matrices below use matched `dotnet-httpclient` only (not bombardier).\n"
     )
     # Saturation is Linux-only unless a Windows or macOS folder was actually downloaded.
     sat_win = has_os(runs["saturation"], "windows-latest")

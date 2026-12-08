@@ -422,7 +422,10 @@ def main() -> None:
     print("\n\n".join(print_blocks))
     if args.apply:
         primary = args.primary_run_id or (args.grpc_root[0] if args.grpc_root else args.ws_h1tls_root[0])
-        apply_to_wiki(args.wiki, sections, args.head_sha[:8], str(primary))
+        head = args.head_sha.strip()
+        if len(head) > 12:
+            head = head[:12]
+        apply_to_wiki(args.wiki, sections, head, str(primary))
         print(f"Applied {len(sections)} section(s) to {args.wiki}", flush=True)
 
 
