@@ -131,6 +131,26 @@ public sealed partial class MainWindowViewModel
                 _settings.SuppressSaves();
             }
 
+            // The MSI owns the program files. A success toast here used to say "Uninstalled"
+            // and quit while Apps still listed the product. Hand the files to msiexec instead.
+            // A portable folder is not that product and keeps the in-app result below.
+            switch (WindowsMsiProduct.HandOff(Environment.ProcessPath))
+            {
+                case WindowsMsiProduct.Handoff.Started:
+                    SetOutcomeStatus(
+                        LanguageService.Get(purgeData ? "uninstall.msiRemoving.purged" : "uninstall.msiRemoving"),
+                        StatusSeverity.Success,
+                        toastImportant: true);
+                    await ExitAsync().ConfigureAwait(true);
+                    return;
+                case WindowsMsiProduct.Handoff.FailedToStart:
+                    SetOutcomeStatus(
+                        LanguageService.Get("uninstall.msiHandoffFailed"),
+                        StatusSeverity.Error,
+                        toastImportant: true);
+                    return;
+            }
+
             SetOutcomeStatus(
                 LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
                 StatusSeverity.Success,

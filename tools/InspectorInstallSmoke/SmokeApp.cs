@@ -2032,7 +2032,7 @@ internal static class SmokeApp
                 return 0;
             }
 
-            // Graceful: leave the process running for msiexec CloseApplication + ClearSystemProxy.
+            // Graceful: leave the process running for msiexec CloseApplication + UninstallCleanup.
             Console.WriteLine($"uninstall-proxy-clear graceful ready port={port} pid={app.Pid}");
             return 0;
         }
