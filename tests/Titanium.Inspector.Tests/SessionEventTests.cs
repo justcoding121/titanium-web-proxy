@@ -156,6 +156,7 @@ public class SessionEventTests
         };
         var finished = new List<SessionSnapshot>();
         var finishedGate = new object();
+        var publishedFinishedWithoutEvents = false;
         interception.SessionUpdated += (_, snap) =>
         {
             if (snap.DurationMs is null)
@@ -165,6 +166,11 @@ public class SessionEventTests
 
             lock (finishedGate)
             {
+                if (snap.Url?.Contains("/cached", StringComparison.Ordinal) == true && snap.Events is null)
+                {
+                    publishedFinishedWithoutEvents = true;
+                }
+
                 finished.Add(snap);
             }
         };
@@ -188,6 +194,7 @@ public class SessionEventTests
             request.Headers.TryAddWithoutValidation("If-None-Match", "\"abc\"");
             await http.SendAsync(request);
             var cached = await WaitFinished(finished, finishedGate, "/cached");
+            Assert.IsFalse(publishedFinishedWithoutEvents);
             Assert.IsNotNull(cached.Events);
             Assert.AreEqual(1, cached.Events!.Count);
             Assert.AreEqual("stats.event.cache", cached.Events[0].Key);
