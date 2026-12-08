@@ -60,7 +60,9 @@ public class ManagerDisposeRaceTests
     [TestMethod]
     public async Task WaitForInFlightHandlers_Empty_Completes()
     {
-        await ManagerHttpServer.WaitForInFlightHandlersAsync([], TimeSpan.FromSeconds(5));
+        var wait = ManagerHttpServer.WaitForInFlightHandlersAsync([], TimeSpan.FromSeconds(5));
+        await wait;
+        Assert.IsTrue(wait.IsCompletedSuccessfully);
     }
 
     [TestMethod]
@@ -69,9 +71,11 @@ public class ManagerDisposeRaceTests
         // The race: some handlers finished, and one queued on the stop token completed
         // as canceled before its delegate ran. WhenAll is canceled; dispose must not throw.
         var canceled = Task.FromCanceled(new CancellationToken(canceled: true));
-        await ManagerHttpServer.WaitForInFlightHandlersAsync(
+        var wait = ManagerHttpServer.WaitForInFlightHandlersAsync(
             [Task.CompletedTask, canceled],
             TimeSpan.FromSeconds(5));
+        await wait;
+        Assert.IsTrue(wait.IsCompletedSuccessfully);
     }
 
     [TestMethod]
