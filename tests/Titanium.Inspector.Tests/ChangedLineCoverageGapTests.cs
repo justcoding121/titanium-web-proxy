@@ -224,6 +224,7 @@ public sealed class ChangedLineCoverageGapTests
                 "an untrusted root stops before the steady status",
                 () => vm.StatusText,
                 TimeSpan.FromSeconds(5));
+            StringAssert.Contains(vm.StatusText, "Decrypt HTTPS off");
         }
         finally
         {
