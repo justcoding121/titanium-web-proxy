@@ -315,7 +315,7 @@ public class CliInstallKindTests
     {
         var (tool, args) = HungOwnershipShell();
         var started = DateTime.UtcNow;
-        var ex = Assert.ThrowsException<PackageOwnershipUndecidedException>(() =>
+        var ex = Assert.ThrowsExactly<PackageOwnershipUndecidedException>(() =>
             CliInstallKindDetector.RunOwnershipProbe(tool, args, 400));
         Assert.IsTrue(DateTime.UtcNow - started < TimeSpan.FromSeconds(8), "a hung probe must be killed");
         StringAssert.Contains(ex.Message, "did not finish");
@@ -330,7 +330,7 @@ public class CliInstallKindTests
         CliInstallKindDetector.PackageOwnedProbeForTests = _ =>
             throw new PackageOwnershipUndecidedException("dpkg-query");
 
-        var ex = Assert.ThrowsException<PackageOwnershipUndecidedException>(() => CliInstallKindDetector.Detect());
+        var ex = Assert.ThrowsExactly<PackageOwnershipUndecidedException>(() => CliInstallKindDetector.Detect());
         StringAssert.Contains(ex.Message, "did not finish");
     }
 

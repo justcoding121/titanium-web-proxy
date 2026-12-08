@@ -254,7 +254,7 @@ internal static class CliInstallKindDetector
 }
 
 /// <summary>The package query did not finish, so install ownership is unknown.</summary>
-internal sealed class PackageOwnershipUndecidedException : Exception
+public sealed class PackageOwnershipUndecidedException : Exception
 {
     internal PackageOwnershipUndecidedException(string tool)
         : base("Could not decide how this CLI was installed: '" + tool +

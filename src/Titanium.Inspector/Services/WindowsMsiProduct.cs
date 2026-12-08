@@ -401,18 +401,14 @@ internal static class WindowsMsiProduct
 
         try
         {
-            foreach (var file in Directory.EnumerateFiles(lib, "*.files", SearchOption.AllDirectories))
-            {
-                if (FilesSnapshotNamesExe(File.ReadAllText(file), processPath))
-                    return true;
-            }
+            return Directory
+                .EnumerateFiles(lib, "*.files", SearchOption.AllDirectories)
+                .Any(file => FilesSnapshotNamesExe(File.ReadAllText(file), processPath));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
-
-        return false;
     }
 
     private static string ChocolateyInstallRoot()
@@ -430,11 +426,14 @@ internal static class WindowsMsiProduct
 
     private static string? FindProductCode(string processPath)
     {
-        var products = RelatedProductsForTests is { } injected
-            ? injected()
-            : OperatingSystem.IsWindows()
-                ? EnumerateRelatedProducts()
-                : [];
+        IReadOnlyList<RelatedProduct> products;
+        if (RelatedProductsForTests is { } injected)
+            products = injected();
+        else if (OperatingSystem.IsWindows())
+            products = EnumerateRelatedProducts();
+        else
+            products = [];
+
         var portable = IsPortableInstallFolderForTests?.Invoke(processPath) ?? !IsUnderProgramFiles(processPath);
         return SelectProductCode(processPath, products, portable);
     }
@@ -452,10 +451,10 @@ internal static class WindowsMsiProduct
         if (string.IsNullOrEmpty(processPath) || products.Count == 0)
             return null;
 
-        foreach (var product in products)
+        foreach (var product in products.Where(product =>
+                     ProcessIsUnderInstallLocation(processPath, product.InstallLocation)))
         {
-            if (ProcessIsUnderInstallLocation(processPath, product.InstallLocation))
-                return product.Code;
+            return product.Code;
         }
 
         if (!portableFolder

@@ -193,11 +193,9 @@ internal static class PlusLoader
 
         try
         {
-            foreach (var dll in Directory.EnumerateFiles(directory, "*.dll"))
-            {
-                if (!ClearGroupWrite(dll, isDirectory: false))
-                    return false;
-            }
+            if (Directory.EnumerateFiles(directory, "*.dll")
+                .Any(dll => !ClearGroupWrite(dll, isDirectory: false)))
+                return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -277,13 +275,9 @@ internal static class PlusLoader
         if (parts.Length < 4)
             return true;
 
-        foreach (var member in parts[3].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (!member.Equals(userName, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
+        return parts[3]
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(member => !member.Equals(userName, StringComparison.Ordinal));
     }
 
     private static DirectoryGroupTrust ProbeLinuxDirectory(string directory)
@@ -354,8 +348,12 @@ internal static class PlusLoader
     {
         uid = 0;
         gid = 0;
-        var stat = File.Exists("/usr/bin/stat") ? "/usr/bin/stat" : File.Exists("/bin/stat") ? "/bin/stat" : null;
-        if (stat is null)
+        string? stat;
+        if (File.Exists("/usr/bin/stat"))
+            stat = "/usr/bin/stat";
+        else if (File.Exists("/bin/stat"))
+            stat = "/bin/stat";
+        else
             return false;
 
         var info = new ProcessStartInfo

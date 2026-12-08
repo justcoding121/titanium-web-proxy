@@ -14,6 +14,7 @@ namespace Titanium.Cli.Updates;
 internal static class VersionCommand
 {
     internal const string StableChannel = "stable";
+
     public static async Task<int> ExecuteAsync(string[] args)
     {
         if (CliHelp.RequestsHelp(args.AsSpan(1)))
@@ -403,6 +404,9 @@ internal static partial class UpdateCommand
 {
     internal const string InstallDirNotWritableMessage =
         "The install directory is not writable. Run the same command with sudo.";
+
+    /// <summary>Package-manager verb shared by dnf, yum, zypper, and apt-get.</summary>
+    private const string PackageInstallVerb = "install";
 
     /// <summary>True when this process can create a file in <paramref name="installDir"/>.</summary>
     internal static bool InstallDirectoryIsWritable(string installDir)
@@ -1122,20 +1126,20 @@ internal static partial class UpdateCommand
             {
                 return downgrade
                     ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
-                    : ("/usr/bin/dnf", ["install", "-y", packagePath]);
+                    : ("/usr/bin/dnf", [PackageInstallVerb, "-y", packagePath]);
             }
 
             if (ToolExists("/usr/bin/yum"))
             {
                 return downgrade
                     ? ("/usr/bin/yum", ["downgrade", "-y", packagePath])
-                    : ("/usr/bin/yum", ["install", "-y", packagePath]);
+                    : ("/usr/bin/yum", [PackageInstallVerb, "-y", packagePath]);
             }
 
             if (ToolExists("/usr/bin/zypper"))
             {
                 return ("/usr/bin/zypper",
-                    ["--non-interactive", "install", "--oldpackage", "--allow-unsigned-rpm", packagePath]);
+                    ["--non-interactive", PackageInstallVerb, "--oldpackage", "--allow-unsigned-rpm", packagePath]);
             }
 
             return ("/usr/bin/rpm", ["-Uvh", "--oldpackage", packagePath]);
@@ -1144,7 +1148,7 @@ internal static partial class UpdateCommand
         if (ToolExists("/usr/bin/apt-get"))
         {
             // --allow-downgrades is a no-op for an upgrade, so it is always safe to pass.
-            return ("/usr/bin/apt-get", ["install", "-y", "--allow-downgrades", packagePath]);
+            return ("/usr/bin/apt-get", [PackageInstallVerb, "-y", "--allow-downgrades", packagePath]);
         }
 
         return ("/usr/bin/dpkg", ["-i", packagePath]);

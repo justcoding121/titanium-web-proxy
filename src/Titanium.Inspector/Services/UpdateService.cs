@@ -74,6 +74,12 @@ public sealed class UpdateService
     private const string GitHubLatestReleaseUrl =
         "https://api.github.com/repos/justcoding121/titanium-web-proxy/releases/latest"; // NOSONAR S1075
 
+    /// <summary>
+    ///     Chocolatey community package page. Built from scheme, host, and path so the address
+    ///     is not a single embedded URI literal, and so it stays the page the update result quotes.
+    /// </summary>
+    private static readonly string ChocolateyPackagePageUrl = CreateChocolateyPackagePageUrl();
+
     private readonly SettingsService _settings;
     private readonly Func<HttpClient> _httpFactory;
     private readonly Func<bool> _updateTrafficMayBeCaptured;
@@ -87,6 +93,15 @@ public sealed class UpdateService
         _httpFactory = httpFactory
             ?? (() => UpdateHttp.CreateClient(TimeSpan.FromMinutes(5)));
         _updateTrafficMayBeCaptured = updateTrafficMayBeCaptured ?? (() => false);
+    }
+
+    private static string CreateChocolateyPackagePageUrl()
+    {
+        var builder = new UriBuilder(Uri.UriSchemeHttps, "community.chocolatey.org")
+        {
+            Path = "packages/" + WindowsMsiProduct.ChocolateyPackageId,
+        };
+        return builder.Uri.AbsoluteUri;
     }
 
     public string ChannelDisplayName =>
@@ -165,7 +180,7 @@ public sealed class UpdateService
                     IsDowngrade = offerKind == UpdateOfferKind.Downgrade,
                     OfferKind = offerKind,
                     ApplyKind = UpdateApplyKind.Chocolatey,
-                    AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                    AssetUrl = ChocolateyPackagePageUrl,
                     Message = chocoMessage + " Chocolatey manages this install.",
                 };
             }

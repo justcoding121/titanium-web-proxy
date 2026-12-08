@@ -15,7 +15,7 @@ internal static class AsyncConsole
         public bool IsError;
         public bool NewLine = true;
         public string Text = "";
-        public TaskCompletionSource? Flush;
+        public TaskCompletionSource? FlushCompletion;
     }
 
     private static readonly Channel<Entry> Channel = System.Threading.Channels.Channel.CreateUnbounded<Entry>(
@@ -36,7 +36,7 @@ internal static class AsyncConsole
                 }
                 catch
                 {
-                    entry.Flush?.TrySetResult();
+                    entry.FlushCompletion?.TrySetResult();
                 }
             }
         });
@@ -44,7 +44,7 @@ internal static class AsyncConsole
 
     private static async Task WriteEntryAsync(Entry entry)
     {
-        if (entry.Flush is { } flush)
+        if (entry.FlushCompletion is { } flush)
         {
             flush.TrySetResult();
             return;
@@ -86,7 +86,7 @@ internal static class AsyncConsole
     {
         if (Volatile.Read(ref started) == 0) return Task.CompletedTask;
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Channel.Writer.TryWrite(new Entry { Flush = tcs });
+        Channel.Writer.TryWrite(new Entry { FlushCompletion = tcs });
         return tcs.Task;
     }
 

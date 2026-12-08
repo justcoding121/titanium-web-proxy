@@ -193,10 +193,21 @@ public sealed partial class MainWindowViewModel
     }
 
     /// <summary>Toast key for a Windows removal that has been handed to its owner.</summary>
-    private static string RemovingMessageKey(WindowsMsiProduct.PackageOwner owner, bool purgeData) =>
-        owner == WindowsMsiProduct.PackageOwner.Chocolatey
-            ? purgeData ? "uninstall.chocoRemoving.purged" : "uninstall.chocoRemoving"
-            : purgeData ? "uninstall.msiRemoving.purged" : "uninstall.msiRemoving";
+    private static string RemovingMessageKey(WindowsMsiProduct.PackageOwner owner, bool purgeData)
+    {
+        if (owner == WindowsMsiProduct.PackageOwner.Chocolatey)
+        {
+            if (purgeData)
+                return "uninstall.chocoRemoving.purged";
+
+            return "uninstall.chocoRemoving";
+        }
+
+        if (purgeData)
+            return "uninstall.msiRemoving.purged";
+
+        return "uninstall.msiRemoving";
+    }
 
     private static string HandoffFailedKey(WindowsMsiProduct.PackageOwner owner) =>
         owner == WindowsMsiProduct.PackageOwner.Chocolatey
@@ -350,17 +361,12 @@ public sealed partial class MainWindowViewModel
             : RpmRemoval(rpmTool, "titanium-inspector");
     }
 
-    /// <summary>The first rpm-family manager that is actually installed, in preference order.</summary>
-    internal static string? FirstExistingRpmTool(Func<string, bool> exists)
-    {
-        foreach (var candidate in new[] { "/usr/bin/dnf", "/usr/bin/yum", "/usr/bin/zypper" })
-        {
-            if (exists(candidate))
-                return candidate;
-        }
+    /// <summary>rpm-family managers, in preference order.</summary>
+    private static readonly string[] RpmToolCandidates = ["/usr/bin/dnf", "/usr/bin/yum", "/usr/bin/zypper"];
 
-        return null;
-    }
+    /// <summary>The first rpm-family manager that is actually installed, in preference order.</summary>
+    internal static string? FirstExistingRpmTool(Func<string, bool> exists) =>
+        RpmToolCandidates.FirstOrDefault(exists);
 
     /// <summary>
     ///     Picks apt when dpkg is present, otherwise dnf when rpm is. A host that has both (some

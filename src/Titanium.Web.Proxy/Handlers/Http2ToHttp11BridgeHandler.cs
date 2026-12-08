@@ -262,13 +262,13 @@ public partial class ProxyServer
         {
             bridgeTask = RunHttp2ToHttp11BridgeRoundTripAsync(sessionArgs, ctx.StreamId, ctx.ConnectionState,
                 ctx.ClientStream, new Http11BridgeOrigin(remoteHostName, remotePort, connectHost, connectPort),
-                streamState.Cancellation.Token, requestBodyChannel, streamState);
+                requestBodyChannel, streamState);
         }
         else
         {
             bridgeTask = RunHttp2ToHttp11BridgeRoundTripAsync(sessionArgs, ctx.StreamId, ctx.ConnectionState,
                     ctx.ClientStream, new Http11BridgeOrigin(remoteHostName, remotePort, connectHost, connectPort),
-                    streamState.Cancellation.Token, requestBodyChannel, streamState)
+                    requestBodyChannel, streamState)
                 .ContinueWith(t =>
                 {
                     if (t.IsFaulted)
@@ -304,9 +304,11 @@ public partial class ProxyServer
 
     private async Task RunHttp2ToHttp11BridgeRoundTripAsync(SessionEventArgs sessionArgs, int streamId,
         Http2ConnectionState connectionState, System.IO.Stream clientStream, Http11BridgeOrigin origin,
-        CancellationToken streamToken, Channel<(byte[] Buffer, int Length)>? requestBodyChannel,
-        Http2StreamState streamState)
+        Channel<(byte[] Buffer, int Length)>? requestBodyChannel, Http2StreamState streamState)
     {
+        // Captured before the first await so a later pool reset cannot swap the token mid-round-trip.
+        var streamToken = streamState.Cancellation.Token;
+
         // A reused (pooled keep-alive) origin connection may have been closed by the origin while idle; the
         // first attempt then fails with RetryableServerConnectionException before any response byte exists.
         // Replay once on a fresh connection (same single-replay rule the H1 path gets from RetryPolicy).
