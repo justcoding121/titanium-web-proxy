@@ -47,6 +47,15 @@ public sealed class InterceptionService : IDisposable
     private Channel<ProcessResolveWork>? _processResolveChannel;
     private CancellationTokenSource? _processResolveCts;
 
+    /// <summary>
+    ///     Session completion and process-name updates both raise <see cref="SessionUpdated"/>.
+    ///     <see cref="SessionSnapshot.DurationMs"/> is the finished mark, so queued events are attached
+    ///     before that write, and both publishers take this gate. A process-name notification must not
+    ///     observe a finished session whose events are not visible yet. Subscribers run under the gate
+    ///     and must not complete another session.
+    /// </summary>
+    private readonly System.Threading.Lock _sessionFinishGate = new();
+
     /// <summary>PID to process name, refreshed about every five seconds. Misses are cached too.</summary>
     private const int ProcessNameCacheTtlMs = 5_000;
 
@@ -2032,9 +2041,7 @@ public sealed class InterceptionService : IDisposable
 
         try
         {
-            ApplyConnectCompletion(snap, e);
-            PublishEvents(snap, e.HttpClient);
-            SessionUpdated?.Invoke(this, snap);
+            PublishFinishedTunnel(snap, e);
         }
         catch
         {
@@ -2347,16 +2354,15 @@ public sealed class InterceptionService : IDisposable
         {
             FinalizeStreamingRequestBody(snap);
             FinalizeStreamingBody(snap);
-            // Response/reason first, duration last: DurationMs is what marks the session as finished.
+            // Response/reason first. Events are attached before DurationMs, which marks the session
+            // finished, so a concurrent process-name update cannot publish a finished row with no events.
             RecordMissingResponse(snap, e);
-            ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
             if (e.Timing?.AttemptCount > 1)
             {
                 Note(e.HttpClient, "stats.event.retry", failure: false);
             }
 
-            PublishEvents(snap, e.HttpClient);
-            SessionUpdated?.Invoke(this, snap);
+            PublishFinishedSession(snap, e.HttpClient, e.Timing, e.UpstreamConnectionTiming);
         }
 
         _live.TryRemove(e.HttpClient, out _);
@@ -2433,7 +2439,7 @@ public sealed class InterceptionService : IDisposable
             }
 
             snap.FailureReason = "Capture was stopped before a response arrived.";
-            ApplyTiming(snap, null, null, snap.StartedUtc);
+            ApplyTiming(snap, null, null, snap.StartedUtc, markFinished: true);
             SessionUpdated?.Invoke(this, snap);
         }
     }
@@ -2838,15 +2844,20 @@ public sealed class InterceptionService : IDisposable
             RememberProcessName(processId, processName);
         }
 
-        if (work.Snap.ProcessId == processId &&
-            string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
+        // Name lookup stays outside the gate. Only the publish shares it with session completion,
+        // so a slow process query cannot stall the proxy thread.
+        lock (_sessionFinishGate)
         {
-            return;
-        }
+            if (work.Snap.ProcessId == processId &&
+                string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        work.Snap.ProcessId = processId;
-        work.Snap.ProcessName = processName;
-        SessionUpdated?.Invoke(this, work.Snap);
+            work.Snap.ProcessId = processId;
+            work.Snap.ProcessName = processName;
+            SessionUpdated?.Invoke(this, work.Snap);
+        }
     }
 
     private void RememberConnectionProcess(long connectionId, int pid)
@@ -2963,7 +2974,9 @@ public sealed class InterceptionService : IDisposable
         ApplyResponseBodyCapture(snap, resp, e.HttpClient.Request, originalBody);
         SyncHttpBodySize(snap);
 
-        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
+        // Phases and TTFB can show with the headers. DurationMs stays unset until completion
+        // publishes queued events; that property is what marks the session finished.
+        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc, markFinished: false);
 
         if (GrpcJsonTranscodeSessionMark.TryGet(e.UserData, out var mark) && mark is not null)
         {
@@ -3779,7 +3792,7 @@ public sealed class InterceptionService : IDisposable
         snap.ResponseHeadersText = FormatHeaders(resp.Headers);
         snap.Protocol = SessionDisplayFormat.FormatClientServer(
             e.HttpClient.Request.HttpVersion, resp.HttpVersion);
-        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
+        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc, markFinished: true);
         snap.TtfbMs ??= snap.DurationMs;
         snap.BodySize ??= 0;
     }
@@ -3812,6 +3825,30 @@ public sealed class InterceptionService : IDisposable
         buffer.Add(localizationKey, failure);
     }
 
+    private void PublishFinishedSession(
+        SessionSnapshot snap,
+        object noteKey,
+        HttpRequestTiming? timing,
+        UpstreamConnectionTiming? connection)
+    {
+        lock (_sessionFinishGate)
+        {
+            PublishEvents(snap, noteKey);
+            ApplyTiming(snap, timing, connection, snap.StartedUtc, markFinished: true);
+            SessionUpdated?.Invoke(this, snap);
+        }
+    }
+
+    private void PublishFinishedTunnel(SessionSnapshot snap, TunnelConnectSessionEventArgs e)
+    {
+        lock (_sessionFinishGate)
+        {
+            PublishEvents(snap, e.HttpClient);
+            ApplyConnectCompletion(snap, e);
+            SessionUpdated?.Invoke(this, snap);
+        }
+    }
+
     private void PublishEvents(SessionSnapshot snap, object key)
     {
         if (!_eventNotes.TryRemove(key, out var buffer))
@@ -3823,15 +3860,24 @@ public sealed class InterceptionService : IDisposable
         snap.Events = notes.Count == 0 ? null : notes;
     }
 
+    /// <param name="markFinished">
+    ///     When false, record phases and TTFB only. <see cref="SessionSnapshot.DurationMs"/> is the finished
+    ///     mark and is written once events have been published.
+    /// </param>
     private static void ApplyTiming(
         SessionSnapshot snap,
         HttpRequestTiming? timing,
         UpstreamConnectionTiming? connection,
-        DateTimeOffset startedUtc)
+        DateTimeOffset startedUtc,
+        bool markFinished)
     {
         if (timing is not null)
         {
-            snap.DurationMs = SessionDisplayFormat.RoundMs(timing.TotalDuration.TotalMilliseconds);
+            if (markFinished)
+            {
+                snap.DurationMs = SessionDisplayFormat.RoundMs(timing.TotalDuration.TotalMilliseconds);
+            }
+
             if (timing.TimeToFirstByte is TimeSpan ttfb)
             {
                 snap.TtfbMs = SessionDisplayFormat.RoundMs(ttfb.TotalMilliseconds);
@@ -3853,6 +3899,11 @@ public sealed class InterceptionService : IDisposable
                 snap.TimingEstimated = false;
             }
 
+            return;
+        }
+
+        if (!markFinished)
+        {
             return;
         }
 
