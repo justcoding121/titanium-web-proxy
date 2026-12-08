@@ -12,6 +12,18 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class BoundedBodyPipeTests
 {
     [TestMethod]
+    public void Dispose_AfterBothEndsCompleted_IgnoresTheSecondComplete()
+    {
+        var pipe = new BoundedBodyPipe(maxBytes: 64, applyBackpressure: false);
+        pipe.CompleteWriter();
+        pipe.CompleteReader();
+
+        pipe.Dispose();
+
+        Assert.AreEqual(0, pipe.TotalWritten);
+    }
+
+    [TestMethod]
     [Timeout(5_000)]
     public async Task WriteAsync_WithoutBackpressure_DoesNotWaitForAReader()
     {

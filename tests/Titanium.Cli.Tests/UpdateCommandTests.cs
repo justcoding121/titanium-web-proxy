@@ -539,6 +539,35 @@ public class UpdateCommandTests
     }
 
     [TestMethod]
+    public void NarrowUserDirectory_SwallowsPlatformsThatHaveNoUnixMode()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "twp-narrow-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var method = typeof(UpdateCommand).GetMethod(
+                "TryNarrowUserDirectory",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.IsNotNull(method, "TryNarrowUserDirectory must stay available to the install path");
+
+            method.Invoke(null, [dir]);
+
+            Assert.IsTrue(Directory.Exists(dir), "a platform without Unix file modes leaves the directory in place");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup when the directory is still in use.
+            }
+        }
+    }
+
+    [TestMethod]
     public void InstallDirectoryIsWritable_RejectsAPathBlockedByAFile()
     {
         var root = Path.Combine(Path.GetTempPath(), "twp-nowrite-" + Guid.NewGuid().ToString("N"));

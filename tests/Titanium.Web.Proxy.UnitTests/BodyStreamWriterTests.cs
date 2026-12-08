@@ -331,7 +331,7 @@ public class BodyStreamWriterTests
         WriteChunk(channel.Writer, new byte[] { 3, 4, 5 });
         channel.Writer.TryComplete();
 
-        var written = await stream.PumpAsync(channel.Reader, null, CancellationToken.None);
+        var written = await stream.PumpAsync(channel, null, CancellationToken.None);
 
         Assert.AreEqual(5, written);
         Assert.AreEqual(0, fake.Lines.Count);

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 
@@ -10,6 +11,8 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public sealed class WindowsMsiProductTests
 {
+    private const string ChocolateyInstallVariable = "ChocolateyInstall";
+
     [TestCleanup]
     public void Cleanup()
     {
@@ -292,8 +295,8 @@ public sealed class WindowsMsiProductTests
     {
         var root = Path.Combine(Path.GetTempPath(), "ti-choco-missing-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");
-        Environment.SetEnvironmentVariable("ChocolateyInstall", root);
+        var previous = Environment.GetEnvironmentVariable(ChocolateyInstallVariable);
+        Environment.SetEnvironmentVariable(ChocolateyInstallVariable, root);
         try
         {
             Assert.IsNull(WindowsMsiProduct.RunChocolateyUpgrade("9.1.0", prerelease: false));
@@ -303,9 +306,94 @@ public sealed class WindowsMsiProductTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("ChocolateyInstall", previous);
+            Environment.SetEnvironmentVariable(ChocolateyInstallVariable, previous);
             try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
         }
+    }
+
+    [TestMethod]
+    public void StartChocolatey_UsesTheCommandHookAndSkipsAMissingExecutable()
+    {
+        string? seen = null;
+        WindowsMsiProduct.StartChocolateyCommandForTests = arguments =>
+        {
+            seen = arguments;
+            return false;
+        };
+
+        Assert.IsFalse(WindowsMsiProduct.StartChocolatey());
+        Assert.AreEqual("uninstall titanium-inspector -y", seen);
+
+        WindowsMsiProduct.StartChocolateyCommandForTests = null;
+        var root = Path.Combine(Path.GetTempPath(), "ti-choco-absent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var previous = Environment.GetEnvironmentVariable(ChocolateyInstallVariable);
+        Environment.SetEnvironmentVariable(ChocolateyInstallVariable, root);
+        try
+        {
+            Assert.IsFalse(
+                WindowsMsiProduct.StartChocolatey(),
+                "a folder without choco.exe must not launch an elevated install");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(ChocolateyInstallVariable, previous);
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public void ChocolateyInstallRoot_FallsBackWhenTheVariableIsBlank()
+    {
+        var previous = Environment.GetEnvironmentVariable(ChocolateyInstallVariable);
+        Environment.SetEnvironmentVariable(ChocolateyInstallVariable, "  ");
+        try
+        {
+            Assert.IsFalse(WindowsMsiProduct.ChocolateyPackageIsRegistered());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(ChocolateyInstallVariable, previous);
+        }
+    }
+
+    [TestMethod]
+    public void ChocolateyOwnsProcess_TreatsAnUnreadableSnapshotAsNotThisInstall()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ti-choco-lock-" + Guid.NewGuid().ToString("N"));
+        var lib = Path.Combine(root, "lib", "titanium-inspector");
+        Directory.CreateDirectory(lib);
+        var snapshot = Path.Combine(lib, "locked.files");
+        var previous = Environment.GetEnvironmentVariable(ChocolateyInstallVariable);
+        Environment.SetEnvironmentVariable(ChocolateyInstallVariable, root);
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.ProductCodeForTests = _ => null;
+        using var locked = new FileStream(snapshot, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            Assert.IsFalse(
+                WindowsMsiProduct.ChocolateyOwnsProcess(Path.Combine(root, "TitaniumInspector.exe")),
+                "a snapshot that cannot be read is not proof this executable is the install");
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+            WindowsMsiProduct.ProductCodeForTests = null;
+            Environment.SetEnvironmentVariable(ChocolateyInstallVariable, previous);
+            locked.Dispose();
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public void InstallLocation_UnknownProductCode_IsAbsent()
+    {
+        var read = typeof(WindowsMsiProduct).GetMethod(
+            "ReadInstallLocation", BindingFlags.NonPublic | BindingFlags.Static);
+
+        var location = (string?)read!.Invoke(null, ["{00000000-0000-0000-0000-000000000000}"]);
+
+        Assert.IsNull(location);
     }
 
     [TestMethod]
@@ -316,8 +404,8 @@ public sealed class WindowsMsiProductTests
         var exe = Path.Combine(root, "TitaniumInspector.exe");
         Directory.CreateDirectory(lib);
         File.WriteAllText(Path.Combine(lib, "installed.files"), exe + "|abc\n");
-        var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");
-        Environment.SetEnvironmentVariable("ChocolateyInstall", root);
+        var previous = Environment.GetEnvironmentVariable(ChocolateyInstallVariable);
+        Environment.SetEnvironmentVariable(ChocolateyInstallVariable, root);
         WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
         WindowsMsiProduct.ProductCodeForTests = _ => null;
         try
@@ -333,7 +421,7 @@ public sealed class WindowsMsiProductTests
         {
             WindowsMsiProduct.ChocolateyRegisteredForTests = null;
             WindowsMsiProduct.ProductCodeForTests = null;
-            Environment.SetEnvironmentVariable("ChocolateyInstall", previous);
+            Environment.SetEnvironmentVariable(ChocolateyInstallVariable, previous);
             try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
         }
     }

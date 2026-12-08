@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.Inspector.ViewModels;
+using Titanium.Inspector.Views;
 
 namespace Titanium.Inspector.Tests;
 
@@ -208,6 +211,106 @@ public class MacDockCleanupTests
             "no Inspector tile may remain in the imported domain");
         Assert.IsTrue(calls.Any(c => c.Contains("import com.apple.dock", StringComparison.Ordinal)),
             "the domain is written through defaults, not by editing the plist file");
+    }
+
+    [TestMethod]
+    public void RemoveStaleTiles_IgnoresAnImportFileThatIsStillOpen()
+    {
+        FileStream? locked = null;
+        MacDockCleanup.RunCaptureForTests = (_, _) => (true, DockDomainWithStaleTile());
+        MacDockCleanup.RunForTests = (_, args) =>
+        {
+            if (args.Length == 3 && args[0] == "import")
+                locked = new FileStream(args[2], FileMode.Open, FileAccess.Read, FileShare.None);
+            return true;
+        };
+
+        try
+        {
+            Assert.AreEqual(2, MacDockCleanup.RemoveStaleTiles());
+            Assert.IsNotNull(locked, "the import file has to stay open so delete fails");
+        }
+        finally
+        {
+            var leftover = locked?.Name;
+            locked?.Dispose();
+            if (leftover is not null)
+            {
+                try
+                {
+                    File.Delete(leftover);
+                }
+                catch (IOException)
+                {
+                    // The import path already tried this delete while the handle was open.
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task StartupOffer_AThrowingDialogDoesNotBlockAndStaysOffTheRealHome()
+    {
+        var home = Path.Combine(_root, "home");
+        Directory.CreateDirectory(home);
+        var image = Path.Combine(home, "TitaniumInspector.AppImage");
+        File.WriteAllText(image, "image");
+        var previousImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        var previousPackage = Environment.GetEnvironmentVariable(LinuxAppRelocation.PackageExecutableOverrideEnv);
+        LinuxAppRelocation.HomeForTests = home;
+        LinuxAppRelocation.TreatAsLinuxForTests = true;
+        Environment.SetEnvironmentVariable("APPIMAGE", image);
+        Environment.SetEnvironmentVariable(LinuxAppRelocation.PackageExecutableOverrideEnv, "");
+        var asked = false;
+        SimpleConfirmDialog.AnswerForTests = _ =>
+        {
+            asked = true;
+            throw new InvalidOperationException("dialog");
+        };
+
+        var settingsPath = Path.Combine(home, "settings.json");
+        var settings = new SettingsService(settingsPath);
+        settings.Current.AutoStartCapture = false;
+        settings.Current.AutoSystemProxyOnStart = false;
+        settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
+        settings.Current.LinuxAppImageInstallPromptDismissed = false;
+        settings.Save();
+        var dialogs = new ScriptedInspectorDialogs();
+        var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var registry = new SessionRegistry();
+        var vm = new MainWindowViewModel(
+            new SessionStreamBuffer(registry),
+            registry,
+            new UpdateService(settings),
+            settings,
+            interception,
+            dialogs);
+        try
+        {
+            var outcome = await vm.RunStartupPromptsAsync();
+
+            Assert.AreEqual(StartupPromptOutcome.Continue, outcome);
+            if (OperatingSystem.IsLinux())
+            {
+                Assert.IsTrue(asked, "the install offer has to reach the dialog before it fails");
+                Assert.IsFalse(UpdateService.IsChocolateyManagedInspector(AppContext.BaseDirectory));
+                var find = typeof(WindowsMsiProduct).GetMethod(
+                    "FindProductCode", BindingFlags.NonPublic | BindingFlags.Static);
+                Assert.IsNull(find!.Invoke(null, [AppContext.BaseDirectory]));
+            }
+        }
+        finally
+        {
+            SimpleConfirmDialog.AnswerForTests = null;
+            LinuxAppRelocation.HomeForTests = null;
+            LinuxAppRelocation.TreatAsLinuxForTests = false;
+            Environment.SetEnvironmentVariable("APPIMAGE", previousImage);
+            Environment.SetEnvironmentVariable(LinuxAppRelocation.PackageExecutableOverrideEnv, previousPackage);
+            interception.EnsureShutdown();
+        }
     }
 
     [TestMethod]

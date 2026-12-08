@@ -273,6 +273,47 @@ public sealed class PackageUninstallFlowTests
     }
 
     [TestMethod]
+    public void PackageRemoval_ReturnsNullWhenNoManagerOwnsTheInstall()
+    {
+        Assert.IsNull(MainWindowViewModel.PackageRemovalForManagers(hasDpkg: false, hasRpm: false));
+        Assert.IsNull(MainWindowViewModel.PackageRemovalForManagers(hasDpkg: false, hasRpm: true, rpmTool: ""));
+        Assert.IsNull(MainWindowViewModel.PackageRemovalForManagers(hasDpkg: false, hasRpm: true, rpmTool: null));
+    }
+
+    [TestMethod]
+    public async Task ConfirmingWithPurge_OnThisHostDoesNotTouchTheLinuxTree()
+    {
+        // On Linux the purge would delete the real profile. Windows returns before that call.
+        if (OperatingSystem.IsLinux())
+            return;
+
+        var vm = Create();
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, true));
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => Task.FromResult(0));
+
+        StringAssert.Contains(vm.StatusText, "removed");
+    }
+
+    [TestMethod]
+    public async Task PackageInstallEntry_UsesTheInjectedRemovalWhenTheHostIsNotLinux()
+    {
+        var vm = Create();
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((false, false));
+        vm.RunPackageRemovalForTests = _ => Task.FromResult(0);
+        var entry = typeof(MainWindowViewModel).GetMethod(
+            "UninstallPackageInstallAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
+        await (Task)entry!.Invoke(vm, [null])!;
+
+        StringAssert.Contains(vm.StatusText, "apt remove");
+    }
+
+    [TestMethod]
     public void PackageRemoval_PrefersAptWhenBothManagersExist()
     {
         var removal = MainWindowViewModel.PackageRemovalForManagers(hasDpkg: true, hasRpm: true);

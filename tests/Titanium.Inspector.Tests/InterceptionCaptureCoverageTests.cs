@@ -1158,6 +1158,56 @@ public class InterceptionCaptureCoverageTests
     }
 
     [TestMethod]
+    public void CachedClientProcess_ZeroPidFromTheConnectionCacheStampsNothing()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        typeof(InterceptionService).GetMethod("RememberConnectionProcess", flags)!
+            .Invoke(interception, [(long)42, 0]);
+        var lazy = new Lazy<int>(() => 999);
+        var snap = new SessionSnapshot { ConnectionId = 42 };
+
+        var stamped = (bool)typeof(InterceptionService).GetMethod("TryStampCachedClientProcess", flags)!
+            .Invoke(interception, [snap, lazy])!;
+
+        Assert.IsTrue(stamped);
+        Assert.IsFalse(lazy.IsValueCreated, "a cached pid must not evaluate the lazy");
+        Assert.AreEqual(0, snap.ProcessId);
+    }
+
+    [TestMethod]
+    public void ProcessNameCache_DropsAStaleNameAndStopsOnceItFits()
+    {
+        using var interception = new InterceptionService(new RecordingSystemProxyController())
+        {
+            UseInMemoryTrustState = true,
+        };
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var cache = typeof(InterceptionService).GetField("_processNames", flags)!.GetValue(interception)!;
+        var entryType = typeof(InterceptionService).GetNestedType("ProcessNameCacheEntry", BindingFlags.NonPublic)!;
+        var stale = Activator.CreateInstance(entryType, "old", Environment.TickCount64 - 60_000)!;
+        cache.GetType().GetProperty("Item")!.SetValue(cache, stale, [1]);
+
+        object?[] lookup = [1, null];
+        var found = (bool)typeof(InterceptionService).GetMethod("TryGetCachedProcessName", flags)!
+            .Invoke(interception, lookup)!;
+        Assert.IsFalse(found, "a name older than the cache window is not reused");
+
+        cache.GetType().GetProperty("Item")!.SetValue(cache, stale, [1]);
+        var remember = typeof(InterceptionService).GetMethod("RememberProcessName", flags)!;
+        for (var pid = 2; pid <= 257; pid++)
+            remember.Invoke(interception, [pid, "p" + pid.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+
+        var containsStale = (bool)cache.GetType().GetMethod("ContainsKey")!.Invoke(cache, [1])!;
+        var count = (int)cache.GetType().GetProperty("Count")!.GetValue(cache)!;
+        Assert.IsFalse(containsStale, "the expired name is dropped before a fresh one is evicted");
+        Assert.AreEqual(256, count);
+    }
+
+    [TestMethod]
     public void ProcessNameCache_DropsTheOverflowWhenEntriesAreStillFresh()
     {
         using var interception = new InterceptionService(new RecordingSystemProxyController())
