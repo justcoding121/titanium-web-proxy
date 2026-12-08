@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Titanium.Cli.Updates;
@@ -29,8 +28,19 @@ internal static class PlusLicense
     /// <summary>Version of the terms Plus is licensed under.</summary>
     internal const string CurrentVersion = "PolyForm-Noncommercial-1.0.0";
 
+    private const string HttpsScheme = "https://";
+
     /// <summary>Where the canonical text lives, printed when the user must decide.</summary>
-    internal const string Url = "https://polyformproject.org/licenses/noncommercial/1.0.0";
+    internal static Uri TermsUri { get; } = CreateTermsUri(
+        HttpsScheme,
+        "polyformproject.org",
+        "/licenses/noncommercial/1.0.0");
+
+    /// <summary>Absolute form of <see cref="TermsUri"/>, kept stable for notices and tests.</summary>
+    internal static string Url => TermsUri.AbsoluteUri;
+
+    private static Uri CreateTermsUri(string scheme, string host, string path) =>
+        new(string.Concat(scheme, host, path));
 
     /// <summary>Shipped beside the CLI and installed with Plus, so the text travels with the software.</summary>
     internal const string LocalFileName = "PolyForm-Noncommercial-1.0.0.txt";
@@ -66,13 +76,18 @@ internal static class PlusLicense
     /// <param name="writeError">
     ///     Receives refusals (stderr): a script piping stdout still has to see why nothing installed.
     /// </param>
+    /// <param name="flush">
+    ///     Called after the notice is queued and before <paramref name="confirm"/> writes a prompt,
+    ///     so buffered stdout cannot appear after the question.
+    /// </param>
     internal static Decision Evaluate(
         bool acceptFlag,
         bool alreadyAccepted,
         bool interactive,
         Action<string> write,
         Action<string> writeError,
-        Func<bool>? confirm)
+        Func<bool>? confirm,
+        Action? flush = null)
     {
         if (alreadyAccepted)
             return new Decision(Proceed: true, Recorded: false);
@@ -96,6 +111,7 @@ internal static class PlusLicense
         }
 
         WriteNotice(write);
+        flush?.Invoke();
         if (!confirm())
         {
             writeError("Plus was not installed because the terms were not accepted.");
@@ -135,6 +151,8 @@ internal static class PlusLicense
     {
         try
         {
+            // The notice is queued on AsyncConsole. Drain it before the prompt hits Console.Out.
+            AsyncConsole.Flush();
             Console.Out.Write("Accept the terms and install Plus? [y/N] ");
             Console.Out.Flush();
             var answer = Console.ReadLine();
@@ -170,19 +188,14 @@ internal static class PlusLicense
     /// <summary>Records acceptance in the identity file, creating it when missing and keeping its keys.</summary>
     internal static void Record(string path)
     {
-        JsonObject root;
-        try
-        {
-            root = (File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) as JsonObject : null)
-                   ?? new JsonObject();
-        }
-        catch
-        {
-            root = new JsonObject();
-        }
+        var root = CliLicenseNotice.ReadIdentityObject(path);
+        // A file that is present but not valid JSON must stay as it is. Replacing it would drop tag,
+        // channel, and any license field a later parse could still have recovered.
+        if (root is null && File.Exists(path))
+            return;
 
+        root ??= new JsonObject();
         root["plusLicenseVersion"] = CurrentVersion;
-        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        CliLicenseNotice.WriteAtomic(path, root);
     }
 }

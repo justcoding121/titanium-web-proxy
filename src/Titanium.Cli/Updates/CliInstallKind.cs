@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Titanium.Cli.Updates;
 
 /// <summary>How this CLI copy was installed. Decides how an update may be applied.</summary>
@@ -107,6 +109,10 @@ internal static class CliInstallKindDetector
         if (ContainsSegment(path, "chocolatey") && HasConsecutive(path, "lib", "titanium-cli"))
             return CliInstallKind.Chocolatey;
 
+        // A custom ChocolateyInstall root does not contain the default "chocolatey" segment.
+        if (IsUnderChocolateyInstall(path))
+            return CliInstallKind.Chocolatey;
+
         if (HasConsecutive(path, "WinGet", "Packages") || HasConsecutive(path, "WinGet", "Links"))
             return CliInstallKind.Winget;
 
@@ -128,6 +134,18 @@ internal static class CliInstallKindDetector
         CliInstallKind.Homebrew => "brew upgrade titanium",
         _ => null,
     };
+
+    private static bool IsUnderChocolateyInstall(string slashPath)
+    {
+        var root = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        if (string.IsNullOrWhiteSpace(root))
+            return false;
+
+        var prefix = root.Replace('\\', '/').TrimEnd('/');
+        var lib = prefix + "/lib/titanium-cli";
+        return slashPath.Equals(lib, StringComparison.OrdinalIgnoreCase)
+            || slashPath.StartsWith(lib + "/", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool ContainsSegment(string path, string segment) =>
         path.Split('/', StringSplitOptions.RemoveEmptyEntries)
@@ -164,33 +182,83 @@ internal static class CliInstallKindDetector
 
     private static bool DefaultPackageOwned(string kind) => QueryOwnershipForTests(kind, PackageQuerySucceeds);
 
-    private static bool PackageQuerySucceeds(string fileName, params string[] args)
+    private static bool PackageQuerySucceeds(string fileName, params string[] args) =>
+        RunOwnershipProbe(fileName, args, timeoutMs: 10_000);
+
+    /// <summary>
+    ///     Runs a package-manager ownership query. A timeout is an undecided install, not "unowned":
+    ///     callers must not fall through to a zip overlay.
+    /// </summary>
+    internal static bool RunOwnershipProbe(string fileName, IReadOnlyList<string> args, int timeoutMs)
     {
-        try
-        {
-            if (!File.Exists(fileName))
-                return false;
-
-            var info = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = fileName,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            foreach (var arg in args)
-                info.ArgumentList.Add(arg);
-
-            using var process = System.Diagnostics.Process.Start(info);
-            if (process is null)
-                return false;
-            process.WaitForExit(10_000);
-            return process.ExitCode == 0;
-        }
-        catch
-        {
+        if (!File.Exists(fileName))
             return false;
+
+        var info = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args)
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info);
+        if (process is null)
+            return false;
+
+        // Drain while waiting. A full unread pipe deadlocks WaitForExit and used to look like a hang
+        // that then fell through as "not owned".
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // Already exited between the timeout and the kill.
+            }
+
+            try
+            {
+                process.WaitForExit(2_000);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // The process is gone.
+            }
+
+            try
+            {
+                Task.WhenAll(stdout, stderr).Wait(1_000);
+            }
+            catch (Exception ex) when (ex is AggregateException or IOException or ObjectDisposedException)
+            {
+                // The pipes closed when the process was killed.
+            }
+
+            throw new PackageOwnershipUndecidedException(fileName);
         }
+
+        // No-timeout WaitForExit finishes redirected output after a successful timed wait.
+        process.WaitForExit();
+        _ = stdout.GetAwaiter().GetResult();
+        _ = stderr.GetAwaiter().GetResult();
+        return process.ExitCode == 0;
+    }
+}
+
+/// <summary>The package query did not finish, so install ownership is unknown.</summary>
+internal sealed class PackageOwnershipUndecidedException : Exception
+{
+    internal PackageOwnershipUndecidedException(string tool)
+        : base("Could not decide how this CLI was installed: '" + tool +
+               "' did not finish. Refusing to replace files.")
+    {
     }
 }

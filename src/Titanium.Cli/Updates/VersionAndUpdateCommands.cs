@@ -601,7 +601,18 @@ internal static partial class UpdateCommand
         }
 
         var rid = ResolveRid();
-        var kind = CliInstallKindDetector.Detect();
+        CliInstallKind kind;
+        try
+        {
+            kind = CliInstallKindDetector.Detect();
+        }
+        catch (PackageOwnershipUndecidedException ex)
+        {
+            // A hung package query must not be treated as "nobody owns this directory" and then
+            // overlay a zip on top of a package-managed install.
+            AsyncConsole.WriteError(ex.Message);
+            return 1;
+        }
         var external = CliInstallKindDetector.ExternalUpdateCommand(kind);
         if (external is not null)
         {
@@ -775,7 +786,8 @@ internal static partial class UpdateCommand
             interactive: PlusLicense.IsInteractive(),
             write: AsyncConsole.WriteLine,
             writeError: AsyncConsole.WriteError,
-            confirm: PlusLicense.Confirm);
+            confirm: PlusLicense.Confirm,
+            flush: AsyncConsole.Flush);
         if (!license.Proceed)
         {
             return 1;
@@ -789,6 +801,9 @@ internal static partial class UpdateCommand
         var plusInfo = VersionCommand.TryGetLocalPlusInformationalVersion();
         if (ShouldSkipPlusUpdate(useBundle, asset, installDir, plusLocal, remoteLabel, channelDisplay, plusInfo))
         {
+            // Plus is already on disk and current. Agreement still has to be saved, or the next
+            // install asks again. A failed download never reaches this branch.
+            RecordPlusAcceptance(license);
             return 0;
         }
 
@@ -803,19 +818,25 @@ internal static partial class UpdateCommand
 
         // Record agreement only after the files are in place: a failed download must not leave an
         // identity file claiming the terms were accepted for Plus that is not installed.
-        if (rc == 0 && license.Recorded)
-        {
-            try
-            {
-                PlusLicense.Record(CliIdentityPath);
-            }
-            catch (Exception ex)
-            {
-                AsyncConsole.WriteError("Could not record the Plus license acceptance: " + ex.Message);
-            }
-        }
+        if (rc == 0)
+            RecordPlusAcceptance(license);
 
         return rc;
+    }
+
+    private static void RecordPlusAcceptance(PlusLicense.Decision license)
+    {
+        if (!license.Recorded)
+            return;
+
+        try
+        {
+            PlusLicense.Record(CliIdentityPath);
+        }
+        catch (Exception ex)
+        {
+            AsyncConsole.WriteError("Could not record the Plus license acceptance: " + ex.Message);
+        }
     }
 
     private static bool ShouldSkipPlusUpdate(
@@ -1083,6 +1104,11 @@ internal static partial class UpdateCommand
         return 0;
     }
 
+    /// <summary>Test hook for which package tools exist. Null uses <see cref="File.Exists(string)"/>.</summary>
+    internal static Func<string, bool>? PackageToolExistsForTests { get; set; }
+
+    private static bool ToolExists(string path) => (PackageToolExistsForTests ?? File.Exists)(path);
+
     /// <summary>
     ///     The distribution tool that installs <paramref name="packagePath"/>. <paramref name="downgrade"/>
     ///     asks for "install an older version" flags so a deliberate channel switch is not refused.
@@ -1092,19 +1118,21 @@ internal static partial class UpdateCommand
     {
         if (kind == CliInstallKind.Rpm)
         {
-            if (File.Exists("/usr/bin/dnf"))
+            if (ToolExists("/usr/bin/dnf"))
             {
                 return downgrade
                     ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
                     : ("/usr/bin/dnf", ["install", "-y", packagePath]);
             }
 
-            if (File.Exists("/usr/bin/yum"))
+            if (ToolExists("/usr/bin/yum"))
             {
-                return ("/usr/bin/yum", ["install", "-y", packagePath]);
+                return downgrade
+                    ? ("/usr/bin/yum", ["downgrade", "-y", packagePath])
+                    : ("/usr/bin/yum", ["install", "-y", packagePath]);
             }
 
-            if (File.Exists("/usr/bin/zypper"))
+            if (ToolExists("/usr/bin/zypper"))
             {
                 return ("/usr/bin/zypper",
                     ["--non-interactive", "install", "--oldpackage", "--allow-unsigned-rpm", packagePath]);
@@ -1113,7 +1141,7 @@ internal static partial class UpdateCommand
             return ("/usr/bin/rpm", ["-Uvh", "--oldpackage", packagePath]);
         }
 
-        if (File.Exists("/usr/bin/apt-get"))
+        if (ToolExists("/usr/bin/apt-get"))
         {
             // --allow-downgrades is a no-op for an upgrade, so it is always safe to pass.
             return ("/usr/bin/apt-get", ["install", "-y", "--allow-downgrades", packagePath]);
@@ -1418,6 +1446,9 @@ internal static class CliUpdateApplyHelper
         sb.AppendLine($"package={BashQuote(zipPath)}");
         sb.AppendLine($"install_dir={BashQuote(installDir)}");
         sb.AppendLine($"relaunch={BashQuote(relaunchPath)}");
+        // Single-quoted so a version or channel that contains $(...) or backticks is data.
+        sb.AppendLine($"release_version={BashQuote(version)}");
+        sb.AppendLine($"release_channel={BashQuote(channel)}");
         if (!string.IsNullOrEmpty(donePath))
         {
             sb.AppendLine($"done_path={BashQuote(donePath)}");
@@ -1474,14 +1505,40 @@ internal static class CliUpdateApplyHelper
             sb.AppendLine("  plus_ver=$(sed -n 's/.*\"plusLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
             sb.AppendLine("  cli_ver=$(sed -n 's/.*\"cliLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
             sb.AppendLine("fi");
-            sb.AppendLine($"json=\"{{\\\"tag\\\":\\\"{version}\\\",\\\"channel\\\":\\\"{channel}\\\"\"");
-            sb.AppendLine("if [[ -n \"$plus_ver\" ]]; then json=\"$json,\\\"plusLicenseVersion\\\":\\\"$plus_ver\\\"\"; fi");
-            sb.AppendLine("if [[ -n \"$cli_ver\" ]]; then json=\"$json,\\\"cliLicenseVersion\\\":\\\"$cli_ver\\\"\"; fi");
-            sb.AppendLine("json=\"$json}\"");
-            sb.AppendLine("printf '%s\\n' \"$json\" >\"$identity_path\"");
+            // Tag and channel are serialized in C# and passed as one single-quoted word.
+            sb.AppendLine($"base_json={BashQuote(SerializeIdentityBase(version, channel))}");
+            sb.AppendLine("json_escape() {");
+            sb.AppendLine("  local s=$1 out=\"\" i c");
+            sb.AppendLine("  for ((i=0; i<${#s}; i++)); do");
+            sb.AppendLine("    c=${s:i:1}");
+            sb.AppendLine("    case \"$c\" in");
+            sb.AppendLine("      \\\\) out+='\\\\' ;;");
+            sb.AppendLine("      \\\") out+='\\\"' ;;");
+            sb.AppendLine("      $'\\n') out+='\\n' ;;");
+            sb.AppendLine("      $'\\r') out+='\\r' ;;");
+            sb.AppendLine("      $'\\t') out+='\\t' ;;");
+            sb.AppendLine("      *) out+=\"$c\" ;;");
+            sb.AppendLine("    esac");
+            sb.AppendLine("  done");
+            sb.AppendLine("  printf '%s' \"$out\"");
+            sb.AppendLine("}");
+            // Shell-quote the values read back so $(...) and backticks stay data.
+            sb.AppendLine("plus_quoted=$(printf '%q' \"$plus_ver\")");
+            sb.AppendLine("cli_quoted=$(printf '%q' \"$cli_ver\")");
+            sb.AppendLine("{");
+            sb.AppendLine("  printf '%s' \"${base_json%?}\"");
+            sb.AppendLine("  if [[ -n \"$plus_ver\" ]]; then");
+            sb.AppendLine("    printf ',\"plusLicenseVersion\":\"%s\"' \"$(json_escape \"$plus_ver\")\"");
+            sb.AppendLine("  fi");
+            sb.AppendLine("  if [[ -n \"$cli_ver\" ]]; then");
+            sb.AppendLine("    printf ',\"cliLicenseVersion\":\"%s\"' \"$(json_escape \"$cli_ver\")\"");
+            sb.AppendLine("  fi");
+            sb.AppendLine("  printf '}\\n'");
+            sb.AppendLine("} >\"$identity_path\"");
+            sb.AppendLine(": \"$plus_quoted\" \"$cli_quoted\"");
         }
 
-        sb.AppendLine($"echo 'Updated to {version} ({channel}).'");
+        sb.AppendLine("printf 'Updated to %s (%s).\\n' \"$release_version\" \"$release_channel\"");
         sb.AppendLine("relaunch_rc=0");
         sb.AppendLine("if [[ -x \"$relaunch\" ]]; then");
         sb.AppendLine("  set +e");
@@ -1492,7 +1549,7 @@ internal static class CliUpdateApplyHelper
         if (!string.IsNullOrEmpty(donePath))
         {
             sb.AppendLine(
-                $"printf 'ok version={version} relaunch_rc=%s\\n' \"$relaunch_rc\" >\"$done_path\"");
+                "printf 'ok version=%s relaunch_rc=%s\\n' \"$release_version\" \"$relaunch_rc\" >\"$done_path\"");
         }
 
         return sb.ToString();
@@ -1502,6 +1559,22 @@ internal static class CliUpdateApplyHelper
 
     private static string BashQuote(string value) =>
         "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+    /// <summary>Compact identity JSON for tag and channel. License fields are appended by the shell.</summary>
+    private static string SerializeIdentityBase(string version, string channel)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("tag", version);
+            writer.WriteString("channel", channel);
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
 }
 
 internal sealed class UpdateFeedClient

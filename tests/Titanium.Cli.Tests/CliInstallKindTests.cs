@@ -24,6 +24,7 @@ public class CliInstallKindTests
         CliInstallKindDetector.BaseDirectoryForTests = null;
         CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
         CliInstallKindDetector.IsLinuxForTests = null;
+        UpdateCommand.PackageToolExistsForTests = null;
     }
 
     [TestMethod]
@@ -223,7 +224,7 @@ public class CliInstallKindTests
         }
         else if (rpmTool.EndsWith("yum", StringComparison.Ordinal))
         {
-            CollectionAssert.Contains(rpmArgs, "install");
+            CollectionAssert.Contains(rpmArgs, "downgrade");
         }
         else if (rpmTool.EndsWith("zypper", StringComparison.Ordinal))
         {
@@ -248,5 +249,111 @@ public class CliInstallKindTests
         // apt always passes --allow-downgrades: it is a no-op on an upgrade.
         Assert.IsFalse(debArgs.Any(a => a.Contains("downgrade", StringComparison.Ordinal)
                                         && debTool.EndsWith("dpkg", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void PackageInstall_YumDowngrade_UsesTheDowngradeSubcommand()
+    {
+        UpdateCommand.PackageToolExistsForTests = path => path.EndsWith("/yum", StringComparison.Ordinal);
+
+        var (downTool, downArgs) = UpdateCommand.PackageInstallCommand(
+            CliInstallKind.Rpm, "/tmp/a.rpm", downgrade: true);
+        Assert.AreEqual("/usr/bin/yum", downTool);
+        CollectionAssert.Contains(downArgs, "downgrade");
+        CollectionAssert.DoesNotContain(downArgs, "install");
+
+        var (upTool, upArgs) = UpdateCommand.PackageInstallCommand(
+            CliInstallKind.Rpm, "/tmp/a.rpm", downgrade: false);
+        Assert.AreEqual("/usr/bin/yum", upTool);
+        CollectionAssert.Contains(upArgs, "install");
+        CollectionAssert.DoesNotContain(upArgs, "downgrade");
+    }
+
+    [TestMethod]
+    public void DetectExternalManager_UsesChocolateyInstallWhenThePathHasNoChocolateySegment()
+    {
+        var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        try
+        {
+            Environment.SetEnvironmentVariable("ChocolateyInstall", @"D:\tools\custom-choco");
+            Assert.AreEqual(
+                CliInstallKind.Chocolatey,
+                CliInstallKindDetector.DetectExternalManager(@"D:\tools\custom-choco\lib\titanium-cli\tools"));
+            Assert.IsNull(
+                CliInstallKindDetector.DetectExternalManager(@"D:\tools\custom-choco\bin"));
+
+            Environment.SetEnvironmentVariable("ChocolateyInstall", null);
+            Assert.IsNull(
+                CliInstallKindDetector.DetectExternalManager(@"D:\tools\custom-choco\lib\titanium-cli\tools"));
+            Assert.AreEqual(
+                CliInstallKind.Chocolatey,
+                CliInstallKindDetector.DetectExternalManager(@"C:\ProgramData\chocolatey\lib\titanium-cli\tools"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ChocolateyInstall", previous);
+        }
+    }
+
+    [TestMethod]
+    public void OwnershipProbe_MissingTool_IsNotOwned()
+    {
+        var missing = Path.Combine(Path.GetTempPath(), "twp-no-dpkg-" + Guid.NewGuid().ToString("N"));
+        Assert.IsFalse(CliInstallKindDetector.RunOwnershipProbe(missing, [], 1_000));
+    }
+
+    [TestMethod]
+    public void OwnershipProbe_ExitCode_IsTheOwnershipAnswer()
+    {
+        var (tool, okArgs, failArgs) = OwnershipShell();
+        Assert.IsTrue(CliInstallKindDetector.RunOwnershipProbe(tool, okArgs, 5_000));
+        Assert.IsFalse(CliInstallKindDetector.RunOwnershipProbe(tool, failArgs, 5_000));
+    }
+
+    [TestMethod]
+    public void OwnershipProbe_HungQuery_IsKilledAndReportedUndecided()
+    {
+        var (tool, args) = HungOwnershipShell();
+        var started = DateTime.UtcNow;
+        var ex = Assert.ThrowsException<PackageOwnershipUndecidedException>(() =>
+            CliInstallKindDetector.RunOwnershipProbe(tool, args, 400));
+        Assert.IsTrue(DateTime.UtcNow - started < TimeSpan.FromSeconds(8), "a hung probe must be killed");
+        StringAssert.Contains(ex.Message, "did not finish");
+        StringAssert.Contains(ex.Message, "Refusing to replace");
+    }
+
+    [TestMethod]
+    public void Detect_WhenThePackageQueryDoesNotFinish_DoesNotFallThroughToZip()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = _ =>
+            throw new PackageOwnershipUndecidedException("dpkg-query");
+
+        var ex = Assert.ThrowsException<PackageOwnershipUndecidedException>(() => CliInstallKindDetector.Detect());
+        StringAssert.Contains(ex.Message, "did not finish");
+    }
+
+    private static (string Tool, string[] Ok, string[] Fail) OwnershipShell()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            return (cmd, ["/c", "exit 0"], ["/c", "exit 1"]);
+        }
+
+        return ("/bin/sh", ["-c", "exit 0"], ["-c", "exit 1"]);
+    }
+
+    private static (string Tool, string[] Args) HungOwnershipShell()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            return (cmd, ["/c", "ping", "-n", "30", "127.0.0.1"]);
+        }
+
+        var sleep = File.Exists("/bin/sleep") ? "/bin/sleep" : "/usr/bin/sleep";
+        return (sleep, ["30"]);
     }
 }

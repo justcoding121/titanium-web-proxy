@@ -24,6 +24,8 @@ public class PlusLicenseTests
     [TestCleanup]
     public void Cleanup()
     {
+        CliLicenseNotice.IdentityPathForTests = null;
+        CliLicenseNotice.ResetRecordFailureForTests();
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -196,5 +198,189 @@ public class PlusLicenseTests
             dir = Path.GetDirectoryName(dir);
 
         Assert.IsNotNull(dir, "licenses/" + PlusLicense.LocalFileName + " must exist in the repo");
+    }
+
+    [TestMethod]
+    public void TermsUrl_MatchesThePolyFormNoncommercialText()
+    {
+        Assert.AreEqual("https://polyformproject.org/licenses/noncommercial/1.0.0", PlusLicense.Url);
+        Assert.AreEqual(PlusLicense.Url, PlusLicense.TermsUri.AbsoluteUri);
+
+        var errors = new List<string>();
+        PlusLicense.Evaluate(false, false, false, _ => { }, errors.Add, null);
+        Assert.IsTrue(errors.Exists(l => l.Contains(PlusLicense.Url, StringComparison.Ordinal)),
+            string.Join(" | ", errors));
+    }
+
+    [TestMethod]
+    public void InteractivePrompt_FlushesTheNoticeBeforeAsking()
+    {
+        var flushed = false;
+        var sawFlushBeforeConfirm = false;
+        PlusLicense.Evaluate(
+            acceptFlag: false,
+            alreadyAccepted: false,
+            interactive: true,
+            write: _ => { },
+            writeError: _ => { },
+            confirm: () =>
+            {
+                sawFlushBeforeConfirm = flushed;
+                return true;
+            },
+            flush: () => flushed = true);
+
+        Assert.IsTrue(sawFlushBeforeConfirm, "the notice must be flushed before the [y/N] prompt");
+    }
+
+    [TestMethod]
+    public void InteractivePrompt_WritesTermsBeforeTheQuestion()
+    {
+        var stdout = new StringWriter();
+        var previousOut = Console.Out;
+        var previousIn = Console.In;
+        try
+        {
+            Console.SetOut(TextWriter.Synchronized(stdout));
+            Console.SetIn(new StringReader("y\n"));
+            var decision = PlusLicense.Evaluate(
+                acceptFlag: false,
+                alreadyAccepted: false,
+                interactive: true,
+                write: AsyncConsole.WriteLine,
+                writeError: _ => { },
+                confirm: PlusLicense.Confirm,
+                flush: AsyncConsole.Flush);
+
+            Assert.IsTrue(decision.Proceed);
+            Assert.IsTrue(decision.Recorded);
+            var text = stdout.ToString();
+            var terms = text.IndexOf("PolyForm", StringComparison.Ordinal);
+            var prompt = text.IndexOf("[y/N]", StringComparison.Ordinal);
+            Assert.IsTrue(terms >= 0, text);
+            Assert.IsTrue(prompt > terms, text);
+        }
+        finally
+        {
+            Console.SetOut(previousOut);
+            Console.SetIn(previousIn);
+        }
+    }
+
+    [TestMethod]
+    public void Record_LeavesACorruptIdentityFileUntouched()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_identity)!);
+        const string corrupt = "{ not json, \"tag\":\"8.0.11\", \"channel\":\"stable\" }";
+        File.WriteAllText(_identity, corrupt);
+
+        PlusLicense.Record(_identity);
+        CliLicenseNotice.Record(_identity);
+
+        Assert.AreEqual(corrupt, File.ReadAllText(_identity));
+        Assert.AreEqual(0, Directory.GetFiles(Path.GetDirectoryName(_identity)!, "*.tmp").Length);
+    }
+
+    [TestMethod]
+    public void Record_LeavesANonObjectIdentityFileUntouched()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_identity)!);
+        File.WriteAllText(_identity, "[\"tag\"]");
+
+        PlusLicense.Record(_identity);
+
+        Assert.AreEqual("[\"tag\"]", File.ReadAllText(_identity));
+    }
+
+    [TestMethod]
+    public void Record_WritesAtomicallyAndKeepsExistingKeys()
+    {
+        var parent = Path.GetDirectoryName(_identity)!;
+        Assert.IsFalse(Directory.Exists(parent));
+
+        PlusLicense.Record(_identity);
+
+        Assert.IsTrue(PlusLicense.IsAccepted(_identity));
+        Assert.AreEqual(0, Directory.GetFiles(parent, "*.tmp").Length);
+        var text = File.ReadAllText(_identity);
+        StringAssert.Contains(text, PlusLicense.CurrentVersion);
+
+        CliLicenseNotice.Record(_identity);
+        Assert.IsTrue(CliLicenseNotice.IsRecorded(_identity));
+        Assert.IsTrue(PlusLicense.IsAccepted(_identity), "the CLI notice must not drop Plus acceptance");
+        Assert.AreEqual(0, Directory.GetFiles(parent, "*.tmp").Length);
+    }
+
+    [TestMethod]
+    public void ShowOnce_RemembersAnIoFailureAndDoesNotSpam()
+    {
+        CliLicenseNotice.ResetRecordFailureForTests();
+        var blocker = Path.Combine(_root, "not-a-directory");
+        File.WriteAllText(blocker, "x");
+        var identity = Path.Combine(blocker, "installed-release.json");
+        var lines = new List<string>();
+
+        CliLicenseNotice.ShowOnce(lines.Add, identity);
+        CliLicenseNotice.ShowOnce(lines.Add, identity);
+
+        Assert.AreEqual(1, lines.Count, "a failed record must not print the notice again in this process");
+        StringAssert.Contains(lines[0], "AS IS");
+        Assert.AreEqual("x", File.ReadAllText(blocker));
+        CliLicenseNotice.ResetRecordFailureForTests();
+    }
+
+    [TestMethod]
+    public async Task Program_PutsTheNoticeOnStderrAndStillExitsWithTheCommandCode()
+    {
+        CliLicenseNotice.ResetRecordFailureForTests();
+        var previous = CliLicenseNotice.IdentityPathForTests;
+        var identity = Path.Combine(_root, "cli-notice", "installed-release.json");
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var previousOut = Console.Out;
+        var previousErr = Console.Error;
+        try
+        {
+            CliLicenseNotice.IdentityPathForTests = identity;
+            await AsyncConsole.FlushAsync();
+            Console.SetOut(TextWriter.Synchronized(stdout));
+            Console.SetError(TextWriter.Synchronized(stderr));
+
+            var code = await Program.Main(["version"]);
+            await AsyncConsole.FlushAsync();
+
+            Assert.AreEqual(0, code);
+            var outText = stdout.ToString();
+            var errText = stderr.ToString();
+            StringAssert.Contains(outText, "Cli:");
+            Assert.IsFalse(outText.Contains("AS IS", StringComparison.Ordinal), outText);
+            StringAssert.Contains(errText, "AS IS");
+            Assert.IsTrue(CliLicenseNotice.IsRecorded(identity));
+
+            var again = await Program.Main(["version"]);
+            await AsyncConsole.FlushAsync();
+            Assert.AreEqual(0, again);
+            Assert.AreEqual(1, Count(stderr.ToString(), "This notice is shown once"));
+        }
+        finally
+        {
+            Console.SetOut(previousOut);
+            Console.SetError(previousErr);
+            CliLicenseNotice.IdentityPathForTests = previous;
+            CliLicenseNotice.ResetRecordFailureForTests();
+        }
+    }
+
+    private static int Count(string text, string token)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(token, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += token.Length;
+        }
+
+        return count;
     }
 }

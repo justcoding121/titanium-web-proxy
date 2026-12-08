@@ -21,10 +21,20 @@ internal static class CliLicenseNotice
     ///     The identity file shared with update and Plus acceptance. An update must keep
     ///     <c>cliLicenseVersion</c> or this notice would return after every upgrade.
     /// </summary>
-    internal static string IdentityPath { get; } = Path.Combine(
+    internal static string IdentityPath => IdentityPathForTests ?? DefaultIdentityPath;
+
+    /// <summary>Test hook so a run does not read or write the real per-user identity file.</summary>
+    internal static string? IdentityPathForTests { get; set; }
+
+    private static readonly string DefaultIdentityPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TitaniumCli",
         "installed-release.json");
+
+    private static readonly JsonSerializerOptions IdentityJson = new() { WriteIndented = true };
+
+    /// <summary>Set when recording failed with an I/O error, so this process does not print the notice again.</summary>
+    private static int _recordFailure;
 
     /// <summary>Short form of the MIT warranty disclaimer. The LICENSE file remains the full text.</summary>
     internal const string Notice =
@@ -32,11 +42,14 @@ internal static class CliLicenseNotice
         "In no event shall the authors or copyright holders be liable for any claim, damages, or other liability arising from the software or the use of the software. " +
         "This notice is shown once and again only if these terms change. The full text is the LICENSE file shipped with the CLI.";
 
+    /// <summary>Clears the in-process "already failed to record" flag. Tests only.</summary>
+    internal static void ResetRecordFailureForTests() => Interlocked.Exchange(ref _recordFailure, 0);
+
     /// <summary>Prints <see cref="Notice"/> the first time this terms version has not been recorded.</summary>
     internal static void ShowOnce(Action<string> write, string? path = null)
     {
         path ??= IdentityPath;
-        if (IsRecorded(path))
+        if (IsRecorded(path) || Volatile.Read(ref _recordFailure) != 0)
             return;
 
         write(Notice);
@@ -46,7 +59,9 @@ internal static class CliLicenseNotice
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // The notice was shown. A later launch tries to record it again.
+            // Remember the failure for this process. The next command in the same process
+            // must not print the notice again, and a new process still tries once.
+            Interlocked.Exchange(ref _recordFailure, 1);
         }
     }
 
@@ -69,19 +84,64 @@ internal static class CliLicenseNotice
 
     internal static void Record(string path)
     {
-        JsonObject root;
+        var root = ReadIdentityObject(path);
+        // Present but unreadable as an identity object: leave every byte in place.
+        if (root is null && File.Exists(path))
+            return;
+
+        root ??= new JsonObject();
+        root["cliLicenseVersion"] = CurrentVersion;
+        WriteAtomic(path, root);
+    }
+
+    /// <summary>
+    ///     The identity object, or null when the file is missing or is not a JSON object.
+    ///     I/O failures propagate so the caller can avoid retrying them.
+    /// </summary>
+    internal static JsonObject? ReadIdentityObject(string path)
+    {
+        if (!File.Exists(path))
+            return null;
+
         try
         {
-            root = (File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) as JsonObject : null)
-                   ?? new JsonObject();
+            return JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Writes <paramref name="root"/> via a temp file in the same directory, then replaces the target.</summary>
+    internal static void WriteAtomic(string path, JsonObject root)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(directory))
+            directory = ".";
+
+        Directory.CreateDirectory(directory);
+        var temp = Path.Combine(
+            directory,
+            "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            File.WriteAllText(temp, root.ToJsonString(IdentityJson));
+            File.Move(temp, path, overwrite: true);
         }
         catch
         {
-            root = new JsonObject();
-        }
+            try
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The original exception is the one the caller handles.
+            }
 
-        root["cliLicenseVersion"] = CurrentVersion;
-        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            throw;
+        }
     }
 }

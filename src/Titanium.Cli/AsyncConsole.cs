@@ -89,4 +89,10 @@ internal static class AsyncConsole
         Channel.Writer.TryWrite(new Entry { Flush = tcs });
         return tcs.Task;
     }
+
+    /// <summary>
+    ///     Block until queued lines are on the console. Interactive prompts write straight to
+    ///     <see cref="Console.Out"/>, so they call this first and the notice cannot land after the question.
+    /// </summary>
+    public static void Flush() => FlushAsync().GetAwaiter().GetResult();
 }
