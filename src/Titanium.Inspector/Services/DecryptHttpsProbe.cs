@@ -79,6 +79,9 @@ internal static class DecryptHttpsProbe
             var sw = Stopwatch.StartNew();
             Exception? requestError = null;
             HttpResponseMessage? response = null;
+            // The CONNECT is gone before a background TCP lookup can run. Hold the flag across
+            // SendAsync so that short check is labeled with this process without blocking the proxy.
+            interception.NoteOwnProbeActive(true);
             try
             {
                 response = await client.SendAsync(request, linked.Token).ConfigureAwait(false);
@@ -94,6 +97,10 @@ internal static class DecryptHttpsProbe
             catch (AuthenticationException ex)
             {
                 requestError = ex;
+            }
+            finally
+            {
+                interception.NoteOwnProbeActive(false);
             }
 
             while (ReadCaptured(captured) is null && sw.Elapsed < timeout)

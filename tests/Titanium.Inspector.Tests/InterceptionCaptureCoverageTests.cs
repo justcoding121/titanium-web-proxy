@@ -492,29 +492,39 @@ public class InterceptionCaptureCoverageTests
 
         var flags = BindingFlags.NonPublic | BindingFlags.Instance;
         var snap = new SessionSnapshot { Id = 7, Url = "http://x.test/" };
-        var stamp = typeof(InterceptionService).GetMethod(
-            "StampClientProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
-        stamp.Invoke(null, [snap, new Lazy<int>(() => 0)]);
+        var stamp = typeof(InterceptionService).GetMethod("StampClientProcess", flags)!;
+        var lookedUp = 0;
+        var blocking = new Lazy<int>(() =>
+        {
+            lookedUp++;
+            throw new InvalidOperationException("lookup failed");
+        });
+        stamp.Invoke(interception, [snap, blocking]);
+        Assert.AreEqual(0, lookedUp, "CONNECT/BeforeRequest must not evaluate an unresolved process id");
+        Assert.IsFalse(blocking.IsValueCreated);
         Assert.AreEqual(0, snap.ProcessId);
         Assert.IsNull(snap.ProcessName);
-        stamp.Invoke(null, [snap, new Lazy<int>(() => throw new InvalidOperationException("lookup failed"))]);
+        var unresolved = new Lazy<int>(() => int.MaxValue);
+        stamp.Invoke(interception, [snap, unresolved]);
+        Assert.IsFalse(unresolved.IsValueCreated);
         Assert.AreEqual(0, snap.ProcessId);
-        Assert.IsNull(snap.ProcessName);
-        stamp.Invoke(null, [snap, new Lazy<int>(() => int.MaxValue)]);
-        Assert.AreEqual(int.MaxValue, snap.ProcessId);
-        Assert.IsNull(snap.ProcessName);
-        stamp.Invoke(null, [snap, new Lazy<int>(() => Environment.ProcessId)]);
-        Assert.AreEqual(Environment.ProcessId, snap.ProcessId);
-        Assert.AreEqual(System.Diagnostics.Process.GetProcessById(Environment.ProcessId).ProcessName, snap.ProcessName);
         typeof(InterceptionService).GetMethod("ScheduleProcessResolve", flags)!.Invoke(
             interception, [snap, new Lazy<int>(() => 0)]);
 
         var workType = typeof(InterceptionService).GetNestedType("ProcessResolveWork", BindingFlags.NonPublic)!;
         var zero = Activator.CreateInstance(workType, snap, new Lazy<int>(() => 0))!;
         typeof(InterceptionService).GetMethod("ApplyResolvedProcess", flags)!.Invoke(interception, [zero]);
+        Assert.AreEqual(0, snap.ProcessId);
+        var missing = Activator.CreateInstance(workType, snap, new Lazy<int>(() => int.MaxValue))!;
+        typeof(InterceptionService).GetMethod("ApplyResolvedProcess", flags)!.Invoke(interception, [missing]);
+        Assert.AreEqual(int.MaxValue, snap.ProcessId);
+        Assert.IsNull(snap.ProcessName);
+        snap.ProcessId = 0;
+        snap.ProcessName = null;
         var live = Activator.CreateInstance(workType, snap, new Lazy<int>(() => Environment.ProcessId))!;
         typeof(InterceptionService).GetMethod("ApplyResolvedProcess", flags)!.Invoke(interception, [live]);
         Assert.AreEqual(Environment.ProcessId, snap.ProcessId);
+        Assert.AreEqual(System.Diagnostics.Process.GetProcessById(Environment.ProcessId).ProcessName, snap.ProcessName);
         typeof(InterceptionService).GetMethod("ApplyResolvedProcess", flags)!.Invoke(interception, [live]);
     }
 
