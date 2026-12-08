@@ -451,11 +451,10 @@ internal static class WindowsMsiProduct
         if (string.IsNullOrEmpty(processPath) || products.Count == 0)
             return null;
 
-        foreach (var product in products.Where(product =>
-                     ProcessIsUnderInstallLocation(processPath, product.InstallLocation)))
-        {
-            return product.Code;
-        }
+        var located = products.FirstOrDefault(product =>
+            ProcessIsUnderInstallLocation(processPath, product.InstallLocation));
+        if (located.Code is not null)
+            return located.Code;
 
         if (!portableFolder
             && products.Count == 1
