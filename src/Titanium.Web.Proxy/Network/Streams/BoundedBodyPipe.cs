@@ -86,7 +86,7 @@ internal sealed class BoundedBodyPipe : IDisposable
     /// </summary>
     private const int MaxPooledPerShape = 8;
 
-    private static readonly object PoolGate = new();
+    private static readonly Lock PoolGate = new();
 
     private static readonly Dictionary<(long Pause, long Resume), Stack<Pipe>> PipePool = new();
 
@@ -179,41 +179,62 @@ internal sealed class BoundedBodyPipe : IDisposable
     /// </summary>
     internal ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (maxBytes > 0)
+        // Hold the lease across the flush, including the incomplete path. Dispose pools the pipe
+        // only when the last lease exits, so Reset cannot run under this write.
+        EnterOperation();
+        var releaseOnReturn = true;
+        try
         {
-            var newTotal = totalWritten + buffer.Length;
-            if (newTotal > maxBytes)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+
+            if (maxBytes > 0)
             {
-                var ex = new BodySizeLimitExceededException(
-                    $"Body byte count {newTotal:N0} exceeds the limit of {maxBytes:N0}.");
-                pipe.Writer.Complete(ex);
-                return ValueTask.FromException(ex);
+                var newTotal = totalWritten + buffer.Length;
+                if (newTotal > maxBytes)
+                {
+                    var ex = new BodySizeLimitExceededException(
+                        $"Body byte count {newTotal:N0} exceeds the limit of {maxBytes:N0}.");
+                    pipe.Writer.Complete(ex);
+                    return ValueTask.FromException(ex);
+                }
             }
-        }
 
-        var flushVt = pipe.Writer.WriteAsync(buffer, cancellationToken);
-        if (flushVt.IsCompletedSuccessfully)
+            var flushVt = pipe.Writer.WriteAsync(buffer, cancellationToken);
+            if (flushVt.IsCompletedSuccessfully)
+            {
+                var result = flushVt.Result;
+                totalWritten += buffer.Length;
+                if (result.IsCanceled)
+                    return ValueTask.FromException(new OperationCanceledException(cancellationToken));
+                return default;
+            }
+
+            releaseOnReturn = false;
+            return WriteAsyncSlow(flushVt, buffer.Length, cancellationToken);
+        }
+        finally
         {
-            var result = flushVt.Result;
-            totalWritten += buffer.Length;
-            if (result.IsCanceled)
-                return ValueTask.FromException(new OperationCanceledException(cancellationToken));
-            return default;
+            if (releaseOnReturn)
+                ExitOperation();
         }
-
-        return WriteAsyncSlow(flushVt, buffer.Length, cancellationToken);
     }
 
     private async ValueTask WriteAsyncSlow(ValueTask<FlushResult> flushVt, int byteCount,
         CancellationToken cancellationToken)
     {
-        var result = await flushVt.ConfigureAwait(false);
-        totalWritten += byteCount;
-        if (result.IsCanceled)
-            throw new OperationCanceledException(cancellationToken);
+        try
+        {
+            var result = await flushVt.ConfigureAwait(false);
+            totalWritten += byteCount;
+            if (result.IsCanceled)
+                throw new OperationCanceledException(cancellationToken);
+        }
+        finally
+        {
+            ExitOperation();
+        }
     }
 
     /// <summary>
@@ -221,7 +242,25 @@ internal sealed class BoundedBodyPipe : IDisposable
     ///     <see cref="PipeReader.ReadAsync"/> return with <c>IsCompleted=true</c>
     ///     after draining all remaining data.
     /// </summary>
-    internal void CompleteWriter(Exception? exception = null) => pipe.Writer.Complete(exception);
+    internal void CompleteWriter(Exception? exception = null)
+    {
+        EnterOperation();
+        try
+        {
+            if (Volatile.Read(ref disposed) != 0)
+                return;
+
+            pipe.Writer.Complete(exception);
+        }
+        catch (InvalidOperationException)
+        {
+            // Dispose or a size-limit fault already completed the writer.
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
 
     /// <summary>
     ///     Signals that the consumer has finished reading. The producer will observe

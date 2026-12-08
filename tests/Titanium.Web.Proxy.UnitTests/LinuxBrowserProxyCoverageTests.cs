@@ -69,6 +69,59 @@ public class LinuxBrowserProxyCoverageTests
     }
 
     [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_NamedHome_DoesNotMutateProcessGlobals()
+    {
+        var other = Path.Combine(Path.GetTempPath(), "twp-ca-home-" + Guid.NewGuid().ToString("N"));
+        var otherManaged = Path.Combine(other, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(otherManaged);
+        var otherPolicy = Path.Combine(otherManaged, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(otherPolicy, "{}");
+
+        var keptDir = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(keptDir);
+        var keptPolicy = Path.Combine(keptDir, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(keptPolicy, "{}");
+
+        var homeBefore = CoverageOs.HomeForTests;
+        var linuxBefore = CoverageOs.TreatAsLinuxForTests;
+        var mutated = 0;
+        var done = 0;
+        var sampler = Task.Run(() =>
+        {
+            while (Volatile.Read(ref done) == 0)
+            {
+                if (!string.Equals(CoverageOs.HomeForTests, homeBefore, StringComparison.Ordinal)
+                    || CoverageOs.TreatAsLinuxForTests != linuxBefore)
+                    Interlocked.Exchange(ref mutated, 1);
+            }
+        });
+
+        try
+        {
+            Assert.IsTrue(CertificateManager.RemoveLinuxBrowserCaPolicy(other));
+        }
+        finally
+        {
+            Volatile.Write(ref done, 1);
+            sampler.GetAwaiter().GetResult();
+            try
+            {
+                Directory.Delete(other, recursive: true);
+            }
+            catch
+            {
+                // best-effort scratch cleanup
+            }
+        }
+
+        Assert.AreEqual(0, mutated);
+        Assert.AreEqual(homeBefore, CoverageOs.HomeForTests);
+        Assert.AreEqual(linuxBefore, CoverageOs.TreatAsLinuxForTests);
+        Assert.IsFalse(File.Exists(otherPolicy));
+        Assert.IsTrue(File.Exists(keptPolicy));
+    }
+
+    [TestMethod]
     public void RemoveLinuxBrowserCaPolicy_WithoutAHome_LeavesANonLinuxHostAlone()
     {
         if (OperatingSystem.IsLinux())

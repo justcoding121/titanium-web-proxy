@@ -101,6 +101,38 @@ public class UnixCertificateTrustTests
     }
 
     [TestMethod]
+    public void LinuxElevation_PasswordlessProbeTargetsTheCommandNotTrue()
+    {
+        var allowed = new FakeProcessRunner { DefaultSuccess = false };
+        allowed.When("sudo", "-n -l -- dnf", "/usr/bin/dnf install -y nss-tools\n");
+        Assert.IsTrue(OsElevationPrompt.HasPasswordlessSudoFor(allowed, "dnf", "install -y nss-tools"));
+
+        var trueOnly = new FakeProcessRunner { DefaultSuccess = false };
+        trueOnly.When("sudo", "-n true", "");
+        Assert.IsFalse(OsElevationPrompt.HasPasswordlessSudoFor(trueOnly, "apt-get", "install -y libnss3-tools"));
+        Assert.AreEqual(1, trueOnly.Commands.Count);
+        StringAssert.Contains(trueOnly.Commands[0], "-n -l --");
+        StringAssert.Contains(trueOnly.Commands[0], "apt-get");
+        Assert.IsFalse(trueOnly.Commands[0].Contains("-n true", StringComparison.Ordinal));
+
+        var prompt = new OsElevationPrompt(trueOnly);
+        var denied = prompt.RunLinuxElevated("apt-get", "install -y libnss3-tools");
+        Assert.IsNotNull(denied);
+        Assert.IsTrue(trueOnly.Commands.Exists(c => c.StartsWith("pkexec ", StringComparison.Ordinal)));
+
+        var passwordless = new FakeProcessRunner { DefaultSuccess = false };
+        passwordless.When("sudo", "-n -l -- apt-get", "/usr/bin/apt-get install -y libnss3-tools\n");
+        passwordless.When("sudo", "-n apt-get", "");
+        var elevated = new OsElevationPrompt(passwordless).RunLinuxElevated("apt-get", "install -y libnss3-tools");
+        Assert.IsNotNull(elevated);
+        Assert.IsTrue(elevated!.Succeeded);
+        Assert.IsTrue(passwordless.Commands.Exists(c =>
+            c.StartsWith("sudo -n ", StringComparison.Ordinal) &&
+            c.Contains("apt-get", StringComparison.Ordinal) &&
+            !c.Contains("-l", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public void LinuxElevation_PolkitPathDisablesTheTextAgent()
     {
         // Debian/Ubuntu (apt-get) and Fedora (dnf) share this launch. The text agent

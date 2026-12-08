@@ -262,13 +262,13 @@ public partial class ProxyServer
         {
             bridgeTask = RunHttp2ToHttp11BridgeRoundTripAsync(sessionArgs, ctx.StreamId, ctx.ConnectionState,
                 ctx.ClientStream, new Http11BridgeOrigin(remoteHostName, remotePort, connectHost, connectPort),
-                streamState.Cancellation.Token, requestBodyChannel);
+                streamState.Cancellation.Token, requestBodyChannel, streamState);
         }
         else
         {
             bridgeTask = RunHttp2ToHttp11BridgeRoundTripAsync(sessionArgs, ctx.StreamId, ctx.ConnectionState,
                     ctx.ClientStream, new Http11BridgeOrigin(remoteHostName, remotePort, connectHost, connectPort),
-                    streamState.Cancellation.Token, requestBodyChannel)
+                    streamState.Cancellation.Token, requestBodyChannel, streamState)
                 .ContinueWith(t =>
                 {
                     if (t.IsFaulted)
@@ -304,7 +304,8 @@ public partial class ProxyServer
 
     private async Task RunHttp2ToHttp11BridgeRoundTripAsync(SessionEventArgs sessionArgs, int streamId,
         Http2ConnectionState connectionState, System.IO.Stream clientStream, Http11BridgeOrigin origin,
-        CancellationToken streamToken, Channel<(byte[] Buffer, int Length)>? requestBodyChannel)
+        CancellationToken streamToken, Channel<(byte[] Buffer, int Length)>? requestBodyChannel,
+        Http2StreamState streamState)
     {
         // A reused (pooled keep-alive) origin connection may have been closed by the origin while idle; the
         // first attempt then fails with RetryableServerConnectionException before any response byte exists.
@@ -312,7 +313,7 @@ public partial class ProxyServer
         // Stream CTS is cancelled on RST_STREAM and when the connection tears down, so the connection token
         // is not linked here (a linked source was one allocation per in-flight stream).
         var result = await RunHttp2ToHttp11BridgeAttemptAsync(sessionArgs, streamId, connectionState, clientStream,
-            new Http11BridgeAttempt(origin, requestBodyChannel, AllowReplay: true), streamToken);
+            new Http11BridgeAttempt(origin, requestBodyChannel, AllowReplay: true), streamToken, streamState);
 
         // A stale-socket replay happens at most once (AllowReplay is off afterwards). Status replays are
         // bounded by the retry policy, which refuses once its attempts are spent.
@@ -345,7 +346,8 @@ public partial class ProxyServer
                 }
 
                 result = await RunHttp2ToHttp11BridgeAttemptAsync(sessionArgs, streamId, connectionState,
-                    clientStream, new Http11BridgeAttempt(next, requestBodyChannel, AllowReplay: false), streamToken);
+                    clientStream, new Http11BridgeAttempt(next, requestBodyChannel, AllowReplay: false), streamToken,
+                    streamState);
             }
         }
         finally
@@ -381,7 +383,7 @@ public partial class ProxyServer
     /// <returns>Why the attempt stopped. <see cref="BridgeAttemptResult.Completed"/> means the client was answered.</returns>
     private async Task<BridgeAttemptResult> RunHttp2ToHttp11BridgeAttemptAsync(SessionEventArgs sessionArgs, int streamId, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Http2ConnectionState connectionState, System.IO.Stream clientStream, Http11BridgeAttempt attempt,
-        CancellationToken streamToken)
+        CancellationToken streamToken, Http2StreamState streamState)
     {
         var remoteHostName = attempt.Origin.RemoteHostName;
         var remotePort = attempt.Origin.RemotePort;
@@ -593,11 +595,20 @@ public partial class ProxyServer
             {
                 if (streamRequestBody && requestBodyChannel is { } bodyChannel)
                 {
+                    // The pump is the single reader. Reset and protocol-error teardown also drain this
+                    // channel; claiming first keeps those paths from TryRead-ing alongside the pump.
+                    if (!streamState.TryClaimRequestBodyReader())
+                    {
+                        sessionArgs.HttpClient.CloseServerConnection = true;
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+
                     // One write per frame, plus the terminator on the final write: an 8 KiB DATA cadence would
                     // otherwise cost a writer call per frame and two more for the terminator.
                     var bodyWriter = new Helpers.BodyStreamWriter(connection.Stream, request.IsChunked);
                     var written = await bodyWriter.PumpAsync(bodyChannel.Reader,
-                        request.HasTrailingHeaders ? request.TrailingHeaders : null, cancellationToken);
+                        request.HasTrailingHeaders ? request.TrailingHeaders : null, cancellationToken,
+                        bodyChannel.Writer);
 
                     // Declared Content-Length must match bytes actually streamed; a short body would leave
                     // the H1 origin waiting and desync the pooled keep-alive socket.
@@ -751,31 +762,13 @@ public partial class ProxyServer
                         // immediately after; the hooked branch stores it on Response.Body, where a
                         // BeforeResponse/AfterResponse handler can still read it, so that branch keeps a
                         // private array.
-                        var usePooledBody = sessionArgs.IsFastPath;
-                        bodyBytes = usePooledBody
-                            ? ArrayPool<byte>.Shared.Rent(bodyLength)
-                            : new byte[bodyLength];
-                        var offset = 0;
-                        while (offset < bodyLength)
-                        {
-                            var read = await originConnection.Stream.ReadAsync(
-                                bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken);
-                            if (read == 0)
-                                break;
-                            offset += read;
-                        }
-
-                        if (offset != bodyLength)
-                        {
-                            if (usePooledBody) ArrayPool<byte>.Shared.Return(bodyBytes);
-                            // Short read: do not pool — framing is ambiguous. Nothing has reached the client
-                            // yet, so fail the exchange (clean 502 below) instead of rewriting the length and
-                            // presenting a truncated body as a complete response.
-                            throw new IOException(
-                                $"Origin response body ended after {offset} of {bodyLength} declared bytes.");
-                        }
-
-                        if (usePooledBody) rentedBody = bodyBytes;
+                        // Pooled rentals are returned if ReadAsync throws or the origin ends short, before
+                        // ownership moves to eagerWireBodyRented.
+                        var readBody = await ReadEagerOriginBodyAsync(
+                            originConnection.Stream, bodyLength, sessionArgs.IsFastPath, cancellationToken);
+                        bodyBytes = readBody.Buffer;
+                        if (readBody.Pooled)
+                            rentedBody = bodyBytes;
                     }
 
                     response.HttpVersion = clientHttpVersion;
@@ -1603,6 +1596,48 @@ public partial class ProxyServer
     /// </summary>
     private static int EagerBufferBodyThreshold(int maxBufferedBodyBytes) =>
         Math.Min(64 * 1024, Math.Max(0, maxBufferedBodyBytes));
+
+    /// <summary>
+    ///     Reads <paramref name="bodyLength"/> origin bytes. When <paramref name="usePooledBody"/> is set,
+    ///     the <see cref="ArrayPool{T}.Shared"/> rental is returned if <see cref="Stream.ReadAsync"/> throws
+    ///     or the origin ends before the declared length. On success the caller owns the buffer.
+    /// </summary>
+    internal static async Task<(byte[] Buffer, bool Pooled)> ReadEagerOriginBodyAsync(
+        Stream origin, int bodyLength, bool usePooledBody, CancellationToken cancellationToken)
+    {
+        var bodyBytes = usePooledBody
+            ? ArrayPool<byte>.Shared.Rent(bodyLength)
+            : new byte[bodyLength];
+        var returnToPool = usePooledBody;
+        try
+        {
+            var offset = 0;
+            while (offset < bodyLength)
+            {
+                var read = await origin.ReadAsync(bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken)
+                    .ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                offset += read;
+            }
+
+            if (offset != bodyLength)
+            {
+                // Short read: do not pool — framing is ambiguous. Nothing has reached the client
+                // yet, so fail the exchange instead of rewriting the length.
+                throw new IOException(
+                    $"Origin response body ended after {offset} of {bodyLength} declared bytes.");
+            }
+
+            returnToPool = false;
+            return (bodyBytes, usePooledBody);
+        }
+        finally
+        {
+            if (returnToPool)
+                ArrayPool<byte>.Shared.Return(bodyBytes);
+        }
+    }
 
     private static bool TryParseHttp11StatusLine(string? line, out int statusCode)
     {

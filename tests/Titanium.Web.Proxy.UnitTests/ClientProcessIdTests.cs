@@ -197,4 +197,56 @@ public class LinuxProcNetTcpTests
             }
         }
     }
+
+    [TestMethod]
+    public void TryFindPreferredInode_PrefersEstablishedOverTimeWait()
+    {
+        const string table = """
+            sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+             0: 0100007F:1F90 00000000:0000 06 00000000:00000000 00:00000000 00000000     0        0 111 1 0000000000000000 100 0 0 10 0
+             1: 0100007F:1F90 0200007F:0050 01 00000000:00000000 00:00000000 00000000     0        0 222 1 0000000000000000 100 0 0 10 0
+            """;
+
+        Assert.IsTrue(LinuxProcNetTcp.TryFindPreferredInode(table, 0x1F90, out var inode, out var live));
+        Assert.AreEqual(222L, inode);
+        Assert.IsTrue(live);
+        Assert.IsTrue(LinuxProcNetTcp.IsLiveTcpState(0x01));
+        Assert.IsFalse(LinuxProcNetTcp.IsLiveTcpState(0x06));
+        Assert.IsFalse(LinuxProcNetTcp.IsLiveTcpState(0x07));
+    }
+
+    [TestMethod]
+    public void ResolveLinuxProcessId_UsesTheOtherTableOnlyWhenThePreferredTableHasNoLiveRow()
+    {
+        const string timeWaitV4 = """
+            sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+             0: 0100007F:0050 00000000:0000 06 00000000:00000000 00:00000000 00000000     0        0 10 1 0000000000000000 100 0 0 10 0
+            """;
+        const string establishedV6 = """
+            sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+             0: 00000000000000000000000000000001:0050 00000000000000000000000000000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 77 1 0000000000000000 100 0 0 10 0
+            """;
+
+        long walked = 0;
+        var pid = TcpHelper.ResolveLinuxProcessId(80, timeWaitV4, establishedV6, inode =>
+        {
+            walked = inode;
+            return 4242;
+        });
+        Assert.AreEqual(77L, walked);
+        Assert.AreEqual(4242, pid);
+
+        walked = 0;
+        var primaryLive = TcpHelper.ResolveLinuxProcessId(80, establishedV6, timeWaitV4, inode =>
+        {
+            walked = inode;
+            return 7;
+        });
+        Assert.AreEqual(77L, walked);
+        Assert.AreEqual(7, primaryLive);
+
+        var onlyClosed = TcpHelper.ResolveLinuxProcessId(80, timeWaitV4, null, inode => (int)inode);
+        Assert.AreEqual(10, onlyClosed);
+        Assert.AreEqual(0, TcpHelper.ResolveLinuxProcessId(80, null, null, _ => 1));
+    }
 }

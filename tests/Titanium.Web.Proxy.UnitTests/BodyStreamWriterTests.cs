@@ -519,6 +519,29 @@ public class BodyStreamWriterTests
     }
 
     [TestMethod]
+    public async Task PumpAsync_WhenCancelledDuringWrite_ReturnsBuffersStillQueued()
+    {
+        var fake = new RecordingHttpStreamWriter();
+        using var stream = new BodyStreamWriter(fake, isChunked: true);
+        var channel = Channel.CreateUnbounded<(byte[] Buffer, int Length)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var oversized = ArrayPool<byte>.Shared.Rent(BodyStreamWriter.PumpStagingBytes * 2);
+        var queued = ArrayPool<byte>.Shared.Rent(16);
+        queued[0] = 0x5A;
+        Assert.IsTrue(channel.Writer.TryWrite((oversized, oversized.Length)));
+        Assert.IsTrue(channel.Writer.TryWrite((queued, 4)));
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            () => stream.PumpAsync(channel.Reader, null, cts.Token, channel.Writer).AsTask());
+
+        Assert.IsFalse(channel.Reader.TryRead(out _), "queued buffers must be taken and returned");
+        Assert.IsFalse(channel.Writer.TryWrite((queued, 1)), "the pump must complete the writer on the way out");
+    }
+
+    [TestMethod]
     public void FormatChunkFrame_LaysOutHexPayloadAndTerminator()
     {
         var destination = new byte[64];
@@ -600,6 +623,7 @@ public class BodyStreamWriterTests
 
         public ValueTask WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ByteWrites.Add(buffer.AsSpan(offset, count).ToArray());
             return default;
         }

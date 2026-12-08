@@ -40,13 +40,16 @@ internal static partial class UnixCertificateTrust
         "/usr/local/opt/nss/bin/certutil",
     ];
 
-    private static readonly string[] MacBrewCandidates =
-    [
-        Path.Combine(CoverageOs.Home,
-            ".homebrew", "bin", "brew"),
-        "/opt/homebrew/bin/brew",
-        "/usr/local/bin/brew",
-    ];
+    /// <summary>
+    ///     Homebrew binaries, with the user-local path resolved from <see cref="CoverageOs.Home"/>
+    ///     on each lookup. A static array would freeze the home directory at type initialization.
+    /// </summary>
+    internal static IEnumerable<string> MacBrewCandidatePaths()
+    {
+        yield return Path.Combine(CoverageOs.Home, ".homebrew", "bin", "brew");
+        yield return "/opt/homebrew/bin/brew";
+        yield return "/usr/local/bin/brew";
+    }
 
     // User domain only. `dump-trust-settings -d` and `trust-settings-export -d`
     // read the admin trust domain and pop an administrator password dialog on
@@ -490,7 +493,7 @@ internal static partial class UnixCertificateTrust
         if (which is { Succeeded: true } && !string.IsNullOrWhiteSpace(which.StandardOutput))
             return which.StandardOutput.Trim().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0];
 
-        return MacBrewCandidates.FirstOrDefault(File.Exists);
+        return MacBrewCandidatePaths().FirstOrDefault(File.Exists);
     }
 
     private static bool CommandExists(IProcessRunner runner, string name)

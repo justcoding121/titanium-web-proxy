@@ -447,6 +447,33 @@ public class UnixCertificateTrustCoverageTests
             "Friendly CA", cert)!).ToList();
         Assert.IsTrue(names.Count >= 2);
 
+        var firstHome = UnixCertificateTrust.MacBrewCandidatePaths().First();
+        StringAssert.Contains(firstHome, _home);
+        var otherHome = Path.Combine(Path.GetTempPath(), "twp-brew-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(otherHome, ".homebrew", "bin"));
+        var brew = Path.Combine(otherHome, ".homebrew", "bin", "brew");
+        File.WriteAllText(brew, string.Empty);
+        var saved = CoverageOs.HomeForTests;
+        try
+        {
+            CoverageOs.HomeForTests = otherHome;
+            var resolved = UnixCertificateTrust.MacBrewCandidatePaths().First();
+            Assert.AreEqual(brew, resolved);
+            Assert.AreNotEqual(firstHome, resolved);
+        }
+        finally
+        {
+            CoverageOs.HomeForTests = saved;
+            try
+            {
+                Directory.Delete(otherHome, recursive: true);
+            }
+            catch
+            {
+                // best-effort scratch cleanup
+            }
+        }
+
         Assert.IsTrue((bool)Invoke("VerifyMacSslTrust", [typeof(IProcessRunner), typeof(X509Certificate2)], runner, cert)!);
 
         using var unused = CreateEphemeralRoot();

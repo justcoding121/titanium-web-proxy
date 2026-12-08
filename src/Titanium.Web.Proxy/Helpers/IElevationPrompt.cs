@@ -101,12 +101,27 @@ internal sealed class OsElevationPrompt : IElevationPrompt
             : ("pkexec", "--disable-internal-agent " + command);
     }
 
-    private ProcessRunResult? RunLinuxElevated(string fileName, string arguments)
+    internal ProcessRunResult? RunLinuxElevated(string fileName, string arguments)
     {
-        var passwordless = _runner.Run("sudo", "-n true", timeout: TimeSpan.FromSeconds(5))
-            is { Succeeded: true };
+        var passwordless = HasPasswordlessSudoFor(_runner, fileName, arguments);
         var launch = BuildLinuxElevationCommand(passwordless, fileName, arguments);
         return _runner.Run(launch.FileName, launch.Arguments, timeout: LinuxElevationTimeout);
+    }
+
+    /// <summary>
+    ///     True when <c>sudo -n</c> can run <paramref name="fileName"/> without a password.
+    ///     <c>sudo -n true</c> is not that check: a host may allow passwordless <c>true</c> while the
+    ///     package manager still needs a password, and <c>sudo -n</c> would then fail instead of
+    ///     falling back to the graphical polkit agent. <c>sudo -n -l -- command</c> exits 0 only when
+    ///     sudo can list that command without prompting; the listed text must name the command so an
+    ///     empty success is not treated as permission.
+    /// </summary>
+    internal static bool HasPasswordlessSudoFor(IProcessRunner runner, string fileName, string arguments)
+    {
+        var command = $"{QuoteForProcess(fileName)} {arguments}".TrimEnd();
+        var listed = runner.Run("sudo", "-n -l -- " + command, timeout: TimeSpan.FromSeconds(5));
+        return listed is { Succeeded: true }
+               && listed.StandardOutput.Contains(fileName, StringComparison.Ordinal);
     }
 
     private static string EscapeSingleQuotes(string value) => value.Replace("'", "'\\''");

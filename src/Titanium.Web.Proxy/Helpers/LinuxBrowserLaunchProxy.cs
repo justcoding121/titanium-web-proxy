@@ -521,8 +521,22 @@ internal static class LinuxBrowserLaunchProxy
         if (!CoverageOs.IsLinux)
             return false;
 
+        return RemoveCaCertificatesPolicy(CoverageOs.Home, machinePolicy);
+    }
+
+    /// <summary>
+    ///     Removes <see cref="CaPolicyFileName"/> under <paramref name="home"/> only.
+    ///     Does not read or write <see cref="CoverageOs.HomeForTests"/> or
+    ///     <see cref="CoverageOs.TreatAsLinuxForTests"/>. A named home is already the sandbox,
+    ///     so Windows coverage tests can delete there without pretending the process is Linux.
+    /// </summary>
+    internal static bool RemoveCaCertificatesPolicy(string home, bool machinePolicy = false)
+    {
+        if (string.IsNullOrWhiteSpace(home))
+            return false;
+
         var removed = false;
-        foreach (var dir in PolicyDirectories())
+        foreach (var dir in PolicyDirectories(home))
         {
             if (!machinePolicy && dir.StartsWith("/etc/", StringComparison.Ordinal))
                 continue;
@@ -816,9 +830,11 @@ internal static class LinuxBrowserLaunchProxy
     private static string QuoteDesktopPath(string path) =>
         path.IndexOfAny([' ', '\t', '"', '\'', '<', '>']) >= 0 ? QuoteShellArg(path) : path;
 
-    internal static IEnumerable<string> PolicyDirectories()
+    internal static IEnumerable<string> PolicyDirectories() =>
+        PolicyDirectories(CoverageOs.Home);
+
+    internal static IEnumerable<string> PolicyDirectories(string home)
     {
-        var home = CoverageOs.Home;
         yield return Path.Combine(home, ConfigDirName, "google-chrome", PoliciesManaged, ManagedDirName);
         yield return Path.Combine(home, ConfigDirName, "google-chrome-beta", PoliciesManaged, ManagedDirName);
         yield return Path.Combine(home, ConfigDirName, "google-chrome-unstable", PoliciesManaged, ManagedDirName);

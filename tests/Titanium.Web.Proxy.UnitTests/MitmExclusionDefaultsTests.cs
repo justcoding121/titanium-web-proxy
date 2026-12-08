@@ -65,6 +65,42 @@ public class MitmExclusionDefaultsTests
     }
 
     [TestMethod]
+    public void ShouldDisableSslDecrypt_Merge_DoesNotTreatLoopbackAsADecryptBypass()
+    {
+        Assert.IsFalse(MitmExclusionDefaults.IsBuiltInSslBypass("localhost"));
+        Assert.IsFalse(MitmExclusionDefaults.IsBuiltInSslBypass("127.0.0.1"));
+        Assert.IsFalse(MitmExclusionDefaults.IsBuiltInSslBypass("::1"));
+        Assert.IsFalse(MitmExclusionDefaults.ShouldDisableSslDecrypt("localhost"));
+        Assert.IsFalse(MitmExclusionDefaults.ShouldDisableSslDecrypt(
+            "localhost", null, null, MitmExclusionMode.Merge));
+        Assert.IsFalse(MitmExclusionDefaults.ShouldDisableSslDecrypt(
+            "127.0.0.1", null, null, MitmExclusionMode.Merge));
+        Assert.IsTrue(MitmExclusionDefaults.ShouldDisableSslDecrypt(
+            "login.live.com", null, null, MitmExclusionMode.Merge));
+    }
+
+    [TestMethod]
+    public void BuildProxyOverride_ProxyLoopbackTrue_OmitsExplicitLoopbackHosts()
+    {
+        var settings = MitmExclusionDefaults.CreateSystemProxySettings(proxyLoopback: true);
+        var proxyOverride = settings.BuildProxyOverride("localhost;127.0.0.1;::1;*.corp");
+        StringAssert.StartsWith(proxyOverride, "<-loopback>");
+        foreach (var rule in proxyOverride.Split(';'))
+        {
+            Assert.IsFalse(rule.Equals("localhost", StringComparison.OrdinalIgnoreCase));
+            Assert.IsFalse(rule.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase));
+            Assert.IsFalse(rule.Equals("::1", StringComparison.OrdinalIgnoreCase));
+        }
+
+        StringAssert.Contains(proxyOverride, "*.corp");
+        StringAssert.Contains(proxyOverride, "*.microsoftonline.com");
+
+        var off = new SystemProxySettings { ProxyLoopback = false };
+        off.BypassRules.Add("localhost");
+        Assert.AreEqual("localhost", off.BuildProxyOverride(null));
+    }
+
+    [TestMethod]
     public void ShouldDisableSslDecrypt_Replace_HonorsCallerListOnly()
     {
         Assert.IsFalse(MitmExclusionDefaults.ShouldDisableSslDecrypt(

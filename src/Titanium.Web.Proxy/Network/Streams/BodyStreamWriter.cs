@@ -177,8 +177,13 @@ internal sealed class BodyStreamWriter : Stream
     ///     <see cref="ArrayPool{T}.Shared" />.
     /// </summary>
     /// <returns>The number of body bytes written (excluding chunk framing).</returns>
+    internal ValueTask<long> PumpAsync(Channel<(byte[] Buffer, int Length)> channel,
+        HeaderCollection? trailingHeaders, CancellationToken cancellationToken) =>
+        PumpAsync(channel.Reader, trailingHeaders, cancellationToken, channel.Writer);
+
     internal async ValueTask<long> PumpAsync(ChannelReader<(byte[] Buffer, int Length)> reader,
-        HeaderCollection? trailingHeaders, CancellationToken cancellationToken)
+        HeaderCollection? trailingHeaders, CancellationToken cancellationToken,
+        ChannelWriter<(byte[] Buffer, int Length)>? writer = null)
     {
         var stager = new BodyChunkStager(this, trailingHeaders, cancellationToken);
         try
@@ -188,24 +193,33 @@ internal sealed class BodyStreamWriter : Stream
                 // Everything the producer has already queued becomes one frame and one write.
                 while (reader.TryRead(out var chunk)) await stager.AcceptAsync(chunk);
 
+                // One consumption of the ValueTask. IsCompletedSuccessfully only chooses whether
+                // staged bytes are published before the wait; it does not consume the wait.
                 var more = reader.WaitToReadAsync(cancellationToken);
-                if (more.IsCompletedSuccessfully)
-                {
-                    if (await more) continue;
-                    await stager.FlushAsync(final: true);
-                    return stager.Written;
-                }
+                if (!more.IsCompletedSuccessfully)
+                    await stager.FlushAsync(final: false);
 
-                // The upload is still in flight: publish what is staged now rather than holding it back.
-                await stager.FlushAsync(final: false);
-                if (await more) continue;
+                if (await more)
+                    continue;
+
                 await stager.FlushAsync(final: true);
                 return stager.Written;
             }
         }
         finally
         {
-            stager.Dispose();
+            try
+            {
+                // Unblock a producer still holding a rented buffer, then return anything the
+                // failure or cancellation left in the channel. This pump is the single reader.
+                writer?.TryComplete();
+                while (reader.TryRead(out var leftover))
+                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
+            }
+            finally
+            {
+                stager.Dispose();
+            }
         }
     }
 

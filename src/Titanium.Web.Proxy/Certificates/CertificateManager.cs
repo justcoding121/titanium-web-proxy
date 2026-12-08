@@ -2390,22 +2390,25 @@ public sealed class CertificateManager : IDisposable
     /// <returns>True when a policy file was removed.</returns>
     public static bool RemoveLinuxBrowserCaPolicy(string? home = null)
     {
-        var sandboxed = !string.IsNullOrWhiteSpace(home);
-        // No home means the real profile, which is a Linux trust-store operation. A named home is a
-        // sandbox: uninstall tests run on the Windows coverage host and only delete files under that
-        // directory. TreatAsLinuxForTests lets a test that passes no home opt in explicitly.
-        if (!sandboxed && !RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
-            return false;
-
-        var previousHome = Helpers.CoverageOs.HomeForTests;
-        var previousLinux = Helpers.CoverageOs.TreatAsLinuxForTests;
-        if (sandboxed)
+        // A named home is passed straight through. Assigning CoverageOs.HomeForTests or
+        // TreatAsLinuxForTests here races every other caller that reads those process globals.
+        if (!string.IsNullOrWhiteSpace(home))
         {
-            Helpers.CoverageOs.HomeForTests = home;
-            // RemoveCaCertificatesPolicy refuses to run unless CoverageOs reports Linux.
-            // The named home already bounds the delete, so opt in for this call only.
-            Helpers.CoverageOs.TreatAsLinuxForTests = true;
+            try
+            {
+                return Helpers.LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy(home);
+            }
+            catch (Exception e)
+            {
+                OnRemoveLinuxBrowserCaPolicyException?.Invoke(e);
+                return false;
+            }
         }
+
+        // No home means the real profile, which is a Linux trust-store operation.
+        // TreatAsLinuxForTests lets a test that passes no home opt in explicitly.
+        if (!RunTime.IsLinux && !Helpers.CoverageOs.TreatAsLinuxForTests)
+            return false;
 
         try
         {
@@ -2415,14 +2418,6 @@ public sealed class CertificateManager : IDisposable
         {
             OnRemoveLinuxBrowserCaPolicyException?.Invoke(e);
             return false;
-        }
-        finally
-        {
-            if (sandboxed)
-            {
-                Helpers.CoverageOs.HomeForTests = previousHome;
-                Helpers.CoverageOs.TreatAsLinuxForTests = previousLinux;
-            }
         }
     }
 
