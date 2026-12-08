@@ -128,10 +128,11 @@ internal sealed class ManagerHttpServer : IAsyncDisposable
                 return;
             }
 
-            // Do not pass _stop. Task.Run cancels a delegate that has not started once that
-            // token is signaled, so DisposeAsync's WhenAll throws TaskCanceledException for a
-            // handler that never entered the store. The check above already refuses new work.
-            task = Task.Run(() => HandleAsync(context));
+            // Opt out of _stop explicitly (CancellationToken.None): Task.Run cancels a delegate
+            // that has not started once that token is signaled, so DisposeAsync's WhenAll throws
+            // TaskCanceledException for a handler that never entered the store. The check above
+            // already refuses new work.
+            task = Task.Run(() => HandleAsync(context), CancellationToken.None);
             _inFlight.Add(task);
         }
 
