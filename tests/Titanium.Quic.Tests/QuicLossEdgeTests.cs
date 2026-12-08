@@ -263,6 +263,48 @@ public sealed class QuicLossEdgeTests
         Assert.AreEqual(6034L, grown.CongestionWindow);
     }
 
+    [TestMethod]
+    public void LargeFlightCompactionAndLossDeclarationPreserveExactSurvivorsInLinearTime()
+    {
+        const int total = 4000;
+        var loss = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 0; number < total; number++)
+        {
+            loss.OnPacketSent(QuicPacketKind.OneRtt, number, 100, Now, Payload);
+        }
+
+        // Single-range ACK covering the tail [3995..3999] declares [0..3994] lost by packet threshold (largest >= pn + 3 -> <= 3996,
+        // wait: 3995..3999 are acked, leaving 0..3994 all <= 3999 - 3 = 3996 -> all 3995 lost in one pass).
+        Assert.IsTrue(loss.OnAck(QuicPacketKind.OneRtt, total - 1, TimeSpan.Zero, Range(4), 1, Now));
+        Assert.AreEqual(0, loss.InFlight);
+        Assert.AreEqual(total - 5, loss.DeclaredLost);
+        Assert.AreEqual(total - 5, loss.Pending.Count);
+
+        // Multi-range ACK with gaps over a large flight leaves only unacked packets not yet beyond the packet threshold.
+        var multi = new QuicLossRecovery(new QuicNewReno());
+        for (ulong number = 0; number < 200; number++)
+        {
+            multi.OnPacketSent(QuicPacketKind.OneRtt, number, 10, Now, Payload);
+        }
+
+        // Ack [197..199], gap 196, ack [194..195], gap 193, ack [0..192].
+        // Packet 193 (199 >= 193 + 3) is declared lost; packet 196 (199 >= 196 + 3) is also declared lost -> 0 in flight, 2 lost.
+        QuicAckRange[] ranges =
+        [
+            new QuicAckRange { Length = 2 },         // 197..199
+            new QuicAckRange { Gap = 0, Length = 1 }, // 194..195 (skips 196)
+            new QuicAckRange { Gap = 0, Length = 192 }, // 0..192 (skips 193)
+        ];
+        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, Now));
+        Assert.AreEqual(0, multi.InFlight);
+        Assert.AreEqual(2, multi.DeclaredLost);
+        Assert.AreEqual(2, multi.Pending.Count);
+
+        // A duplicate ACK that acknowledges no new packets must clear Pending rather than replaying earlier retransmits.
+        Assert.IsTrue(multi.OnAck(QuicPacketKind.OneRtt, 199, TimeSpan.Zero, ranges, ranges.Length, Now));
+        Assert.AreEqual(0, multi.Pending.Count, "duplicate ACK must not leave stale Pending retransmits to replay");
+    }
+
     private static QuicAckRange[] Range(ulong length)
     {
         return [new QuicAckRange { Length = length }];

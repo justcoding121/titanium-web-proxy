@@ -364,6 +364,71 @@ public sealed class QuicAckDelayTests
     }
 
     [TestMethod]
+    public void OneAckElicitingPacketIsPiggybackedOnTheNextStreamPacket()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            // Below the threshold of two, so an idle connection sends nothing. The next STREAM packet is the ride.
+            Deliver(client, server, Now, Send(client));
+            Assert.AreEqual(1, server.ApplicationUnacked);
+            Assert.AreEqual(Now + QuicLossRecovery.MaxAckDelay, server.AckDeadline);
+            Assert.AreEqual(0, Poll(server, Now).Count, "one packet does not produce a standalone acknowledgement");
+
+            Assert.AreEqual(Body.Length, server.SendStream(0, Body));
+            Assert.AreEqual(0, server.ApplicationUnacked, "sealing the stream packet clears the outstanding count");
+            Assert.IsNull(server.AckDeadline);
+
+            List<byte[]> sent = Poll(server, Now);
+            Assert.AreEqual(1, sent.Count, "the acknowledgement shares the stream packet");
+            Handle(client, Now, sent[0]);
+            Assert.AreEqual(0, client.BytesInFlight, "the client's packet was acknowledged by the stream packet");
+            Assert.AreEqual(Body.Length, client.ReceivedStream.Length);
+            Assert.AreEqual(0, Poll(server, Now).Count, "no standalone acknowledgement follows");
+            Assert.AreEqual(0, server.ApplicationUnacked);
+        }
+    }
+
+    [TestMethod]
+    public void AFullDatagramStillCarriesASingleOutstandingAcknowledgement()
+    {
+        (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();
+        using (client)
+        using (server)
+        using (certificate)
+        {
+            Deliver(client, server, Now, Send(client));
+            Assert.AreEqual(1, server.ApplicationUnacked);
+
+            // Stream bytes that fill the frame exactly leave no room to append an acknowledgement afterwards. The frame has
+            // to be reserved before the stream bytes, or the acknowledgement waits for a datagram of its own.
+            int overhead = 1 + ClientId.Length + 2 + 16;
+            int header = 4;
+            int data = server.PathMtu - overhead - header;
+            Assert.IsTrue(data > 64, "frame room is " + data);
+            byte[] payload = new byte[data];
+            Assert.AreEqual(data, server.SendStream(0, payload));
+            Assert.AreEqual(0, server.ApplicationUnacked, "the stream packets carried the acknowledgement");
+            Assert.IsNull(server.AckDeadline);
+
+            List<byte[]> sent = Poll(server, Now);
+            Assert.IsTrue(sent.Count is 1 or 2, "the stream staged " + sent.Count + " packets");
+            foreach (byte[] datagram in sent)
+            {
+                Assert.IsTrue(datagram.Length <= server.PathMtu);
+                Handle(client, Now, datagram);
+            }
+
+            Assert.AreEqual(0, client.BytesInFlight, "the client's packet was acknowledged by the stream datagram");
+            Assert.AreEqual(payload.Length, client.ReceivedStream.Length);
+            Assert.AreEqual(0, Poll(server, Now).Count, "no acknowledgement-only datagram follows");
+            Assert.AreEqual(0, server.ApplicationUnacked);
+        }
+    }
+
+    [TestMethod]
     public void AnAcknowledgementRidesInTheNextStreamPacket()
     {
         (QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate) = Connected();

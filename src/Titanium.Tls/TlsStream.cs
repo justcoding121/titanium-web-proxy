@@ -22,10 +22,10 @@ public sealed class TlsStream : Stream
     private readonly bool _batchWrites;
     private readonly bool _leaveInnerOpen;
     private readonly TlsStreamOptions _options;
-    private readonly SemaphoreSlim _readLock = new(1, 1);
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SingleFlightGate _readGate = new();
+    private readonly SingleFlightGate _writeGate = new();
     private byte[]? _encryptStorage;
-    private byte[] _encrypt => _encryptStorage ??= new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength];
+    private byte[] _encrypt => _encryptStorage ??= ArrayPool<byte>.Shared.Rent(MaxRecordLength);
     private const int MaxRecordLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength;
     private const int RecordsPerTransportWrite = 4;
     private const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
@@ -236,7 +236,7 @@ public sealed class TlsStream : Stream
     public async Task ShutdownAsync()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _writeLock.WaitAsync().ConfigureAwait(false);
+        await _writeGate.EnterAsync().ConfigureAwait(false);
         try
         {
             EnsureAuthenticated();
@@ -251,7 +251,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -286,31 +286,59 @@ public sealed class TlsStream : Stream
     public override int Read(Span<byte> buffer)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _readLock.Wait();
+        _readGate.Enter();
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             EnsureAuthenticated();
+            ThrowIfBroken();
             if (buffer.Length == 0)
             {
                 WaitForRecordSync();
                 return 0;
             }
 
-            while (_engine!.PlaintextAvailable == 0)
+            while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
             {
-                if (_readClosed)
+                if (NeedsMoreSocketBytes())
                 {
-                    return 0;
+                    FillSync();
                 }
 
-                PullSync();
+                if (TryConsumeBuffered(buffer, out int produced, out bool control))
+                {
+                    if (control)
+                    {
+                        ApplyDirectControlSync();
+                    }
+
+                    if (produced > 0)
+                    {
+                        return produced;
+                    }
+
+                    if (_engine.PlaintextAvailable > 0)
+                    {
+                        return _engine.ReadPlaintext(buffer);
+                    }
+
+                    continue;
+                }
+
+                PumpOneSync();
+            }
+
+            if (_engine!.PlaintextAvailable == 0)
+            {
+                return 0;
             }
 
             return _engine.ReadPlaintext(buffer);
         }
         finally
         {
-            _readLock.Release();
+            ReleaseInboundIfDrained();
+            _readGate.Exit();
         }
     }
 
@@ -322,18 +350,48 @@ public sealed class TlsStream : Stream
             return ValueTask.FromCanceled<int>(cancellationToken);
         }
 
-        if (buffer.Length > 0 && _authenticated && !_disposed && !_broken && _readLock.Wait(0, CancellationToken.None))
+        if (buffer.Length > 0 && _authenticated && !_disposed && !_broken && _readGate.TryEnter())
         {
             try
             {
-                if (_engine!.PlaintextAvailable > 0)
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                while (_engine!.PlaintextAvailable > 0 || !NeedsMoreSocketBytes())
                 {
-                    return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
+                    if (_readClosed || _engine.State == TlsEngineState.Closed)
+                    {
+                        return new ValueTask<int>(_engine.PlaintextAvailable > 0 ? _engine.ReadPlaintext(buffer.Span) : 0);
+                    }
+
+                    if (_engine.PlaintextAvailable > 0)
+                    {
+                        return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
+                    }
+
+                    if (!TryConsumeBuffered(buffer.Span, out int produced, out bool control))
+                    {
+                        break;
+                    }
+
+                    if (control)
+                    {
+                        ApplyDirectControlSync();
+                    }
+
+                    if (produced > 0)
+                    {
+                        return new ValueTask<int>(produced);
+                    }
+
+                    if (_engine.PlaintextAvailable > 0)
+                    {
+                        return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
+                    }
                 }
             }
             finally
             {
-                _readLock.Release();
+                ReleaseInboundIfDrained();
+                _readGate.Exit();
             }
         }
 
@@ -344,14 +402,15 @@ public sealed class TlsStream : Stream
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _readGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             EnsureAuthenticated();
             ThrowIfBroken();
             while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
             {
-                if (_inboundUsed >= _inboundCount)
+                if (NeedsMoreSocketBytes())
                 {
                     int read;
                     try
@@ -365,6 +424,40 @@ public sealed class TlsStream : Stream
                     }
 
                     NoteSocketRead(read);
+                }
+
+                if (TryConsumeBuffered(buffer.Span, out int produced, out bool control))
+                {
+                    if (control)
+                    {
+                        if (_pull.Bytes.Length > 0)
+                        {
+                            await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (_engine.HasDeferredAlert)
+                        {
+                            await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+                        }
+
+                        NoteReadEvents(_pull);
+                        if (_engine.KeyUpdateResponseNeeded)
+                        {
+                            await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (produced > 0)
+                    {
+                        return produced;
+                    }
+
+                    if (_engine.PlaintextAvailable > 0)
+                    {
+                        return _engine.ReadPlaintext(buffer.Span);
+                    }
+
+                    continue;
                 }
 
                 _pull.Clear();
@@ -386,7 +479,7 @@ public sealed class TlsStream : Stream
                     await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
+                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
                 {
                     int read;
                     try
@@ -412,7 +505,8 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            _readLock.Release();
+            ReleaseInboundIfDrained();
+            _readGate.Exit();
         }
     }
 
@@ -448,14 +542,15 @@ public sealed class TlsStream : Stream
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _writeLock.Wait();
+        _writeGate.Enter();
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             WriteLocked(buffer);
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -477,29 +572,74 @@ public sealed class TlsStream : Stream
             && !_disposed
             && !_broken
             && !_shutdown
-            && _writeLock.Wait(0, CancellationToken.None))
+            && _engine is not null
+            && !_engine.KeyUpdateResponseNeeded
+            && !_engine.WriteKeyUpdateDue
+            && !_engine.SendKeyUpdate
+            && _writeGate.TryEnter())
         {
+            bool release = true;
             try
             {
-                WriteLocked(buffer.Span);
-                return default;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                int written = _engine.ProtectApplication(buffer.Span, _encrypt);
+                ValueTask write;
+                try
+                {
+                    write = _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    _broken = true;
+                    throw;
+                }
+
+                if (write.IsCompletedSuccessfully)
+                {
+                    write.GetAwaiter().GetResult();
+                    return default;
+                }
+
+                release = false;
+                return FinishWriteAsync(write);
             }
             finally
             {
-                _writeLock.Release();
+                if (release)
+                {
+                    ExitWrite();
+                }
             }
         }
 
         return WriteAsyncSlow(buffer, cancellationToken);
     }
 
+    private async ValueTask FinishWriteAsync(ValueTask write)
+    {
+        try
+        {
+            await write.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _broken = true;
+            throw;
+        }
+        finally
+        {
+            ExitWrite();
+        }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private async ValueTask WriteAsyncSlow(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _writeGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             EnsureAuthenticated();
             if (_shutdown)
             {
@@ -538,7 +678,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -571,7 +711,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(batch);
+            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
         }
     }
 
@@ -623,14 +763,13 @@ public sealed class TlsStream : Stream
                 await _inner.DisposeAsync().ConfigureAwait(false);
             }
 
-            await _readLock.WaitAsync().ConfigureAwait(false);
-            await _writeLock.WaitAsync().ConfigureAwait(false);
+            await _readGate.EnterAsync().ConfigureAwait(false);
+            await _writeGate.EnterAsync().ConfigureAwait(false);
             _engine?.Dispose();
             ReleaseInbound();
-            _readLock.Release();
-            _writeLock.Release();
-            _readLock.Dispose();
-            _writeLock.Dispose();
+            ReturnEncrypt();
+            _writeGate.Exit();
+            _readGate.Exit();
         }
 
         await base.DisposeAsync().ConfigureAwait(false);
@@ -647,14 +786,13 @@ public sealed class TlsStream : Stream
                 _inner.Dispose();
             }
 
-            _readLock.Wait();
-            _writeLock.Wait();
+            _readGate.Enter();
+            _writeGate.Enter();
             _engine?.Dispose();
             ReleaseInbound();
-            _readLock.Release();
-            _writeLock.Release();
-            _readLock.Dispose();
-            _writeLock.Dispose();
+            ReturnEncrypt();
+            _writeGate.Exit();
+            _readGate.Exit();
         }
 
         base.Dispose(disposing);
@@ -882,7 +1020,7 @@ public sealed class TlsStream : Stream
                     ReleaseInbound();
                 }
 
-                _encryptStorage = null;
+                ReturnEncrypt();
             }
 
             return;
@@ -894,11 +1032,11 @@ public sealed class TlsStream : Stream
         }
     }
 
-    private ReadOnlySpan<byte> Unconsumed()
+    private Span<byte> Unconsumed()
     {
         if (_inboundStorage is null || _inboundUsed >= _inboundCount)
         {
-            return ReadOnlySpan<byte>.Empty;
+            return Span<byte>.Empty;
         }
 
         return _inboundStorage.AsSpan(_inboundUsed, _inboundCount - _inboundUsed);
@@ -1171,14 +1309,14 @@ public sealed class TlsStream : Stream
             return;
         }
 
-        _writeLock.Wait();
+        _writeGate.Enter();
         try
         {
             WriteDeferredAlert();
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -1189,14 +1327,14 @@ public sealed class TlsStream : Stream
             return;
         }
 
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _writeGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -1256,26 +1394,105 @@ public sealed class TlsStream : Stream
         ThrowIfBroken();
         while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
         {
-            if (_inboundUsed >= _inboundCount)
-            {
-                FillSync();
-            }
+            PumpOneSync();
+        }
+    }
 
-            _pull.Clear();
-            _engine.Advance(Unconsumed(), out int consumed, _pull);
-            _inboundUsed += consumed;
-            if (_pull.Bytes.Length > 0)
-            {
-                _inner.Write(_pull.Bytes);
-            }
+    private void PumpOneSync()
+    {
+        if (NeedsMoreSocketBytes())
+        {
+            FillSync();
+        }
 
-            SealDeferredAlertSync();
-            NoteReadEvents(_pull);
-            TrySendKeyUpdateFromReaderSync();
-            if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
-            {
-                FillSync();
-            }
+        _pull.Clear();
+        _engine!.Advance(Unconsumed(), out int consumed, _pull);
+        _inboundUsed += consumed;
+        if (_pull.Bytes.Length > 0)
+        {
+            _inner.Write(_pull.Bytes);
+        }
+
+        SealDeferredAlertSync();
+        NoteReadEvents(_pull);
+        TrySendKeyUpdateFromReaderSync();
+        if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
+        {
+            FillSync();
+        }
+    }
+
+    private bool NeedsMoreSocketBytes()
+    {
+        int available = _inboundCount - _inboundUsed;
+        if (available < TlsRecordProtector.HeaderLength)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> header = Unconsumed();
+        int cipherLength = (header[3] << 8) | header[4];
+        if ((uint)cipherLength > TlsRecordProtector.MaxCiphertext)
+        {
+            return false;
+        }
+
+        return available < TlsRecordProtector.HeaderLength + cipherLength;
+    }
+
+    private bool TryConsumeBuffered(Span<byte> destination, out int produced, out bool control)
+    {
+        produced = 0;
+        control = false;
+        if (_engine is null)
+        {
+            return false;
+        }
+
+        DirectRecordKind kind = _engine.TryDirectRecord(Unconsumed(), destination, _pull, out produced, out int consumed);
+        if (kind == DirectRecordKind.Skip)
+        {
+            return false;
+        }
+
+        _inboundUsed += consumed;
+        control = kind == DirectRecordKind.Control;
+        return true;
+    }
+
+    private void ApplyDirectControlSync()
+    {
+        if (_pull.Bytes.Length > 0)
+        {
+            _inner.Write(_pull.Bytes);
+        }
+
+        SealDeferredAlertSync();
+        NoteReadEvents(_pull);
+        TrySendKeyUpdateFromReaderSync();
+    }
+
+    private void ExitWrite()
+    {
+        ReturnEncrypt();
+        _writeGate.Exit();
+    }
+
+    private void ReturnEncrypt()
+    {
+        byte[]? storage = _encryptStorage;
+        _encryptStorage = null;
+        if (storage is not null)
+        {
+            ArrayPool<byte>.Shared.Return(storage, clearArray: true);
+        }
+    }
+
+    private void ReleaseInboundIfDrained()
+    {
+        if (_inboundStorage is not null && _inboundUsed >= _inboundCount)
+        {
+            ReleaseInbound();
         }
     }
 
@@ -1421,7 +1638,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(batch);
+            ArrayPool<byte>.Shared.Return(batch, clearArray: true);
         }
     }
 
@@ -1474,7 +1691,7 @@ public sealed class TlsStream : Stream
             return;
         }
 
-        _writeLock.Wait();
+        _writeGate.Enter();
         try
         {
             if (_shutdown || !_engine.KeyUpdateResponseNeeded)
@@ -1487,7 +1704,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -1498,7 +1715,7 @@ public sealed class TlsStream : Stream
             return;
         }
 
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _writeGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (_shutdown || !_engine.KeyUpdateResponseNeeded)
@@ -1519,7 +1736,7 @@ public sealed class TlsStream : Stream
         }
         finally
         {
-            _writeLock.Release();
+            ExitWrite();
         }
     }
 
@@ -1704,35 +1921,35 @@ public sealed class TlsStream : Stream
 
     private void LockBoth()
     {
-        _readLock.Wait();
+        _readGate.Enter();
         try
         {
-            _writeLock.Wait();
+            _writeGate.Enter();
         }
         catch
         {
-            _readLock.Release();
+            _readGate.Exit();
             throw;
         }
     }
 
     private async Task LockBothAsync(CancellationToken cancellationToken)
     {
-        await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _readGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _writeGate.EnterAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            _readLock.Release();
+            _readGate.Exit();
             throw;
         }
     }
 
     private void UnlockBoth()
     {
-        _writeLock.Release();
-        _readLock.Release();
+        ExitWrite();
+        _readGate.Exit();
     }
 }

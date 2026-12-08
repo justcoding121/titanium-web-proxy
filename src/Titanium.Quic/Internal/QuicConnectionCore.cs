@@ -222,6 +222,14 @@ internal sealed partial class QuicConnectionCore
     // Dead prefix of _staged. Removing the front packet advances this instead of shifting the tail, which was quadratic over a flight.
     private int _stagedHead;
 
+    // Running O(1) summaries over _staged[_stagedHead.._staged.Count] so SelectStaged, StagedCountedBytes, and FlightInStaged
+    // never degrade to O(N^2) scans when a large burst sits behind a closed congestion window.
+    private int _stagedExemptCount;
+
+    private int _stagedSharedCount;
+
+    private long _stagedCountedBytes;
+
     // Ciphertext of steady-state 1-RTT STREAM packets, sealed once and handed to the socket by slice. Null until the first packet that is worth it.
     private byte[]? _flight;
 
@@ -235,8 +243,10 @@ internal sealed partial class QuicConnectionCore
 
     private const int FlightCapacity = 128 * 1024;
 
-    // Below this, a 1-RTT payload stays on the per-packet buffer. Handshake and 100-byte packets never rent the flight buffer.
-    private const int DirectPayloadMinimum = 512;
+    // A 1-RTT payload at least this long is sealed into the flight buffer. The reserve is the short header (1 + destination id + a 2-byte
+    // packet number) plus the payload plus the 16-byte tag, and a failed seal rewinds that offset, so the threshold does not change how much
+    // room a packet needs. 64 sits under a 129-byte request (about 100 bytes of frames) and leaves a shorter control frame on its own buffer.
+    private const int DirectPayloadMinimum = 64;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal DateTimeOffset? NextTimeout()
@@ -344,10 +354,8 @@ internal sealed partial class QuicConnectionCore
                     Retransmit(probe.Kind, probe.Payload, probe.Length);
                 }
             }
-            else
-            {
-                _loss.Pending.Clear();
-            }
+
+            _loss.Pending.Clear();
 
             ObservePathMtu();
             return true;
@@ -466,6 +474,9 @@ internal sealed partial class QuicConnectionCore
 
         _staged.Clear();
         _stagedHead = 0;
+        _stagedExemptCount = 0;
+        _stagedSharedCount = 0;
+        _stagedCountedBytes = 0;
         _flightUsed = 0;
         _flightHolds = 0;
         _prepared = -1;
@@ -515,6 +526,11 @@ internal sealed partial class QuicConnectionCore
 
         // Stream bytes refused by the congestion window stay queued until a later poll.
         StageReady();
+
+        // An acknowledgement or a window update that a data packet did not carry goes out on its own, so a poll always sees every
+        // frame that is due. Both queues are empty on the steady path and this is a no-op.
+        FlushPending();
+
         if (!PreviewTransmit(destination.Length, out _, out _))
         {
             return 0;
@@ -527,7 +543,7 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool HasPendingTransmit()
     {
-        return _stagedHead < _staged.Count || _flow.HasReady();
+        return _stagedHead < _staged.Count || _flow.HasReady() || _controlLength > 0 || _applicationAckQueued;
     }
 
     /// <summary>One clock reading and one pass over ready stream bytes for a whole drain.</summary>
@@ -541,6 +557,10 @@ internal sealed partial class QuicConnectionCore
         }
 
         StageReady();
+
+        // An acknowledgement, a window update or a stream-count update that nothing else carried goes out here, as one packet each.
+        // The queues are empty and this is a no-op on the steady path, where the update rode the data packet StageReady filled.
+        FlushPending();
     }
 
     /// <summary>Selects the packet the drain will emit. False when this drain should stop.</summary>
@@ -669,19 +689,8 @@ internal sealed partial class QuicConnectionCore
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool FlightInStaged()
-    {
-        for (int i = _stagedHead; i < _staged.Count; i++)
-        {
-            if (_staged[i].Shared)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool FlightInStaged() => _stagedSharedCount > 0;
 
     /// <summary>True when this 1-RTT payload can be sealed into the flight buffer. Small packets stay on the per-packet buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -729,10 +738,20 @@ internal sealed partial class QuicConnectionCore
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SelectStaged(int destinationLength, bool data)
     {
-        bool deferData = false;
+        if (!data && _stagedExemptCount == 0)
+        {
+            return -1;
+        }
+
         for (int i = _stagedHead; i < _staged.Count; i++)
         {
             Staged staged = _staged[i];
+            bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+            if (data != counts)
+            {
+                continue;
+            }
+
             if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
             {
                 continue;
@@ -743,52 +762,32 @@ internal sealed partial class QuicConnectionCore
                 continue;
             }
 
-            bool counts = staged.Track && !staged.Probe && !staged.Exempt;
             if (data)
             {
-                if (!counts || deferData || !_loss.Allows(staged.Length, staged.Kind))
+                if (!_loss.Allows(staged.Length, staged.Kind))
                 {
-                    if (counts)
-                    {
-                        deferData = true;
-                    }
-
-                    continue;
+                    // Data packets are emitted in FIFO order: once the head eligible data packet is blocked by
+                    // congestion control, no later data packet may overtake it.
+                    return -1;
                 }
 
                 return i;
             }
 
-            if (!counts)
-            {
-                // An ACK-only or probe packet never waits for the congestion window. Two peers
-                // that both hold data behind a closed window open each other's window only
-                // through ACKs, so an ACK queued behind that data would stall both directions.
-                // The packet number was assigned when the packet was staged, so this packet can
-                // reach the peer ahead of an older number. The peer's replay window accepts that.
-                return i;
-            }
+            // An ACK-only or probe packet never waits for the congestion window. Two peers
+            // that both hold data behind a closed window open each other's window only
+            // through ACKs, so an ACK queued behind that data would stall both directions.
+            // The packet number was assigned when the packet was staged, so this packet can
+            // reach the peer ahead of an older number. The peer's replay window accepts that.
+            return i;
         }
 
         return -1;
     }
 
     /// <summary>Bytes of staged, unsent packets that count against the congestion window.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private long StagedCountedBytes()
-    {
-        long bytes = 0;
-        for (int i = _stagedHead; i < _staged.Count; i++)
-        {
-            Staged staged = _staged[i];
-            if (staged.Track && !staged.Probe && !staged.Exempt && !staged.Pmtu)
-            {
-                bytes += staged.Length;
-            }
-        }
-
-        return bytes;
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long StagedCountedBytes() => _stagedCountedBytes;
 
     internal long BytesReceived(in PathInfo path)
     {
@@ -867,11 +866,41 @@ internal sealed partial class QuicConnectionCore
         }
 
         _staged.Add(staged);
+        bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+        if (!counts)
+        {
+            _stagedExemptCount++;
+        }
+        else if (!staged.Pmtu)
+        {
+            _stagedCountedBytes += staged.Length;
+        }
+
+        if (staged.Shared)
+        {
+            _stagedSharedCount++;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void RetireStaged(int chosen)
     {
+        Staged staged = _staged[chosen];
+        bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+        if (!counts)
+        {
+            _stagedExemptCount--;
+        }
+        else if (!staged.Pmtu)
+        {
+            _stagedCountedBytes -= staged.Length;
+        }
+
+        if (staged.Shared)
+        {
+            _stagedSharedCount--;
+        }
+
         if (chosen == _stagedHead)
         {
             _staged[chosen] = default;

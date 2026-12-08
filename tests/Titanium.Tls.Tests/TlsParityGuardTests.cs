@@ -48,6 +48,11 @@ public sealed class TlsParityGuardTests
     [TestCategory("Perf")]
     public async Task SteadyStateRecord_AllocatesNothingBeyondThePlatformStack()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("SslStream cannot enable TLS 1.3 on this runtime, so there is no platform arm to compare.");
+        }
+
         // The parity rule is "0 beyond platform", not an absolute zero: on Linux the BCL's own socket
         // and stream plumbing allocates about 184 bytes per record on BOTH stacks (measured on
         // linuxmini: 184.0 managed and 184.0 platform), so an absolute-zero assertion fails there
@@ -118,6 +123,11 @@ public sealed class TlsParityGuardTests
     [Timeout(180000)]
     public async Task IdleConnections_UseNoMoreMemoryThanThePlatformStack()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("SslStream cannot enable TLS 1.3 on this runtime, so there is no platform arm to compare.");
+        }
+
         const int count = 200;
         using X509Certificate2 certificate = Certificate();
         long platform = await BytesPerConnection(managed: false, certificate, count);

@@ -19,7 +19,26 @@ internal static unsafe partial class LinuxUdp
 
     private const int MessageDontWait = 0x40;
 
-    private const int AddressLength = 16;
+    /// <summary>AF_INET.</summary>
+    internal const int FamilyInet = 2;
+
+    /// <summary>AF_INET6.</summary>
+    internal const int FamilyInet6 = 10;
+
+    /// <summary>The <c>msg_namelen</c> and <c>sockaddr_in</c> size of an IPv4 address.</summary>
+    internal const int AddressLengthV4 = 16;
+
+    /// <summary>The <c>msg_namelen</c> and <c>sockaddr_in6</c> size of an IPv6 address.</summary>
+    internal const int AddressLengthV6 = 28;
+
+    /// <summary>The <c>sa_family_t</c> and <c>sin6_addr</c> offset of an IPv6 socket address, and of an IPv4 one.</summary>
+    private const int FamilyOffset = 0;
+
+    private const int PortOffset = 2;
+
+    private const int AddressOffsetV4 = 4;
+
+    private const int AddressOffsetV6 = 8;
 
     [LibraryImport("libc", EntryPoint = "sendmmsg", SetLastError = true)]
     private static partial int SendMany(int descriptor, MMsgHdr* messages, uint length, int flags);
@@ -27,11 +46,10 @@ internal static unsafe partial class LinuxUdp
     [LibraryImport("libc", EntryPoint = "recvmmsg", SetLastError = true)]
     private static partial int ReceiveMany(int descriptor, MMsgHdr* messages, uint length, int flags, IntPtr timeout);
 
-    internal static bool Send(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, bool segment, out int datagramsSent, out int bytes)
-    {
+    internal static bool Send(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, bool segment, out int datagramsSent, out int bytes)    {
         datagramsSent = 0;
         bytes = 0;
-        if (!TryAddress(destination, out SockAddrIn address))
+        if (!TryAddress(destination, out SockAddr address, out int nameLength))
         {
             return false;
         }
@@ -42,7 +60,7 @@ internal static unsafe partial class LinuxUdp
             return false;
         }
 
-        return Send(lease.Value, datagrams, address, segment, out datagramsSent, out bytes);
+        return Send(lease.Value, datagrams, address, nameLength, segment, out datagramsSent, out bytes);
     }
 
     internal static int Receive(Socket socket, Span<byte> buffer, Span<int> counts)
@@ -61,7 +79,7 @@ internal static unsafe partial class LinuxUdp
         return Receive(lease.Value, buffer, counts);
     }
 
-    private static bool Send(int descriptor, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, SockAddrIn address, bool segment, out int datagramsSent, out int bytes)
+    private static bool Send(int descriptor, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, SockAddr address, int nameLength, bool segment, out int datagramsSent, out int bytes)
     {
         datagramsSent = 0;
         bytes = 0;
@@ -111,7 +129,7 @@ internal static unsafe partial class LinuxUdp
 
         fixed (byte* raw = storage)
         {
-            SockAddrIn name = address;
+            SockAddr name = address;
             if (segment && segmentable && count > 1)
             {
                 // A segmented send carries at most 64 pieces and 65,507 bytes, so a long flight of full packets goes out as a few of them.
@@ -128,7 +146,7 @@ internal static unsafe partial class LinuxUdp
                         chunk += items[done + i].Length;
                     }
 
-                    if (!SendSegment(descriptor, raw + doneBytes, chunk, width, &name))
+                    if (!SendSegment(descriptor, raw + doneBytes, chunk, width, &name, nameLength))
                     {
                         break;
                     }
@@ -154,7 +172,7 @@ internal static unsafe partial class LinuxUdp
                 vector[i] = new IoVector { Base = (IntPtr)(raw + cursor), Length = (nuint)length };
                 header[i] = default;
                 header[i].Header.Name = (IntPtr)(&name);
-                header[i].Header.NameLength = AddressLength;
+                header[i].Header.NameLength = (uint)nameLength;
                 header[i].Header.Iov = (IntPtr)(vector + i);
                 header[i].Header.IovLength = 1;
                 cursor += length;
@@ -176,7 +194,7 @@ internal static unsafe partial class LinuxUdp
         }
     }
 
-    private static bool SendSegment(int descriptor, byte* raw, int total, int width, SockAddrIn* name)
+    private static bool SendSegment(int descriptor, byte* raw, int total, int width, SockAddr* name, int nameLength)
     {
         SegmentControl control = new()
         {
@@ -188,7 +206,7 @@ internal static unsafe partial class LinuxUdp
         IoVector vector = new() { Base = (IntPtr)raw, Length = (nuint)total };
         MMsgHdr header = default;
         header.Header.Name = (IntPtr)name;
-        header.Header.NameLength = AddressLength;
+        header.Header.NameLength = (uint)nameLength;
         header.Header.Iov = (IntPtr)(&vector);
         header.Header.IovLength = 1;
         header.Header.Control = (IntPtr)(&control);
@@ -277,7 +295,7 @@ internal static unsafe partial class LinuxUdp
 
         private readonly IoVector[] _vectors = GC.AllocateArray<IoVector>(Capacity, pinned: true);
 
-        private readonly SockAddrIn[] _names = GC.AllocateArray<SockAddrIn>(Capacity, pinned: true);
+        private readonly SockAddr[] _names = GC.AllocateArray<SockAddr>(Capacity, pinned: true);
 
         // One control-message area per message. The kernel writes the segment size of a coalesced message here.
         private readonly byte[] _controls = GC.AllocateArray<byte>(Capacity * ControlBytes, pinned: true);
@@ -310,7 +328,7 @@ internal static unsafe partial class LinuxUdp
                 {
                     _vectors[i] = new IoVector { Base = (IntPtr)(raw + ((long)i * SliceBytes)), Length = SliceBytes };
                     fixed (IoVector* vector = &_vectors[i])
-                    fixed (SockAddrIn* name = &_names[i])
+                    fixed (SockAddr* name = &_names[i])
                     {
                         _headers[i].Header.Iov = (IntPtr)vector;
                         _headers[i].Header.IovLength = 1;
@@ -342,8 +360,7 @@ internal static unsafe partial class LinuxUdp
             int taken = 0;
             while (taken < limit && _cursorMessage < _messages)
             {
-                int length = (int)_headers[_cursorMessage].Length;
-                int remaining = length - _cursorOffset;
+                int length = (int)_headers[_cursorMessage].Length;                int remaining = length - _cursorOffset;
                 if (remaining <= 0)
                 {
                     _cursorMessage++;
@@ -375,12 +392,13 @@ internal static unsafe partial class LinuxUdp
         /// <summary>Writes the four address bytes of the source of datagram <paramref name="index"/> from the last <see cref="Take"/> and returns its port.</summary>
         internal int TakenRemoteAddress(int index, Span<byte> address) => RemoteAddress(_takenMessage[index], address);
 
-        internal unsafe int FillCoalesced(int descriptor, int limit)
+        internal unsafe int FillCoalesced(int descriptor, int limit, int family)
         {
             limit = Math.Min(limit, Capacity);
+            int nameLength = NameLengthOf((AddressFamily)family);
             for (int i = 0; i < limit; i++)
             {
-                _headers[i].Header.NameLength = AddressLength;
+                _headers[i].Header.NameLength = (uint)nameLength;
                 _headers[i].Header.Flags = 0;
                 _headers[i].Header.ControlLength = ControlBytes;
                 _headers[i].Length = 0;
@@ -455,28 +473,22 @@ internal static unsafe partial class LinuxUdp
 
         internal ReadOnlySpan<byte> Datagram(int index) => _storage.AsSpan(index * SliceBytes, (int)_headers[index].Length);
 
-        /// <summary>Writes the four address bytes of datagram <paramref name="index"/> in network order and returns its port, without allocating.</summary>
+        /// <summary>
+        /// Writes the address bytes of datagram <paramref name="index"/> in network order and returns its port, without allocating. IPv4 writes four
+        /// bytes and IPv6 sixteen, matching the source family of the datagram.
+        /// </summary>
         internal int RemoteAddress(int index, Span<byte> address)
-        {
-            SockAddrIn name = _names[index];
-            // The address is stored as the kernel wrote it (network order), so copying its memory keeps that order.
-            System.Runtime.InteropServices.MemoryMarshal.Write(address, in name.Address);
-            return (name.Port >> 8) | ((name.Port & 0xff) << 8);
-        }
+            => CopyAddress(ref _names[index], address);
 
-        internal IPEndPoint Remote(int index)
-        {
-            SockAddrIn name = _names[index];
-            int port = (name.Port >> 8) | ((name.Port & 0xff) << 8);
-            return new IPEndPoint(new IPAddress(name.Address), port);
-        }
+        internal IPEndPoint Remote(int index) => EndpointOf(ref _names[index]);
 
-        internal unsafe int Fill(int descriptor, int limit)
+        internal unsafe int Fill(int descriptor, int limit, int family)
         {
             limit = Math.Min(limit, Capacity);
+            int nameLength = NameLengthOf(family);
             for (int i = 0; i < limit; i++)
             {
-                _headers[i].Header.NameLength = AddressLength;
+                _headers[i].Header.NameLength = (uint)nameLength;
                 _headers[i].Header.Flags = 0;
                 _headers[i].Header.ControlLength = 0;
                 _headers[i].Length = 0;
@@ -494,7 +506,8 @@ internal static unsafe partial class LinuxUdp
     internal static int Receive(Socket socket, ReceiveBatch batch, int limit)
     {
         batch.Clear();
-        if (socket.AddressFamily != AddressFamily.InterNetwork)
+        AddressFamily family = socket.AddressFamily;
+        if (family != AddressFamily.InterNetwork && family != AddressFamily.InterNetworkV6)
         {
             return 0;
         }
@@ -505,7 +518,7 @@ internal static unsafe partial class LinuxUdp
             return 0;
         }
 
-        int got = batch.Fill(lease.Value, limit);
+        int got = batch.Fill(lease.Value, limit, (int)family);
         batch.Set(got);
         return got;
     }
@@ -517,7 +530,8 @@ internal static unsafe partial class LinuxUdp
     internal static int ReceiveCoalesced(Socket socket, ReceiveBatch batch, int limit)
     {
         batch.Clear();
-        if (socket.AddressFamily != AddressFamily.InterNetwork)
+        AddressFamily family = socket.AddressFamily;
+        if (family != AddressFamily.InterNetwork && family != AddressFamily.InterNetworkV6)
         {
             return 0;
         }
@@ -528,7 +542,7 @@ internal static unsafe partial class LinuxUdp
             return 0;
         }
 
-        return batch.FillCoalesced(lease.Value, limit);
+        return batch.FillCoalesced(lease.Value, limit, (int)family);
     }
 
     /// <summary>Turns on <c>UDP_GRO</c> through the base library's raw socket option. Returns false when the kernel does not take it.</summary>
@@ -551,19 +565,69 @@ internal static unsafe partial class LinuxUdp
         }
     }
 
-    private static bool TryAddress(IPEndPoint destination, out SockAddrIn address)
+    private static int NameLengthOf(AddressFamily family) =>
+        family == AddressFamily.InterNetworkV6 ? AddressLengthV6 : AddressLengthV4;
+
+    private static int NameLengthOf(int family) => NameLengthOf((AddressFamily)family);
+
+    // The address of a received message in network order, and its port in host order. The kernel writes the family and address in network order,
+    // so the bytes are copied as they sit.
+    private static int CopyAddress(ref SockAddr name, Span<byte> address)
     {
-        address = default;
-        if (destination.AddressFamily != AddressFamily.InterNetwork)
+        int port = (name.Port >> 8) | ((name.Port & 0xff) << 8);
+        if (name.Family == FamilyInet6)
         {
-            return false;
+            name.Sixteen(address);
+            return port;
         }
 
-        byte[] ip = destination.Address.GetAddressBytes();
-        address.Family = 2;
-        address.Port = (ushort)((destination.Port >> 8) | (destination.Port << 8));
-        address.Address = (uint)ip[0] | ((uint)ip[1] << 8) | ((uint)ip[2] << 16) | ((uint)ip[3] << 24);
-        return true;
+        name.Four(address);
+        return port;
+    }
+
+    private static IPEndPoint EndpointOf(ref SockAddr name)
+    {
+        int port = (name.Port >> 8) | ((name.Port & 0xff) << 8);
+        Span<byte> raw = stackalloc byte[16];
+        if (name.Family == FamilyInet6)
+        {
+            name.Sixteen(raw);
+        }
+        else
+        {
+            name.Four(raw);
+        }
+
+        return new IPEndPoint(new IPAddress(raw[..(name.Family == FamilyInet6 ? 16 : 4)]), port);
+    }
+
+    private static bool TryAddress(IPEndPoint destination, out SockAddr address, out int nameLength)
+    {
+        address = default;
+        if (destination.AddressFamily == AddressFamily.InterNetwork)
+        {
+            byte[] ip = destination.Address.GetAddressBytes();
+            address.Family = FamilyInet;
+            address.Port = (ushort)((destination.Port >> 8) | (destination.Port << 8));
+            address.Address = (uint)ip[0] | ((uint)ip[1] << 8) | ((uint)ip[2] << 16) | ((uint)ip[3] << 24);
+            nameLength = AddressLengthV4;
+            return true;
+        }
+
+        if (destination.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            address.Family = FamilyInet6;
+            address.Port = (ushort)((destination.Port >> 8) | (destination.Port << 8));
+            address.Scope = (uint)destination.Address.ScopeId;
+            Span<byte> sixteen = stackalloc byte[16];
+            destination.Address.TryWriteBytes(sixteen, out _);
+            address.SetSixteen(sixteen);
+            nameLength = AddressLengthV6;
+            return true;
+        }
+
+        nameLength = 0;
+        return false;
     }
 
     private readonly struct DescriptorLease : IDisposable
@@ -641,12 +705,57 @@ internal static unsafe partial class LinuxUdp
         internal ushort Size;
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 16)]
-    private struct SockAddrIn
+    /// <summary>
+    /// One socket address wide enough for IPv4 and IPv6. The kernel writes <c>sa_family</c>, the port, and the address in network order, and reads
+    /// the same layout back, so the address bytes are copied through unchanged. IPv4 uses the four bytes at offset 4 and IPv6 the sixteen at offset 8,
+    /// with its scope id at offset 24, which is exactly <c>sockaddr_in</c> and <c>sockaddr_in6</c>.
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    private struct SockAddr
     {
+        [FieldOffset(FamilyOffset)]
         internal ushort Family;
+
+        [FieldOffset(PortOffset)]
         internal ushort Port;
+
+        /// <summary><c>sockaddr_in.sin_addr</c>, in network order.</summary>
+        [FieldOffset(AddressOffsetV4)]
         internal uint Address;
-        internal ulong Zero;
+
+        /// <summary><c>sockaddr_in6.sin6_addr</c>, in network order, held as two words so the struct stays unmanaged without a fixed buffer.</summary>
+        [FieldOffset(AddressOffsetV6)]
+        internal ulong V6Low;
+
+        [FieldOffset(AddressOffsetV6 + 8)]
+        internal ulong V6High;
+
+        /// <summary><c>sockaddr_in6.sin6_scope_id</c>.</summary>
+        [FieldOffset(AddressOffsetV6 + 16)]
+        internal uint Scope;
+
+        internal unsafe void Four(Span<byte> destination)
+        {
+            fixed (SockAddr* self = &this)
+            {
+                new ReadOnlySpan<byte>(self, AddressLengthV4).Slice(AddressOffsetV4, 4).CopyTo(destination);
+            }
+        }
+
+        internal unsafe void Sixteen(Span<byte> destination)
+        {
+            fixed (SockAddr* self = &this)
+            {
+                new ReadOnlySpan<byte>(self, AddressLengthV6).Slice(AddressOffsetV6, 16).CopyTo(destination);
+            }
+        }
+
+        internal unsafe void SetSixteen(ReadOnlySpan<byte> source)
+        {
+            fixed (SockAddr* self = &this)
+            {
+                source[..16].CopyTo(new Span<byte>(self, AddressLengthV6).Slice(AddressOffsetV6, 16));
+            }
+        }
     }
 }

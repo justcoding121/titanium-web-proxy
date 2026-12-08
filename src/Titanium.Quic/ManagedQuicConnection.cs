@@ -10,6 +10,15 @@ namespace Titanium.Quic;
 /// <summary>A managed QUIC connection. Names follow <see cref="QuicConnection"/>.</summary>
 public sealed class ManagedQuicConnection : IAsyncDisposable
 {
+    /// <summary>
+    /// The receive buffer a client socket asks for, in bytes. The host clamps it to its own limit (<c>net.core.rmem_max</c> on Linux).
+    /// A client that answers a fast server takes a burst of datagrams per round trip, and the operating system default (208 KiB on
+    /// Linux) overflows at concurrency 64: the drops are the peer's retransmissions and the sender's congestion window suffers for
+    /// them. The same value the listener uses keeps one buffer size for both legs. This is not a wire parameter, so it changes no
+    /// fingerprint.
+    /// </summary>
+    private const int ClientReceiveBufferBytes = 4 * 1024 * 1024;
+
     private readonly QuicConnectionSession _session;
 
     internal ManagedQuicConnection(QuicConnectionSession session) => _session = session;
@@ -30,6 +39,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
     /// <summary>The largest datagram this connection sends now: 1200 until a path-MTU probe is acknowledged.</summary>
     internal int PathMtu => _session.PathMtu;
+
+    /// <summary>Test hook. The receive buffer the client socket holds, in bytes.</summary>
+    internal int ReceiveBufferBytesForTest => _session.ReceiveBufferBytes;
 
     /// <summary>Whether this connection runs the every-fourth acknowledgement experiment. False for any connection with a fingerprint profile.</summary>
     internal bool AcknowledgesEveryFourthInOrderPacket => _session.AcknowledgesEveryFourthInOrderPacket;
@@ -87,7 +99,12 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
         ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
-        var transport = new UdpSocketTransport(local);
+        // The client leg's socket gets the same receive buffer as the listener. The operating system default (208 KiB on Linux) is
+        // smaller than one round trip's worth of datagrams when a server answers at tens of thousands of requests a second, and every
+        // datagram the kernel drops is a lost packet the peer has to send again: /proc/net/snmp6 counted 9,109-17,258
+        // Udp6RcvbufErrors per run against a listener-sized socket at concurrency 64. The size is not on the wire, so it changes no
+        // fingerprint; the host clamps it to its own limit and the memory is used only while datagrams are queued.
+        var transport = new UdpSocketTransport(local, ClientReceiveBufferBytes);
 
         // The connection's receive loop is the only reader of this socket.
         transport.EnableReceiveOffload();
@@ -155,7 +172,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <see cref="QuicConnection.OpenOutboundStreamAsync"/> does. It used to throw, which ended the pooled HTTP/3 origin
     /// session and turned a burst above the initial stream limit into errors and a reconnect storm.
     /// </remarks>
-    public async ValueTask<ManagedQuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken = default)
+    public ValueTask<ManagedQuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!HandshakeCompleted)
@@ -163,9 +180,22 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new QuicException(QuicError.InternalError, null, "The handshake is not complete.");
         }
 
+        if (type == QuicStreamType.Bidirectional && _session.TryClaimClientBidirectional(out long claimed))
+        {
+            var fast = new ManagedQuicStream(_session, claimed, type);
+            _session.AddStream(fast);
+            return ValueTask.FromResult(fast);
+        }
+
+        return OpenOutboundSlow(type, cancellationToken);
+    }
+
+    private async ValueTask<ManagedQuicStream> OpenOutboundSlow(QuicStreamType type, CancellationToken cancellationToken)
+    {
         long id = await _session.OpenLocalAsync(type, cancellationToken).ConfigureAwait(false);
         var stream = new ManagedQuicStream(_session, id, type);
         _session.AddStream(stream);
+        _session.PullExistingInbound(stream);
         return stream;
     }
 
@@ -199,6 +229,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         var type = (id & 2) == 0 ? QuicStreamType.Bidirectional : QuicStreamType.Unidirectional;
         var stream = new ManagedQuicStream(_session, (long)id, type);
         _session.AddStream(stream);
+        _session.PullExistingInbound(stream);
         return stream;
     }
 
@@ -217,6 +248,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
         var stream = new ManagedQuicStream(_session, id, type);
         _session.AddStream(stream);
+        _session.PullExistingInbound(stream);
         return ValueTask.FromResult(stream);
     }
 
