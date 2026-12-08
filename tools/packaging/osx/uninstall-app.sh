@@ -114,8 +114,10 @@ if [[ -n "${EXE}" && -x "${EXE}" ]]; then
 fi
 python3 - ${BUNDLE_IDS} <<'PY' || true
 import plistlib, subprocess, sys
+from urllib.parse import unquote
 ids = set(sys.argv[1:])
-names = ("Titanium Inspector.app", "TitaniumInspector.app")
+# Dock _CFURLString is sometimes percent-encoded (Titanium%20Inspector.app).
+names = ("Titanium Inspector.app", "TitaniumInspector.app", "Titanium%20Inspector.app")
 try:
     raw = subprocess.run(["defaults", "export", "com.apple.dock", "-"],
                          capture_output=True, check=True).stdout
@@ -129,8 +131,10 @@ for key in ("persistent-apps", "recent-apps", "persistent-others"):
     kept = []
     for tile in dock.get(key) or []:
         data = tile.get("tile-data") or {}
-        url = (data.get("file-data") or {}).get("_CFURLString", "")
-        if data.get("bundle-identifier") in ids or url.rstrip("/").endswith(names):
+        url = (data.get("file-data") or {}).get("_CFURLString", "") or ""
+        bare = url.rstrip("/")
+        decoded = unquote(bare).rstrip("/")
+        if data.get("bundle-identifier") in ids or bare.endswith(names) or decoded.endswith(names):
             removed += 1
         else:
             kept.append(tile)

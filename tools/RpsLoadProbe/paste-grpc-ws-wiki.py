@@ -100,6 +100,7 @@ def load_arm_medians(csvs: list[Path]) -> dict[str, dict[str, float]]:
         peaks: list[float] = []
         rss: list[float] = []
         cpu: list[float] = []
+        cpu_n: list[float] = []
         # Prefer explicit repeat column when present; else chunk by concurrency ladder.
         if any((r.get("repeat") or "").strip() for r in rows):
             by_rep: dict[str, list[dict[str, str]]] = defaultdict(list)
@@ -115,15 +116,40 @@ def load_arm_medians(csvs: list[Path]) -> dict[str, dict[str, float]]:
             peaks.append(float(best["rps"]))
             rss.append(float(best.get("proxy_rss_peak_bytes") or 0) / (1024 * 1024))
             cpu.append(float(best.get("proxy_cpu_avg_pct") or 0))
+            n = _sample_cpu_count(best)
+            if n is not None:
+                cpu_n.append(n)
             ok = [r for r in chunk if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
             sustains.append(float(ok[-1]["rps"]) if ok else 0.0)
-        out[arm] = {
+        entry: dict[str, float] = {
             "Sustain": statistics.median(sustains) if sustains else float("nan"),
             "Peak": statistics.median(peaks) if peaks else float("nan"),
             "Rss": statistics.median(rss) if rss else float("nan"),
             "Cpu": statistics.median(cpu) if cpu else float("nan"),
         }
+        if cpu_n:
+            entry["Cpus"] = statistics.median(cpu_n)
+        out[arm] = entry
     return out
+
+
+def _sample_cpu_count(row: dict[str, str]) -> Optional[float]:
+    """Logical CPUs recorded with the sample, or None when the column is absent or blank."""
+    raw = (row.get("sample_cpu_count") or "").strip()
+    if not raw:
+        return None
+    try:
+        n = float(raw)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def _effective_cpus(stats: dict[str, float], fallback: int) -> int:
+    measured = stats.get("Cpus")
+    if isinstance(measured, (int, float)) and measured == measured and measured > 0:
+        return int(measured)
+    return fallback
 
 
 MEDAL = "\U0001F947"
@@ -150,7 +176,9 @@ def cell(
     cpu_s = f"{cpu:.1f}% CPU" if cpu == cpu else "?"
     cost = ""
     if sustain == sustain and sustain > 0 and cpu == cpu and cpu >= 0.05:
-        us = cpu * cpus / 100.0 / sustain * 1_000_000
+        # sample_cpu_count is the machine that produced the percentage. The OS constant is only
+        # the fallback when that column is absent or blank.
+        us = cpu * _effective_cpus(stats, cpus) / 100.0 / sustain * 1_000_000
         cost = f" · {us:.1f} µs CPU/req"
     prefix = f"{MEDAL} " if medal else ""
     return f"{prefix}**{rps:,}**<br><sub>({rss_s} / {cpu_s}{cost})</sub>"

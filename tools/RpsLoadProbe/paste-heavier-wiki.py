@@ -48,6 +48,13 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
     rss: List[float] = []
     cpu: List[float] = []
     payload: List[float] = []
+    cpu_n: List[float] = []
+
+    def note_cpus(row: dict) -> None:
+        n = _sample_cpu_count(row)
+        if n is not None:
+            cpu_n.append(n)
+
     i = 0
     while i + STEPS <= len(rows):
         chunk = rows[i : i + STEPS]
@@ -59,6 +66,7 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
             rss.append(float(r.get("proxy_rss_peak_bytes") or 0))
             cpu.append(float(r.get("proxy_cpu_avg_pct") or 0))
             payload.append(_payload_bytes(r))
+            note_cpus(r)
         else:
             slo_any = [r for r in chunk if r.get("meets_slo") == "1"]
             c64_any = [r for r in chunk if r.get("concurrency") == "64"]
@@ -71,12 +79,14 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
                 rss.append(float(r.get("proxy_rss_peak_bytes") or 0))
                 cpu.append(float(r.get("proxy_cpu_avg_pct") or 0))
                 payload.append(_payload_bytes(r))
+                note_cpus(r)
             elif peak_row is not None:
                 sustains.append(0.0)
                 peaks.append(float(peak_row["rps"]))
                 rss.append(float(peak_row.get("proxy_rss_peak_bytes") or 0))
                 cpu.append(float(peak_row.get("proxy_cpu_avg_pct") or 0))
                 payload.append(_payload_bytes(peak_row))
+                note_cpus(peak_row)
         i += STEPS
     if not peaks:
         slo = [r for r in rows if r.get("meets_slo") == "1"]
@@ -89,6 +99,7 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
                 "Rss": float(r.get("proxy_rss_peak_bytes") or 0),
                 "Cpu": float(r.get("proxy_cpu_avg_pct") or 0),
                 "Bytes": _payload_bytes(r),
+                "Cpus": _sample_cpu_count(r),
             }
         c64 = [r for r in rows if r.get("concurrency") == "64"]
         if not c64:
@@ -100,6 +111,7 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
             "Rss": float(r.get("proxy_rss_peak_bytes") or 0),
             "Cpu": float(r.get("proxy_cpu_avg_pct") or 0),
             "Bytes": _payload_bytes(r),
+            "Cpus": _sample_cpu_count(r),
         }
     return {
         "Sustain": median(sustains),
@@ -107,11 +119,31 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
         "Rss": median(rss),
         "Cpu": median(cpu),
         "Bytes": median(payload) or 0,
+        "Cpus": median(cpu_n),
     }
 
 
 def _payload_bytes(row: dict) -> float:
     return float(row.get("response_bytes") or 0) + float(row.get("request_bytes") or 0)
+
+
+def _sample_cpu_count(row: dict) -> Optional[float]:
+    """Logical CPUs recorded with the sample, or None when the column is absent or blank."""
+    raw = (row.get("sample_cpu_count") or "").strip()
+    if not raw:
+        return None
+    try:
+        n = float(raw)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def _effective_cpus(m: dict, fallback: int) -> int:
+    measured = m.get("Cpus")
+    if isinstance(measured, (int, float)) and measured == measured and measured > 0:
+        return int(measured)
+    return fallback
 
 
 def _run_id_list(run_ids: RunIds) -> List[int]:
@@ -183,7 +215,9 @@ def _cost_suffix(m: dict, cpus: int) -> str:
         parts.append(f"{mib_s:,.0f} MiB/s" if mib_s >= 10 else f"{mib_s:.1f} MiB/s")
     cpu = m.get("Cpu") or 0
     if cpu >= 0.05:
-        us = cpu * cpus / 100.0 / rps * 1_000_000
+        # sample_cpu_count is the machine that produced the percentage. The OS constant is only
+        # the fallback when that column is absent or blank.
+        us = cpu * _effective_cpus(m, cpus) / 100.0 / rps * 1_000_000
         parts.append(f"{us:.1f} µs CPU/req")
     return (" · " + " · ".join(parts)) if parts else ""
 
@@ -920,13 +954,14 @@ def main() -> None:
     mac_intro = (
         f"Median of **3** repeats on `{mac_folder}` (Apple Silicon M1, 3-core / 7 GB) @ `{HEAD}`."
     )
-    ensure_mac_heading(
-        "### Linux — heavier reverse GET (64 KiB / 256 KiB)",
-        "### Windows — POST 64 KiB request + 64 KiB response",
-        "### macOS — heavier reverse GET (64 KiB / 256 KiB)",
-        f"{mac_intro} Source: Actions [{rid_b_mac}]({run_url(rid_b_mac)}) (`compare-bodies`). Warmup 2s / measure 8s.",
-        bodies_table(mac["bodies"], False, cpus=3),
-    )
+    if has_os(runs["bodies"], mac_folder):
+        ensure_mac_heading(
+            "### Linux — heavier reverse GET (64 KiB / 256 KiB)",
+            "### Windows — POST 64 KiB request + 64 KiB response",
+            "### macOS — heavier reverse GET (64 KiB / 256 KiB)",
+            f"{mac_intro} Source: Actions [{rid_b_mac}]({run_url(rid_b_mac)}) (`compare-bodies`). Warmup 2s / measure 8s.",
+            bodies_table(mac["bodies"], False, cpus=3),
+        )
     if has_os(runs["post"], mac_folder):
         ensure_mac_heading(
             "### Linux — POST 64 KiB request + 64 KiB response",

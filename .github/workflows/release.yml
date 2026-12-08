@@ -1107,7 +1107,13 @@ jobs:
       - name: Lint, template, and package once
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: bash tools/packaging/smoke/helm-static.sh "$PWD/charts"
+        run: |
+          set -euo pipefail
+          # Beta publishes only the full container tag (for example 8.0.12-beta).
+          # helm-static.sh passes --app-version for that prerelease so the chart
+          # pulls a tag that exists. Stable keeps Chart.yaml appVersion: a
+          # beta -> stable cut does not bump Chart.yaml a second time.
+          bash tools/packaging/smoke/helm-static.sh "$PWD/charts"
       - name: Assert charts release assets
         shell: pwsh
         run: ./tools/ci/assert-release-assets.ps1 -StageDir charts -Product charts

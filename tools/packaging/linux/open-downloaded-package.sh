@@ -131,10 +131,13 @@ if ! ask_user question "${title}" "${text}"; then
 fi
 
 install_pkg() {
+  # postinst also starts Inspector on a fresh install, and again after an
+  # upgrade that stopped a running session. This script starts one window
+  # below, so the package script must not start a second one.
   if [[ "${file}" == *.rpm ]]; then
-    "$@" rpm -Uvh "${file}"
+    "$@" env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 rpm -Uvh "${file}"
   else
-    "$@" dpkg -i "${file}"
+    "$@" env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "${file}"
   fi
 }
 

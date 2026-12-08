@@ -87,6 +87,13 @@ const summary = computed(() => {
   return `${f.label} · ${a.label}`
 })
 
+const formatLabel = computed(
+  () => formats.find((x) => x.id === format.value)?.label ?? format.value,
+)
+const archLabel = computed(
+  () => arches.find((x) => x.id === arch.value)?.label ?? arch.value,
+)
+
 function chooseArch(next: LinuxArch) {
   archTouched.value = true
   arch.value = next
@@ -161,11 +168,15 @@ function onClose() {
 
       <p class="linux-picker__note">
         <template v-if="fallbackToZip">
-          No {{ chosen?.name }} build is published for this choice, so the portable zip is
+          No {{ formatLabel }} build is published for {{ archLabel }}, so the portable zip is
           offered instead — unzip it and run <code>TitaniumInspector</code>.
         </template>
+        <template v-else-if="format === 'appimage'">
+          Make it executable with <code>chmod +x</code>, then run it. Updates are checked
+          from inside the app.
+        </template>
         <template v-else>
-          Installs into your home folder and adds an application-menu entry. Updates are
+          Installs as a system package and adds an application-menu entry. Updates are
           checked from inside the app.
         </template>
       </p>

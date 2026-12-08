@@ -96,7 +96,16 @@ cp -f "${ICON_PNG}" "${APPDIR}/.DirIcon"
 METAINFO="${ROOT}/tools/packaging/linux/${ICON_ID}.metainfo.xml"
 if [[ -f "${METAINFO}" ]]; then
   mkdir -p "${APPDIR}/usr/share/metainfo"
-  cp -f "${METAINFO}" "${APPDIR}/usr/share/metainfo/"
+  # Rewrite the template <release> so this AppImage advertises its own version.
+  release_version="${VERSION#v}"
+  release_date="$(date -u +%Y-%m-%d)"
+  awk -v ver="${release_version}" -v rel_date="${release_date}" '
+    /<release version=/ {
+      sub(/version="[^"]*"/, "version=\"" ver "\"")
+      sub(/date="[^"]*"/, "date=\"" rel_date "\"")
+    }
+    { print }
+  ' "${METAINFO}" > "${APPDIR}/usr/share/metainfo/${ICON_ID}.metainfo.xml"
 fi
 
 HOST_ARCH="$(uname -m)"

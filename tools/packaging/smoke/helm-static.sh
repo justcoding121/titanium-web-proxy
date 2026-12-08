@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Lint, template, and package the three charts. appVersion must match the
-# product version under test (prerelease suffix stripped). Writes SHA256SUMS
-# beside the .tgz files the publish job will push unchanged.
+# Lint, template, and package the three charts. The packaged appVersion matches
+# RELEASE_VERSION exactly, including a prerelease suffix. A beta container
+# publish only tags :8.0.12-beta, so a chart that still says 8.0.12 cannot pull.
+# Stable keeps Chart.yaml appVersion (beta -> stable does not bump it again).
+# Writes SHA256SUMS beside the .tgz files the publish job will push unchanged.
 # Usage: helm-static.sh <out-dir>
 #        helm-static.sh --self-test
 set -euo pipefail
+
+# True when helm package must pass --app-version. Stable releases omit it so
+# the Chart.yaml value (the release version itself) is what gets packaged.
+release_uses_explicit_app_version() {
+  [[ "$1" == *-* ]]
+}
 
 # release-tag audits an already published release. The checkout may already be
 # the next cut, so a newer Chart.yaml is not a failure there. A candidate build
@@ -23,6 +31,12 @@ self_test() {
   fi
   checkout_chart_acceptable 1.0.10 1.0.10 run-artifacts \
     || { echo "ASSERT: matching candidate chart was rejected" >&2; exit 1; }
+  release_uses_explicit_app_version 8.0.12-beta \
+    || { echo "ASSERT: beta must package appVersion 8.0.12-beta" >&2; exit 1; }
+  if release_uses_explicit_app_version 8.0.12; then
+    echo "ASSERT: stable must keep Chart.yaml appVersion" >&2
+    exit 1
+  fi
   echo "helm-static self-test ok"
 }
 
@@ -118,9 +132,17 @@ elif [[ -n "${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
 fi
 
 rm -f "$out"/*.tgz
-helm package deploy/helm/titanium -d "$out"
-helm package deploy/helm/titanium-gateway -d "$out"
-helm package deploy/helm/titanium-manager -d "$out"
+package_one() {
+  local chart="$1"
+  if release_uses_explicit_app_version "$version"; then
+    helm package "$chart" -d "$out" --app-version "$version"
+  else
+    helm package "$chart" -d "$out"
+  fi
+}
+package_one deploy/helm/titanium
+package_one deploy/helm/titanium-gateway
+package_one deploy/helm/titanium-manager
 
 for tgz in "$out"/*.tgz; do
   listing="$(tar -tf "$tgz")"
@@ -131,7 +153,8 @@ for tgz in "$out"/*.tgz; do
   fi
   chart="$(tar -xOf "$tgz" "$member")"
   app="$(printf '%s\n' "$chart" | awk '/^appVersion:/ { gsub(/"/, "", $2); print $2; exit }')"
-  if [[ "$app" != "$prefix" && "$app" != "$version" ]]; then
+  # Exact match: a beta tarball must say 8.0.12-beta, not the stable Chart.yaml value.
+  if [[ "$app" != "$version" ]]; then
     echo "ASSERT: $(basename "$tgz") appVersion '$app' != release $version" >&2
     exit 1
   fi
@@ -149,5 +172,5 @@ done
   done
 )
 
-echo "packaged charts for $version (appVersion $prefix)"
+echo "packaged charts for $version (appVersion $version)"
 ls -la "$out"

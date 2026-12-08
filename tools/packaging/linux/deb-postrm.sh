@@ -19,6 +19,19 @@ case "${1:-}" in
   *) REMOVING=0 ;;
 esac
 
+# Prefer runuser so a Debian install that did not pull in sudo still works.
+run_as_user() {
+  _run_as_user=$1
+  shift
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$_run_as_user" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$_run_as_user" -- "$@"
+  else
+    return 127
+  fi
+}
+
 # Software centres and the per-user caches only need the erase path; an upgrade must keep its
 # entry, and refreshing mid-upgrade would drop the app from the list until the next scan.
 if [ "${REMOVING}" = "1" ] && command -v appstreamcli >/dev/null 2>&1; then
@@ -38,11 +51,9 @@ if [ "${REMOVING}" = "1" ] && command -v appstreamcli >/dev/null 2>&1; then
     appstream_home="$(getent passwd "${appstream_user}" 2>/dev/null | cut -d: -f6)"
     [ -n "${appstream_uid}" ] || continue
     [ -n "${appstream_home}" ] || continue
-    if command -v sudo >/dev/null 2>&1; then
-      sudo -u "${appstream_user}" -H \
-        env HOME="${appstream_home}" XDG_RUNTIME_DIR="/run/user/${appstream_uid}" \
-        appstreamcli refresh --force >/dev/null 2>&1 || true
-    fi
+    run_as_user "${appstream_user}" \
+      env HOME="${appstream_home}" XDG_RUNTIME_DIR="/run/user/${appstream_uid}" \
+      appstreamcli refresh --force >/dev/null 2>&1 || true
   done
 fi
 

@@ -443,7 +443,8 @@ internal static class RampOrchestrator
     /// cannot sustain concurrent handshakes (about one or two per process) and can crash the origin in
     /// <c>SafeDeleteNwContext</c> on a TCP RST. Both are upstream: dotnet/runtime#138774. Setting
     /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
-    /// Cleartext TCP and HTTP/3 (libmsquic) arms are unaffected and keep running.
+    /// Cleartext TCP and cleartext HTTP/3 (<c>h3-h1c</c>, <c>h3-h2c</c>, <c>h3-h3</c>) arms keep running.
+    /// HTTP/3 with a TCP-TLS origin (<c>h3-h1tls</c>, <c>h3-h2tls</c>) is still skipped.
     /// </summary>
     internal static bool IsMacOsTcpTlsBlocked() =>
         OperatingSystem.IsMacOS() && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
@@ -459,11 +460,20 @@ internal static class RampOrchestrator
     private static int RemoveMacOsTcpTlsArms(List<ArmSpec> arms) =>
         arms.RemoveAll(a => ComparisonGroup.ArmUsesTcpTls(a.Mode, a.Name));
 
-    private static void LogMacOsTcpTlsSkip(int removed) =>
-        ProbeLog.Info(
-            $"macOS .NET 11 TCP TLS 1.3 is blocked upstream by https://github.com/dotnet/runtime/issues/138774 " +
-            $"— skipping {removed} arm(s) that use SslStream TLS; set TWP_RPS_ALLOW_MACOS_TLS13=1 to re-test. " +
-            "Cleartext TCP and HTTP/3 arms keep running.");
+    private static void LogMacOsTcpTlsSkip(int removed)
+    {
+        // Synchronous: --print-arms exits immediately, and the async ProbeLog channel can drop the
+        // line. assert-ramp-complete treats a zero-arm macOS shard as the TLS skip only when this
+        // dotnet/runtime#138774 line is actually on stdout.
+        Console.Out.WriteLine(
+            "macOS .NET 11 TCP TLS 1.3 is blocked upstream by dotnet/runtime#138774 " +
+            "(https://github.com/dotnet/runtime/issues/138774) — skipping " +
+            removed.ToString(CultureInfo.InvariantCulture) +
+            " arm(s) that use SslStream TLS; set TWP_RPS_ALLOW_MACOS_TLS13=1 to re-test. " +
+            "Cleartext TCP and cleartext HTTP/3 (h3-h1c, h3-h2c, h3-h3) arms keep running; " +
+            "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) stay skipped.");
+        Console.Out.Flush();
+    }
 
     private static List<ArmSpec> ListArms(RampOptions options, bool applySelection, bool filterQuic = true)
     {
@@ -497,24 +507,29 @@ internal static class RampOrchestrator
                 && !PeerWire.IsHttp3ClientOrOrigin(a.Mode)).ToList();
         }
 
-        // Host capability filter (not --print-groups): the suite prep job must still list every
-        // group, while a macOS leg drops the rows that cannot run on this host.
+        arms = MoveNginxArmsLastWithinGroups(arms);
+
+        if (applySelection)
+        {
+            if (options.ArmShard is { } shard)
+                arms = ApplyArmShard(arms, shard.Index, shard.Count);
+            if (!string.IsNullOrWhiteSpace(options.ArmGroupKey))
+                arms = ApplyArmGroup(arms, options.ArmGroupKey);
+        }
+
+        // TLS exclusion after --arm-shard / group key. Filtering first reindexes numeric shards and
+        // makes an empty HTTP/3 shard (QUIC unavailable) look like the dotnet/runtime#138774 skip.
+        // Log only when this selection had arms and the TLS filter removed some of them.
         if (filterQuic && IsMacOsTcpTlsBlocked())
         {
+            var beforeTls = arms.Count;
             var removed = RemoveMacOsTcpTlsArms(arms);
-            if (removed > 0)
+            if (beforeTls > 0 && removed > 0)
                 LogMacOsTcpTlsSkip(removed);
         }
 
-        arms = MoveNginxArmsLastWithinGroups(arms);
-
         if (!applySelection)
             return arms;
-
-        if (options.ArmShard is { } shard)
-            arms = ApplyArmShard(arms, shard.Index, shard.Count);
-        if (!string.IsNullOrWhiteSpace(options.ArmGroupKey))
-            arms = ApplyArmGroup(arms, options.ArmGroupKey);
 
         // After sharding: run every nginx peer last in the job so a macOS nginx wedge
         // cannot take down non-nginx arms that already finished (CSV rows are flushed).
@@ -615,14 +630,6 @@ internal static class RampOrchestrator
                 ProbeLog.Info("QuicListener is not supported on this host — skipping HTTP/3 arms.");
         }
 
-        var macTcpTlsSkipped = 0;
-        if (IsMacOsTcpTlsBlocked())
-        {
-            macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
-            if (macTcpTlsSkipped > 0)
-                LogMacOsTcpTlsSkip(macTcpTlsSkipped);
-        }
-
         arms = MoveNginxArmsLastWithinGroups(arms);
 
         if (options.ArmShard is { } shard)
@@ -640,6 +647,20 @@ internal static class RampOrchestrator
             ProbeLog.Info(
                 $"arm-group {options.ArmGroupKey}: {arms.Count}/{before} arms after capability filter.");
         }
+
+        // Shard / group first, then the macOS TCP TLS 1.3 exclusion. Exit 0 for the
+        // dotnet/runtime#138774 skip only when this selection had arms and the TLS filter is what
+        // reduced it to zero. An empty HTTP/3 shard (QUIC unavailable) must fail non-zero.
+        var armsBeforeMacTls = arms.Count;
+        var macTcpTlsSkipped = 0;
+        if (IsMacOsTcpTlsBlocked())
+        {
+            macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
+            if (macTcpTlsSkipped > 0)
+                LogMacOsTcpTlsSkip(macTcpTlsSkipped);
+        }
+
+        var macTlsEmptiedSelection = armsBeforeMacTls > 0 && arms.Count == 0;
 
         arms = MoveNginxArmsToEnd(arms);
 
@@ -661,11 +682,13 @@ internal static class RampOrchestrator
 
         if (arms.Count == 0)
         {
-            if (macTcpTlsSkipped > 0)
+            if (macTlsEmptiedSelection)
             {
                 ProbeLog.Info(
                     "skip OK (blocked on macOS by upstream dotnet/runtime#138774): every arm for this mode/" +
-                    "shard needs TCP TLS 1.3 on macOS .NET 11. Cleartext TCP and HTTP/3 arms run on macOS.");
+                    "shard needs TCP TLS 1.3 on macOS .NET 11. Cleartext TCP and cleartext HTTP/3 " +
+                    "(h3-h1c, h3-h2c, h3-h3) arms run on macOS; HTTP/3 with TCP-TLS origins " +
+                    "(h3-h1tls, h3-h2tls) stay skipped.");
                 // No CSV: the leg has nothing to measure, and the gate steps detect the empty run
                 // from the missing file plus a successful ramp/completeness outcome. The writer is
                 // still open here (await using), so dispose before deleting the empty header-only file.
@@ -2992,10 +3015,15 @@ internal static class RampOrchestrator
                     stack.YarpVersion, resources, haproxyVersion, envoyVersion);
                 await csv.FlushAsync(cancellationToken);
 
-                var resourceHint = resources is { } r
-                    ? string.Create(CultureInfo.InvariantCulture,
-                        $" memory_rss={r.PeakRssBytes} cpu_avg={r.AvgCpuPercent:F1}%")
-                    : "";
+                var resourceHint = "";
+                if (resources is { } r)
+                {
+                    resourceHint = r.AvgCpuPercent is { } pct
+                        ? string.Create(CultureInfo.InvariantCulture,
+                            $" memory_rss={r.PeakRssBytes} cpu_avg={pct:F1}%")
+                        : string.Create(CultureInfo.InvariantCulture,
+                            $" memory_rss={r.PeakRssBytes}");
+                }
                 ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
                     $"    rps={result.Rps:F0} err%={result.ErrorRatePercent:F3} p50={result.P50Ms:F1}ms p99={result.P99Ms:F1}ms max={result.MaxMs:F1}ms ver={result.NegotiatedVersionHint} slo={(meetsSlo ? "PASS" : "FAIL")}{resourceHint}"));
 

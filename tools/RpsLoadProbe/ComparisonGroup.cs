@@ -54,8 +54,10 @@ internal static class ComparisonGroup
     /// <summary>
     /// True when the comparison group (wiki row) opens TCP TLS on either leg, i.e. the row
     /// cannot run where <c>SslStream</c> TLS 1.3 is broken (macOS .NET 11, dotnet/runtime#138774).
-    /// Cleartext TCP rows (<c>h1c</c>, <c>h2c</c>, <c>http-mitm</c>, <c>origin-direct</c>) and every
-    /// HTTP/3 row (QUIC runs on libmsquic, not <c>Network.framework</c> <c>SslStream</c>) stay false.
+    /// Cleartext TCP rows (<c>h1c</c>, <c>h2c</c>, <c>http-mitm</c>, <c>origin-direct</c>) stay false.
+    /// Cleartext HTTP/3 rows (<c>h3-h1c</c>, <c>h3-h2c</c>, <c>h3-h3</c>) run on macOS (QUIC uses
+    /// libmsquic, not <c>Network.framework</c> <c>SslStream</c>). HTTP/3 with TCP-TLS origins
+    /// (<c>h3-h1tls</c>, <c>h3-h2tls</c>) are skipped because the origin leg still opens TCP TLS 1.3.
     /// </summary>
     public static bool KeyUsesTcpTls(string groupKey)
     {

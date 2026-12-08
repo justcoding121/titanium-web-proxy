@@ -32,19 +32,22 @@ chmod +x "${work}/bin/systemctl"
 export SYSTEMCTL_LOG="${work}/systemctl.log"
 : > "${SYSTEMCTL_LOG}"
 
-# Fake sudo: drop the arguments up to and including -H, then run the rest.
-cat > "${work}/bin/sudo" <<'EOF'
+# Fake sudo / runuser. The script prefers runuser -u user -- command.
+cat > "${work}/bin/run-as-user" <<'EOF'
 #!/usr/bin/env bash
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -H) shift; break ;;
+    -H) shift ;;
     -u) shift 2 ;;
+    --) shift; break ;;
     *) break ;;
   esac
 done
 exec "$@"
 EOF
-chmod +x "${work}/bin/sudo"
+cp "${work}/bin/run-as-user" "${work}/bin/sudo"
+cp "${work}/bin/run-as-user" "${work}/bin/runuser"
+chmod +x "${work}/bin/run-as-user" "${work}/bin/sudo" "${work}/bin/runuser"
 
 export PATH="${work}/bin:${PATH}"
 export TITANIUM_PRERM_SYSTEMCTL="${work}/bin/systemctl"

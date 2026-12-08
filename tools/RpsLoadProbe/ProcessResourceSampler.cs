@@ -16,11 +16,10 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </para>
 /// <list type="bullet">
 /// <item>
-/// <see cref="PeakRssBytes"/> is the <b>sum of VmRSS / Working Set across the sampled process tree</b>.
-/// On Linux this counts shared pages (shared libraries, and the page cache of <c>mmap</c>ed files) once
-/// per process, so a tree of N runtime processes over-reports versus a true unique-set measure.
-/// It is a comparable upper bound across arms, not physical DRAM attributable to the proxy. It is
-/// <b>not</b> a delta over an idle baseline — subtract a recorded idle sample if that is what is wanted.
+/// <see cref="PeakRssBytes"/> is the <b>sum of per-process memory across the sampled process tree</b>.
+/// Linux sums PSS from <c>smaps_rollup</c> (VmRSS from <c>status</c> when rollup is unavailable).
+/// macOS and Windows sum Working Set. It is a comparable figure across arms, not a delta over an
+/// idle baseline — subtract a recorded idle sample if that is what is wanted.
 /// </item>
 /// <item>
 /// <see cref="CpuAvgPercent"/> is <b>normalised to the whole machine</b>: 100 means every logical CPU is
@@ -36,7 +35,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </item>
 /// </list>
 /// </remarks>
-internal sealed record ProcessResourceSample(long PeakRssBytes, double AvgCpuPercent);
+internal sealed record ProcessResourceSample(long PeakRssBytes, double? AvgCpuPercent);
 
 internal static class ProcessResourceSampler
 {
@@ -109,6 +108,46 @@ internal static class ProcessResourceSampler
 
         /// <summary>Cumulative CPU time for one PID, or null if unavailable.</summary>
         TimeSpan? TryReadCpuTime(int pid);
+    }
+
+    /// <summary>
+    /// Keep a cached <see cref="Process"/> only while it is still the same live process. An exited
+    /// handle must be dropped: the kernel can reuse the PID, and <see cref="Process.GetProcessById"/>
+    /// would otherwise be skipped for the new occupant.
+    /// </summary>
+    private static bool TryReuseLiveHandle(Dictionary<int, Process> handles, int pid)
+    {
+        if (!handles.TryGetValue(pid, out var existing))
+            return false;
+
+        var exited = true;
+        try
+        {
+            exited = existing.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            // handle is no longer bound to a process
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // process disappeared between refresh and the query
+        }
+
+        if (!exited)
+            return true;
+
+        handles.Remove(pid);
+        try
+        {
+            existing.Dispose();
+        }
+        catch (InvalidOperationException)
+        {
+            // already released
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -215,15 +254,21 @@ internal static class ProcessResourceSampler
         if (peakRss <= 0 && cpuSamples.Count == 0)
             return null;
 
-        var totalWeight = 0.0;
-        foreach (var w in sampleWeights)
-            totalWeight += w;
+        // No CPU intervals (process exited before a second sample, or every counter read failed).
+        // Leave the percentage null so the CSV stays blank instead of publishing a misleading 0%.
+        double? avgCpu = null;
+        if (cpuSamples.Count > 0)
+        {
+            var totalWeight = 0.0;
+            foreach (var w in sampleWeights)
+                totalWeight += w;
 
-        // Time-weighted mean. Falls back to the plain mean only if every interval was degenerate,
-        // which cannot normally happen because the loop waits at least one poll interval.
-        var avgCpu = totalWeight > 0
-            ? cpuWeightedSeconds / totalWeight / Math.Max(1, Environment.ProcessorCount) * 100.0
-            : cpuSamples.Count > 0 ? cpuSamples.Average() : 0;
+            // Time-weighted mean. Falls back to the plain mean only if every interval was degenerate,
+            // which cannot normally happen because the loop waits at least one poll interval.
+            avgCpu = totalWeight > 0
+                ? cpuWeightedSeconds / totalWeight / Math.Max(1, Environment.ProcessorCount) * 100.0
+                : cpuSamples.Average();
+        }
 
         return new ProcessResourceSample(peakRss, avgCpu);
     }
@@ -380,7 +425,7 @@ internal static class ProcessResourceSampler
 
             foreach (var pid in result)
             {
-                if (handles.ContainsKey(pid))
+                if (TryReuseLiveHandle(handles, pid))
                     continue;
                 try
                 {
@@ -460,8 +505,32 @@ internal static class ProcessResourceSampler
                     },
                 };
                 p.Start();
-                var stdout = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(2000);
+                // Start both reads before WaitForExit. Reading only stdout, or reading after the
+                // wait, deadlocks once the stderr pipe fills.
+                var stdoutTask = p.StandardOutput.ReadToEndAsync();
+                var stderrTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(2000))
+                {
+                    try
+                    {
+                        p.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // exited between the timeout and the kill
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                        // already gone
+                    }
+
+                    p.WaitForExit(1000);
+                }
+
+                if (!stdoutTask.Wait(TimeSpan.FromSeconds(2)))
+                    return map;
+                var stdout = stdoutTask.Result;
+                stderrTask.Wait(TimeSpan.FromSeconds(1));
 
                 foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
@@ -525,7 +594,7 @@ internal static class ProcessResourceSampler
 
             foreach (var pid in result)
             {
-                if (handles.ContainsKey(pid))
+                if (TryReuseLiveHandle(handles, pid))
                     continue;
                 try
                 {

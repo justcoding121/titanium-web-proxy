@@ -156,8 +156,9 @@ internal static class CsvWriter
     {
         workload ??= WorkloadOptions.TinyGet;
         var rss = resources is { } r ? r.PeakRssBytes.ToString(CultureInfo.InvariantCulture) : "";
-        var cpu = resources is { } c
-            ? c.AvgCpuPercent.ToString("F2", CultureInfo.InvariantCulture)
+        // Null CPU (no samples) stays blank. A real 0% is still written as 0.00.
+        var cpu = resources?.AvgCpuPercent is { } pct
+            ? pct.ToString("F2", CultureInfo.InvariantCulture)
             : "";
         return writer.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
             $"{DateTime.UtcNow:O},{arm},{result.Generator},{result.Concurrency},{result.DurationSeconds:F3},{result.Ok},{result.Errors},{result.Rps:F1},{result.ErrorRatePercent:F4},{result.P50Ms:F2},{result.P99Ms:F2},{result.MaxMs:F2},{(meetsSlo ? 1 : 0)},{Escape(nginxVersion)},{Escape(haproxyVersion)},{Escape(envoyVersion)},{Escape(yarpVersion)},{Escape(result.NegotiatedVersionHint)},{(maxCachedConnections?.ToString(CultureInfo.InvariantCulture) ?? "")},{workload.Method},{workload.ResponseBytes},{workload.RequestBytes},{workload.DelayMs},{workload.LossPercent:F2},{(workload.KeepAlive ? 1 : 0)},{rss},{cpu},{Environment.ProcessorCount},{result.ClientConnections}"));

@@ -10,9 +10,53 @@ EXE="${TITANIUM_PRERM_EXE:-/opt/titanium-inspector/TitaniumInspector}"
 
 # deb passes remove|purge|upgrade|deconfigure|failed-upgrade; rpm %preun passes 0 (erase) or 1 (upgrade).
 case "${1:-}" in
-  remove|purge|0) REMOVING=1 ;;
-  *) REMOVING=0 ;;
+  remove|purge|0) REMOVING=1; UPGRADING=0 ;;
+  upgrade|1) REMOVING=0; UPGRADING=1 ;;
+  *) REMOVING=0; UPGRADING=0 ;;
 esac
+
+# Prefer runuser so a Debian install that did not pull in sudo still works.
+run_as_user() {
+  local user="$1"
+  shift
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$user" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$user" -- "$@"
+  else
+    return 127
+  fi
+}
+
+# Shared with deb-postinst.sh. An upgrade that stops a live Inspector records
+# that fact so postinst can start the new binary once. A removal clears it.
+upgrade_relaunch_marker() {
+  if [[ -n "${TITANIUM_UPGRADE_RELAUNCH_MARKER:-}" ]]; then
+    printf '%s\n' "${TITANIUM_UPGRADE_RELAUNCH_MARKER}"
+    return 0
+  fi
+  if [[ -w /run ]]; then
+    printf '%s\n' /run/titanium-inspector-relaunch
+  else
+    printf '%s\n' /tmp/titanium-inspector-relaunch
+  fi
+}
+
+inspector_is_running() {
+  pgrep -f "^${EXE}( |$)" >/dev/null 2>&1
+}
+
+marker="$(upgrade_relaunch_marker)"
+if [[ "${UPGRADING}" == 1 ]]; then
+  if inspector_is_running; then
+    mkdir -p "$(dirname "${marker}")" 2>/dev/null || true
+    : > "${marker}"
+  else
+    rm -f "${marker}"
+  fi
+elif [[ "${REMOVING}" == 1 ]]; then
+  rm -f "${marker}"
+fi
 
 if [[ -x "${EXE}" ]]; then
   pkill -TERM -f "^${EXE}( |$)" >/dev/null 2>&1 || true
@@ -112,21 +156,21 @@ clear_user_loopback_gnome() {
   if [[ -x "${EXE}" ]]; then
     # --uninstall (removal only) also untrusts the root CA and removes this user's launchers.
     if command -v dbus-run-session >/dev/null 2>&1; then
-      sudo -u "${user}" -H \
+      run_as_user "${user}" \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
         dbus-run-session -- "${EXE}" "${action}" >/dev/null 2>&1 || true
     else
-      sudo -u "${user}" -H \
+      run_as_user "${user}" \
         env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
         "${EXE}" "${action}" >/dev/null 2>&1 || true
     fi
   fi
   if command -v dbus-run-session >/dev/null 2>&1; then
-    sudo -u "${user}" -H \
+    run_as_user "${user}" \
       env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
       dbus-run-session -- "${helper}" >/dev/null 2>&1 || true
   else
-    sudo -u "${user}" -H \
+    run_as_user "${user}" \
       env HOME="${home}" XDG_RUNTIME_DIR="${runtime}" \
       "${helper}" >/dev/null 2>&1 || true
   fi
@@ -173,7 +217,10 @@ fi
 # metadata file is gone. Running it here (before the files are removed) re-indexed the copy that
 # was still installed, so Software kept listing Inspector after an uninstall.
 
-if command -v systemctl >/dev/null 2>&1; then
+# Disable the login cleanup only when the package is really going away. An upgrade
+# must keep the timer; postinst enables it again, but a disable here races that
+# and leaves the next boot without the proxy restore.
+if [[ "${REMOVING}" == 1 ]] && command -v systemctl >/dev/null 2>&1; then
   systemctl disable --global titanium-inspector-clear-proxy.timer >/dev/null 2>&1 || true
   systemctl disable --global titanium-inspector-clear-proxy.service >/dev/null 2>&1 || true
 fi

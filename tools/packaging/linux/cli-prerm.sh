@@ -14,6 +14,19 @@ esac
 SYSTEM_UNIT_DIR="${TITANIUM_PRERM_SYSTEM_UNIT_DIR:-/etc/systemd/system}"
 SYSTEMCTL="${TITANIUM_PRERM_SYSTEMCTL:-systemctl}"
 
+# Prefer runuser so a Debian install that did not pull in sudo still works.
+run_as_user() {
+  local user="$1"
+  shift
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$user" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$user" -- "$@"
+  else
+    return 127
+  fi
+}
+
 unit_points_at_cli() {
   local unit="$1"
   [[ -f "${unit}" ]] || return 1
@@ -89,14 +102,14 @@ while read -r USER_NAME; do
   for unit in "${user_units}"/*.service; do
     [[ -e "${unit}" ]] || continue
     unit_points_at_cli "${unit}" || continue
-    sudo -u "${USER_NAME}" -H \
+    run_as_user "${USER_NAME}" \
       env XDG_RUNTIME_DIR="/run/user/${uid_num}" \
       "${SYSTEMCTL}" --user disable --now "$(basename "${unit}")" >/dev/null 2>&1 || true
     rm -f "${unit}" 2>/dev/null || true
     rm -f "${user_units}"/*.wants/"$(basename "${unit}")" 2>/dev/null || true
   done
 
-  sudo -u "${USER_NAME}" -H \
+  run_as_user "${USER_NAME}" \
     env XDG_RUNTIME_DIR="/run/user/${uid_num}" \
     "${SYSTEMCTL}" --user daemon-reload >/dev/null 2>&1 || true
 done < <(desktop_users)

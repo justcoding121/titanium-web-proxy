@@ -89,7 +89,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774), so the
-          # macOS matrix is the subset of groups whose legs are cleartext TCP or HTTP/3. The probe
+          # macOS matrix keeps cleartext TCP and cleartext HTTP/3 (h3-h1c, h3-h2c, h3-h3).
+          # HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) is skipped. The probe
           # owns that classification (ComparisonGroup.KeyUsesTcpTls); do not re-derive it here.
           function Get-Groups([string] $Mode, [switch] $ForMac) {
             $extra = if ($ForMac) { @('--for-os', 'macos') } else { @() }
@@ -277,7 +278,8 @@ jobs:
             $summary += ""
             $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
               "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +
-              "Cleartext TCP and HTTP/3 rows still run. Re-enable with allow_macos_tls13=true.")
+              "Cleartext TCP rows still run. Cleartext HTTP/3 rows (h3-h1c, h3-h2c, h3-h3) run on macOS; " +
+              "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) are skipped. Re-enable with allow_macos_tls13=true.")
           }
           if ($missing) {
             $summary += ""

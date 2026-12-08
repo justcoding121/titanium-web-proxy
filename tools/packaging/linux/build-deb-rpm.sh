@@ -7,6 +7,9 @@ PRODUCT="${1:?cli|inspector}"
 PAYLOAD_DIR="${2:?payload dir}"
 OUT_DIR="${3:?output directory}"
 VERSION="${4:-0.0.0}"
+# AppStream <release> uses this upstream version. deb_version() below rewrites
+# VERSION into a Debian/RPM sort key (8.0.12-beta -> 8.0.12~beta+stamp).
+PRODUCT_VERSION="${VERSION#v}"
 RID="${5:-linux-x64}" # linux-x64 | linux-arm64
 # Optional UTC stamp (YYYYMMDDHHMMSS). A later stamp sorts as a newer Debian/RPM
 # version, so App Center offers Update instead of "already installed".
@@ -105,7 +108,16 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
     exit 1
   fi
   mkdir -p "${STAGE}/usr/share/metainfo"
-  cp "${METAINFO_SRC}" "${STAGE}/usr/share/metainfo/titanium-inspector.metainfo.xml"
+  # The source file's <release> is a template. Every package advertises the
+  # version it was built for, plus today's UTC date.
+  release_date="$(date -u +%Y-%m-%d)"
+  awk -v ver="${PRODUCT_VERSION}" -v rel_date="${release_date}" '
+    /<release version=/ {
+      sub(/version="[^"]*"/, "version=\"" ver "\"")
+      sub(/date="[^"]*"/, "date=\"" rel_date "\"")
+    }
+    { print }
+  ' "${METAINFO_SRC}" > "${STAGE}/usr/share/metainfo/titanium-inspector.metainfo.xml"
   # Double-clicking a newer .deb opens App Center, which shows a disabled
   # "Installed" button even when the file version is higher. This handler asks
   # to update Titanium packages and forwards every other package to App Center.
@@ -194,12 +206,19 @@ if command -v fpm >/dev/null 2>&1; then
   if [[ -n "${POSTRM}" ]]; then
     fpm_postrm=(--after-remove "${POSTRM}")
   fi
+  # zenity is the Inspector double-click dialog. The CLI has no GUI, so it
+  # must not depend on it (the no-fpm fallback below already gates this).
+  deb_depends=(
+    --depends "libnuma1"
+    --depends "libssl3t64 | libssl3"
+  )
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    deb_depends+=(--depends "zenity")
+  fi
   fpm -s dir -t deb -n "${NAME}" -v "${VERSION}" -a "${DEB_ARCH}" \
     --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
-    --depends "libnuma1" \
-    --depends "libssl3t64 | libssl3" \
-    --depends "zenity" \
+    "${deb_depends[@]}" \
     --deb-no-default-config-files \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
@@ -213,12 +232,17 @@ if command -v fpm >/dev/null 2>&1; then
   # Same postinst as the deb: without it Fedora's Software app keeps a stale
   # AppStream cache, so the screenshot and the installed-app entry stay missing
   # after dnf/PackageKit finishes.
+  rpm_depends=(
+    --depends "libssl.so.3()(64bit)"
+    --depends "libnuma.so.1()(64bit)"
+  )
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    rpm_depends+=(--depends "zenity")
+  fi
   fpm -s dir -t rpm -n "${NAME}" -v "${VERSION}" -a "${RPM_ARCH}" \
     --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
-    --depends "libssl.so.3()(64bit)" \
-    --depends "libnuma.so.1()(64bit)" \
-    --depends "zenity" \
+    "${rpm_depends[@]}" \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
     "${fpm_postrm[@]}" \

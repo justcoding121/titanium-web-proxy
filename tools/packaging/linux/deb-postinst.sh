@@ -3,12 +3,90 @@ set -e
 # Fresh install detection, for both package managers:
 #   dpkg passes $1="configure" and $2=<previously configured version> on an upgrade.
 #   rpm  passes $1=1 on a first install and $1=2 on an upgrade (no $2).
-# Only a first install counts as fresh: on an upgrade the user was already running the app.
+# A first install launches once. An upgrade relaunches only when prerm recorded
+# that Inspector was running before it stopped the process (deb-prerm.sh).
 FRESH_INSTALL=0
+UPGRADE=0
 if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
   FRESH_INSTALL=1
+elif [ "$1" = "configure" ] && [ -n "${2:-}" ]; then
+  UPGRADE=1
 elif [ "$1" = "1" ] && [ -z "${2:-}" ]; then
   FRESH_INSTALL=1
+elif [ "$1" = "2" ]; then
+  UPGRADE=1
+fi
+
+# Prefer runuser so a Debian install that did not pull in sudo still works.
+run_as_user() {
+  _run_as_user=$1
+  shift
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$_run_as_user" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$_run_as_user" -- "$@"
+  else
+    return 127
+  fi
+}
+
+# Shared with deb-prerm.sh. prerm writes this when an upgrade stops a live
+# Inspector; this script consumes it and starts the new binary once.
+upgrade_relaunch_marker() {
+  if [ -n "${TITANIUM_UPGRADE_RELAUNCH_MARKER:-}" ]; then
+    printf '%s\n' "${TITANIUM_UPGRADE_RELAUNCH_MARKER}"
+    return 0
+  fi
+  if [ -w /run ]; then
+    printf '%s\n' /run/titanium-inspector-relaunch
+  else
+    printf '%s\n' /tmp/titanium-inspector-relaunch
+  fi
+}
+
+# DISPLAY, WAYLAND_DISPLAY and XAUTHORITY are separate argv elements. Joining
+# them into one string and leaving it unquoted splits values that contain spaces
+# (XAUTHORITY often does).
+display_val=""
+wayland_val=""
+xauthority_val=""
+home=""
+uid=""
+runtime_dir=""
+user=""
+
+run_user_session() {
+  if [ -n "$xauthority_val" ]; then
+    set -- "XAUTHORITY=$xauthority_val" "$@"
+  fi
+  if [ -n "$wayland_val" ]; then
+    set -- "WAYLAND_DISPLAY=$wayland_val" "$@"
+  fi
+  if [ -n "$display_val" ]; then
+    set -- "DISPLAY=$display_val" "$@"
+  fi
+  set -- \
+    "HOME=$home" \
+    "XDG_RUNTIME_DIR=$runtime_dir" \
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime_dir}/bus" \
+    "$@"
+  run_as_user "$user" env "$@"
+}
+
+marker="$(upgrade_relaunch_marker)"
+relaunch_after_upgrade=0
+if [ "$UPGRADE" = "1" ] && [ -f "$marker" ]; then
+  relaunch_after_upgrade=1
+fi
+rm -f "$marker" 2>/dev/null || true
+
+# TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 lets automated installs and the
+# double-click helper opt out. The helper starts exactly one window itself.
+want_launch=0
+if [ "${TITANIUM_SKIP_POSTINSTALL_LAUNCH:-}" != "1" ]; then
+  if [ "$FRESH_INSTALL" = "1" ] || [ "$relaunch_after_upgrade" = "1" ]; then
+    want_launch=1
+  fi
 fi
 
 # Make double-clicking a downloaded package offer Update for Titanium packages.
@@ -28,10 +106,10 @@ refresh_appstream_for_users() {
     [ -n "$u" ] || continue
     [ "$u" != "root" ] || continue
     uid_num="$(id -u "$u" 2>/dev/null || true)"
-    home="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
+    app_home="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
     [ -n "$uid_num" ] || continue
-    [ -n "$home" ] || continue
-    sudo -u "$u" -H env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid_num" \
+    [ -n "$app_home" ] || continue
+    run_as_user "$u" env HOME="$app_home" XDG_RUNTIME_DIR="/run/user/$uid_num" \
       appstreamcli refresh --force >/dev/null 2>&1 || true
   done
 }
@@ -111,18 +189,19 @@ fi
 if [ -n "$user" ] && [ "$user" != root ]; then
   uid=$(id -u "$user" 2>/dev/null || true)
   home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6)
+  runtime_dir="${TITANIUM_POSTINST_RUNTIME_DIR:-/run/user/$uid}"
   clear_bin=/usr/lib/titanium-inspector/titanium-inspector-clear
   if [ -n "$uid" ] && [ -n "$home" ] && [ -x "$clear_bin" ]; then
-    sudo -u "$user" \
-      env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    run_as_user "$user" \
+      env HOME="$home" XDG_RUNTIME_DIR="$runtime_dir" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
       "$clear_bin" >/dev/null 2>&1 || true
   fi
 
   # Offer to start the app after a fresh install, matching the Windows MSI's "Launch Titanium
   # Inspector" checkbox (checked by default) and the macOS convention of opening the app you just
-  # installed. Never on an upgrade: the user was already running it, and a second window would
-  # appear under an install they did not ask to restart.
+  # installed. On an upgrade, start it again only when it was running before prerm stopped it,
+  # so `apt upgrade` / `dnf upgrade` does not leave a dead app and a disabled proxy.
   #
   # `xdg-open <file.desktop>` does NOT launch an entry: xdg-open resolves the file's MIME type,
   # and on a headless or minimal session it falls through to the text-browser branch and exits 3.
@@ -133,34 +212,44 @@ if [ -n "$user" ] && [ "$user" != root ]; then
   # holds DISPLAY, WAYLAND_DISPLAY and XAUTHORITY for X11 sessions and Wayland sessions alike.
   # logind's per-session Display property is only a fallback: on Wayland it is empty, so relying on
   # it skipped the launch on every GNOME Wayland desktop.
-  #
-  # TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 lets automated installs opt out (the install smoke test does).
-  if [ "${FRESH_INSTALL}" = "1" ] &&
-     [ "${TITANIUM_SKIP_POSTINSTALL_LAUNCH:-}" != "1" ] &&
-     [ -S "/run/user/$uid/bus" ]; then
-    session_env="HOME=$home XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+  session_ready=0
+  if [ -n "$uid" ] && [ -S "${runtime_dir}/bus" ]; then
+    session_ready=1
+  elif [ -n "$uid" ] && [ -n "${TITANIUM_POSTINST_RUNTIME_DIR:-}" ] && [ -e "${runtime_dir}/bus" ]; then
+    # Packaging tests point the runtime dir at a temp folder, where a real
+    # socket is not available. Production keeps the socket check above.
+    session_ready=1
+  fi
+  if [ "$want_launch" = "1" ] && [ -n "$home" ] && [ "$session_ready" = "1" ]; then
+    display_val=""
+    wayland_val=""
+    xauthority_val=""
     if command -v systemctl >/dev/null 2>&1; then
       # sh has no here-string and this script runs under dash, so read into vars in one pass.
-      manager_env=$(sudo -u "$user" -H env XDG_RUNTIME_DIR="/run/user/$uid" \
+      manager_env=$(run_as_user "$user" env XDG_RUNTIME_DIR="$runtime_dir" \
         systemctl --user show-environment 2>/dev/null || true)
       for key in DISPLAY XAUTHORITY WAYLAND_DISPLAY; do
         value=$(printf '%s\n' "$manager_env" | sed -n "s/^${key}=//p" | head -1)
         if [ -n "$value" ]; then
-          session_env="$session_env $key=$value"
+          case "$key" in
+            DISPLAY) display_val=$value ;;
+            XAUTHORITY) xauthority_val=$value ;;
+            WAYLAND_DISPLAY) wayland_val=$value ;;
+          esac
         fi
       done
     fi
     has_display=0
-    case "$session_env" in
-      *" DISPLAY="*|*" WAYLAND_DISPLAY="*) has_display=1 ;;
-    esac
+    if [ -n "$display_val" ] || [ -n "$wayland_val" ]; then
+      has_display=1
+    fi
     if [ "$has_display" = "0" ] && command -v loginctl >/dev/null 2>&1; then
       # Non-systemd or pre-graphical desktops: logind may know an X display when nothing else does.
       for session_id in $(loginctl list-sessions --no-legend 2>/dev/null |
         awk -v u="$user" '$3 == u { print $1 }'); do
         candidate=$(loginctl show-session "$session_id" -p Display --value 2>/dev/null || true)
         if [ -n "$candidate" ]; then
-          session_env="$session_env DISPLAY=$candidate"
+          display_val=$candidate
           has_display=1
           break
         fi
@@ -179,10 +268,11 @@ if [ -n "$user" ] && [ "$user" != root ]; then
       for socket in /tmp/.X11-unix/X*; do
         [ -S "$socket" ] || continue
         candidate=":${socket##*/X}"
-        if sudo -u "$user" -H env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+        if run_as_user "$user" env HOME="$home" XDG_RUNTIME_DIR="$runtime_dir" \
              XAUTHORITY="$home/.Xauthority" DISPLAY="$candidate" \
              timeout 3 xset q >/dev/null 2>&1; then
-          session_env="$session_env DISPLAY=$candidate XAUTHORITY=$home/.Xauthority"
+          display_val=$candidate
+          xauthority_val="$home/.Xauthority"
           has_display=1
           break
         fi
@@ -190,9 +280,6 @@ if [ -n "$user" ] && [ "$user" != root ]; then
     fi
     if [ "$has_display" = "1" ]; then
       # Bounded like the probe: a postinst that hangs holds the package manager lock.
-      launch_timeout=""
-      command -v timeout >/dev/null 2>&1 && launch_timeout="timeout 10"
-
       # Launch through the user's systemd manager, not as a child of this scriptlet.
       #
       # PackageKit (App Center, GNOME Software, Discover) runs the transaction as its own systemd
@@ -214,30 +301,44 @@ if [ -n "$user" ] && [ "$user" != root ]; then
         # --collect reaps the unit once it stops. If a future systemd rejects KillMode=none the
         # first invocation fails, and the retry below still launches the app (degraded: the app
         # would again die with the transaction, which is the pre-fix behaviour, not a new one).
-        # shellcheck disable=SC2086 # session_env and launch_timeout are pre-built, intentionally unquoted
-        for kill_mode in "--property=KillMode=none" ""; do
-          if sudo -u "$user" -H env $session_env \
-               $launch_timeout systemd-run --user --collect --quiet \
-                 --unit=titanium-inspector-launch --property=Type=simple \
-                 $kill_mode -- /opt/titanium-inspector/TitaniumInspector >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+          if run_user_session timeout 10 systemd-run --user --collect --quiet \
+               --unit=titanium-inspector-launch --property=Type=simple \
+               --property=KillMode=none -- /opt/titanium-inspector/TitaniumInspector >/dev/null 2>&1; then
             launched=1
-            break
+          elif run_user_session timeout 10 systemd-run --user --collect --quiet \
+               --unit=titanium-inspector-launch --property=Type=simple \
+               -- /opt/titanium-inspector/TitaniumInspector >/dev/null 2>&1; then
+            launched=1
           fi
-        done
+        else
+          if run_user_session systemd-run --user --collect --quiet \
+               --unit=titanium-inspector-launch --property=Type=simple \
+               --property=KillMode=none -- /opt/titanium-inspector/TitaniumInspector >/dev/null 2>&1; then
+            launched=1
+          elif run_user_session systemd-run --user --collect --quiet \
+               --unit=titanium-inspector-launch --property=Type=simple \
+               -- /opt/titanium-inspector/TitaniumInspector >/dev/null 2>&1; then
+            launched=1
+          fi
+        fi
       fi
 
       # Fall back to asking the desktop to start the entry. That is correct on a normal shell
       # install but not under PackageKit, whose cgroup teardown kills it.
       if [ "$launched" = "0" ]; then
         if command -v gio >/dev/null 2>&1; then
-          # shellcheck disable=SC2086 # session_env and launch_timeout are pre-built, intentionally unquoted
-          sudo -u "$user" -H env $session_env \
-            $launch_timeout gio launch /usr/share/applications/titanium-inspector.desktop >/dev/null 2>&1 || true
-        elif [ -n "$(printf '%s\n' "$session_env" | sed -n 's/.* DISPLAY=//p')" ] &&
-             command -v gtk-launch >/dev/null 2>&1; then
-          # shellcheck disable=SC2086
-          sudo -u "$user" -H env $session_env \
-            $launch_timeout gtk-launch titanium-inspector >/dev/null 2>&1 || true
+          if command -v timeout >/dev/null 2>&1; then
+            run_user_session timeout 10 gio launch /usr/share/applications/titanium-inspector.desktop >/dev/null 2>&1 || true
+          else
+            run_user_session gio launch /usr/share/applications/titanium-inspector.desktop >/dev/null 2>&1 || true
+          fi
+        elif [ -n "$display_val" ] && command -v gtk-launch >/dev/null 2>&1; then
+          if command -v timeout >/dev/null 2>&1; then
+            run_user_session timeout 10 gtk-launch titanium-inspector >/dev/null 2>&1 || true
+          else
+            run_user_session gtk-launch titanium-inspector >/dev/null 2>&1 || true
+          fi
         fi
       fi
     fi
