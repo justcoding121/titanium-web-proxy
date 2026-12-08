@@ -18,6 +18,11 @@ public sealed class WindowsMsiProductTests
         WindowsMsiProduct.ChocolateyRegisteredForTests = null;
         WindowsMsiProduct.StartChocolateyForTests = null;
         WindowsMsiProduct.StartChocolateyCommandForTests = null;
+        WindowsMsiProduct.RunChocolateyUpgradeForTests = null;
+        WindowsMsiProduct.StartProcessForTests = null;
+        WindowsMsiProduct.RelatedProductsForTests = null;
+        WindowsMsiProduct.IsPortableInstallFolderForTests = null;
+        WindowsMsiProduct.ChocolateyOwnsExeForTests = null;
     }
 
     [TestMethod]
@@ -145,5 +150,216 @@ public sealed class WindowsMsiProductTests
         Assert.AreEqual(
             WindowsMsiProduct.Handoff.FailedToStart,
             WindowsMsiProduct.HandOff("TitaniumInspector.exe").Outcome);
+    }
+
+    [TestMethod]
+    public void SelectProductCode_UsesTheSingleProductWhenInstallLocationWasNotRecorded()
+    {
+        var installed = Path.Combine("C", "Program Files", "Titanium Inspector", "TitaniumInspector.exe");
+        var products = new[]
+        {
+            new WindowsMsiProduct.RelatedProduct("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", "  "),
+        };
+
+        Assert.AreEqual(
+            "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}",
+            WindowsMsiProduct.SelectProductCode(installed, products, portableFolder: false));
+        Assert.IsNull(
+            WindowsMsiProduct.SelectProductCode(installed, products, portableFolder: true),
+            "a portable folder keeps path matching");
+    }
+
+    [TestMethod]
+    public void SelectProductCode_PathMatchesWhenSeveralProductsExist()
+    {
+        var installed = Path.Combine("C", "Program Files", "Titanium Inspector", "TitaniumInspector.exe");
+        var portable = Path.Combine("D", "portable", "TitaniumInspector.exe");
+        var products = new[]
+        {
+            new WindowsMsiProduct.RelatedProduct("{11111111-1111-1111-1111-111111111111}", ""),
+            new WindowsMsiProduct.RelatedProduct(
+                "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}",
+                Path.Combine("C", "Program Files", "Titanium Inspector")),
+        };
+
+        Assert.AreEqual(
+            "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}",
+            WindowsMsiProduct.SelectProductCode(installed, products, portableFolder: false));
+        Assert.IsNull(WindowsMsiProduct.SelectProductCode(portable, products, portableFolder: true));
+        Assert.IsNull(WindowsMsiProduct.SelectProductCode(installed, [], portableFolder: false));
+    }
+
+    [TestMethod]
+    public void ProductCodeLookup_HonorsInjectedRelatedProducts()
+    {
+        WindowsMsiProduct.RelatedProductsForTests = () =>
+        [
+            new WindowsMsiProduct.RelatedProduct("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", null),
+        ];
+        WindowsMsiProduct.IsPortableInstallFolderForTests = _ => false;
+
+        var code = WindowsMsiProduct.ProductCodeForProcess(
+            Path.Combine("C", "Program Files", "Titanium Inspector", "TitaniumInspector.exe"));
+
+        Assert.AreEqual("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", code);
+    }
+
+    [TestMethod]
+    public void CollectRelatedProducts_StopsAtTheEndAndSkipsEmptyCodes()
+    {
+        var rows = new (uint Status, string Code, string? Location)?[]
+        {
+            (0, "", null),
+            (0, "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", ""),
+            (259, "", null),
+        };
+
+        var products = WindowsMsiProduct.CollectRelatedProducts(index =>
+            index < rows.Length ? rows[index] : (1, "", null));
+
+        Assert.AreEqual(1, products.Count);
+        Assert.AreEqual("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", products[0].Code);
+    }
+
+    [TestMethod]
+    public void CollectRelatedProducts_StopsOnAnInstallerError()
+    {
+        var products = WindowsMsiProduct.CollectRelatedProducts(index =>
+            index == 0 ? (1603u, "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", null) : null);
+
+        Assert.AreEqual(0, products.Count);
+    }
+
+    [TestMethod]
+    public void FilesSnapshot_MatchesOnlyTheListedExecutable()
+    {
+        var exe = Path.Combine(Path.GetTempPath(), "TitaniumInspector.exe");
+        var snapshot = "other.exe|abc\r\n\"" + exe + "\"|def\n";
+
+        Assert.IsTrue(WindowsMsiProduct.FilesSnapshotNamesExe(snapshot, exe));
+        Assert.IsFalse(WindowsMsiProduct.FilesSnapshotNamesExe(snapshot, exe + ".bak"));
+        Assert.IsFalse(WindowsMsiProduct.FilesSnapshotNamesExe("   ", exe));
+        Assert.IsFalse(WindowsMsiProduct.FilesSnapshotNamesExe(snapshot, " "));
+    }
+
+    [TestMethod]
+    public void ChocolateyUpgrade_PassesVersionAndWaitsForExitCode()
+    {
+        string? seen = null;
+        WindowsMsiProduct.StartProcessForTests = info =>
+        {
+            seen = info.Arguments;
+            Assert.AreEqual("runas", info.Verb);
+            return StartExit(0);
+        };
+
+        var code = WindowsMsiProduct.RunChocolateyUpgrade("9.1.0-beta", prerelease: true);
+
+        Assert.AreEqual(0, code);
+        Assert.AreEqual("upgrade titanium-inspector -y --version 9.1.0-beta --pre", seen);
+
+        WindowsMsiProduct.StartProcessForTests = _ => StartExit(3);
+        Assert.AreEqual(3, WindowsMsiProduct.RunChocolateyUpgrade("9.1.0", prerelease: false));
+
+        WindowsMsiProduct.StartProcessForTests = _ => null;
+        Assert.IsNull(WindowsMsiProduct.RunChocolateyUpgrade("9.1.0", prerelease: false));
+
+        WindowsMsiProduct.StartProcessForTests = _ => throw new System.ComponentModel.Win32Exception(1223);
+        Assert.IsNull(WindowsMsiProduct.RunChocolateyUpgrade("9.1.0", prerelease: false));
+
+        var dead = StartExit(0);
+        dead.WaitForExit();
+        dead.Dispose();
+        Assert.IsNull(WindowsMsiProduct.ReadExitCode(dead));
+    }
+
+    [TestMethod]
+    public void ProgramFiles_RecognizesTheMachineInstallRoot()
+    {
+        Assert.IsFalse(WindowsMsiProduct.IsUnderProgramFiles(null));
+        Assert.IsFalse(WindowsMsiProduct.IsUnderProgramFiles("  "));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        Assert.IsTrue(WindowsMsiProduct.IsUnderProgramFiles(Path.Combine(pf, "Titanium Inspector", "TitaniumInspector.exe")));
+        Assert.IsFalse(WindowsMsiProduct.IsUnderProgramFiles(Path.Combine(Path.GetTempPath(), "TitaniumInspector.exe")));
+        Assert.IsFalse(WindowsMsiProduct.IsUnderProgramFiles("bad\0name"));
+    }
+
+    [TestMethod]
+    public void ChocolateyUpgrade_MissingExecutableDoesNotStart()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ti-choco-missing-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        Environment.SetEnvironmentVariable("ChocolateyInstall", root);
+        try
+        {
+            Assert.IsNull(WindowsMsiProduct.RunChocolateyUpgrade("9.1.0", prerelease: false));
+            Assert.AreEqual(
+                "upgrade titanium-inspector -y --version 9.1.0",
+                WindowsMsiProduct.ChocolateyUpgradeArguments("9.1.0", prerelease: false));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ChocolateyInstall", previous);
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
+    public void ChocolateyOwnsProcess_RequiresProductCodeOrASnapshotOfThisExe()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ti-choco-own-" + Guid.NewGuid().ToString("N"));
+        var lib = Path.Combine(root, "lib", "titanium-inspector");
+        var exe = Path.Combine(root, "TitaniumInspector.exe");
+        Directory.CreateDirectory(lib);
+        File.WriteAllText(Path.Combine(lib, "installed.files"), exe + "|abc\n");
+        var previous = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        Environment.SetEnvironmentVariable("ChocolateyInstall", root);
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.ProductCodeForTests = _ => null;
+        try
+        {
+            Assert.IsTrue(WindowsMsiProduct.ChocolateyOwnsProcess(exe));
+            File.Delete(Path.Combine(lib, "installed.files"));
+            Assert.IsFalse(
+                WindowsMsiProduct.ChocolateyOwnsProcess(exe),
+                "a leftover lib folder without this executable is not the install");
+            Assert.IsFalse(WindowsMsiProduct.ChocolateyOwnsProcess(null));
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+            WindowsMsiProduct.ProductCodeForTests = null;
+            Environment.SetEnvironmentVariable("ChocolateyInstall", previous);
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    private static System.Diagnostics.Process StartExit(int code)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        var text = code.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (OperatingSystem.IsWindows())
+        {
+            info.FileName = "cmd.exe";
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add("exit " + text);
+        }
+        else
+        {
+            info.FileName = "/bin/sh";
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("exit " + text);
+        }
+
+        return System.Diagnostics.Process.Start(info)
+            ?? throw new InvalidOperationException("exit process did not start");
     }
 }

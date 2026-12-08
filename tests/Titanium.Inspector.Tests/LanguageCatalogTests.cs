@@ -134,22 +134,45 @@ public partial class LanguageCatalogTests
         var english = LanguageService.ReadCatalog(LanguageService.English);
         Assert.IsTrue(english.Count > 0, "English catalog is empty.");
 
+        var problems = new List<string>();
         foreach (var culture in LanguageService.ShippedCultures)
         {
             var catalog = LanguageService.ReadCatalog(culture);
-            Assert.IsTrue(catalog.Count > 0, culture + " catalog is missing.");
+            if (catalog.Count == 0)
+            {
+                problems.Add(culture + " catalog is missing");
+                continue;
+            }
 
             var englishKeys = english.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
             var keys = catalog.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
-            CollectionAssert.AreEqual(englishKeys, keys, culture + " keys differ from English.");
+            if (!englishKeys.SequenceEqual(keys, StringComparer.Ordinal))
+            {
+                problems.AddRange(englishKeys.Except(keys, StringComparer.Ordinal).Select(k => culture + " missing " + k));
+                problems.AddRange(keys.Except(englishKeys, StringComparer.Ordinal).Select(k => culture + " extra " + k));
+            }
 
             foreach (var key in englishKeys)
             {
-                Assert.IsFalse(string.IsNullOrWhiteSpace(catalog[key]), culture + " " + key + " is empty.");
+                if (!catalog.TryGetValue(key, out var value))
+                    continue;
+                if (string.IsNullOrWhiteSpace(value))
+                    problems.Add(culture + " " + key + " is empty");
+
                 var expected = Placeholder().Matches(english[key]).Select(m => m.Value).OrderBy(v => v, StringComparer.Ordinal).ToArray();
-                var actual = Placeholder().Matches(catalog[key]).Select(m => m.Value).OrderBy(v => v, StringComparer.Ordinal).ToArray();
-                CollectionAssert.AreEqual(expected, actual, culture + " " + key + " placeholders differ.");
+                var actual = Placeholder().Matches(value).Select(m => m.Value).OrderBy(v => v, StringComparer.Ordinal).ToArray();
+                if (!expected.SequenceEqual(actual, StringComparer.Ordinal))
+                {
+                    problems.Add(
+                        culture + " " + key + " placeholders differ: ["
+                        + string.Join(", ", expected) + "] vs [" + string.Join(", ", actual) + "]");
+                }
             }
         }
+
+        Assert.AreEqual(
+            0,
+            problems.Count,
+            "Catalog mismatch: " + string.Join(", ", problems));
     }
 }

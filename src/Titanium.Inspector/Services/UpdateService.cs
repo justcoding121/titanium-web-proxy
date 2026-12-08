@@ -719,17 +719,7 @@ public sealed class UpdateService
             return (false, refuse);
 
         if (check.ApplyKind == UpdateApplyKind.Chocolatey)
-        {
-            var prerelease = check.ChannelDisplay.Equals("Beta", StringComparison.OrdinalIgnoreCase);
-            if (!WindowsMsiProduct.StartChocolateyUpgrade(prerelease))
-            {
-                return (false,
-                    "Chocolatey could not start. Run: choco " +
-                    WindowsMsiProduct.ChocolateyUpgradeArguments(prerelease));
-            }
-
-            return (true, "Chocolatey is updating Titanium Inspector…");
-        }
+            return ApplyChocolateyUpgrade(check);
 
         // Install only what we can verify. A manifest without a digest cannot be checked.
         if (string.IsNullOrWhiteSpace(check.AssetSha256))
@@ -782,6 +772,28 @@ public sealed class UpdateService
             return (false, "Update failed: "
                 + UpdateHttp.FormatFailure(ex, _updateTrafficMayBeCaptured()));
         }
+    }
+
+    /// <summary>
+    ///     Runs <c>choco upgrade</c> for the offered version and waits for exit code 0.
+    ///     <c>--pre</c> is added only when that version is a prerelease. A non-zero exit is a
+    ///     failure so the app stays open.
+    /// </summary>
+    private static (bool Ok, string Message) ApplyChocolateyUpgrade(UpdateCheckResult check)
+    {
+        var version = check.RemoteVersion ?? "";
+        if (string.IsNullOrWhiteSpace(version))
+            return (false, "Chocolatey update has no version to install.");
+
+        var prerelease = ReleaseVersion.IsPrereleaseTag(version);
+        var arguments = WindowsMsiProduct.ChocolateyUpgradeArguments(version, prerelease);
+        var exit = WindowsMsiProduct.RunChocolateyUpgrade(version, prerelease);
+        if (exit is null)
+            return (false, "Chocolatey could not start. Run: choco " + arguments);
+        if (exit != 0)
+            return (false, "Chocolatey update failed (exit code " + exit.Value + "). Run: choco " + arguments);
+
+        return (true, "Chocolatey updated Titanium Inspector.");
     }
 
     /// <summary>True when the downloaded bytes match the expected lowercase-hex digest.</summary>
@@ -916,23 +928,30 @@ public sealed class UpdateService
     }
 
     /// <summary>
-    ///     True when this directory is the per-machine MSI and Chocolatey registered
-    ///     <c>titanium-inspector</c>. A portable folder is not that install, even if Chocolatey
-    ///     is present for another copy.
+    ///     True when this directory is the Chocolatey-installed Inspector. A portable folder is
+    ///     not that install, and a stale <c>lib/titanium-inspector</c> folder does not make every
+    ///     Program Files binary Chocolatey-managed.
     /// </summary>
     public static bool IsChocolateyManagedInspector(string baseDirectory)
     {
-        if (!OperatingSystem.IsWindows() || !WindowsMsiProduct.ChocolateyPackageIsRegistered())
+        if (!OperatingSystem.IsWindows())
             return false;
 
-        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        if (string.IsNullOrEmpty(pf))
+        return IsChocolateyManagedInstall(baseDirectory);
+    }
+
+    /// <summary>
+    ///     The ownership check without the operating-system gate, so a test can prove a stale
+    ///     lib folder is ignored. Production goes through <see cref="IsChocolateyManagedInspector"/>.
+    /// </summary>
+    internal static bool IsChocolateyManagedInstall(string baseDirectory)
+    {
+        if (!WindowsMsiProduct.ChocolateyPackageIsRegistered())
             return false;
 
-        var full = Path.GetFullPath(baseDirectory);
-        var root = Path.GetFullPath(pf).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return full.Equals(root, StringComparison.OrdinalIgnoreCase)
-            || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        var root = baseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var exe = Path.Combine(root, "TitaniumInspector.exe");
+        return WindowsMsiProduct.ChocolateyOwnsProcess(exe);
     }
 
     private static bool HasInspectorInstallMarker(RegistryKey hive)

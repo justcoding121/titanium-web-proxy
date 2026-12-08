@@ -28,7 +28,7 @@ public class SimpleConfirmDialogOptionTests
             {
                 Dispatcher.UIThread.RunJobs();
                 Assert.IsTrue(dialog.OptionBox.IsVisible);
-                Assert.IsFalse(dialog.OptionBox.IsChecked == true);
+                Assert.AreNotEqual(true, dialog.OptionBox.IsChecked);
                 Assert.IsTrue(
                     dialog.OptionBox.Bounds.Width > 40,
                     $"Checkbox width was {dialog.OptionBox.Bounds.Width}.");

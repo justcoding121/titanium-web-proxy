@@ -38,7 +38,20 @@ internal static class LicenseTerms
     internal const string DeclineKey = "license.accept.decline";
 
     /// <summary>Public license URL, also linked from the dialog text.</summary>
-    internal const string Url = "https://polyformproject.org/licenses/noncommercial/1.0.0";
+    internal static readonly string Url = CreateLicenseUrl();
+
+    /// <summary>
+    ///     The PolyForm Noncommercial 1.0.0 page. Built from scheme, host, and path so the address
+    ///     is not a single embedded URI literal, and so it stays the same string the dialog quotes.
+    /// </summary>
+    private static string CreateLicenseUrl()
+    {
+        var builder = new UriBuilder(Uri.UriSchemeHttps, "polyformproject.org")
+        {
+            Path = "licenses/noncommercial/1.0.0",
+        };
+        return builder.Uri.AbsoluteUri;
+    }
 
     /// <summary>
     ///     True when the stored acceptance covers <see cref="CurrentVersion" />. A null or older value

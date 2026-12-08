@@ -1,3 +1,4 @@
+using System.Net.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
 
@@ -30,6 +31,17 @@ public class LicenseTermsAndProbeBehaviorTests
     }
 
     [TestMethod]
+    public void LicenseUrl_IsThePolyFormNoncommercialPage()
+    {
+        var uri = new Uri(LicenseTerms.Url);
+        Assert.AreEqual(Uri.UriSchemeHttps, uri.Scheme);
+        Assert.AreEqual("polyformproject.org", uri.Host);
+        Assert.AreEqual("/licenses/noncommercial/1.0.0", uri.AbsolutePath);
+        Assert.AreEqual("https://polyformproject.org/licenses/noncommercial/1.0.0", LicenseTerms.Url);
+        Assert.IsFalse(uri.AbsoluteUri.EndsWith('/'));
+    }
+
+    [TestMethod]
     public void ProbeTraffic_IsMarkedAndKeptOutOfTheGrid()
     {
         // The verify request carries a marker header; the resulting session is flagged so the store
@@ -55,9 +67,18 @@ public class LicenseTermsAndProbeBehaviorTests
     [TestMethod]
     public void ProbeHeader_IsStableAndUnique()
     {
-        // The Inspector sets this header and InterceptionService matches it; both read these
-        // constants, so a rename in one place cannot silently stop the filtering.
-        Assert.AreEqual("x-titanium-inspector-probe", DecryptHttpsProbe.ProbeHeaderName);
-        Assert.AreEqual("decrypt-verify", DecryptHttpsProbe.ProbeHeaderValue);
+        // The Inspector sets this header on the verify request. Reading it back from the
+        // message proves the name is a legal header and the value actually travels with it.
+        using var request = new HttpRequestMessage(HttpMethod.Get, DecryptHttpsProbe.DefaultUri);
+        var added = request.Headers.TryAddWithoutValidation(
+            DecryptHttpsProbe.ProbeHeaderName,
+            DecryptHttpsProbe.ProbeHeaderValue);
+        Assert.IsTrue(added, "the probe header must be accepted on an HTTP request");
+        Assert.IsTrue(request.Headers.TryGetValues(DecryptHttpsProbe.ProbeHeaderName, out var values));
+        var sent = string.Join(",", values!);
+        Assert.AreEqual(1, values!.Count());
+        Assert.AreEqual(DecryptHttpsProbe.ProbeHeaderValue, sent);
+        Assert.AreNotEqual(DecryptHttpsProbe.ProbeHeaderName, sent);
+        Assert.AreEqual(DecryptHttpsProbe.DefaultHost, request.RequestUri!.Host);
     }
 }

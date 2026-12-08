@@ -107,62 +107,88 @@ public sealed partial class MainWindowViewModel
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(true);
             var stdout = await stdoutTask.ConfigureAwait(true);
             _ = await stderrTask.ConfigureAwait(true);
-
-            // LastOutcome belongs to the child process, so the outcome is parsed from its output.
-            var outcome = DesktopUninstall.ParseResultLine(stdout);
-            if (process.ExitCode != 0 || outcome is { Completed: false })
-            {
-                // Report what failed, not an exit code: the code means nothing to a user, and the
-                // step name is what tells them whether anything is left to do by hand.
-                var failedSteps = outcome is { FailedSteps.Count: > 0 }
-                    ? string.Join(", ", outcome.FailedSteps)
-                    : "unknown";
-                SetOutcomeStatus(
-                    LanguageService.Format("uninstall.partial", failedSteps),
-                    StatusSeverity.Error,
-                    toastImportant: true);
-                return;
-            }
-
-            if (purgeData)
-            {
-                // The child already deleted the files. Closing saves settings from memory, which
-                // would put them back, so further saves have to stop before the window closes.
-                _settings.SuppressSaves();
-            }
-
-            // The MSI owns the program files. A success toast here used to say "Uninstalled"
-            // and quit while Apps still listed the product. Hand the files to msiexec instead.
-            // A portable folder is not that product and keeps the in-app result below.
-            var handoff = WindowsMsiProduct.HandOff(Environment.ProcessPath);
-            switch (handoff.Outcome)
-            {
-                case WindowsMsiProduct.Handoff.Started:
-                    SetOutcomeStatus(
-                        LanguageService.Get(RemovingMessageKey(handoff.Owner, purgeData)),
-                        StatusSeverity.Success,
-                        toastImportant: true);
-                    await ExitAsync().ConfigureAwait(true);
-                    return;
-                case WindowsMsiProduct.Handoff.FailedToStart:
-                    SetOutcomeStatus(
-                        LanguageService.Get(handoff.Owner == WindowsMsiProduct.PackageOwner.Chocolatey
-                            ? "uninstall.chocoHandoffFailed"
-                            : "uninstall.msiHandoffFailed"),
-                        StatusSeverity.Error,
-                        toastImportant: true);
-                    return;
-            }
-
-            SetOutcomeStatus(
-                LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
-                StatusSeverity.Success,
-                toastImportant: true);
-            await ExitAsync().ConfigureAwait(true);
+            await FinishLaunchedUninstallAsync(process.ExitCode, stdout, purgeData).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
             SetOutcomeStatus("Could not uninstall: " + ex.Message, StatusSeverity.Error, toastImportant: true);
+        }
+    }
+
+    /// <summary>
+    ///     Reports the child uninstaller, then hands program files to the install owner.
+    ///     A portable folder keeps the in-app result and still quits.
+    /// </summary>
+    internal async Task FinishLaunchedUninstallAsync(int exitCode, string? stdout, bool purgeData)
+    {
+        if (ReportPartialUninstall(exitCode, DesktopUninstall.ParseResultLine(stdout)))
+            return;
+
+        if (purgeData)
+        {
+            // The child already deleted the files. Closing saves settings from memory, which
+            // would put them back, so further saves have to stop before the window closes.
+            _settings.SuppressSaves();
+        }
+
+        if (await HandOffInstalledProductAsync(purgeData).ConfigureAwait(true))
+            return;
+
+        SetOutcomeStatus(
+            LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.ok"),
+            StatusSeverity.Success,
+            toastImportant: true);
+        await ExitAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>
+    ///     True when the child failed and the toast has been shown. An exit of 0 with no parsed
+    ///     failure is success, including an older child that printed no summary line.
+    /// </summary>
+    private bool ReportPartialUninstall(int exitCode, DesktopUninstall.Outcome? outcome)
+    {
+        if (exitCode == 0 && outcome is not { Completed: false })
+            return false;
+
+        // Report what failed, not an exit code: the code means nothing to a user, and the
+        // step name is what tells them whether anything is left to do by hand.
+        var failedSteps = FailedStepList(outcome);
+        SetOutcomeStatus(
+            LanguageService.Format("uninstall.partial", failedSteps),
+            StatusSeverity.Error,
+            toastImportant: true);
+        return true;
+    }
+
+    private static string FailedStepList(DesktopUninstall.Outcome? outcome) =>
+        outcome is { FailedSteps.Count: > 0 }
+            ? string.Join(", ", outcome.FailedSteps)
+            : "unknown";
+
+    /// <summary>
+    ///     Hands program files to msiexec or Chocolatey. True when that owner was asked, so the
+    ///     caller must not also show the portable "Uninstalled" toast.
+    /// </summary>
+    private async Task<bool> HandOffInstalledProductAsync(bool purgeData)
+    {
+        var handoff = WindowsMsiProduct.HandOff(Environment.ProcessPath);
+        switch (handoff.Outcome)
+        {
+            case WindowsMsiProduct.Handoff.Started:
+                SetOutcomeStatus(
+                    LanguageService.Get(RemovingMessageKey(handoff.Owner, purgeData)),
+                    StatusSeverity.Success,
+                    toastImportant: true);
+                await ExitAsync().ConfigureAwait(true);
+                return true;
+            case WindowsMsiProduct.Handoff.FailedToStart:
+                SetOutcomeStatus(
+                    LanguageService.Get(HandoffFailedKey(handoff.Owner)),
+                    StatusSeverity.Error,
+                    toastImportant: true);
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -171,6 +197,11 @@ public sealed partial class MainWindowViewModel
         owner == WindowsMsiProduct.PackageOwner.Chocolatey
             ? purgeData ? "uninstall.chocoRemoving.purged" : "uninstall.chocoRemoving"
             : purgeData ? "uninstall.msiRemoving.purged" : "uninstall.msiRemoving";
+
+    private static string HandoffFailedKey(WindowsMsiProduct.PackageOwner owner) =>
+        owner == WindowsMsiProduct.PackageOwner.Chocolatey
+            ? "uninstall.chocoHandoffFailed"
+            : "uninstall.msiHandoffFailed";
 
     /// <summary>Test hook: overrides the package-install decision.</summary>
     internal static Func<string?, bool>? IsPackageInstallPathForTests { get; set; }
@@ -278,8 +309,9 @@ public sealed partial class MainWindowViewModel
                 LanguageService.Get(purgeData ? "uninstall.ok.purged" : "uninstall.packageDone"),
                 StatusSeverity.Success,
                 toastImportant: true);
-            if (purgeData)
-                await ExitAsync().ConfigureAwait(true);
+            // The package is gone. Quit on every success so a kept-settings removal does not
+            // leave the window open over a binary the package manager just deleted.
+            await ExitAsync().ConfigureAwait(true);
             return;
         }
 
@@ -294,10 +326,7 @@ public sealed partial class MainWindowViewModel
         }
 
         SetOutcomeStatus(
-            string.Format(
-                System.Globalization.CultureInfo.CurrentCulture,
-                LanguageService.Get("uninstall.packageFailed"),
-                exitCode),
+            LanguageService.Format("uninstall.packageFailed", exitCode, removal.CommandLine),
             StatusSeverity.Error,
             toastImportant: true);
     }

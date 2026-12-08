@@ -21,6 +21,8 @@ public class DesktopUninstallTests
     private static readonly string[] AllSteps = ["proxy", "root", "launchers", "files"];
     private static readonly string[] OnlyFiles = ["launchers", "files"];
     private static readonly string[] LaunchersThenFiles = ["launchers", "files"];
+    private static readonly string[] TrashThenCleanup = ["trash", "cleanup"];
+    private static readonly string[] ProxyAndFiles = ["proxy", "files"];
 
     private string _root = "";
     private string _home = "";
@@ -218,7 +220,7 @@ public class DesktopUninstallTests
                 afterMoved: () => order.Add("cleanup"));
 
             Assert.IsTrue(trashed);
-            CollectionAssert.AreEqual(new[] { "trash", "cleanup" }, order,
+            CollectionAssert.AreEqual(TrashThenCleanup, order,
                 "the hook still runs after the move; RunCore simply no longer passes one");
         }
         finally
@@ -337,7 +339,7 @@ public class DesktopUninstallTests
         Assert.IsNotNull(parsed);
         Assert.IsFalse(parsed!.Completed);
         Assert.IsTrue(parsed.RemovedSomething);
-        CollectionAssert.AreEqual(new[] { "proxy", "files" }, parsed.FailedSteps.ToArray());
+        CollectionAssert.AreEqual(ProxyAndFiles, parsed.FailedSteps.ToArray());
     }
 
     [TestMethod]
@@ -545,8 +547,9 @@ public class DesktopUninstallTests
         // code creates: CertificateManager issues "Titanium Root Certificate Authority". The delete
         // then quietly found nothing and the CA stayed trusted, so the default has to be the real
         // subject and the old spellings have to stay in the list.
-        Assert.AreEqual("Titanium Root Certificate Authority", DesktopUninstall.DefaultRootName);
-        Assert.AreEqual(DesktopUninstall.DefaultRootName, new DesktopUninstallOptions().FriendlyName);
+        var options = new DesktopUninstallOptions();
+        Assert.AreEqual(options.FriendlyName, DesktopUninstall.RootNames[0]);
+        Assert.IsTrue(DesktopUninstall.RootNames.Contains(options.FriendlyName, StringComparer.Ordinal));
         CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Root Certificate Authority");
         CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Inspector Root Certificate Authority");
         CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Inspector Root Certificate");

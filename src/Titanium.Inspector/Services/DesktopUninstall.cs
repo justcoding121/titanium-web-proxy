@@ -226,41 +226,9 @@ internal static class DesktopUninstall
         var failed = new List<string>();
 
         if (options.IsSandboxed)
-        {
-            log("Skipped the system proxy (sandboxed home).");
-            log("Skipped the root CA (sandboxed home).");
-        }
-        else
-        {
-            try
-            {
-                steps.ClearProxy();
-                log("Cleared the system proxy.");
-            }
-            catch (Exception ex)
-            {
-                failed.Add("proxy");
-                log("Could not clear the system proxy: " + ex.Message);
-            }
-
-            try
-            {
-                if (steps.RemoveRootCa())
-                {
-                    log("Removed the root CA.");
-                    removed = true;
-                }
-                else
-                {
-                    log("No Titanium root CA was found.");
-                }
-            }
-            catch (Exception ex)
-            {
-                failed.Add("root");
-                log("Could not remove the root CA: " + ex.Message);
-            }
-        }
+            LogSandboxedSkip(log);
+        else if (ClearProxyAndRoot(steps, log, failed))
+            removed = true;
 
         if (options.PurgeData)
             RemoveUserData(options, log);
@@ -272,37 +240,93 @@ internal static class DesktopUninstall
         // for the Dock plist) from the bundle directory. Once the bundle is gone those loads throw
         // FileNotFoundException at JIT time, which is why trashing first produced "Could not finish
         // removing the app files: Could not load file or assembly 'System.Xml.ReaderWriter'".
-        if (steps.RemoveLaunchers is not null)
-        {
-            try
-            {
-                if (steps.RemoveLaunchers())
-                    removed = true;
-            }
-            catch (Exception ex)
-            {
-                failed.Add("shortcuts");
-                log("Could not remove the app shortcuts: " + ex.Message);
-            }
-        }
+        if (TryRemoveLaunchers(steps, log, failed))
+            removed = true;
 
         // Trash last: it is the only step that destroys the assemblies the steps above depend on.
-        try
-        {
-            if (steps.FinishFiles())
-                removed = true;
-        }
-        catch (Exception ex)
-        {
-            failed.Add("files");
-            log("Could not finish removing the app files: " + ex.Message);
-        }
+        if (TryFinishFiles(steps, log, failed))
+            removed = true;
 
         log(steps.FinishHint);
 
         // Completing is not the same as having removed something: a machine that was already clean
         // is a success, and only a step that actually failed is a failure.
         return new Outcome(Completed: failed.Count == 0, RemovedSomething: removed, FailedSteps: failed);
+    }
+
+    private static void LogSandboxedSkip(Action<string> log)
+    {
+        log("Skipped the system proxy (sandboxed home).");
+        log("Skipped the root CA (sandboxed home).");
+    }
+
+    /// <summary>Clears the proxy and the root CA. True when a certificate was removed.</summary>
+    private static bool ClearProxyAndRoot(Steps steps, Action<string> log, List<string> failed)
+    {
+        try
+        {
+            steps.ClearProxy();
+            log("Cleared the system proxy.");
+        }
+        catch (Exception ex)
+        {
+            failed.Add("proxy");
+            log("Could not clear the system proxy: " + ex.Message);
+        }
+
+        return TryRemoveRoot(steps, log, failed);
+    }
+
+    private static bool TryRemoveRoot(Steps steps, Action<string> log, List<string> failed)
+    {
+        try
+        {
+            if (!steps.RemoveRootCa())
+            {
+                log("No Titanium root CA was found.");
+                return false;
+            }
+
+            log("Removed the root CA.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failed.Add("root");
+            log("Could not remove the root CA: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static bool TryRemoveLaunchers(Steps steps, Action<string> log, List<string> failed)
+    {
+        if (steps.RemoveLaunchers is null)
+            return false;
+
+        try
+        {
+            return steps.RemoveLaunchers();
+        }
+        catch (Exception ex)
+        {
+            failed.Add("shortcuts");
+            log("Could not remove the app shortcuts: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static bool TryFinishFiles(Steps steps, Action<string> log, List<string> failed)
+    {
+        try
+        {
+            return steps.FinishFiles();
+        }
+        catch (Exception ex)
+        {
+            failed.Add("files");
+            log("Could not finish removing the app files: " + ex.Message);
+            return false;
+        }
     }
 
     internal static Steps CreateWindowsSteps() => new(
@@ -341,9 +365,17 @@ internal static class DesktopUninstall
     /// <summary>
     /// The trash move, with an optional callback that runs once Finder reports the bundle is gone.
     /// </summary>
-    private static bool TryTrashBundleCore(Action? afterMoved = null)
+    private static bool TryTrashBundleCore(Action? afterMoved = null) =>
+        TryTrashBundleCore(afterMoved, processPath: null);
+
+    /// <summary>
+    /// The trash move, with an optional callback that runs once Finder reports the bundle is gone.
+    /// </summary>
+    /// <param name="afterMoved">Runs after the move, so a cleanup cannot precede it.</param>
+    /// <param name="processPath">The running executable; defaults to <see cref="Environment.ProcessPath"/>.</param>
+    private static bool TryTrashBundleCore(Action? afterMoved, string? processPath)
     {
-        var bundle = Environment.ProcessPath;
+        var bundle = processPath ?? Environment.ProcessPath;
         if (string.IsNullOrEmpty(bundle))
             return false;
 
@@ -473,33 +505,6 @@ internal static class DesktopUninstall
     /// executing from, so this is the only way an in-app uninstall can finish the job.
     /// </summary>
     internal static bool TryTrashBundle() => TryTrashBundleCore(null);
-
-    /// <summary>
-    /// The trash move, with an optional callback that runs once Finder reports the bundle is gone.
-    /// </summary>
-    /// <param name="afterMoved">Runs after the move, so a cleanup cannot precede it.</param>
-    /// <param name="processPath">The running executable; defaults to <see cref="Environment.ProcessPath"/>.</param>
-    private static bool TryTrashBundleCore(Action? afterMoved, string? processPath = null)
-    {
-        var bundle = processPath ?? Environment.ProcessPath;
-        if (string.IsNullOrEmpty(bundle))
-            return false;
-
-        // Resolve .../Titanium Inspector.app/Contents/MacOS/TitaniumInspector up to the bundle.
-        var dir = new DirectoryInfo(Path.GetDirectoryName(bundle)!);
-        while (dir is not null && !dir.Name.EndsWith(".app", StringComparison.Ordinal))
-            dir = dir.Parent;
-        if (dir is null)
-            return false;
-
-        var script = $"tell application \"Finder\" to delete POSIX file \"{dir.FullName}\"";
-        var trashed = RunQuietForTests("/usr/bin/osascript", ["-e", script]);
-
-        // Finder's delete is asynchronous; its AppleScript reply comes back when the move is done.
-        // Clean up afterwards so the Dock does not record the bundle in the Trash as a new tile.
-        afterMoved?.Invoke();
-        return trashed;
-    }
 
     /// <summary>Test hook: the same flow with the bundle path and cleanup supplied by the caller.</summary>
     internal static bool TryTrashBundleForTests(string processPath, Action? afterMoved = null) =>

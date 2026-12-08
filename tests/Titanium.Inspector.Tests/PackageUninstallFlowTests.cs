@@ -143,6 +143,85 @@ public sealed class PackageUninstallFlowTests
             runRemoval: _ => Task.FromResult(100)); // dpkg: failed
 
         StringAssert.Contains(vm.StatusText, "failed");
+        StringAssert.Contains(vm.StatusText, "100");
+        StringAssert.Contains(vm.StatusText, "sudo apt-get remove titanium-inspector");
+    }
+
+    [TestMethod]
+    public async Task RpmFailure_NamesTheRpmCommandAndExitCode()
+    {
+        var vm = Create();
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, false));
+        var removal = new MainWindowViewModel.PackageRemoval(
+            "/usr/bin/dnf",
+            ["remove", "-y", "titanium-inspector"],
+            "sudo dnf remove -y titanium-inspector");
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: removal,
+            runRemoval: _ => Task.FromResult(100));
+
+        StringAssert.Contains(vm.StatusText, "100");
+        StringAssert.Contains(vm.StatusText, "sudo dnf remove -y titanium-inspector");
+        Assert.IsFalse(vm.StatusText.Contains("apt-get", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task SuccessfulRemovalWithoutPurge_StillExits()
+    {
+        var vm = Create();
+        var purged = false;
+        vm.ConfirmPackageRemovalForTests = () => Task.FromResult((true, false));
+        vm.PurgeCapturedDataForTests = () => purged = true;
+
+        await vm.UninstallPackageInstallCoreAsync(
+            owner: null,
+            removal: Removal(),
+            runRemoval: _ => Task.FromResult(0));
+
+        Assert.IsFalse(purged, "settings stay unless the checkbox is set");
+        StringAssert.Contains(vm.StatusText, "removed");
+        Assert.IsTrue(File.Exists(_settingsPath), "a non-purge removal must not delete settings");
+    }
+
+    [TestMethod]
+    public async Task LaunchedUninstall_HandsAnEmptyInstallLocationToMsiexec()
+    {
+        var vm = Create();
+        string? started = null;
+        WindowsMsiProduct.ProductCodeForTests = _ => "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}";
+        WindowsMsiProduct.StartRemovalForTests = code =>
+        {
+            started = code;
+            return true;
+        };
+        try
+        {
+            var line = DesktopUninstall.FormatResultLine(
+                new DesktopUninstall.Outcome(Completed: true, RemovedSomething: false, FailedSteps: []));
+            await vm.FinishLaunchedUninstallAsync(0, line, purgeData: false);
+
+            Assert.AreEqual("{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}", started);
+            StringAssert.Contains(vm.StatusText, "Windows");
+        }
+        finally
+        {
+            WindowsMsiProduct.ProductCodeForTests = null;
+            WindowsMsiProduct.StartRemovalForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task LaunchedUninstall_ReportsAPartialChildAndDoesNotExitAsSuccess()
+    {
+        var vm = Create();
+        var line = DesktopUninstall.FormatResultLine(
+            new DesktopUninstall.Outcome(Completed: false, RemovedSomething: false, FailedSteps: ["proxy"]));
+
+        await vm.FinishLaunchedUninstallAsync(1, line, purgeData: false);
+
+        StringAssert.Contains(vm.StatusText, "proxy");
     }
 
     [TestMethod]
