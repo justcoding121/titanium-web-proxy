@@ -129,6 +129,23 @@ internal ref struct QuicFrameReader
             return false;
         }
 
+        // Padding is a one-byte frame with no payload, and peers send it in runs of hundreds of bytes to fill a
+        // datagram. Each byte is the same frame, so the run is consumed together. A scalar walk paid one loop per
+        // padding byte; the vector scan finds the first byte that is not padding.
+        if (_rest[0] == 0)
+        {
+            int end = _rest.IndexOfAnyExcept((byte)0);
+            if (end < 0)
+            {
+                end = _rest.Length;
+            }
+
+            _rest = _rest[end..];
+            frame.Kind = QuicFrameKind.Padding;
+            _sawFrame = true;
+            return true;
+        }
+
         if (!QuicVarInt.TryDecode(_rest, out ulong type, out int used))
         {
             return Fail(FrameEncodingError);
@@ -246,14 +263,25 @@ internal ref struct QuicFrameReader
             return false;
         }
 
-        if (count >= (ulong)MaxAckRanges || first > frame.LargestAcknowledged || ranges.Length < (int)count + 1)
+        if (first > frame.LargestAcknowledged)
         {
             return Fail(FrameEncodingError);
         }
 
-        ranges[0] = new QuicAckRange { Length = first };
+        // RFC 9000 section 19.3 puts no bound on how many ranges an ACK frame carries, and the count follows the gaps the sender saw,
+        // not any limit this endpoint chose for the frames it sends. The caller's buffer is the only reason to keep fewer: the ranges past
+        // it are decoded and validated and then left out, so an ACK with more of them is still a valid frame. Treating the count itself as
+        // a framing error closed the whole connection, and every request stream multiplexed on it then failed with a 502 even though the
+        // origin had answered each of them.
+        if (!ranges.IsEmpty)
+        {
+            ranges[0] = new QuicAckRange { Length = first };
+            frame.AckRangeCount = 1;
+        }
+
         ulong smallest = frame.LargestAcknowledged - first;
-        for (int i = 0; i < (int)count; i++)
+        int stored = 1;
+        for (ulong i = 0; i < count; i++)
         {
             if (!Take(out ulong gap) || !Take(out ulong length))
             {
@@ -267,10 +295,12 @@ internal ref struct QuicFrameReader
 
             ulong largest = smallest - gap - 2;
             smallest = largest - length;
-            ranges[i + 1] = new QuicAckRange { Gap = gap, Length = length };
+            if (stored < ranges.Length)
+            {
+                ranges[stored] = new QuicAckRange { Gap = gap, Length = length };
+                frame.AckRangeCount = ++stored;
+            }
         }
-
-        frame.AckRangeCount = (int)count + 1;
         if (!ecn)
         {
             return true;

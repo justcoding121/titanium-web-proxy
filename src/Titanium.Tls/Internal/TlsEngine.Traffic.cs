@@ -5,6 +5,13 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Titanium.Tls;
 
+internal enum DirectRecordKind
+{
+    Skip = 0,
+    Application = 1,
+    Control = 2,
+}
+
 internal sealed partial class TlsEngine
 {
     internal int PlaintextAvailable => _plaintextLength - _plaintextOffset;
@@ -56,7 +63,7 @@ internal sealed partial class TlsEngine
         return count;
     }
 
-    internal int ProtectApplication(ReadOnlySpan<byte> plaintext, Span<byte> destination)
+    internal int ProtectApplication(ReadOnlySpan<byte> plaintext, Span<byte> destination, int padding = 0)
     {
         if (State != TlsEngineState.Connected || _write is null)
         {
@@ -68,7 +75,132 @@ internal sealed partial class TlsEngine
             throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
         }
 
-        return _write.Protect(23, plaintext, destination);
+        return _write.Protect(23, plaintext, destination, padding);
+    }
+
+    /// <summary>
+    /// Decrypts one complete TLS 1.3 record already sitting in <paramref name="available"/> when the
+    /// handshake is idle. Application data is copied straight into <paramref name="destination"/>.
+    /// The record sequence advances once. <see cref="DirectRecordKind.Skip"/> leaves the engine unchanged.
+    /// </summary>
+    internal DirectRecordKind TryDirectRecord(Span<byte> available, Span<byte> destination, TlsOutput output, out int produced, out int consumed)
+    {
+        produced = 0;
+        consumed = 0;
+        if (State != TlsEngineState.Connected || _paused || _read is null || _earlyRead is not null || _stashLength != 0 || PlaintextAvailable != 0)
+        {
+            return DirectRecordKind.Skip;
+        }
+
+        if (available.Length < TlsRecordProtector.HeaderLength || available[0] != 23 || available[1] != 3 || available[2] != 3)
+        {
+            return DirectRecordKind.Skip;
+        }
+
+        int cipherLength = (available[3] << 8) | available[4];
+        if (cipherLength < TlsRecordProtector.TagLength + 1 || cipherLength > TlsRecordProtector.MaxCiphertext)
+        {
+            return DirectRecordKind.Skip;
+        }
+
+        int total = TlsRecordProtector.HeaderLength + cipherLength;
+        if (available.Length < total)
+        {
+            return DirectRecordKind.Skip;
+        }
+
+        Span<byte> record = available[..total];
+        RecordResult result = _read.TryUnprotect(record);
+        output.Clear();
+        if (!result.Success)
+        {
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            Fail(output, (byte)result.Alert);
+            return DirectRecordKind.Control;
+        }
+
+        if (result.ContentType == 23 && result.ContentLength == 0)
+        {
+            _emptyRecords++;
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            if (_emptyRecords > MaxEmptyRecords)
+            {
+                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            }
+
+            return DirectRecordKind.Control;
+        }
+
+        _emptyRecords = 0;
+        if (result.ContentType == 21)
+        {
+            if (result.ContentLength != 2)
+            {
+                WipeProtected(record, cipherLength);
+                consumed = total;
+                Fail(output, (byte)HandshakeAlert.DecodeError);
+                return DirectRecordKind.Control;
+            }
+
+            byte description = record[TlsRecordProtector.HeaderLength + 1];
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            output.AddEvent(TlsEventKind.PeerAlert, description);
+            State = TlsEngineState.Closed;
+            _paused = false;
+            return DirectRecordKind.Control;
+        }
+
+        if (result.ContentType == 22)
+        {
+            bool ok = AppendHandshake(record.Slice(TlsRecordProtector.HeaderLength, result.ContentLength), output) && DrainHandshake(output);
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            if (_stashLength == 0 && _pendingHandshake == 0)
+            {
+                ReleaseHandshakeBuffers();
+            }
+
+            if (!ok)
+            {
+                return DirectRecordKind.Control;
+            }
+
+            return DirectRecordKind.Control;
+        }
+
+        if (result.ContentType != 23)
+        {
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            return DirectRecordKind.Control;
+        }
+
+        int length = result.ContentLength;
+        Span<byte> plain = record.Slice(TlsRecordProtector.HeaderLength, length);
+        if (length <= destination.Length)
+        {
+            plain.CopyTo(destination);
+            produced = length;
+        }
+        else
+        {
+            plain[..destination.Length].CopyTo(destination);
+            AppendPlaintext(plain[destination.Length..]);
+            produced = destination.Length;
+        }
+
+        WipeProtected(record, cipherLength);
+        consumed = total;
+        return DirectRecordKind.Application;
+    }
+
+    private static void WipeProtected(Span<byte> record, int cipherLength)
+    {
+        CryptographicOperations.ZeroMemory(record.Slice(TlsRecordProtector.HeaderLength, cipherLength));
     }
 
     internal int ProtectAlert(byte level, byte description, Span<byte> destination)

@@ -105,7 +105,7 @@ public sealed class QuicUdpOffloadTests
         }
 
         found.Sort(StringComparer.Ordinal);
-        CollectionAssert.AreEqual(new[] { "recvmmsg", "sendmmsg" }, found.ToArray());
+        CollectionAssert.AreEqual(new[] { "WSAGetLastError", "recvfrom", "recvmmsg", "sendmmsg", "sendto" }, found.ToArray());
         foreach (AssemblyName referenced in assembly.GetReferencedAssemblies())
         {
             string name = referenced.Name ?? string.Empty;

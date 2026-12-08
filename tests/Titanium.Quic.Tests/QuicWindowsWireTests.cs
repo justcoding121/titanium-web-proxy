@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -109,7 +110,7 @@ public sealed class QuicWindowsWireTests
         bool expectedOn = OperatingSystem.IsWindows() && !string.Equals(Environment.GetEnvironmentVariable("TITANIUM_UDP_OFFLOAD"), "0", StringComparison.Ordinal);
         if (!expectedOn)
         {
-            Assert.IsFalse(UdpOffloadBatch.WindowsSendEnabled);
+            Assert.IsFalse(UdpOffloadBatch.WindowsSendEnabled(AddressFamily.InterNetwork));
             return;
         }
 
@@ -134,7 +135,7 @@ public sealed class QuicWindowsWireTests
             await ExpectAsync(receiver, sender, expected, cancel.Token);
             QuicPathCounters.Snapshot used = QuicPathCounters.Read().Since(before);
             Assert.AreEqual(20, used.SentDatagrams);
-            if (UdpOffloadBatch.WindowsSendEnabled)
+            if (UdpOffloadBatch.WindowsSendEnabled(AddressFamily.InterNetwork))
             {
                 Assert.AreEqual(1, used.SendCalls, "twenty equal datagrams are one cut send");
             }

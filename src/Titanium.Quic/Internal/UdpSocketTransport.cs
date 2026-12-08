@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
@@ -70,7 +71,10 @@ internal interface IUdpPacketTransport : IDisposable
     int PathProbeLimit => 0;
 }
 
-/// <summary>UDP socket. Addresses are pooled. Each receive is one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.</summary>
+/// <summary>
+/// UDP socket. Addresses are pooled. On Windows a datagram already queued is copied with a non-blocking <c>recvfrom</c> on the calling thread.
+/// An empty queue, and every other host, waits on one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.
+/// </summary>
 internal sealed class UdpSocketTransport : IUdpPacketTransport
 {
     internal const int RecommendedReceiveOverlap = 4;
@@ -132,17 +136,41 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         _socket.Bind(local);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
         MaximumDatagramSize = local.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
-        if (local.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled)
+        _family = local.AddressFamily;
+        _syncSend = false;
+        _syncReceive = false;
+        _windowsSend = false;
+        // A synchronous SendTo finishes on this thread. SendToAsync posts an IOCP completion for every datagram, including
+        // one the kernel has already copied. Both Windows families take it. The cut send below stays IPv4: UDP_SEND_MSG_SIZE
+        // on an IPv6 socket stalled the origin leg. The receive flag is the same socket: recvfrom copies a datagram the kernel
+        // already queued, and an empty queue still waits on the overlapped receive. The Linux batch probe stays off on Windows,
+        // so this follows the Windows fast-path switch, cached here so the receive loop does not read it again.
+        if (OperatingSystem.IsWindows()
+            && (_family == AddressFamily.InterNetwork || _family == AddressFamily.InterNetworkV6))
         {
-            // Sends go out with a plain SendTo and fall back to SendToAsync when the socket would block. Receives are overlapped and do not care.
             _socket.Blocking = false;
+            _syncSend = true;
+            _syncReceive = UdpOffloadBatch.WindowsFastPathEnabled;
+        }
+
+        if (_family == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled(_family))
+        {
             _windowsSend = true;
+        }
+        else
+        {
+            _cutSendUsable = false;
         }
 
         // macOS sends with the ordinary portable socket. The search needs the don't-fragment flag on this socket, so a probe above the interface MTU is
         // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
-        _macSearch = dontFragment && local.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.MacOsPathSearchEnabled(ProbeCeiling);
+        _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, local.AddressFamily);
     }
+
+    // The socket's family. IPv4 and IPv6 take the same offload paths; only the header overhead, the address layout, and the MTU ceiling differ.
+    private readonly AddressFamily _family;
+
+    internal AddressFamily Family => _family;
 
     // macOS path-MTU search: no send offload, no batch read. Only the datagram size changes.
     private readonly bool _macSearch;
@@ -150,7 +178,26 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// <summary>The size of the receive buffer the operating system gave this socket, in bytes.</summary>
     internal int ReceiveBufferBytes => _socket.ReceiveBufferSize;
 
-    // Windows send offload: the socket is non-blocking, a send is synchronous, and a run of equal-sized datagrams goes out as one cut send (UDP_SEND_MSG_SIZE).
+    // Windows send: the socket is non-blocking and a send is a synchronous SendTo on both address families. WouldBlock falls back to SendToAsync.
+    private readonly bool _syncSend;
+
+    // Windows receive: the same non-blocking socket, and only while the offload switch is on. A queued datagram is copied here.
+    private readonly bool _syncReceive;
+
+    // Raw sockaddr of one peer. A client socket sends to one endpoint, so the bytes are published once and then only read. A listener socket sends to
+    // many peers at once, and a miss writes thread-local scratch instead of sharing a buffer another send is reading.
+    private byte[]? _sendRaw;
+
+    private IPEndPoint? _sendRawEndpoint;
+
+    private int _sendRawPort;
+
+    private int _sendRawLength;
+
+    [ThreadStatic]
+    private static byte[]? t_sendRaw;
+
+    // Windows IPv4 cut send. A run of equal-sized datagrams goes out as one send (UDP_SEND_MSG_SIZE). IPv6 does not take it.
     private readonly bool _windowsSend;
 
     // The piece size now set on the socket, or zero. Only the holder of _send touches it.
@@ -170,13 +217,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         (OperatingSystem.IsMacOS() ? _socket.Poll(0, SelectMode.SelectRead) : _socket.Available > 0)
         || (_gro && _batch is { HasPending: true });
 
-    /// <summary>
-    /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call.
-    /// This does not probe the socket. <see cref="DatagramPending"/> on Linux also calls <c>FIONREAD</c>, and the client must not:
-    /// that ioctl takes the UDP receive-queue lock on a socket whose listener-side peer is already batching with <c>UDP_GRO</c>.
-    /// </summary>
-    internal bool LinuxBatchPending => _gro && _batch is { HasPending: true };
-
+    /// <summary>True once a coalescing read is on for this transport.</summary>
+    internal bool ReceiveOffloadActive => _gro;
     /// <summary>
     /// The largest datagram that the measured platform reaches on a Linux path: its segment is 1472 bytes and the largest datagram it sends is 1476. A search
     /// never goes toward the loopback MTU. It applies on Linux with the offload on and on Windows with the send offload on (the Windows platform stack sends
@@ -186,7 +228,20 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// </summary>
     internal const int ProbeCeiling = 1476;
 
-    public int PathProbeLimit => ((OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled) || _windowsSend || _macSearch) && _socket.AddressFamily == AddressFamily.InterNetwork ? ProbeCeiling : 0;
+    /// <summary>
+    /// The IPv6 ceiling. An IPv6 header is 40 bytes where an IPv4 header is 20, so a 1500-byte path carries 1452 bytes of UDP payload on IPv6 against
+    /// 1472 on IPv4. The search on IPv6 therefore stops at the largest datagram a 1500-byte IPv6 path carries; using 1476 there would send four probes
+    /// a real IPv6 path refuses before the search settled on the same size.
+    /// </summary>
+    internal const int ProbeCeilingV6 = 1452;
+
+    public int PathProbeLimit => PathProbeEnabled ? PathProbeCeiling : 0;
+
+    // On Linux the offload is family-neutral, so the search runs for both families. On Windows it is the cut send, which is IPv4 only, and on macOS the
+    // ordinary socket with the don't-fragment flag.
+    private bool PathProbeEnabled => OperatingSystem.IsLinux() ? UdpOffloadBatch.IsEnabled : _windowsSend || _macSearch;
+
+    private int PathProbeCeiling => _family == AddressFamily.InterNetworkV6 ? ProbeCeilingV6 : ProbeCeiling;
 
     /// <summary>
     /// Lets this transport ask the kernel to hand a run of datagrams over as one read (<c>UDP_GRO</c>) and cut it at the size the kernel reports. Only a
@@ -204,7 +259,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         if (_groState == 0)
         {
-            _groState = OperatingSystem.IsLinux() && _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.GroSupported ? 1 : 2;
+            _groState = OperatingSystem.IsLinux() && UdpOffloadBatch.GroEnabled(_family) ? 1 : 2;
         }
 
         if (_groState != 1)
@@ -214,9 +269,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         return !immediately || StartCoalescing();
     }
-
-    /// <summary>True once the coalescing read is on for this transport.</summary>
-    internal bool ReceiveOffloadActive => _gro;
 
     // 0 not asked, 1 allowed and waiting for bulk traffic, 2 not available here.
     private int _groState;
@@ -233,6 +285,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     private const int BulkDatagramBytes = 1000;
 
     private const int BulkRun = 16;
+
+    // Any-size datagrams, not only the 1100-byte ones that arm GRO. The handshake is a handful of datagrams and stays
+    // one-at-a-time; a request/response burst crosses this during warm-up and then the client may drain with recvmmsg
+    // or a non-blocking ReceiveFrom. A drain that started on the first backlog was measured and it stalled the cell.
+    private const int ClientDrainRun = 8;
 
     private bool StartCoalescing()
     {
@@ -260,9 +317,32 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     internal bool PlainDrainArmed => _plainDrain;
 
+    // Set once a short run of datagrams of any size has arrived. The client drain keys off this, not off the bulk-size history.
+    private int _clientRun;
+
+    private bool _clientDrain;
+
+    internal bool ClientDrainArmed => _clientDrain;
+
+    /// <summary>True when a receive can stop on <see cref="SocketError.WouldBlock"/> without an <c>Available</c> or <c>FIONREAD</c> probe.</summary>
+    internal bool ReceiveIsNonBlocking => _syncSend || !_socket.Blocking;
+
+    /// <summary>
+    /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call. This does not probe the
+    /// socket. <see cref="DatagramPending"/> on Linux also calls <c>FIONREAD</c>, and the client must not: that ioctl takes the UDP receive-queue lock
+    /// on a socket whose listener-side peer is already batching with <c>UDP_GRO</c>. A short request/response burst never starts the coalescing read, so
+    /// the client takes one datagram per pass on those legs; a queued read there was tried and measured, and it regressed, so it is left as it was.
+    /// </summary>
+    internal bool LinuxBatchPending => _gro && _batch is { HasPending: true };
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NoteReceived(int length)
     {
+        if (!_clientDrain && ++_clientRun >= ClientDrainRun)
+        {
+            _clientDrain = true;
+        }
+
         if (OperatingSystem.IsLinux())
         {
             if (_groState != 1 || _gro)
@@ -305,7 +385,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     // A coalescing read takes up to this many messages at once. Each can hold many datagrams, and what is not handed out yet stays in the batch.
     private const int CoalescedMessages = 16;
 
-    public async ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+    public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
         if (datagram.Length > MaximumDatagramSize)
         {
@@ -325,12 +405,119 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         // shared piece size is the batch path below, and a single datagram never needs it. A datagram the batch path has left a
         // piece size on the socket for still has to be serialized, because the kernel would cut it, and that is the one case that
         // takes the old lock.
-        if (!_windowsSend || datagram.Length <= Volatile.Read(ref _sendSegment))
+        //
+        // A piece size of zero means no cut is active. Treating that as "longer than the piece" sent every Windows datagram through
+        // the semaphore and an async send. The socket is already non-blocking, so the steady path is a synchronous SendTo.
+        int seg = Volatile.Read(ref _sendSegment);
+        if (_windowsSend && seg != 0 && datagram.Length > seg)
         {
-            return await SendPortableAsync(datagram, destination, cancellationToken).ConfigureAwait(false);
+            return SendSerializedAsync(datagram, destination, cancellationToken);
         }
 
-        return await SendSerializedAsync(datagram, destination, cancellationToken).ConfigureAwait(false);
+        if (_syncSend)
+        {
+            return SendWindowsNow(datagram, destination, cancellationToken);
+        }
+
+        return SendPortableAsync(datagram, destination, cancellationToken);
+    }
+
+    // The Windows socket is non-blocking. A send that fits the buffer completes here, with no async state machine. WouldBlock falls
+    // back to the overlapped send, which is the same fallback the cut-send batch uses. The fast path passes a raw sockaddr so the socket
+    // does not serialize the endpoint, and a full buffer comes back as a bool instead of a thrown SocketException.
+    private ValueTask<int> SendWindowsNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.Send(1);
+        }
+
+        if (UdpOffloadBatch.WindowsFastPathEnabled)
+        {
+            ReadOnlySpan<byte> raw = RawPeer(destination);
+            if (!raw.IsEmpty && WindowsUdp.TrySendTo(_socket, datagram.Span, raw, out int nativeSent, out _))
+            {
+                return new ValueTask<int>(nativeSent);
+            }
+
+            return SendPortableAsync(datagram, destination, cancellationToken);
+        }
+
+        try
+        {
+            int sent = _socket.SendTo(datagram.Span, SocketFlags.None, destination);
+            return new ValueTask<int>(sent);
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+        {
+            return SendPortableAsync(datagram, destination, cancellationToken);
+        }
+        catch (SocketException e) when (IsRefusedProbe(datagram.Length, e))
+        {
+            return new ValueTask<int>(0);
+        }
+        catch (NullReferenceException)
+        {
+            return new ValueTask<int>(0);
+        }
+    }
+
+    // The cached sockaddr when this destination is the one already published, otherwise a thread-local buffer. The span is only read during the
+    // send that asked for it, which does not wait.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private ReadOnlySpan<byte> RawPeer(IPEndPoint destination)
+    {
+        byte[]? cached = Volatile.Read(ref _sendRaw);
+        if (cached is not null && SamePeer(cached, destination))
+        {
+            return cached;
+        }
+
+        byte[] scratch = t_sendRaw ??= GC.AllocateUninitializedArray<byte>(WindowsUdp.SockAddrLengthV6);
+        int length = WindowsUdp.WriteSockAddr(scratch, destination);
+        if (length == 0)
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
+        if (cached is null && Volatile.Read(ref _sendRawEndpoint) is null)
+        {
+            var published = new byte[length];
+            scratch.AsSpan(0, length).CopyTo(published);
+            if (Interlocked.CompareExchange(ref _sendRawEndpoint, destination, null) is null)
+            {
+                Volatile.Write(ref _sendRawPort, destination.Port);
+                Volatile.Write(ref _sendRawLength, length);
+                Volatile.Write(ref _sendRaw, published);
+            }
+        }
+
+        return scratch.AsSpan(0, length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool SamePeer(byte[] cached, IPEndPoint destination)
+    {
+        if (!ReferenceEquals(Volatile.Read(ref _sendRawEndpoint), destination) || Volatile.Read(ref _sendRawPort) != destination.Port)
+        {
+            return false;
+        }
+
+        int length = Volatile.Read(ref _sendRawLength);
+        bool v6 = destination.AddressFamily == AddressFamily.InterNetworkV6;
+        int addressLength = v6 ? 16 : 4;
+        if (length != (v6 ? WindowsUdp.SockAddrLengthV6 : WindowsUdp.SockAddrLengthV4) || cached.Length < length)
+        {
+            return false;
+        }
+
+        Span<byte> now = stackalloc byte[16];
+        if (!destination.Address.TryWriteBytes(now, out int written) || written != addressLength || !cached.AsSpan(v6 ? 8 : 4, written).SequenceEqual(now[..written]))
+        {
+            return false;
+        }
+
+        return !v6 || destination.Address.ScopeId == BinaryPrimitives.ReadUInt32LittleEndian(cached.AsSpan(24, 4));
     }
 
     // A send that must not overlap a cut send on the same socket, because the piece size it set is still in force and this datagram is
@@ -406,16 +593,19 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
-    // A probe above the interface MTU (larger than the base size, never more than ProbeCeiling), refused by the kernel with the
+    // A probe above the interface MTU (larger than the base size, never more than the family's ceiling), refused by the kernel with the
     // don't-fragment flag on. Throwing would drop the datagrams queued behind it in the same flush.
     private bool IsRefusedProbe(int length, SocketException e) =>
-        _macSearch && length is > QuicPathMtu.Base and <= ProbeCeiling && e.SocketErrorCode == SocketError.MessageSize;
+        _macSearch
+        && length > QuicPathMtu.Base
+        && length <= PathProbeCeiling
+        && e.SocketErrorCode == SocketError.MessageSize;
 
-    public async ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
         if (_windowsSend && datagrams.Length > 1)
         {
-            return await SendBatchWindowsAsync(datagrams, destination, cancellationToken).ConfigureAwait(false);
+            return SendBatchWindows(datagrams, destination, cancellationToken);
         }
 
         if (OperatingSystem.IsLinux())
@@ -428,47 +618,211 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                     QuicPathCounters.Send(linuxSent);
                 }
 
-                for (int i = linuxSent; i < datagrams.Length; i++)
+                if (linuxSent >= datagrams.Length)
                 {
-                    linuxBytes += await SendPortableAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
+                    return new ValueTask<int>(linuxBytes);
                 }
 
-                return linuxBytes;
+                return SendPortableRangeAsync(datagrams, linuxSent, linuxBytes, destination, cancellationToken);
             }
-
-            int portable = 0;
 
             // A batch that the offload refused is still one send per datagram, on this connection's own end point.
-            for (int i = 0; i < datagrams.Length; i++)
-            {
-                portable += await SendPortableAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
-            }
-
-            return portable;
+            return SendPortableRangeAsync(datagrams, 0, 0, destination, cancellationToken);
         }
 
-        if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int bytes))
+        if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int offloadBytes))
         {
             if (QuicPathCounters.Enabled)
             {
                 QuicPathCounters.Send(datagramsSent);
             }
 
-            for (int i = datagramsSent; i < datagrams.Length; i++)
+            if (datagramsSent >= datagrams.Length)
             {
-                bytes += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
+                return new ValueTask<int>(offloadBytes);
             }
 
-            return bytes;
+            return SendRangeAsync(datagrams, datagramsSent, offloadBytes, destination, cancellationToken);
         }
 
-        int sent = 0;
-        for (int i = 0; i < datagrams.Length; i++)
+        return SendRangeAsync(datagrams, 0, 0, destination, cancellationToken);
+    }
+
+    // Completed sends add up here. The async state machine starts only at the first send that has to wait.
+    private ValueTask<int> SendRangeAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        for (int i = index; i < datagrams.Length; i++)
+        {
+            ValueTask<int> one = SendAsync(datagrams.Span[i], destination, cancellationToken);
+            if (!one.IsCompletedSuccessfully)
+            {
+                return SendRangeTailAsync(datagrams, i, sent, one, destination, cancellationToken);
+            }
+
+            sent += one.GetAwaiter().GetResult();
+        }
+
+        return new ValueTask<int>(sent);
+    }
+
+    private async ValueTask<int> SendRangeTailAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, ValueTask<int> pending, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        sent += await pending.ConfigureAwait(false);
+        for (int i = index + 1; i < datagrams.Length; i++)
         {
             sent += await SendAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
         }
 
         return sent;
+    }
+
+    private ValueTask<int> SendPortableRangeAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        for (int i = index; i < datagrams.Length; i++)
+        {
+            ValueTask<int> one = SendPortableAsync(datagrams.Span[i], destination, cancellationToken);
+            if (!one.IsCompletedSuccessfully)
+            {
+                return SendPortableRangeTailAsync(datagrams, i, sent, one, destination, cancellationToken);
+            }
+
+            sent += one.GetAwaiter().GetResult();
+        }
+
+        return new ValueTask<int>(sent);
+    }
+
+    private async ValueTask<int> SendPortableRangeTailAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, int sent, ValueTask<int> pending, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        sent += await pending.ConfigureAwait(false);
+        for (int i = index + 1; i < datagrams.Length; i++)
+        {
+            sent += await SendPortableAsync(datagrams.Span[i], destination, cancellationToken).ConfigureAwait(false);
+        }
+
+        return sent;
+    }
+
+    // Every datagram goes out with a synchronous SendTo when the socket has room. The async tail runs only for a contended
+    // lock or a WouldBlock, and it keeps the lock the synchronous attempt already took.
+    private ValueTask<int> SendBatchWindows(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        if (!_send.Wait(0, cancellationToken))
+        {
+            return SendBatchWindowsTailAsync(datagrams, destination, held: false, index: 0, sent: 0, cancellationToken);
+        }
+
+        bool release = true;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SocketAddress address = SendAddress(destination);
+            int sent = 0;
+            int index = 0;
+            if (TrySendWindowsRuns(datagrams, address, ref index, ref sent))
+            {
+                return new ValueTask<int>(sent);
+            }
+
+            release = false;
+            return SendBatchWindowsTailAsync(datagrams, destination, held: true, index, sent, cancellationToken);
+        }
+        catch (NullReferenceException)
+        {
+            return new ValueTask<int>(0);
+        }
+        finally
+        {
+            if (release)
+            {
+                _send.Release();
+            }
+        }
+    }
+
+    private SocketAddress SendAddress(IPEndPoint destination)
+    {
+        SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
+            ? kept
+            : _sendAddress = new SocketAddress(destination.AddressFamily);
+        Write(address, destination);
+        return address;
+    }
+
+    // True when every datagram from index has been sent. False on WouldBlock, with index left on the run that did not go out.
+    private bool TrySendWindowsRuns(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, SocketAddress address, ref int index, ref int sent)
+    {
+        ReadOnlySpan<ReadOnlyMemory<byte>> items = datagrams.Span;
+        while (index < datagrams.Length)
+        {
+            if (!TryTakeRun(items, index, out int run, out ReadOnlyMemory<byte> block))
+            {
+                continue;
+            }
+
+            bool sentNow;
+            int written;
+            try
+            {
+                sentNow = TrySendNow(block.Span, address, out written);
+            }
+            catch (SocketException) when (run > 1)
+            {
+                _cutSendUsable = false;
+                UdpOffloadBatch.TrySetSendSegmentSize(_socket, 0);
+                _sendSegment = 0;
+                continue;
+            }
+
+            if (!sentNow)
+            {
+                return false;
+            }
+
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.Send(run);
+            }
+
+            sent += written;
+            index += run;
+        }
+
+        return true;
+    }
+
+    // The span stays in this method. An async caller cannot hold one across an await.
+    private bool TryTakeRunAt(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, int index, out int run, out ReadOnlyMemory<byte> block)
+        => TryTakeRun(datagrams.Span, index, out run, out block);
+
+    // False when the socket refused the piece size. The caller retries the same index, one datagram at a time.
+    private bool TryTakeRun(ReadOnlySpan<ReadOnlyMemory<byte>> items, int index, out int run, out ReadOnlyMemory<byte> block)
+    {
+        int maximum = _family == AddressFamily.InterNetworkV6 ? WindowsUdp.MaximumSendBytesV6 : WindowsUdp.MaximumSendBytes;
+        run = _cutSendUsable ? CutRun(items, index, maximum) : 1;
+        block = run == 1 ? items[index] : Join(items.Slice(index, run), maximum);
+        if (run > 1)
+        {
+            int width = items[index].Length;
+            if (_sendSegment != width)
+            {
+                if (!UdpOffloadBatch.TrySetSendSegmentSize(_socket, width))
+                {
+                    _cutSendUsable = false;
+                    run = 0;
+                    block = default;
+                    return false;
+                }
+
+                _sendSegment = width;
+            }
+        }
+        else
+        {
+            ClearSegmentFor(block.Length);
+        }
+
+        return true;
     }
 
     // A send on a non-blocking socket that finds no room in the send buffer reports WouldBlock. That returns false, and the caller sends it with SendToAsync.
@@ -497,7 +851,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     }
 
     // How many datagrams from start go out as one cut send: equal-sized ones, then at most one shorter, within the size of one send.
-    private static int CutRun(ReadOnlySpan<ReadOnlyMemory<byte>> items, int start)
+    private static int CutRun(ReadOnlySpan<ReadOnlyMemory<byte>> items, int start, int maximum)
     {
         int width = items[start].Length;
         if (width == 0)
@@ -507,13 +861,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         int total = width;
         int next = start + 1;
-        while (next < items.Length && items[next].Length == width && total + width <= WindowsUdp.MaximumSendBytes)
+        while (next < items.Length && items[next].Length == width && total + width <= maximum)
         {
             total += width;
             next++;
         }
 
-        if (next < items.Length && items[next].Length is > 0 && items[next].Length < width && total + items[next].Length <= WindowsUdp.MaximumSendBytes)
+        if (next < items.Length && items[next].Length is > 0 && items[next].Length < width && total + items[next].Length <= maximum)
         {
             next++;
         }
@@ -522,7 +876,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     }
 
     // The bytes of the datagrams as one block. A batch from the session sits back to back in one buffer and is used in place. Anything else is copied.
-    private ReadOnlyMemory<byte> Join(ReadOnlySpan<ReadOnlyMemory<byte>> items)
+    private ReadOnlyMemory<byte> Join(ReadOnlySpan<ReadOnlyMemory<byte>> items, int maximum)
     {
         if (MemoryMarshal.TryGetArray(items[0], out ArraySegment<byte> first) && first.Array is not null)
         {
@@ -545,7 +899,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             }
         }
 
-        byte[] scratch = _cutScratch ??= new byte[WindowsUdp.MaximumSendBytes];
+        byte[] scratch = _cutScratch ??= new byte[_family == AddressFamily.InterNetworkV6 ? WindowsUdp.MaximumSendBytesV6 : WindowsUdp.MaximumSendBytes];
         int length = 0;
         for (int i = 0; i < items.Length; i++)
         {
@@ -556,9 +910,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         return new ReadOnlyMemory<byte>(scratch, 0, length);
     }
 
-    private async ValueTask<int> SendBatchWindowsAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    private async ValueTask<int> SendBatchWindowsTailAsync(
+        ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams,
+        IPEndPoint destination,
+        bool held,
+        int index,
+        int sent,
+        CancellationToken cancellationToken)
     {
-        if (!_send.Wait(0, cancellationToken))
+        if (!held && !_send.Wait(0, cancellationToken))
         {
             await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -566,40 +926,23 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
-                ? kept
-                : _sendAddress = new SocketAddress(destination.AddressFamily);
-            Write(address, destination);
-            int sent = 0;
-            int index = 0;
+            SocketAddress address = SendAddress(destination);
             while (index < datagrams.Length)
             {
-                int run = _cutSendUsable ? CutRun(datagrams.Span, index) : 1;
-                ReadOnlyMemory<byte> block = run == 1 ? datagrams.Span[index] : Join(datagrams.Span.Slice(index, run));
-                if (run > 1)
+                if (TrySendWindowsRuns(datagrams, address, ref index, ref sent))
                 {
-                    int width = datagrams.Span[index].Length;
-                    if (_sendSegment != width)
-                    {
-                        if (!UdpOffloadBatch.TrySetSendSegmentSize(_socket, width))
-                        {
-                            _cutSendUsable = false;
-                            continue;
-                        }
-
-                        _sendSegment = width;
-                    }
-                }
-                else
-                {
-                    ClearSegmentFor(block.Length);
+                    break;
                 }
 
-                bool sentNow;
-                int written = 0;
+                if (!TryTakeRunAt(datagrams, index, out int run, out ReadOnlyMemory<byte> block))
+                {
+                    continue;
+                }
+
+                int written;
                 try
                 {
-                    sentNow = TrySendNow(block.Span, address, out written);
+                    written = await _socket.SendToAsync(block, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
                 }
                 catch (SocketException) when (run > 1)
                 {
@@ -608,11 +951,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                     UdpOffloadBatch.TrySetSendSegmentSize(_socket, 0);
                     _sendSegment = 0;
                     continue;
-                }
-
-                if (!sentNow)
-                {
-                    written = await _socket.SendToAsync(block, SocketFlags.None, address, cancellationToken).ConfigureAwait(false);
                 }
 
                 if (QuicPathCounters.Enabled)
@@ -637,8 +975,19 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
+    // Cleared for one post so a busy socket still completes through the I/O completion port and the receive loop can leave the thread.
+    internal bool InlineReceive = true;
+
     public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
+        // A datagram already sitting in the socket buffer is copied on this thread. Posting ReceiveFromAsync for it pays an IOCP
+        // wakeup and a thread-pool hop for bytes the kernel has already delivered. An empty queue, a cancelled token, and a
+        // refused call leave the overlapped wait in place, which is also what observes cancellation.
+        if (InlineReceive && _syncReceive && !cancellationToken.IsCancellationRequested && TryReceiveWindows(buffer.Span, out UdpReceived ready))
+        {
+            return new ValueTask<UdpReceived>(ready);
+        }
+
         if (!_gro && !(_bulk && StartCoalescing()))
         {
             return ReceiveSocketAsync(buffer, cancellationToken);
@@ -685,9 +1034,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             ReadOnlySpan<byte> datagram = batch.Taken(0);
             int count = Math.Min(datagram.Length, destination.Length);
             datagram[..count].CopyTo(destination);
-            Span<byte> raw = stackalloc byte[4];
+            Span<byte> raw = stackalloc byte[16];
             int port = batch.TakenRemoteAddress(0, raw);
-            received = new UdpReceived(count, EndpointFor(raw, port));
+            received = new UdpReceived(count, EndpointFor(raw[..(_family == AddressFamily.InterNetworkV6 ? 16 : 4)], port));
             ReleaseDrained();
             return true;
         }
@@ -728,6 +1077,34 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     private ValueTask<UdpReceived> ReceiveSocketAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         => RentOp().Start(buffer, coalesced: false, cancellationToken);
 
+    // One non-blocking recvfrom. True when a datagram was copied into <paramref name="buffer"/> and <paramref name="received"/> names its source.
+    // The source endpoint is the cached one when this peer is the peer of the previous datagram. WouldBlock and every other refusal return false
+    // and leave the socket queue untouched, so the caller can post the overlapped receive.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryReceiveWindows(Span<byte> buffer, out UdpReceived received)
+    {
+        received = default;
+        Span<byte> raw = stackalloc byte[WindowsUdp.SockAddrLengthV6];
+        if (!WindowsUdp.TryReceiveFrom(_socket, buffer, raw, out int addressLength, out int count, out _) || count < 0)
+        {
+            return false;
+        }
+
+        NoteReceived(count);
+        bool v6 = _family == AddressFamily.InterNetworkV6;
+        int addressBytes = v6 ? 16 : 4;
+        int offset = v6 ? 8 : 4;
+        if (addressLength < offset + addressBytes)
+        {
+            received = new UdpReceived(count, new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+            return true;
+        }
+
+        int port = (raw[2] << 8) | raw[3];
+        received = new UdpReceived(count, EndpointFor(raw.Slice(offset, addressBytes), port));
+        return true;
+    }
+
     public int ReceiveQueued(int limit)
     {
         if (_gro || (_bulk && StartCoalescing()))
@@ -737,7 +1114,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         if (_batchMode == 0)
         {
-            _batchMode = _socket.AddressFamily == AddressFamily.InterNetwork && UdpOffloadBatch.ReceiveEnabled ? 1 : 2;
+            _batchMode = UdpOffloadBatch.ReceiveEnabled(_family) ? 1 : 2;
         }
 
         if (_batchMode != 1)
@@ -775,7 +1152,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// </summary>
     private int ReceiveQueuedPlain(int limit)
     {
-        if (limit <= 0 || _socket.AddressFamily != AddressFamily.InterNetwork || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()))
+        if (limit <= 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()))
         {
             return 0;
         }
@@ -917,7 +1294,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     public IPEndPoint QueuedRemote(int index)
     {
-        Span<byte> raw = stackalloc byte[4];
+        // Sixteen bytes so an IPv6 source fits; an IPv4 source fills the first four and only that slice is read. The family is the socket's, which
+        // is the family of every source this socket reports, including an IPv4-mapped source on a dual-stack IPv6 socket.
+        Span<byte> raw = stackalloc byte[16];
         int port;
         if (_plainBatch is not null)
         {
@@ -930,7 +1309,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             port = _gro ? batch.TakenRemoteAddress(index, raw) : batch.RemoteAddress(index, raw);
         }
 
-        return EndpointFor(raw, port);
+        return EndpointFor(raw[..(_family == AddressFamily.InterNetworkV6 ? 16 : 4)], port);
     }
 
     /// <summary>Sets an outgoing ECN codepoint when the socket accepts it. Received ECN is not visible through this receive API.</summary>
@@ -1304,11 +1683,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         private readonly int[] _lengths = new int[Capacity];
 
-        private readonly byte[] _addresses = new byte[Capacity * 4];
+        // Sixteen bytes per source so an IPv6 source fits; an IPv4 source fills the first four and the rest stay zero.
+        private readonly byte[] _addresses = new byte[Capacity * 16];
 
         private readonly int[] _ports = new int[Capacity];
 
-        private readonly SocketAddress _address = new(AddressFamily.InterNetwork);
+        private readonly int[] _addressLengths = new int[Capacity];
+
+        // Built for the family of the socket it first drains. A pooled batch can be handed to a socket of the other family, and then it is rebuilt once.
+        private SocketAddress? _address;
 
         private int _count;
 
@@ -1342,7 +1725,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
         internal int RemoteAddress(int index, Span<byte> address)
         {
-            _addresses.AsSpan(index * 4, 4).CopyTo(address);
+            _addresses.AsSpan(index * 16, _addressLengths[index]).CopyTo(address);
             return _ports[index];
         }
 
@@ -1362,29 +1745,51 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                 return 0;
             }
 
+            int addressLength = socket.AddressFamily == AddressFamily.InterNetworkV6 ? 16 : 4;
+            bool v6 = addressLength == 16;
+
+            // A blocking socket still asks whether anything is queued. A non-blocking one, which is every Windows send socket and
+            // this drain after it has cleared the flag, stops on WouldBlock. Available is FIONREAD and takes the UDP queue lock.
+            bool probeFirst = socket.Blocking;
+            if (OperatingSystem.IsWindows() && !probeFirst && flags == SocketFlags.None && UdpOffloadBatch.WindowsFastPathEnabled)
+            {
+                FillWindows(socket, limit, addressLength, v6, out reads, out stops);
+                return _count;
+            }
+
+            // A pooled batch may have last served a socket of the other family. Its address buffer is rebuilt once when that happens.
+            // The Windows fast path above never builds one.
+            if (_address is null || _address.Family != socket.AddressFamily)
+            {
+                _address = new SocketAddress(socket.AddressFamily);
+            }
+
             int interrupted = 0;
             while (_count < limit)
             {
-                // Nothing queued is the WouldBlock condition. Poll is the check on macOS: Available there flickers to zero while datagrams are still queued.
-                bool empty;
-                try
+                if (probeFirst)
                 {
-                    empty = OperatingSystem.IsMacOS()
-                        ? !socket.Poll(0, SelectMode.SelectRead)
-                        : socket.Available == 0;
-                }
-                catch (SocketException)
-                {
-                    empty = false;
+                    // Poll is the check on macOS: Available there flickers to zero while datagrams are still queued.
+                    bool empty;
+                    try
+                    {
+                        empty = OperatingSystem.IsMacOS()
+                            ? !socket.Poll(0, SelectMode.SelectRead)
+                            : socket.Available == 0;
+                    }
+                    catch (SocketException)
+                    {
+                        empty = false;
+                    }
+
+                    if (empty)
+                    {
+                        stops++;
+                        break;
+                    }
                 }
 
-                if (empty)
-                {
-                    stops++;
-                    break;
-                }
-
-                _address.Size = _address.Buffer.Length;
+                _address!.Size = _address.Buffer.Length;
                 int read;
                 try
                 {
@@ -1415,12 +1820,45 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
                 reads++;
                 ReadOnlySpan<byte> raw = _address.Buffer.Span;
                 _ports[_count] = (raw[2] << 8) | raw[3];
-                raw.Slice(4, 4).CopyTo(_addresses.AsSpan(_count * 4, 4));
+                raw.Slice(v6 ? 8 : 4, addressLength).CopyTo(_addresses.AsSpan(_count * 16, addressLength));
+                _addressLengths[_count] = addressLength;
                 _lengths[_count] = read;
                 _count++;
             }
 
             return _count;
+        }
+
+        // The same drain as the managed loop, through recvfrom. An empty queue is a bool, so it does not throw, and the source is taken from the
+        // sockaddr the stack wrote. No SocketAddress is built.
+        private void FillWindows(Socket socket, int limit, int addressLength, bool v6, out int reads, out int stops)
+        {
+            reads = 0;
+            stops = 0;
+            Span<byte> raw = stackalloc byte[WindowsUdp.SockAddrLengthV6];
+            int need = v6 ? 24 : 8;
+            while (_count < limit)
+            {
+                if (!WindowsUdp.TryReceiveFrom(socket, _storage.AsSpan(_count * SliceBytes, SliceBytes), raw, out int got, out int read, out _))
+                {
+                    // WouldBlock and any other refusal both end the drain. The datagrams already copied stay with the caller.
+                    stops++;
+                    break;
+                }
+
+                if (got < need)
+                {
+                    stops++;
+                    break;
+                }
+
+                reads++;
+                _ports[_count] = (raw[2] << 8) | raw[3];
+                raw.Slice(v6 ? 8 : 4, addressLength).CopyTo(_addresses.AsSpan(_count * 16, addressLength));
+                _addressLengths[_count] = addressLength;
+                _lengths[_count] = read;
+                _count++;
+            }
         }
     }
 }

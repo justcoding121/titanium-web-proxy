@@ -2,6 +2,7 @@
 using System;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Sockets;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -19,7 +20,7 @@ public sealed class QuicLinuxWireTests
     private static bool OffloadOn => OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled;
 
     // The path-MTU search runs on Linux with the offload on, on Windows with the send offload on, and on macOS over the ordinary socket. Everywhere else, and with TITANIUM_UDP_OFFLOAD=0, the path stays at 1200.
-    private static bool PathSearchOn => OffloadOn || (OperatingSystem.IsWindows() && UdpOffloadBatch.WindowsSendEnabled) || (OperatingSystem.IsMacOS() && UdpOffloadBatch.MacOsPathSearchEnabled(UdpSocketTransport.ProbeCeiling));
+    private static bool PathSearchOn => OffloadOn || (OperatingSystem.IsWindows() && UdpOffloadBatch.WindowsSendEnabled(AddressFamily.InterNetwork)) || (OperatingSystem.IsMacOS() && UdpOffloadBatch.MacOsPathSearchEnabled(UdpSocketTransport.ProbeCeiling, AddressFamily.InterNetwork));
 
     [TestMethod]
     public async Task AReadThatCoalescesHandsBackEveryDatagramOfARunInOrder()
@@ -237,6 +238,76 @@ public sealed class QuicLinuxWireTests
 
         await outbound.CompleteWritesAsync(cancel.Token);
         await drain;
+    }
+
+    [TestMethod]
+    public async Task ACoalescingReadOverIPv6HandsBackEveryDatagramOfARun()
+    {
+        // The listener's offload runs over whatever family it bound. IPv6 loopback is what the inbound h1c-h3/h2c-h3 legs answer on, so a run of
+        // full-size datagrams must coalesce and cut back to the same datagrams, with the sixteen-byte IPv6 source on each one.
+        using var sender = new UdpSocketTransport(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+        using var receiver = new UdpSocketTransport(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+        bool available = OffloadOn && UdpOffloadBatch.GroEnabled(AddressFamily.InterNetworkV6);
+        Assert.AreEqual(available, receiver.EnableReceiveOffload(immediately: true));
+        if (!available)
+        {
+            return;
+        }
+
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        int[][] runs = [[1400, 1400, 1400, 1400, 600], [1400, 1400, 58]];
+        var expected = new System.Collections.Generic.List<byte[]>();
+        int seed = 0;
+        foreach (int[] run in runs)
+        {
+            var datagrams = new ReadOnlyMemory<byte>[run.Length];
+            for (int i = 0; i < run.Length; i++)
+            {
+                byte[] bytes = new byte[run[i]];
+                for (int j = 0; j < bytes.Length; j++)
+                {
+                    bytes[j] = (byte)(seed + (i * 11) + j);
+                }
+
+                datagrams[i] = bytes;
+                expected.Add(bytes);
+            }
+
+            seed += 29;
+            await sender.SendBatchAsync(datagrams, receiver.LocalEndpoint, cancel.Token);
+        }
+
+        byte[] buffer = new byte[65536];
+        int seen = 0;
+        while (seen < expected.Count)
+        {
+            UdpReceived first = await receiver.ReceiveAsync(buffer, cancel.Token);
+            CollectionAssert.AreEqual(expected[seen], buffer.AsSpan(0, first.Count).ToArray(), "datagram " + seen);
+            Assert.AreEqual(IPAddress.IPv6Loopback, first.Remote.Address);
+            seen++;
+            while (seen < expected.Count)
+            {
+                int queued = receiver.ReceiveQueued(5);
+                if (queued == 0)
+                {
+                    break;
+                }
+
+                for (int i = 0; i < queued; i++)
+                {
+                    CollectionAssert.AreEqual(expected[seen], receiver.QueuedDatagram(i).ToArray(), "queued datagram " + seen);
+                    IPEndPoint remote = receiver.QueuedRemote(i);
+                    Assert.AreEqual(IPAddress.IPv6Loopback, remote.Address, "queued source of " + seen);
+                    Assert.AreEqual(sender.LocalEndpoint.Port, remote.Port);
+                    seen++;
+                }
+
+                receiver.ReleaseQueued();
+            }
+        }
+
+        Assert.AreEqual(expected.Count, seen);
+        Assert.IsTrue(receiver.ReceiveOffloadActive);
     }
 
     private static X509Certificate2 Certificate()

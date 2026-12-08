@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -44,6 +45,42 @@ public sealed class QuicConnectionSessionTests
 
         QuicConnectionSession.RejectFips(allow: true);
         QuicConnectionSession.RejectFips(allow: false);
+    }
+
+    [TestMethod]
+    public void RetireStreamRemovesByIndexAndASecondRetireIsQuiet()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        var first = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        var middle = new ManagedQuicStream(session, 4, QuicStreamType.Bidirectional);
+        var last = new ManagedQuicStream(session, 8, QuicStreamType.Unidirectional);
+        session.AddStream(first);
+        session.AddStream(middle);
+        session.AddStream(last);
+        Assert.AreEqual(3, session.NotifyStreamCount);
+        Assert.AreEqual(0, first.SessionListIndex);
+        Assert.AreEqual(1, middle.SessionListIndex);
+        Assert.AreEqual(2, last.SessionListIndex);
+
+        // The first slot is filled by the last stream, so the survivors keep a dense list.
+        session.RetireStream(first);
+        Assert.AreEqual(2, session.NotifyStreamCount);
+        Assert.AreEqual(-1, first.SessionListIndex);
+        Assert.AreEqual(0, last.SessionListIndex);
+        Assert.AreEqual(1, middle.SessionListIndex);
+
+        session.RetireStream(middle);
+        Assert.AreEqual(1, session.NotifyStreamCount);
+        Assert.AreEqual(0, last.SessionListIndex);
+        session.RetireStream(middle);
+        Assert.AreEqual(1, session.NotifyStreamCount);
+        session.RetireStream(last);
+        Assert.AreEqual(0, session.NotifyStreamCount);
+        session.Dispose();
     }
 
     [TestMethod]
@@ -123,6 +160,68 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(1, transport.Disposed);
         Assert.AreEqual(2, transport.Receives, "the posted receive stayed posted until the session stopped");
         session.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task AFlushAlreadyInFlightDoesNotSendBesideItself()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new GatedTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(QuicConnectionSession.PathOf(local, remote), localId, QuicConnectionSession.NewConnectionId(), QuicConnectionSession.Parameters(client: true, localId));
+        try
+        {
+            ValueTask first = session.FlushAsync();
+            DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+            while (transport.Entered < 1 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.IsTrue(transport.Entered >= 1, "the first flush never reached the socket");
+            ValueTask second = session.FlushAsync();
+            session.ScheduleFlush();
+            await Task.Delay(50);
+            Assert.AreEqual(1, transport.MaxInFlight, "a second flush started a send while the first was still in flight");
+            Assert.IsFalse(first.IsCompleted);
+            transport.Release();
+            await first;
+            await second;
+            Assert.AreEqual(1, transport.MaxInFlight);
+            Assert.IsTrue(transport.Sends >= 1);
+        }
+        finally
+        {
+            transport.Release();
+            session.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task AFullSendBufferIsRetriedInsteadOfDroppingTheDatagram()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FullBufferOnceTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(QuicConnectionSession.PathOf(local, remote), localId, QuicConnectionSession.NewConnectionId(), QuicConnectionSession.Parameters(client: true, localId));
+        try
+        {
+            await session.FlushAsync();
+            Assert.IsTrue(transport.Attempts >= 2, "attempts {0}", transport.Attempts);
+            Assert.IsTrue(transport.Sends >= 1, "sends {0}", transport.Sends);
+        }
+        finally
+        {
+            session.Dispose();
+        }
     }
 
     [TestMethod]
@@ -234,5 +333,98 @@ public sealed class QuicConnectionSessionTests
         }
 
         public void Dispose() => Disposed++;
+    }
+
+    private sealed class GatedTransport : IUdpPacketTransport
+    {
+        private readonly TaskCompletionSource<int> _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _inFlight;
+
+        public int Sends;
+
+        public int Entered;
+
+        public int MaxInFlight;
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 65507;
+
+        public bool DatagramPending => false;
+
+        public void Release() => _gate.TrySetResult(0);
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+            => WaitSend(datagram.Length, cancellationToken);
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+            => WaitSend(datagrams.Length, cancellationToken);
+
+        public async ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return new UdpReceived(0, new IPEndPoint(IPAddress.Loopback, 10));
+        }
+
+        public void Dispose() => Release();
+
+        private async ValueTask<int> WaitSend(int bytes, CancellationToken cancellationToken)
+        {
+            int now = Interlocked.Increment(ref _inFlight);
+            int max;
+            while ((max = MaxInFlight) < now && Interlocked.CompareExchange(ref MaxInFlight, now, max) != max)
+            {
+            }
+
+            Interlocked.Increment(ref Entered);
+            try
+            {
+                await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref Sends);
+                return bytes;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+    }
+
+    private sealed class FullBufferOnceTransport : IUdpPacketTransport
+    {
+        public int Attempts;
+
+        public int Sends;
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Loopback, 9);
+
+        public int MaximumDatagramSize => 65507;
+
+        public bool DatagramPending => false;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref Attempts) == 1)
+            {
+                throw new SocketException((int)SocketError.NoBufferSpaceAvailable);
+            }
+
+            Interlocked.Increment(ref Sends);
+            return ValueTask.FromResult(datagram.Length);
+        }
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+            => SendAsync(datagrams.Span[0], destination, cancellationToken);
+
+        public async ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            return new UdpReceived(0, new IPEndPoint(IPAddress.Loopback, 10));
+        }
+
+        public void Dispose()
+        {
+        }
     }
 }

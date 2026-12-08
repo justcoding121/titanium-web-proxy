@@ -36,8 +36,7 @@ public sealed class ManagedQuicListenerEdgeTests
 
     [TestMethod]
     public async Task TheListeningSocketHasRoomForABurstOfHandshakes()
-    {
-        // One socket takes the first datagram of every connection. 64 clients that start together put about 64 padded 1200 byte Initials
+    {        // One socket takes the first datagram of every connection. 64 clients that start together put about 64 padded 1200 byte Initials
         // on it at once, and the Windows default of 64 KiB held about 48 of them. The rest were dropped by the operating system. The
         // listener's receive buffer has to hold a burst larger than that, within what the host allows.
         const int Wanted = 1 << 20;
@@ -51,6 +50,35 @@ public sealed class ManagedQuicListenerEdgeTests
         using X509Certificate2 certificate = Certificate();
         await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.Zero);
         Assert.IsTrue(listener.ReceiveBufferBytes >= allowed, $"The listening socket holds {listener.ReceiveBufferBytes} bytes, the host allows {allowed}.");
+    }
+
+    [TestMethod]
+    public async Task AClientSocketHasRoomForTheBurstAServerSendsBack()
+    {
+        // The client socket used to keep the operating system default, 208 KiB on Linux against the listener's 4 MiB. A client that
+        // answers a fast server takes a burst of datagrams per round trip, and /proc/net/snmp6 counted 9,109-17,258 Udp6RcvbufErrors
+        // per run at concurrency 64. The client socket now asks for the same size the listener does.
+        const int Wanted = 1 << 20;
+        int allowed = Wanted;
+        if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/rmem_max").Trim(), out long rmemMax))
+        {
+            // Linux reports twice the size it keeps, and clamps a request to rmem_max.
+            allowed = (int)Math.Min(Wanted, rmemMax * 2);
+        }
+
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, TimeSpan.Zero);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
+        await using ManagedQuicConnection server = await accepted;
+
+        Assert.IsTrue(
+            client.ReceiveBufferBytesForTest >= allowed,
+            $"The client socket holds {client.ReceiveBufferBytesForTest} bytes, the host allows {allowed}.");
+
+        await client.CloseAsync(0, cancel.Token);
+        await server.CloseAsync(0, cancel.Token);
     }
 
     [TestMethod]

@@ -50,6 +50,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
     private readonly QuicEarlyDataSession? _earlySession;
 
+    // The transport parameter a new connection advertises. The default is the fingerprint value. A test raises it so
+    // many request streams can be open together.
+    internal ulong AdvertisedBidirectionalStreams { get; set; } = 16;
+
     private ManagedQuicListener(IUdpPacketTransport transport, ManagedQuicConnectionOptionsCallback callback, TimeSpan handshakeTimeout, bool injected, bool enableEarlyData, QuicEarlyDataSession? earlySession)
     {
         _transport = transport;
@@ -262,9 +266,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
 
                 TimeSpan? race = null;
-                if (carried.IsCompleted)
+                bool ready = receiveRace.Watching ? receiveRace.Ready : carried.IsCompleted;
+                if (ready)
                 {
-                    // The read already finished. Take it. A timer must not win that race.
+                    // The read already finished, so it is taken below and is not cancelled. A deadline that is already due still
+                    // runs: once receives complete on this thread, a busy socket would otherwise never reach OnTimeoutAsync.
+                    if (waitFor <= TimeSpan.Zero)
+                    {
+                        await OnTimeoutAsync(now).ConfigureAwait(false);
+                    }
+
                     immediate = 0;
                 }
                 else if (waitFor <= TimeSpan.Zero)
@@ -287,12 +298,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     race = waitFor;
                 }
 
-                if (race is TimeSpan delay)
+                if (race is TimeSpan delay && !ready)
                 {
-                    Task<UdpReceived> posted = carried.AsTask();
-                    carried = new ValueTask<UdpReceived>(posted);
-                    if (!await receiveRace.DataArrivedFirstAsync(posted, delay, cancellationToken).ConfigureAwait(false)
-                        && !posted.IsCompleted
+                    // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
+                    // already queued, and the acknowledgement in it is what opens the congestion window.
+                    if (!await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
+                        && !receiveRace.Ready
                         && !_transport.DatagramPending)
                     {
                         await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
@@ -302,14 +313,26 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
                 try
                 {
+                    bool useWatch = receiveRace.Watching;
                     ValueTask<UdpReceived> next = carried;
                     carried = default;
                     hasCarried = false;
 
                     // A receive that finished before it was awaited found a datagram already queued, so more are probably queued behind it.
                     // That is the only case worth a batch read. A loop that was idle takes its one datagram and waits again without the extra call.
-                    bool backlog = next.IsCompleted;
-                    UdpReceived received = await next.ConfigureAwait(false);
+                    // Read the flag before waiting: a callback from the previous receive can wake this wait while the new one is still pending.
+                    bool backlog = useWatch ? receiveRace.Ready : next.IsCompleted;
+                    if (useWatch)
+                    {
+                        while (!receiveRace.Ready)
+                        {
+                            await receiveRace.WaitReceiveOnlyAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    UdpReceived received = useWatch
+                        ? receiveRace.Take()
+                        : await next.ConfigureAwait(false);
                     immediate = 0;
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
@@ -785,7 +808,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             _earlySession.Apply(core, default, fingerprintProfile: false);
         }
 
-        core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId));
+        core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
         return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
@@ -1257,8 +1280,19 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             internal int Length { get; } = length;
         }
 
-        private sealed class DrainItem(ShortHeaderQueue queue) : IThreadPoolWorkItem        {
-            void IThreadPoolWorkItem.Execute() => DrainQueue(queue);
+        private sealed class DrainItem(ShortHeaderQueue queue) : IThreadPoolWorkItem
+        {
+            void IThreadPoolWorkItem.Execute()
+            {
+                try
+                {
+                    DrainQueue(queue);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The session stopped while this drain was flushing. The drain ends; the process does not.
+                }
+            }
         }
 
         internal ManagedQuicListener Owner { get; set; } = null!;

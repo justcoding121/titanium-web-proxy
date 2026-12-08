@@ -152,6 +152,25 @@ internal sealed class QuicLossRecovery
         return _controller.BytesInFlight + bytes <= window;
     }
 
+    /// <summary>
+    /// How many bytes one 1-RTT packet may still carry inside the congestion window, given the bytes the caller has already
+    /// staged and not sent. A packet that is filled to this bound is the last one the window has room for; zero means nothing
+    /// more may be staged this pass.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal long StagingRoom(QuicPacketKind kind = QuicPacketKind.OneRtt)
+    {
+        long window = _controller.CongestionWindow;
+        long cap = kind == QuicPacketKind.OneRtt ? QuicFlow.ApplicationFlightCap : QuicFlow.ReassemblyCap;
+        if (window > cap)
+        {
+            window = cap;
+        }
+
+        long room = window - _controller.BytesInFlight;
+        return room < 0 ? 0 : room;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false, int payloadLength = -1, bool pooled = false)
     {
@@ -198,6 +217,7 @@ internal sealed class QuicLossRecovery
             _largestAcked[space] = largest;
         }
 
+        Pending.Clear();
         List<Flight> newly = _newlyAcked;
         newly.Clear();
         RemoveAcked(space, largest, ranges, rangeCount, newly);
@@ -384,29 +404,47 @@ internal sealed class QuicLossRecovery
         DateTimeOffset? next = null;
         List<Flight> lost = _lostScratch;
         lost.Clear();
-        for (int i = _flight[space].Count - 1; i >= 0; i--)
+        List<Flight> flight = _flight[space];
+        int write = 0;
+        for (int read = 0; read < flight.Count; read++)
         {
-            Flight packet = _flight[space][i];
-            if (packet.Number > largest)
+            Flight packet = flight[read];
+            bool isLost = false;
+            if (packet.Number <= largest)
             {
-                continue;
-            }
-
-            bool byTime = packet.Sent <= lostBefore;
-            bool byCount = largest >= packet.Number + 3;
-            if (!byTime && !byCount)
-            {
-                DateTimeOffset due = packet.Sent + delay;
-                if (next is null || due < next)
+                bool byTime = packet.Sent <= lostBefore;
+                bool byCount = largest >= packet.Number + 3;
+                if (byTime || byCount)
                 {
-                    next = due;
+                    isLost = true;
                 }
+                else
+                {
+                    DateTimeOffset due = packet.Sent + delay;
+                    if (next is null || due < next)
+                    {
+                        next = due;
+                    }
+                }
+            }
 
+            if (isLost)
+            {
+                lost.Add(packet);
                 continue;
             }
 
-            lost.Add(packet);
-            _flight[space].RemoveAt(i);
+            if (write != read)
+            {
+                flight[write] = packet;
+            }
+
+            write++;
+        }
+
+        if (write < flight.Count)
+        {
+            flight.RemoveRange(write, flight.Count - write);
         }
 
         _lossTime[space] = next;
@@ -723,29 +761,71 @@ internal sealed class QuicLossRecovery
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void RemoveAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, List<Flight> newly)
     {
-        Span<ulong> wanted = stackalloc ulong[64];
-        int count = 0;
-        if (!Remember(largest, ranges, rangeCount, wanted, ref count))
+        List<Flight> flight = _flight[space];
+        if (flight.Count == 0)
         {
-            CompactAcked(space, largest, ranges, rangeCount, wanted, 0, byRange: true, newly);
             return;
         }
 
-        CompactAcked(space, largest, ranges, rangeCount, wanted, count, byRange: false, newly);
+        ulong firstStart = largest - ranges[0].Length;
+        if (rangeCount == 1)
+        {
+            // Common case: single contiguous ACK range [firstStart..largest]. Two comparisons per flight packet, zero allocation.
+            int write = 0;
+            for (int read = 0; read < flight.Count; read++)
+            {
+                Flight packet = flight[read];
+                if (packet.Number >= firstStart && packet.Number <= largest)
+                {
+                    newly.Add(packet);
+                    continue;
+                }
+
+                if (write != read)
+                {
+                    flight[write] = packet;
+                }
+
+                write++;
+            }
+
+            if (write < flight.Count)
+            {
+                flight.RemoveRange(write, flight.Count - write);
+            }
+
+            return;
+        }
+
+        ulong smallest = firstStart;
+        for (int i = 1; i < rangeCount; i++)
+        {
+            ulong rangeEnd = smallest - ranges[i].Gap - 2;
+            smallest = rangeEnd - ranges[i].Length;
+        }
+
+        CompactAcked(flight, largest, firstStart, smallest, ranges, rangeCount, newly);
     }
 
     // One forward pass. Survivors stay in packet-number order and acknowledged packets are appended in that same order.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void CompactAcked(int space, ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ReadOnlySpan<ulong> wanted, int wantedCount, bool byRange, List<Flight> newly)
+    private static void CompactAcked(
+        List<Flight> flight,
+        ulong largest,
+        ulong firstStart,
+        ulong smallest,
+        ReadOnlySpan<QuicAckRange> ranges,
+        int rangeCount,
+        List<Flight> newly)
     {
-        List<Flight> flight = _flight[space];
         int write = 0;
         for (int read = 0; read < flight.Count; read++)
         {
             Flight packet = flight[read];
-            bool acked = byRange
-                ? Covers(largest, ranges, rangeCount, packet.Number)
-                : Wanted(wanted, wantedCount, packet.Number);
+            ulong number = packet.Number;
+            bool acked = number <= largest
+                && number >= smallest
+                && (number >= firstStart || Covers(firstStart, ranges, rangeCount, number));
             if (acked)
             {
                 newly.Add(packet);
@@ -766,72 +846,21 @@ internal sealed class QuicLossRecovery
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Wanted(ReadOnlySpan<ulong> wanted, int count, ulong number)
-    {
-        for (int n = 0; n < count; n++)
-        {
-            if (wanted[n] == number)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool Remember(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, Span<ulong> wanted, ref int count)
+    private static bool Covers(ulong firstStart, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ulong number)
     {
-        ulong end = largest;
-        ulong start = largest - ranges[0].Length;
-        for (ulong number = start; number <= end; number++)
+        ulong smallest = firstStart;
+        for (int i = 1; i < rangeCount; i++)
         {
-            if (count == wanted.Length)
+            ulong rangeEnd = smallest - ranges[i].Gap - 2;
+            if (number > rangeEnd)
             {
+                // ACK ranges are strictly descending, so once number exceeds rangeEnd no later range can cover it.
                 return false;
             }
 
-            wanted[count++] = number;
-        }
-
-        ulong smallest = start;
-        for (int i = 1; i < rangeCount; i++)
-        {
-            ulong rangeEnd = smallest - ranges[i].Gap - 2;
             ulong rangeStart = rangeEnd - ranges[i].Length;
-            for (ulong number = rangeStart; number <= rangeEnd; number++)
-            {
-                if (count == wanted.Length)
-                {
-                    return false;
-                }
-
-                wanted[count++] = number;
-            }
-
-            smallest = rangeStart;
-        }
-
-        return true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool Covers(ulong largest, ReadOnlySpan<QuicAckRange> ranges, int rangeCount, ulong number)
-    {
-        ulong end = largest;
-        ulong start = largest - ranges[0].Length;
-        if (number >= start && number <= end)
-        {
-            return true;
-        }
-
-        ulong smallest = start;
-        for (int i = 1; i < rangeCount; i++)
-        {
-            ulong rangeEnd = smallest - ranges[i].Gap - 2;
-            ulong rangeStart = rangeEnd - ranges[i].Length;
-            if (number >= rangeStart && number <= rangeEnd)
+            if (number >= rangeStart)
             {
                 return true;
             }
