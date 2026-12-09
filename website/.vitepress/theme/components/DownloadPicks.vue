@@ -28,6 +28,7 @@ export interface PickTarget {
 <script setup lang="ts">
 import { computed, type PropType } from 'vue'
 import { usePlatform } from '../platform'
+import { rowFor, targetKeyFor } from '../download-target'
 import LinuxDownloadPicker, { type LinuxDownloads } from './LinuxDownloadPicker.vue'
 
 const props = defineProps({
@@ -44,28 +45,12 @@ const props = defineProps({
 const platform = usePlatform()
 
 /**
- * Which target to recommend. macOS without an arch client hint falls back to
- * Apple silicon: Safari and Firefox cannot distinguish the architectures, and
- * the Intel DMG stays one link away inside the list.
+ * Which target to recommend, from the shared helper so the banner, the CTA, and
+ * the per-row badges on the page can never disagree. macOS without an arch
+ * client hint falls back to Apple silicon: Safari and Firefox cannot
+ * distinguish the architectures, and the Intel DMG stays one link away.
  */
-const targetKey = computed<string | null>(() => {
-  const p = platform.value
-  if (!p) return null
-  switch (p.os) {
-    case 'windows':
-      return p.arch === 'arm64' ? 'windows-arm' : 'windows'
-    case 'macos':
-      return p.arch === 'x64'
-        ? 'macos-intel'
-        : p.arch === 'arm64'
-          ? 'macos-arm'
-          : 'macos'
-    case 'linux':
-      return p.arch === 'arm64' ? 'linux-arm' : 'linux-x64'
-    default:
-      return null
-  }
-})
+const targetKey = computed<string | null>(() => targetKeyFor(platform.value))
 
 const target = computed(() =>
   targetKey.value ? (props.targets[targetKey.value] ?? null) : null,
@@ -74,27 +59,32 @@ const target = computed(() =>
 const isMobile = computed(() => platform.value?.os === 'mobile')
 
 /**
+ * ChromeOS reports a Linux UA, but no published artefact targets it: the .deb,
+ * .rpm, and AppImage assume a normal glibc desktop, and the Android app is a
+ * separate product. Saying "no matching download" beats pointing at a .deb that
+ * will not install.
+ */
+const isChromeOs = computed(() => platform.value?.os === 'chromeos')
+
+/**
  * Keep the button row through first paint so a desktop CTA does not shift the
  * list. Phones, tablets, and any other visitor with no installer drop the row
  * once detection finishes, instead of leaving an empty slot.
  */
 const showActions = computed(() => platform.value == null || target.value != null)
 
-/** macOS without an arch hint is a suggestion, not a detection. */
-const archKnown = computed(() => {
-  const p = platform.value
-  if (!p) return false
-  if (p.os === 'macos') return p.arch === 'arm64' || p.arch === 'x64'
-  return p.os === 'windows' || p.os === 'linux'
-})
+/**
+ * "Detected" only when the browser proved the platform. macOS without an arch
+ * hint (Safari, Firefox) is a suggestion. Reads the same helper the per-row
+ * badges use, so the banner and the rows can never contradict each other.
+ */
+const bannerKind = computed(() => (rowFor(platform.value)?.certain ? 'Detected' : 'Suggested'))
 
 const detectedLabel = computed(() => {
   const t = target.value
   if (!t) return null
   return t.detail ? `${t.label} · ${t.detail}` : t.label
 })
-
-const bannerKind = computed(() => (archKnown.value ? 'Detected' : 'Suggested'))
 
 /** Linux is the only platform with a package-format choice, so only it gets the dialog. */
 const showLinuxPicker = computed(
@@ -116,6 +106,10 @@ const linuxArch = computed(() => {
       <template v-if="isMobile">
         Titanium Inspector is a desktop app. Downloads for Windows, macOS, and Linux
         are below.
+      </template>
+      <template v-else-if="isChromeOs">
+        ChromeOS is not supported by the Windows, macOS, or Linux builds. Downloads
+        for those are below.
       </template>
       <template v-else-if="detectedLabel">
         <span class="download-picks__detected">{{ bannerKind }}: {{ detectedLabel }}</span>

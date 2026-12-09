@@ -161,6 +161,12 @@
   border-left: 2px solid var(--vp-c-brand-1);
 }
 
+/* A suggestion keeps the brand hue but dashes the rule, so an Apple silicon
+   guess for a Safari visitor is visibly weaker than a proven match. */
+.download-row.is-suggested {
+  border-left: 2px dashed var(--vp-c-text-3);
+}
+
 .download-grid {
   display: grid;
   gap: 0.75rem;
@@ -246,6 +252,14 @@
   color: var(--vp-c-warning-1);
 }
 
+/* A suggestion, not a detection: Safari and Firefox on Apple silicon cannot
+   report the chip, so the Apple silicon row is marked neutrally instead of
+   claiming a match the browser did not make. */
+.badge-pre--suggested {
+  background: var(--vp-c-default-soft);
+  color: var(--vp-c-text-2);
+}
+
 .download-channel {
   position: relative;
 }
@@ -280,8 +294,8 @@
 }
 
 /* Applies only to rows the visitor's platform did not match, so it cannot
-   override the Detected left border. */
-.download-channel--beta .download-row:not(.is-detected) {
+   override the Detected or Suggested left border. */
+.download-channel--beta .download-row:not(.is-detected):not(.is-suggested) {
   border-color: var(--vp-c-warning-soft);
 }
 

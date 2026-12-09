@@ -6,6 +6,7 @@ import { data as links } from './download.data.ts'
 import inspectorScreenshot from '../wiki/images/inspector-screenshot.jpg'
 import DownloadPicks from './.vitepress/theme/components/DownloadPicks.vue'
 import { usePlatform } from './.vitepress/theme/platform'
+import { rowFor } from './.vitepress/theme/download-target'
 
 const channels = [
   { id: 'stable', label: 'Stable', hint: 'Recommended for production', data: links.stable },
@@ -150,19 +151,45 @@ const linuxDownloads = {
 // Null until mount, so SSR emits the neutral page and hydration cannot mismatch.
 const platform = usePlatform()
 
-const detectedRow = computed(() => {
-  const p = platform.value
-  if (!p) return null
-  if (p.os === 'windows') return 'win'
-  // No chip hint (Safari, Firefox): do not badge the Apple silicon row as Detected.
-  if (p.os === 'macos') {
-    if (p.arch === 'x64') return 'mac-intel'
-    if (p.arch === 'arm64') return 'mac-arm'
-    return null
-  }
-  if (p.os === 'linux') return p.arch === 'arm64' ? 'linux-arm' : 'linux-x64'
-  return null
-})
+/**
+ * Row to highlight, from the one shared helper. Channel-independent, so Stable
+ * and Beta always mark the same artefacts — the badge used to be computed per
+ * row and drifted between channels.
+ */
+const rowMatch = computed(() => rowFor(platform.value))
+
+function isMatch(key) {
+  return rowMatch.value?.row === key
+}
+
+/**
+ * Row classes for the matched platform. A suggestion gets a dashed rule instead
+ * of the solid brand rule, so a guess never looks like a detection.
+ */
+function rowClass(key) {
+  if (!isMatch(key)) return undefined
+  return rowMatch.value.certain ? 'is-detected' : 'is-suggested'
+}
+
+/** "Detected" only when the browser proved it; Safari/Firefox on macOS suggest. */
+function badgeText(key) {
+  if (!isMatch(key)) return ''
+  return rowMatch.value.certain ? 'Detected' : 'Suggested'
+}
+
+function badgeClass(key) {
+  return isMatch(key) && !rowMatch.value.certain ? 'badge-pre--suggested' : undefined
+}
+
+/**
+ * One-line Linux installer for a channel. The Beta section must not hand out the
+ * command that installs Stable, so `--channel beta` is appended there.
+ */
+function installCmd(ch, product) {
+  const base = 'curl -fsSL https://titaniumproxy.com/install.sh | sh'
+  const args = [product, ch.id === 'beta' ? '--channel beta' : ''].filter(Boolean)
+  return args.length ? `${base} -s -- ${args.join(' ')}` : base
+}
 </script>
 
 Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for your OS. Inspector prefers **Windows MSI**, **macOS DMG**, and **Linux .deb / .rpm / AppImage**. The CLI prefers a portable **zip** on every OS, plus **Linux .deb / .rpm**. Portable zips are what `titanium update` uses for a directory install.
@@ -201,43 +228,43 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
     </figcaption>
   </figure>
   <div class="download-grid">
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'win' }">
+    <div class="download-row" :class="rowClass('win')">
       <strong>Windows MSI</strong>
       <a v-if="ch.data.inspector.msi" :href="ch.data.inspector.msi.url">{{ ch.data.inspector.msi.name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'win'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('win')" class="badge-pre" :class="badgeClass('win')">{{ badgeText('win') }}</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'mac-arm' }">
+    <div class="download-row" :class="rowClass('mac-arm')">
       <strong>macOS (Apple silicon) DMG</strong>
       <a v-if="ch.data.inspector.dmg && ch.data.inspector.dmg['osx-arm64']" :href="ch.data.inspector.dmg['osx-arm64'].url">{{ ch.data.inspector.dmg['osx-arm64'].name }}</a>
       <a v-else-if="ch.data.inspector['osx-arm64']" :href="ch.data.inspector['osx-arm64'].url">{{ ch.data.inspector['osx-arm64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'mac-arm'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('mac-arm')" class="badge-pre" :class="badgeClass('mac-arm')">{{ badgeText('mac-arm') }}</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'mac-intel' }">
+    <div class="download-row" :class="rowClass('mac-intel')">
       <strong>macOS (Intel) DMG</strong>
       <a v-if="ch.data.inspector.dmg && ch.data.inspector.dmg['osx-x64']" :href="ch.data.inspector.dmg['osx-x64'].url">{{ ch.data.inspector.dmg['osx-x64'].name }}</a>
       <a v-else-if="ch.data.inspector['osx-x64']" :href="ch.data.inspector['osx-x64'].url">{{ ch.data.inspector['osx-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Intel Macs only.</span>
-      <span v-if="detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('mac-intel')" class="badge-pre" :class="badgeClass('mac-intel')">{{ badgeText('mac-intel') }}</span>
     </div>
-    <div v-if="detectedRow && detectedRow.startsWith('linux')" class="linux-quickstart">
+    <div v-if="rowMatch && rowMatch.row.startsWith('linux')" class="linux-quickstart">
       <p><strong>Fastest on Linux.</strong> Verifies the release signature and adds Inspector to your application menu:</p>
-      <pre><code>curl -fsSL https://titaniumproxy.com/install.sh | sh</code></pre>
+      <pre><code>{{ installCmd(ch) }}</code></pre>
       <p class="vp-muted">
-        For the CLI: <code>curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli</code>.
+        For the CLI: <code>{{ installCmd(ch, 'cli') }}</code>.
         Needs 64-bit glibc. Prefer a system package? Use .deb or .rpm below.
         <a href="/docs/install#which-linux-package">Linux install guide</a>.
       </p>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-x64' }">
+    <div class="download-row" :class="rowClass('linux-x64')">
       <strong>Linux (64-bit) AppImage</strong>
       <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-x64']" :href="ch.data.inspector.appimage['linux-x64'].url">{{ ch.data.inspector.appimage['linux-x64'].name }}</a>
       <a v-else-if="ch.data.inspector['linux-x64']" :href="ch.data.inspector['linux-x64'].url">{{ ch.data.inspector['linux-x64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">chmod +x, then run</span>
-      <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('linux-x64')" class="badge-pre" :class="badgeClass('linux-x64')">{{ badgeText('linux-x64') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .deb</strong>
@@ -249,12 +276,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-x64']" :href="ch.data.inspector.rpm['linux-x64'].url">{{ ch.data.inspector.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-arm' }">
+    <div class="download-row" :class="rowClass('linux-arm')">
       <strong>Linux (ARM) AppImage</strong>
       <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-arm64']" :href="ch.data.inspector.appimage['linux-arm64'].url">{{ ch.data.inspector.appimage['linux-arm64'].name }}</a>
       <a v-else-if="ch.data.inspector['linux-arm64']" :href="ch.data.inspector['linux-arm64'].url">{{ ch.data.inspector['linux-arm64'].name }} (zip)</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'linux-arm'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('linux-arm')" class="badge-pre" :class="badgeClass('linux-arm')">{{ badgeText('linux-arm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .deb</strong>
@@ -284,30 +311,30 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
     <a href="/docs/cli">CLI guide</a>.
   </p>
   <div class="download-grid">
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'win' }">
+    <div class="download-row" :class="rowClass('win')">
       <strong>Windows (64-bit)</strong>
       <a v-if="ch.data.cli['win-x64']" :href="ch.data.cli['win-x64'].url">{{ ch.data.cli['win-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'win'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('win')" class="badge-pre" :class="badgeClass('win')">{{ badgeText('win') }}</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'mac-arm' }">
+    <div class="download-row" :class="rowClass('mac-arm')">
       <strong>macOS (Apple silicon)</strong>
       <a v-if="ch.data.cli['osx-arm64']" :href="ch.data.cli['osx-arm64'].url">{{ ch.data.cli['osx-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'mac-arm'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('mac-arm')" class="badge-pre" :class="badgeClass('mac-arm')">{{ badgeText('mac-arm') }}</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'mac-intel' }">
+    <div class="download-row" :class="rowClass('mac-intel')">
       <strong>macOS (Intel)</strong>
       <a v-if="ch.data.cli['osx-x64']" :href="ch.data.cli['osx-x64'].url">{{ ch.data.cli['osx-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'mac-intel'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('mac-intel')" class="badge-pre" :class="badgeClass('mac-intel')">{{ badgeText('mac-intel') }}</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-x64' }">
+    <div class="download-row" :class="rowClass('linux-x64')">
       <strong>Linux (64-bit) .deb</strong>
       <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-x64']" :href="ch.data.cli.deb['linux-x64'].url">{{ ch.data.cli.deb['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Debian, Ubuntu, Mint</span>
-      <span v-if="detectedRow === 'linux-x64'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('linux-x64')" class="badge-pre" :class="badgeClass('linux-x64')">{{ badgeText('linux-x64') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .rpm</strong>
@@ -321,11 +348,11 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">portable binary + twp alias</span>
     </div>
-    <div class="download-row" :class="{ 'is-detected': detectedRow === 'linux-arm' }">
+    <div class="download-row" :class="rowClass('linux-arm')">
       <strong>Linux (ARM) .deb</strong>
       <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-arm64']" :href="ch.data.cli.deb['linux-arm64'].url">{{ ch.data.cli.deb['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="detectedRow === 'linux-arm'" class="badge-pre">Detected</span>
+      <span v-if="isMatch('linux-arm')" class="badge-pre" :class="badgeClass('linux-arm')">{{ badgeText('linux-arm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .rpm</strong>

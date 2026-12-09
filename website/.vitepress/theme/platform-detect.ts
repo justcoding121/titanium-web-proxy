@@ -1,4 +1,4 @@
-export type Os = 'windows' | 'macos' | 'linux' | 'mobile' | 'unknown'
+export type Os = 'windows' | 'macos' | 'linux' | 'chromeos' | 'mobile' | 'unknown'
 export type Arch = 'x64' | 'arm64' | 'unknown'
 
 export interface Platform {
@@ -39,6 +39,15 @@ export function detectPlatform(ua: string, uaData?: UaDataHints, maxTouchPoints 
   // Client hints are the only reliable arch source; they beat UA parsing.
   const hintPlatform = uaData?.platform?.toLowerCase()
   const hintArch = uaData?.architecture?.toLowerCase()
+
+  // Chromium on ChromeOS reports `platform: "Chrome OS"` and a UA saying
+  // "X11; CrOS". Both are checked before Windows/macOS/Linux so a ChromeOS
+  // visitor is never routed to a glibc Linux artefact: none of the
+  // .deb/.rpm/AppImage/musl builds install there. Safari and Firefox send no
+  // client hints, so the UA test is what covers them.
+  if (hintPlatform === 'chrome os' || hintPlatform === 'chromeos' || /CrOS/i.test(ua)) {
+    return { os: 'chromeos', arch: 'unknown' }
+  }
 
   if (hintPlatform === 'windows' || (!hintPlatform && /Windows/i.test(ua))) {
     return { os: 'windows', arch: archFromHint(hintArch) === 'arm64' ? 'arm64' : 'x64' }

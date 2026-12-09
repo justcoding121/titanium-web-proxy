@@ -51,3 +51,23 @@ test('Android is mobile', () => {
   const platform = detectPlatform(androidUa)
   assert.deepEqual(platform, { os: 'mobile', arch: 'unknown' })
 })
+
+const chromeOsUa =
+  'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+test('ChromeOS is not treated as a Linux desktop', () => {
+  // Its UA says "X11; CrOS ... Linux" and would otherwise select the glibc
+  // Linux artefacts, none of which install on ChromeOS.
+  assert.deepEqual(detectPlatform(chromeOsUa), { os: 'chromeos', arch: 'unknown' })
+})
+
+test('ChromeOS wins over a Linux client-hint platform', () => {
+  assert.deepEqual(detectPlatform(chromeOsUa, { platform: 'Linux' }), {
+    os: 'chromeos',
+    arch: 'unknown',
+  })
+})
+
+test('ChromeOS is not mistaken for mobile', () => {
+  assert.notEqual(detectPlatform(chromeOsUa).os, 'mobile')
+})
