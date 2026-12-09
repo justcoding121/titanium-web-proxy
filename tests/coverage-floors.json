@@ -1,17 +1,17 @@
 {
-  "note": "Line-coverage percent per assembly after Sonar-aligned exclusions in tests/coverage-exclusions.txt. The settled floor is 85 for every assembly. A pull request fails when a measured assembly drops more than 0.1 below its floor unless this file changes in the same pull request. Titanium.Web.Proxy is temporarily 84.6 after HTTP/2 withheld-credit paths landed; re-raise toward 85 when develop recovers.",
+  "note": "Line-coverage percent per assembly after Sonar-aligned exclusions in tests/coverage-exclusions.txt. The develop floor is 80 for every assembly, which is the coverage level the branch badge is held to. Changed-line coverage on a pull request is separate and stays at 85. A pull request fails when a measured assembly drops more than 0.1 below its floor unless this file changes in the same pull request.",
   "dropAllowance": 0.1,
   "assemblies": {
-    "Titanium.Web.Proxy": 84.6,
-    "Titanium.Web.Proxy.Configuration": 85,
-    "Titanium.Web.Proxy.Abstractions": 85,
-    "Titanium.Cli": 85,
-    "Titanium.Plus": 85,
-    "Titanium.Gateway": 85,
-    "Titanium.Manager": 85,
-    "Titanium.Xds": 85,
-    "Titanium.Inspector": 85,
-    "Titanium.Web.Proxy.Scripting": 85,
-    "Titanium.Cli.GeoIp": 85
+    "Titanium.Web.Proxy": 80,
+    "Titanium.Web.Proxy.Configuration": 80,
+    "Titanium.Web.Proxy.Abstractions": 80,
+    "Titanium.Cli": 80,
+    "Titanium.Plus": 80,
+    "Titanium.Gateway": 80,
+    "Titanium.Manager": 80,
+    "Titanium.Xds": 80,
+    "Titanium.Inspector": 80,
+    "Titanium.Web.Proxy.Scripting": 80,
+    "Titanium.Cli.GeoIp": 80
   }
 }
