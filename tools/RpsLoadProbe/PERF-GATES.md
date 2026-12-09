@@ -2,7 +2,7 @@
 
 Run on the release SHA via [`.github/workflows/rps-saturation.yml`](../../.github/workflows/rps-saturation.yml) (manual `workflow_dispatch`).
 
-Product version is **`8.0.7.0`**; gates block beta/stable tags, not feature commits.
+Product version is **`8.0.12.0`**; gates block beta/stable tags, not feature commits.
 
 ## Plus license boundary baseline
 
@@ -90,6 +90,19 @@ Dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) once per mode. I
 A single-row leg times out after 60 minutes of ramp and 75 minutes overall, so a wedged macOS VM costs one of the five slots for about an hour instead of six. Each leg uploads a `leg-status.json` (overwritten on re-run) and the suite's aggregate job fails unless every row reports success on every OS that mode runs. `compare-editions` is Linux only, so a skipped Windows or macOS job does not fail that suite.
 
 Free-plan accounts run 20 jobs at once and only 5 of them can be macOS. Give the suite a quiet window: do not push pull requests or start other macOS jobs while it runs. Re-run only infrastructure failures (`gh run rerun --failed`); a failed gate is a finding and is never re-rolled, and the published numbers are the last attempt, never the best of several.
+
+### macOS .NET 11 TCP TLS 1.3 is blocked upstream (`dotnet/runtime#138774`)
+
+macOS `.NET 11` only negotiates TLS 1.3 through `System.Net.Security.UseNetworkFramework=true` (Secure Transport cannot). That backend has two confirmed upstream bugs, filed as [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774) with a minimal repro at [justcoding121/dotnet-macos-nw-tls13-repro](https://github.com/justcoding121/dotnet-macos-nw-tls13-repro):
+
+1. A hard concurrency ceiling of roughly one or two concurrent TLS 1.3 handshakes per process, which stalls `SslStream` handshakes under the RPS ladder.
+2. An unauthenticated Kestrel crash (`NullReferenceException` in `SafeDeleteNwContext`) when a client sends a TCP RST.
+
+For 8.x.x RPS runs every arm/group whose **client or origin leg uses TCP TLS** is therefore skipped on macOS: `h1tls`, `h2tls`, `https-connect`, `grpc-unary`, `duplex-ws-h1tls` and `duplex-ws-h2`. Rows that stay green on macOS are pure cleartext TCP (`h1c`, `h2c`, `http-mitm`, `origin-direct`) and every HTTP/3 / QUIC row (`h3-h1c`, `h3-h2c`, `h3-h3`, `h1c-h3`, `h2c-h3`), because QUIC runs on `libmsquic` rather than the `Network.framework` `SslStream`.
+
+The classification lives in one place, `ComparisonGroup.KeyUsesTcpTls` / `ArmUsesTcpTls`, so the probe's host filter, `--print-groups --for-os macos` (`--exclude-macos-tls13`), the [RPS suite](../../.github/workflows/rps-suite.yml) `macos_keys` matrix and the gate scripts all agree. A macOS leg whose shard is entirely TLS resolves to zero arms, prints `skip OK (blocked on macOS by upstream dotnet/runtime#138774)` and exits 0; the post-ramp gates print `skip OK` instead of `No CSV found`.
+
+Re-enable the macOS TCP TLS 1.3 rows once upstream fixes the issue, with no code change: set `TWP_RPS_ALLOW_MACOS_TLS13=1` for local/direct runs, or dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) with `allow_macos_tls13=true`. While the block is active, do not read a missing macOS TLS cell as a Titanium regression, and do not lower a peer floor to compensate for it.
 
 Validate locally with [`validate-arm-shards.ps1`](validate-arm-shards.ps1). Paste scripts union `rps-csv-<os>-shard-*`, and [`download-rps-suite.ps1`](download-rps-suite.ps1) lays the artifacts out for them.
 

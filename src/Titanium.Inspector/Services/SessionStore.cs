@@ -41,6 +41,9 @@ public sealed class SessionStore : IDisposable
         if (_options.SpillBodiesToDisk)
         {
             var root = cacheDirectory ?? SessionBodyDiskCache.GetDefaultDirectory();
+            // One-time move of the pre-XDG Linux cache out of the install directory.
+            if (cacheDirectory is null && SessionBodyDiskCache.MigrateLegacyLinuxDirectory())
+                root = SessionBodyDiskCache.GetDefaultDirectory();
             _disk = new SessionBodyDiskCache(root, _options.DiskCacheMaxBytes, TimeSpan.FromDays(7));
             // Prior runs stay under other timestamped folders for Import HAR; this run writes here only.
             _spillChannel = Channel.CreateUnbounded<SpillWork>(new UnboundedChannelOptions
@@ -212,6 +215,13 @@ public sealed class SessionStore : IDisposable
     {
         // Late UI-marshaled pipeline events may arrive after EnsureShutdown disposed the store.
         if (_disposed)
+        {
+            return;
+        }
+
+        // Inspector's own verification traffic is captured for the decrypt check but is not user
+        // traffic, so it never reaches the grid. Fiddler hides its background checks the same way.
+        if (snapshot.IsInternalProbe)
         {
             return;
         }
@@ -920,6 +930,7 @@ public sealed class SessionStore : IDisposable
             IsGrpc = snap.IsGrpc,
             IsTranscoded = snap.IsTranscoded,
             IsTunnel = snap.IsTunnel,
+            IsInternalProbe = snap.IsInternalProbe,
             OpaqueReason = snap.OpaqueReason,
             ClientMethod = snap.ClientMethod,
             ClientPathAndQuery = snap.ClientPathAndQuery,

@@ -239,6 +239,9 @@ jobs:
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job drives installs headlessly. The postinst offers to launch the app after a fresh
+          # install, which would start a GUI under xvfb and change what the test observes.
+          TITANIUM_SKIP_POSTINSTALL_LAUNCH: '1'
         run: |
           set -euo pipefail
           if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
@@ -345,6 +348,13 @@ jobs:
             echo "driver-exit ${code} $*" | tee -a "$log/driver.log"
             return "${code}"
           }
+          # True when the Titanium root CA is trusted in the runner's Chrome NSS database.
+          # This is what the prerm upgrade guard protects: untrusting it turns Decrypt off.
+          # The nickname is the product's own (SmokeApp.ProductRootNickname), because that is the name
+          # the package's prerm deletes and the one the driver imports under.
+          ca_trusted() {
+            certutil -L -d "sql:$HOME/.pki/nssdb" -n "Titanium Root Certificate Authority" >/dev/null 2>&1
+          }
           # Published packages before the host-OpenSSL change abort while the proxy
           # starts on Ubuntu 26.04. The fresh install later in this step is the
           # check on that host. Older hosts still run the upgrade seed.
@@ -374,7 +384,19 @@ jobs:
           PATH="$log/bin:$PATH" tools/packaging/linux/open-downloaded-package.sh artifacts/prev/TitaniumInspector-linux-x64.deb
           test "$(dpkg-query -W -f '${Version}' titanium-inspector)" = "$cand_ver"
           sudo dpkg -i "$cand" || sudo apt-get install -y -f
+          # The CA must still be trusted: dpkg ran the candidate's prerm with 'upgrade', and an
+          # unguarded prerm would have untrusted it and removed the launchers.
+          if [[ "$skip_prev" -eq 0 ]] && ! ca_trusted; then
+            echo "root CA not trusted before removal; the uninstall check below would prove nothing" >&2
+            exit 1
+          fi
           sudo dpkg -r titanium-inspector
+          if [[ "$skip_prev" -eq 0 ]] && ca_trusted; then
+            echo "package removal left the Titanium root CA trusted" >&2
+            exit 1
+          fi
+          test ! -f /usr/share/applications/titanium-inspector.desktop
+          test ! -e "$HOME/.local/bin/titanium-inspector"
           for policy in \
             /etc/opt/chrome/policies/managed/titanium-inspector-proxy.json \
             /etc/chromium/policies/managed/titanium-inspector-proxy.json \
@@ -452,13 +474,21 @@ jobs:
           else
             echo "in-app-apply=skip" | tee -a "$log/advisory.txt"
           fi
+          # in-app-apply reinstalls the candidate through apt, so the candidate's own prerm runs
+          # with 'upgrade'. After it, the CA must still be trusted; a prerm that ran --uninstall
+          # here is what silently turned Decrypt off on every update.
+          if ! ca_trusted; then
+            echo "in-app package update untrusted the root CA (prerm ran --uninstall on upgrade)" >&2
+            exit 1
+          fi
+          echo "ca-kept-on-upgrade=pass" | tee -a "$log/advisory.txt"
           dotnet publish src/Titanium.Cli/Titanium.Cli.csproj -c Release -r linux-x64 --self-contained true -o artifacts/cli/linux-x64
           ./tools/packaging/linux/build-deb-rpm.sh cli artifacts/cli/linux-x64 artifacts/candidate "$ver" linux-x64
           sudo dpkg -i artifacts/candidate/Titanium.Cli-linux-x64.deb || sudo apt-get install -y -f
           run_driver cli --titanium /usr/bin/titanium --out "$log/cli"
           {
             echo "### install-smoke linux"
-            grep -E '^(pass |click:|firefox:|cli |titanium version|root in store|update-under-decrypt)' "$log/driver.log" "$log/advisory.txt" 2>/dev/null || true
+            grep -E '^(pass |click:|firefox:|cli |titanium version|root in store|update-under-decrypt|ca-kept-on-upgrade)' "$log/driver.log" "$log/advisory.txt" 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: macOS browsers, DMG, upgrade, and fresh
@@ -634,11 +664,16 @@ jobs:
             echo "update-under-decrypt=fail" | tee -a "$log/advisory.txt"
             exit 1
           fi
-          in_app_zip="artifacts/candidate/TitaniumInspector-${RID}-in-app.zip"
-          rm -f "$in_app_zip"
-          (cd "artifacts/inspector/${RID}" && zip -qr "../../candidate/TitaniumInspector-${RID}-in-app.zip" .)
-          if [[ -f "$in_app_zip" ]]; then
-            if run_driver in-app-apply --exe "$installed" --package "$in_app_zip" --out "$log"; then
+          # A sealed .app accepts only the signed DMG (UpdateService.ResolveMacBundleAsset), so
+          # feed the candidate DMG. Serving the publish-output zip makes the app refuse the
+          # payload before downloading it, which shows up as assetHits=0.
+          # Unmount the candidate image first so the app's own hdiutil attach does not land on a
+          # clashing /Volumes name; the bundle it contains is already in /Applications.
+          detach
+          trap - EXIT
+          in_app_pkg="artifacts/candidate/TitaniumInspector-${RID}.dmg"
+          if [[ -f "$in_app_pkg" ]]; then
+            if run_driver in-app-apply --exe "$installed" --package "$in_app_pkg" --out "$log"; then
               echo "in-app-apply=pass" | tee -a "$log/advisory.txt"
             else
               echo "in-app-apply=fail" | tee -a "$log/advisory.txt"
@@ -647,8 +682,6 @@ jobs:
           else
             echo "in-app-apply=skip" | tee -a "$log/advisory.txt"
           fi
-          detach
-          trap - EXIT
           # File/Quit must clear networksetup; kill -9 leaves it for the operator.
           mac_proxy_on() {
             local service web

@@ -118,10 +118,18 @@ for path in sorted(root.glob("*.yml")):
                 Write-Check 'retry.ps1 -SelfTest' ($LASTEXITCODE -eq 0)
             }
         }
-        if (Test-Path 'tools/ci/assert-lifecycle-proof.ps1') {
-            & $psRunner -NoProfile -File tools/ci/assert-lifecycle-proof.ps1 -SelfTest
-            Write-Check 'assert-lifecycle-proof -SelfTest' ($LASTEXITCODE -eq 0)
-        }
+    if (Test-Path 'tools/ci/assert-lifecycle-proof.ps1') {
+        & $psRunner -NoProfile -File tools/ci/assert-lifecycle-proof.ps1 -SelfTest
+        Write-Check 'assert-lifecycle-proof -SelfTest' ($LASTEXITCODE -eq 0)
+    }
+    if (Test-Path 'tools/test-hygiene/Assert-FlakeLedger.ps1') {
+        & $psRunner -NoProfile -File tools/test-hygiene/Assert-FlakeLedger.ps1 -SelfTest
+        Write-Check 'Assert-FlakeLedger -SelfTest' ($LASTEXITCODE -eq 0)
+    }
+    if (Test-Path 'tools/test-hygiene/Find-PollingLoops.ps1') {
+        & $psRunner -NoProfile -File tools/test-hygiene/Find-PollingLoops.ps1 -SelfTest
+        Write-Check 'Find-PollingLoops -SelfTest' ($LASTEXITCODE -eq 0)
+    }
         if (Test-Path 'tools/ci/assert-release-assets.ps1') {
             & $psRunner -NoProfile -File tools/ci/assert-release-assets.ps1 -SelfTest
             Write-Check 'assert-release-assets -SelfTest' ($LASTEXITCODE -eq 0)

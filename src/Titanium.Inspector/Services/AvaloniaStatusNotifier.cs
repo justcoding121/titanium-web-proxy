@@ -1,5 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Controls.Notifications;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace Titanium.Inspector.Services;
 
@@ -47,7 +49,95 @@ public sealed class AvaloniaStatusNotifier : IStatusNotifier
             ? TimeSpan.FromSeconds(15)
             : TimeSpan.FromSeconds(4);
 
-        manager.Show(new Notification(title, message, type, duration));
+        // Expiration of Zero skips Avalonia's one-shot timer. We close it ourselves so a
+        // selection or hover can hold the card open long enough to copy the text.
+        var notification = new Notification(title, message, type, TimeSpan.Zero);
+        manager.Show(notification);
+        HoldToastWhileSelectable(manager, notification, duration);
+    }
+
+    private static void HoldToastWhileSelectable(
+        WindowNotificationManager manager,
+        Notification notification,
+        TimeSpan duration)
+    {
+        var deadline = DateTime.UtcNow + duration;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        timer.Tick += (_, _) =>
+        {
+            NotificationCard? card;
+            try
+            {
+                card = manager.GetVisualDescendants()
+                    .OfType<NotificationCard>()
+                    .FirstOrDefault(c => ReferenceEquals(c.Content, notification));
+            }
+            catch (Exception)
+            {
+                timer.Stop();
+                return;
+            }
+
+            if (card is null)
+            {
+                if (DateTime.UtcNow >= deadline)
+                {
+                    timer.Stop();
+                    TryClose(manager, notification);
+                }
+
+                return;
+            }
+
+            if (card.IsClosing)
+            {
+                timer.Stop();
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            if (IsToastBeingCopied(card) && deadline < now.AddSeconds(2))
+            {
+                deadline = now.AddSeconds(2);
+            }
+
+            if (now >= deadline)
+            {
+                timer.Stop();
+                TryClose(manager, notification);
+            }
+        };
+        timer.Start();
+    }
+
+    private static bool IsToastBeingCopied(NotificationCard card)
+    {
+        if (card.IsPointerOver)
+        {
+            return true;
+        }
+
+        foreach (var text in card.GetVisualDescendants().OfType<SelectableTextBlock>())
+        {
+            if (text.SelectionStart != text.SelectionEnd || text.IsFocused)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void TryClose(WindowNotificationManager manager, Notification notification)
+    {
+        try
+        {
+            manager.Close(notification);
+        }
+        catch (Exception)
+        {
+            // The window may already be gone.
+        }
     }
 
     /// <summary>

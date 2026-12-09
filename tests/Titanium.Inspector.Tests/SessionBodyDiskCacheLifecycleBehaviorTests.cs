@@ -373,9 +373,18 @@ public class SessionBodyDiskCacheLifecycleBehaviorTests
     {
         var path = SessionBodyDiskCache.GetDefaultDirectory();
 
-        StringAssert.StartsWith(
-            path,
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        // Linux moved to the XDG cache directory so an app reinstall cannot delete captures;
+        // Windows and macOS keep LocalApplicationData.
+        var expectedRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (OperatingSystem.IsLinux())
+        {
+            var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            expectedRoot = !string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg)
+                ? xdg
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");
+        }
+
+        StringAssert.StartsWith(path, expectedRoot);
         Assert.AreEqual("session-cache", Path.GetFileName(path));
     }
 }

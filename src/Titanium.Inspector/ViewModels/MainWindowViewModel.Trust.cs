@@ -1051,6 +1051,15 @@ public sealed partial class MainWindowViewModel
     /// </summary>
     private async Task ReverifyDecryptTrustInBackgroundAsync()
     {
+        // Trust is only measurable while a proxy instance holds the root CA. Before StartAsync the
+        // Root-store lookup has no thumbprint to compare, so it would answer "not trusted" for a
+        // perfectly good CA and switch Decrypt off with an error toast.
+        if (!_interception.IsRunning)
+        {
+            InspectorUxTrace.Event("Decrypt.TrustVerifySkipped", "proxy not running");
+            return;
+        }
+
         var generation = Interlocked.Increment(ref _decryptTrustVerifyGeneration);
         try
         {

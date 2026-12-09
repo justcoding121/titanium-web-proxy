@@ -4,7 +4,10 @@ Version=1.0
 Name=Titanium Inspector
 Comment=Desktop MITM traffic debugger
 Exec=@EXEC@
+TryExec=@EXEC@
 Icon=@ICON@
 Terminal=false
-Categories=Development;Network;
-StartupNotify=true
+Categories=Development;
+# Matches the Avalonia window's WM_CLASS so the dock pairs the window with this icon.
+StartupWMClass=TitaniumInspector
+Keywords=proxy;mitm;http;debug;

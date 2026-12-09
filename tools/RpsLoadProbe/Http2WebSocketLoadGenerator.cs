@@ -153,7 +153,7 @@ internal static class Http2WebSocketLoadGenerator
             {
                 TargetHost = string.IsNullOrWhiteSpace(target.Host) ? "localhost" : target.Host,
                 ApplicationProtocols = [SslApplicationProtocol.Http2],
-                EnabledSslProtocols = SslProtocols.None
+                EnabledSslProtocols = SslProtocols.Tls13
             }, cancellationToken);
 
             if (ssl.NegotiatedApplicationProtocol != SslApplicationProtocol.Http2)

@@ -11,6 +11,7 @@
     <!-- Linked into each test assembly by tests/Directory.Build.props. TestKit does not reference the proxy assembly. -->
     <Compile Remove="Shared\SuppressRootStoreUiModuleInit.cs" />
     <Compile Remove="Shared\TwpStoreLeakGuard.cs" />
+    <Compile Remove="Shared\Wait.cs" />
   </ItemGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

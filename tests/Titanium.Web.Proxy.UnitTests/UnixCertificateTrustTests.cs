@@ -89,6 +89,68 @@ public class UnixCertificateTrustTests
     }
 
     [TestMethod]
+    public void LinuxElevation_PasswordlessSudoDoesNotStartPkexec()
+    {
+        var launch = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: true, "dnf", "install -y nss-tools");
+        Assert.AreEqual("sudo", launch.FileName);
+        StringAssert.Contains(launch.Arguments, "-n ");
+        StringAssert.Contains(launch.Arguments, "dnf");
+        StringAssert.Contains(launch.Arguments, "nss-tools");
+        Assert.IsFalse(launch.Arguments.Contains("pkexec", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void LinuxElevation_PasswordlessProbeTargetsTheCommandNotTrue()
+    {
+        var allowed = new FakeProcessRunner { DefaultSuccess = false };
+        allowed.When("sudo", "-n -l -- dnf", "/usr/bin/dnf install -y nss-tools\n");
+        Assert.IsTrue(OsElevationPrompt.HasPasswordlessSudoFor(allowed, "dnf", "install -y nss-tools"));
+
+        var trueOnly = new FakeProcessRunner { DefaultSuccess = false };
+        trueOnly.When("sudo", "-n true", "");
+        Assert.IsFalse(OsElevationPrompt.HasPasswordlessSudoFor(trueOnly, "apt-get", "install -y libnss3-tools"));
+        Assert.AreEqual(1, trueOnly.Commands.Count);
+        StringAssert.Contains(trueOnly.Commands[0], "-n -l --");
+        StringAssert.Contains(trueOnly.Commands[0], "apt-get");
+        Assert.IsFalse(trueOnly.Commands[0].Contains("-n true", StringComparison.Ordinal));
+
+        var prompt = new OsElevationPrompt(trueOnly);
+        var denied = prompt.RunLinuxElevated("apt-get", "install -y libnss3-tools");
+        Assert.IsNotNull(denied);
+        Assert.IsTrue(trueOnly.Commands.Exists(c => c.StartsWith("pkexec ", StringComparison.Ordinal)));
+
+        var passwordless = new FakeProcessRunner { DefaultSuccess = false };
+        passwordless.When("sudo", "-n -l -- apt-get", "/usr/bin/apt-get install -y libnss3-tools\n");
+        passwordless.When("sudo", "-n apt-get", "");
+        var elevated = new OsElevationPrompt(passwordless).RunLinuxElevated("apt-get", "install -y libnss3-tools");
+        Assert.IsNotNull(elevated);
+        Assert.IsTrue(elevated!.Succeeded);
+        Assert.IsTrue(passwordless.Commands.Exists(c =>
+            c.StartsWith("sudo -n ", StringComparison.Ordinal) &&
+            c.Contains("apt-get", StringComparison.Ordinal) &&
+            !c.Contains("-l", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void LinuxElevation_PolkitPathDisablesTheTextAgent()
+    {
+        // Debian/Ubuntu (apt-get) and Fedora (dnf) share this launch. The text agent
+        // is what stops the desktop process group.
+        var apt = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: false, "apt-get", "install -y libnss3-tools");
+        Assert.AreEqual("pkexec", apt.FileName);
+        StringAssert.StartsWith(apt.Arguments, "--disable-internal-agent ");
+        StringAssert.Contains(apt.Arguments, "apt-get");
+        StringAssert.Contains(apt.Arguments, "libnss3-tools");
+
+        var dnf = OsElevationPrompt.BuildLinuxElevationCommand(
+            passwordlessSudo: false, "dnf", "install -y nss-tools");
+        StringAssert.StartsWith(dnf.Arguments, "--disable-internal-agent ");
+        StringAssert.Contains(dnf.Arguments, "nss-tools");
+    }
+
+    [TestMethod]
     public void CertificateOsTrustResult_OkAndFail_Helpers()
     {
         Assert.IsTrue(CertificateOsTrustResult.Ok().Succeeded);
@@ -316,11 +378,23 @@ public class UnixCertificateTrustTests
             Titanium Inspector Root Certificate                          C,,
             """);
 
+        _ = EnsureSandboxNssDatabase();
         Assert.IsTrue(UnixCertificateTrust.UntrustUserSsl(
             cert, "Titanium Root Certificate Authority", runner));
         Assert.IsTrue(runner.Commands.Exists(c =>
             c.Contains("-D", StringComparison.Ordinal) &&
             c.Contains("Titanium Inspector Root Certificate", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    ///     The trust helpers enumerate existing NSS databases, so at least one must exist for the
+    ///     untrust path to run. It lives in the sandbox home, never the developer's real ~/.pki.
+    /// </summary>
+    private static string EnsureSandboxNssDatabase()
+    {
+        var nssDir = Path.Combine(CoverageOs.Home, ".pki", "nssdb");
+        Directory.CreateDirectory(nssDir);
+        return nssDir;
     }
 
     [TestMethod]
@@ -355,8 +429,7 @@ public class UnixCertificateTrustTests
         var cerPath = UnixCertificateTrust.WriteTempCer(cert);
         try
         {
-            var nssDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pki", "nssdb");
+            var nssDir = Path.Combine(CoverageOs.Home, ".pki", "nssdb");
             Directory.CreateDirectory(nssDir);
             var add = runner.Run("certutil",
                 $"-d sql:{nssDir} -A -t \"C,,\" -n \"{alias}\" -i \"{cerPath}\"");

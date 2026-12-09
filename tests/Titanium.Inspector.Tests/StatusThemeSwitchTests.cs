@@ -18,7 +18,7 @@ public class StatusThemeSwitchTests
     [TestMethod]
     public async Task BrushFollowsThemeVariant_IncludingARowConvertedAfterTheSwitch()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(StatusThemeSwitchTests));
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         await session.Dispatch(() =>
         {
             var app = Application.Current!;

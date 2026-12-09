@@ -15,6 +15,17 @@ internal static class DialogWorkArea
 
     public static void Attach(Window window)
     {
+        // A modal disables its owner. GNOME, Windows, and macOS dialogs offer close only:
+        // minimize hides this window (it is not on the taskbar) and the main window stays dead.
+        window.CanMinimize = false;
+        window.CanMaximize = false;
+        window.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == Window.WindowStateProperty && window.WindowState == WindowState.Minimized)
+            {
+                window.WindowState = WindowState.Normal;
+            }
+        };
         window.Closed += (_, _) => HeightLocked.Remove(window);
         window.Opened += (_, _) =>
         {
@@ -45,6 +56,8 @@ internal static class DialogWorkArea
         };
         window.PositionChanged += (_, _) => Apply(window);
         AttachExpanderScroll(window);
+        DialogTopmostSync.Attach(window);
+        TopmostActivationGuard.Attach(window);
     }
 
     /// <summary>

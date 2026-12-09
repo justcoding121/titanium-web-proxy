@@ -57,6 +57,16 @@ public class ConnectionBudgetTests
     }
 
     [TestMethod]
+    public async Task Wait_AfterTheDeadline_ReturnsFalse()
+    {
+        var budget = new ConnectionBudget(1);
+        budget.EnterWait();
+        var woke = await budget.WaitAsync(TimeSpan.FromMilliseconds(-5), CancellationToken.None);
+        budget.ExitWait();
+        Assert.IsFalse(woke);
+    }
+
+    [TestMethod]
     public void CapacityTimeout_IsNotReportedAsADestinationFailure()
     {
         using var proxy = new ProxyServer();

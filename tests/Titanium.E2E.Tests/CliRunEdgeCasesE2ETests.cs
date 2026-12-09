@@ -186,6 +186,8 @@ public class CliRunEdgeCasesE2ETests
         Assert.AreNotEqual(0, code, stdout + stderr);
         Assert.IsFalse(File.Exists(Path.Combine(dir, "Titanium.Plus.dll")),
             "Plus must not be installed when the bundle hash does not match");
+        Assert.IsFalse(File.Exists(Path.Combine(harness.PlusDirectory, "Titanium.Plus.dll")),
+            "Plus must not be installed into the plugin directory when the bundle hash does not match");
 
         // Original files must be untouched.
         CollectionAssert.AreEqual(before, SnapshotFiles(dir));

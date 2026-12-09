@@ -46,6 +46,38 @@ public sealed class InterceptionService : IDisposable
     private InspectorSettings? _loggingSettings;
     private Channel<ProcessResolveWork>? _processResolveChannel;
     private CancellationTokenSource? _processResolveCts;
+
+    /// <summary>
+    ///     Session completion and process-name updates both raise <see cref="SessionUpdated"/>.
+    ///     <see cref="SessionSnapshot.DurationMs"/> is the finished mark, so queued events are attached
+    ///     before that write, and both publishers take this gate. A process-name notification must not
+    ///     observe a finished session whose events are not visible yet. Subscribers run under the gate
+    ///     and must not complete another session.
+    /// </summary>
+    private readonly System.Threading.Lock _sessionFinishGate = new();
+
+    /// <summary>PID to process name, refreshed about every five seconds. Misses are cached too.</summary>
+    private const int ProcessNameCacheTtlMs = 5_000;
+
+    private const int ProcessNameCacheCapacity = 256;
+    private const int ConnectionProcessCacheCapacity = 4096;
+    private readonly ConcurrentDictionary<int, ProcessNameCacheEntry> _processNames = new();
+    private readonly ConcurrentDictionary<long, int> _connectionProcessIds = new();
+
+    /// <summary>
+    ///     Test seam for the PID to process-name query. Unset uses
+    ///     <see cref="System.Diagnostics.Process.GetProcessById(int)"/>, which must not run on the proxy hot path.
+    /// </summary>
+    internal Func<int, string?>? ProcessNameQuery { get; set; }
+
+    /// <summary>
+    ///     This process's name, read once. Inspector's own decrypt check can be labeled from it
+    ///     when a background TCP lookup would race the socket close.
+    /// </summary>
+    private static readonly string OwnProcessName = ReadOwnProcessName();
+
+    /// <summary>Non-zero while <see cref="DecryptHttpsProbe"/> is sending its own request.</summary>
+    private int _ownProbeInFlight;
     private NetworkThrottleProfile? _throttleProfile;
     private LinkShaper? _linkShaper;
     private readonly ConcurrentDictionary<object, ExchangeThrottleState> _exchange = new();
@@ -380,9 +412,9 @@ public sealed class InterceptionService : IDisposable
         _proxy.ClientHandshakeRejectThreshold = 2;
         _proxy.DecryptFailureBypassChanged += OnDecryptFailureBypassChanged;
         ApplyViaHeaderOption();
-        // Inspector eagerly buffers bodies for the session grid; 4 MiB trips too often on
-        // normal browsing (images, JS bundles) and RST'd the H2 stream. 32 MiB still bounds
-        // memory while covering typical inspected payloads.
+        // Hard abort budget for the cases that must buffer (breakpoints, body rules, throttle).
+        // Passive browsing does not read the body here: 4 MiB used to RST HTTP/2, and buffering
+        // every known-length payload up to 32 MiB held response headers until the body finished.
         _proxy.MaxBufferedBodyBytes = 32 * 1024 * 1024;
         // Observing must not close an application that sends one large WebSocket frame.
         _proxy.PolicyModes = _proxy.PolicyModes.With(
@@ -1810,6 +1842,15 @@ public sealed class InterceptionService : IDisposable
             return IsRootTrusted;
         }
 
+        // Nothing loaded yet (before StartAsync / after Stop) means the answer is unknown, not
+        // "untrusted". Reporting false here used to switch Decrypt off and toast an error on the
+        // first launch after an in-app update, because the re-check ran before the root PFX loaded.
+        if (RootCertificate is null)
+        {
+            InspectorUxTrace.Event("RefreshTrustState.NoRoot", $"known={IsRootTrusted}");
+            return IsRootTrusted;
+        }
+
         // Windows Root store presence is trust, in the user store or the machine store.
         // A machine-wide root is already trusted for every user; do not require a second user copy.
         if (OperatingSystem.IsWindows())
@@ -1926,10 +1967,9 @@ public sealed class InterceptionService : IDisposable
             return;
         }
 
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector");
-        Directory.CreateDirectory(dir);
+        // Use the resolved config directory: ApplicationData is empty on a fresh Linux
+        // account until ~/.config exists, which put the key in a relative path.
+        var dir = InspectorPaths.EnsureConfigDirectory();
         _rootPfxPath = Path.Combine(dir, "rootCert.pfx");
     }
 
@@ -1967,8 +2007,8 @@ public sealed class InterceptionService : IDisposable
 
         try
         {
-            // Opaque HTTPS (DecryptHttps=false) never hits BeforeRequest - publish CONNECT here
-            // so the session list matches Fiddler when decryption is off.
+            // Opaque HTTPS (DecryptHttps=false) never hits BeforeRequest, so publish CONNECT here
+            // and the session list still shows the tunnel when decryption is off.
             var snap = CreateTunnelSnapshot(e, opaqueReason);
             if (opaqueReason != OpaqueTunnelReason.None)
             {
@@ -1977,8 +2017,12 @@ public sealed class InterceptionService : IDisposable
 
             AttachTunnelByteCounters(e, snap);
             _live[e.HttpClient] = snap;
+            // The client socket is still established here. Stamp from the PID cache when the
+            // connection was already resolved; otherwise queue the OS lookup so a short CONNECT,
+            // including Inspector's own decrypt check, still gets a process without blocking the
+            // tunnel handshake.
+            StampClientProcess(snap, e.HttpClient.ProcessId);
             SessionCaptured?.Invoke(this, snap);
-            ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
         }
         catch
         {
@@ -1997,9 +2041,7 @@ public sealed class InterceptionService : IDisposable
 
         try
         {
-            ApplyConnectCompletion(snap, e);
-            PublishEvents(snap, e.HttpClient);
-            SessionUpdated?.Invoke(this, snap);
+            PublishFinishedTunnel(snap, e);
         }
         catch
         {
@@ -2039,9 +2081,13 @@ public sealed class InterceptionService : IDisposable
     {
         try
         {
-            // Buffer when safe. GraphQL tools must NOT force GetRequestBody past the skip
-            // (huge POST would RST HTTP/2 with ENHANCE_YOUR_CALM).
-            if (e.HttpClient.Request.HasBody && ShouldBufferBody(e.HttpClient.Request, e))
+            // Buffer only when a tool must see or replace the body before it is forwarded.
+            // Passive browsing relays the body and previews it from the body-write tee, so the
+            // request is not held until the upload finishes. GraphQL tools must NOT force
+            // GetRequestBody past the size skip (a huge POST would RST HTTP/2).
+            if (e.HttpClient.Request.HasBody
+                && NeedsBufferedRequestBody(e)
+                && ShouldBufferBody(e.HttpClient.Request, e))
             {
                 RememberWire(e.HttpClient, request: true, e.HttpClient.Request.ContentLength);
                 e.HttpClient.Request.KeepBody = true;
@@ -2152,9 +2198,10 @@ public sealed class InterceptionService : IDisposable
             }
 
             var snap = CreatePreviewSnapshot(e, assignId: true);
+            MarkPassiveKnownLengthRequest(snap, e.HttpClient.Request);
             _live[e.HttpClient] = snap;
+            StampClientProcess(snap, e.HttpClient.ProcessId);
             SessionCaptured?.Invoke(this, snap);
-            ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
             await PaceBufferedUploadAsync(e).ConfigureAwait(false);
         }
         catch (Exception)
@@ -2185,6 +2232,11 @@ public sealed class InterceptionService : IDisposable
             try
             {
                 FillResponse(snap, e);
+                // Known-length bodies we chose not to buffer would otherwise be "not captured".
+                // Mark them streaming so the body-write tee still fills the preview. Explicit
+                // MITM forwards those frames through OnResponseBodyWrite (wire bytes, no
+                // recompress). Headers are already eligible to leave BeforeResponse.
+                MarkPassiveKnownLengthResponse(snap, e.HttpClient.Response);
             }
             finally
             {
@@ -2210,7 +2262,9 @@ public sealed class InterceptionService : IDisposable
 
     private async Task TryBufferResponseBodyAsync(SessionEventArgs e)
     {
-        if (!e.HttpClient.Response.HasBody || !ShouldBufferBody(e.HttpClient.Response, e))
+        if (!e.HttpClient.Response.HasBody
+            || !NeedsBufferedResponseBody(e)
+            || !ShouldBufferBody(e.HttpClient.Response, e))
         {
             return;
         }
@@ -2289,8 +2343,8 @@ public sealed class InterceptionService : IDisposable
 
         snap = CreatePreviewSnapshot(e, assignId: true);
         _live[e.HttpClient] = snap;
+        StampClientProcess(snap, e.HttpClient.ProcessId);
         SessionCaptured?.Invoke(this, snap);
-        ScheduleProcessResolve(snap, e.HttpClient.ProcessId);
         return snap;
     }
 
@@ -2300,16 +2354,15 @@ public sealed class InterceptionService : IDisposable
         {
             FinalizeStreamingRequestBody(snap);
             FinalizeStreamingBody(snap);
-            // Response/reason first, duration last: DurationMs is what marks the session as finished.
+            // Response/reason first. Events are attached before DurationMs, which marks the session
+            // finished, so a concurrent process-name update cannot publish a finished row with no events.
             RecordMissingResponse(snap, e);
-            ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
             if (e.Timing?.AttemptCount > 1)
             {
                 Note(e.HttpClient, "stats.event.retry", failure: false);
             }
 
-            PublishEvents(snap, e.HttpClient);
-            SessionUpdated?.Invoke(this, snap);
+            PublishFinishedSession(snap, e.HttpClient, e.Timing, e.UpstreamConnectionTiming);
         }
 
         _live.TryRemove(e.HttpClient, out _);
@@ -2386,7 +2439,7 @@ public sealed class InterceptionService : IDisposable
             }
 
             snap.FailureReason = "Capture was stopped before a response arrived.";
-            ApplyTiming(snap, null, null, snap.StartedUtc);
+            ApplyTiming(snap, null, null, snap.StartedUtc, markFinished: true);
             SessionUpdated?.Invoke(this, snap);
         }
     }
@@ -2434,6 +2487,10 @@ public sealed class InterceptionService : IDisposable
             IsMultipart = req.ContentType?.Contains("multipart/", StringComparison.OrdinalIgnoreCase) == true,
             IsServerSentEvents =
                 (req.Headers.GetFirstHeader("Accept")?.Value?.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase) == true),
+            IsInternalProbe = string.Equals(
+                req.Headers.GetFirstHeader(DecryptHttpsProbe.ProbeHeaderName)?.Value,
+                DecryptHttpsProbe.ProbeHeaderValue,
+                StringComparison.Ordinal),
         };
 
         ApplyRequestBodyCapture(snap, req, originalBody);
@@ -2552,6 +2609,175 @@ public sealed class InterceptionService : IDisposable
         cts?.Dispose();
     }
 
+    /// <summary>
+    ///     Marks the window where the decrypt check's own CONNECT is in flight. The check is a short
+    ///     request from this process; the TCP-table lookup can lose it once that socket closes.
+    /// </summary>
+    internal void NoteOwnProbeActive(bool active)
+    {
+        if (active)
+        {
+            Interlocked.Increment(ref _ownProbeInFlight);
+            return;
+        }
+
+        Interlocked.Decrement(ref _ownProbeInFlight);
+    }
+
+    private static string ReadOwnProcessName()
+    {
+        try
+        {
+            return System.Diagnostics.Process.GetCurrentProcess().ProcessName;
+        }
+        catch
+        {
+            return "TitaniumInspector";
+        }
+    }
+
+    /// <summary>
+    ///     Records the client process without blocking CONNECT or BeforeRequest.
+    ///     Inspector's own decrypt check, and a PID already known to be this process, are labeled
+    ///     from <see cref="OwnProcessName"/> with no TCP walk and no <c>Process.GetProcessById</c>.
+    ///     Any other PID already resolved on this lazy, or cached for the connection, is paired with the
+    ///     short-TTL process-name cache. Otherwise the OS TCP-table / proc walk is queued immediately
+    ///     so a short connection can still be named off the proxy hot path. Windows, Linux, and macOS
+    ///     all resolve through <see cref="ClientProcessId"/>.
+    /// </summary>
+    private void StampClientProcess(SessionSnapshot snap, Lazy<int> processId)
+    {
+        if (TryStampOwnProcess(snap, processId) || TryStampCachedClientProcess(snap, processId))
+        {
+            return;
+        }
+
+        ScheduleProcessResolve(snap, processId);
+    }
+
+    /// <summary>
+    ///     True when this session is Inspector's decrypt check, or the client PID is already this process.
+    ///     Never evaluates an uncreated lazy.
+    /// </summary>
+    private bool TryStampOwnProcess(SessionSnapshot snap, Lazy<int> processId)
+    {
+        if (!IsOwnProcessRequest(snap, processId))
+        {
+            return false;
+        }
+
+        var pid = Environment.ProcessId;
+        snap.ProcessId = pid;
+        snap.ProcessName = OwnProcessName;
+        RememberConnectionProcess(snap.ConnectionId, pid);
+        RememberProcessName(pid, OwnProcessName);
+        return true;
+    }
+
+    private bool IsOwnProcessRequest(SessionSnapshot snap, Lazy<int> processId)
+    {
+        if (IsCreatedProcess(processId, out var pid) && pid > 0 && pid != Environment.ProcessId)
+        {
+            return false;
+        }
+
+        if (snap.IsInternalProbe)
+        {
+            return true;
+        }
+
+        if (Volatile.Read(ref _ownProbeInFlight) > 0 && IsDecryptProbeTarget(snap))
+        {
+            return true;
+        }
+
+        return pid == Environment.ProcessId;
+    }
+
+    private static bool IsDecryptProbeTarget(SessionSnapshot snap)
+    {
+        var host = DecryptHttpsProbe.DefaultHost;
+        if (string.Equals(snap.Host, host, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var url = snap.Url;
+        if (string.IsNullOrEmpty(url))
+        {
+            return false;
+        }
+
+        return url.Equals(host, StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith(host + ":", StringComparison.OrdinalIgnoreCase)
+            || url.Contains("://" + host + "/", StringComparison.OrdinalIgnoreCase)
+            || url.EndsWith("://" + host, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Reads a lazy only when its value already exists. A thrown lookup counts as unknown.</summary>
+    private static bool IsCreatedProcess(Lazy<int> processId, out int pid)
+    {
+        pid = 0;
+        if (!processId.IsValueCreated)
+        {
+            return false;
+        }
+
+        try
+        {
+            pid = processId.Value;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     True when the hot path is done with this session's process. Never evaluates an uncreated
+    ///     lazy (that scans the OS TCP table) and never calls <c>Process.GetProcessById</c>.
+    /// </summary>
+    private bool TryStampCachedClientProcess(SessionSnapshot snap, Lazy<int> processId)
+    {
+        int pid;
+        if (processId.IsValueCreated)
+        {
+            try
+            {
+                pid = processId.Value;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        else if (snap.ConnectionId > 0
+                 && _connectionProcessIds.TryGetValue(snap.ConnectionId, out pid))
+        {
+            // Per-connection cache filled by the background resolver. Do not touch the lazy.
+        }
+        else
+        {
+            return false;
+        }
+
+        if (pid <= 0)
+        {
+            return true;
+        }
+
+        snap.ProcessId = pid;
+        RememberConnectionProcess(snap.ConnectionId, pid);
+        if (!TryGetCachedProcessName(pid, out var processName))
+        {
+            return false;
+        }
+
+        snap.ProcessName = processName;
+        return true;
+    }
+
     private void ScheduleProcessResolve(SessionSnapshot snap, Lazy<int> processId)
     {
         var channel = _processResolveChannel;
@@ -2589,30 +2815,146 @@ public sealed class InterceptionService : IDisposable
 
     private void ApplyResolvedProcess(ProcessResolveWork work)
     {
-        var processId = work.ProcessId.Value;
-        if (processId <= 0)
-            return;
+        int processId;
+        if (work.Snap.ProcessId > 0 && !work.ProcessId.IsValueCreated)
+        {
+            // The hot path already learned the PID from the connection cache.
+            processId = work.Snap.ProcessId;
+        }
+        else
+        {
+            try
+            {
+                processId = work.ProcessId.Value;
+            }
+            catch
+            {
+                return;
+            }
+        }
 
-        string? processName = null;
+        RememberConnectionProcess(work.Snap.ConnectionId, processId);
+        if (processId <= 0)
+        {
+            return;
+        }
+        if (!TryGetCachedProcessName(processId, out var processName))
+        {
+            processName = QueryProcessName(processId);
+            RememberProcessName(processId, processName);
+        }
+
+        // Name lookup stays outside the gate. Only the publish shares it with session completion,
+        // so a slow process query cannot stall the proxy thread.
+        lock (_sessionFinishGate)
+        {
+            if (work.Snap.ProcessId == processId &&
+                string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            work.Snap.ProcessId = processId;
+            work.Snap.ProcessName = processName;
+            SessionUpdated?.Invoke(this, work.Snap);
+        }
+    }
+
+    private void RememberConnectionProcess(long connectionId, int pid)
+    {
+        if (connectionId <= 0)
+        {
+            return;
+        }
+
+        if (_connectionProcessIds.Count >= ConnectionProcessCacheCapacity
+            && !_connectionProcessIds.ContainsKey(connectionId))
+        {
+            return;
+        }
+
+        _connectionProcessIds[connectionId] = pid;
+    }
+
+    private bool TryGetCachedProcessName(int pid, out string? name)
+    {
+        name = null;
+        if (!_processNames.TryGetValue(pid, out var entry))
+        {
+            return false;
+        }
+
+        if (Environment.TickCount64 - entry.TickMs > ProcessNameCacheTtlMs)
+        {
+            _processNames.TryRemove(new KeyValuePair<int, ProcessNameCacheEntry>(pid, entry));
+            return false;
+        }
+
+        name = entry.Name;
+        return true;
+    }
+
+    private void RememberProcessName(int pid, string? name)
+    {
+        var now = Environment.TickCount64;
+        _processNames[pid] = new ProcessNameCacheEntry(name, now);
+        if (_processNames.Count <= ProcessNameCacheCapacity)
+        {
+            return;
+        }
+
+        foreach (var pair in _processNames)
+        {
+            if (now - pair.Value.TickMs > ProcessNameCacheTtlMs)
+            {
+                _processNames.TryRemove(pair.Key, out _);
+            }
+        }
+
+        if (_processNames.Count <= ProcessNameCacheCapacity)
+        {
+            return;
+        }
+
+        var overflow = _processNames.Count - ProcessNameCacheCapacity;
+        foreach (var key in _processNames.Keys)
+        {
+            if (overflow-- <= 0)
+            {
+                break;
+            }
+
+            _processNames.TryRemove(key, out _);
+        }
+    }
+
+    private string? QueryProcessName(int pid)
+    {
+        var hook = ProcessNameQuery;
+        if (hook is not null)
+        {
+            try
+            {
+                return hook(pid);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         try
         {
-            processName = System.Diagnostics.Process.GetProcessById(processId).ProcessName;
+            return System.Diagnostics.Process.GetProcessById(pid).ProcessName;
         }
         catch
         {
-            // process may have exited; keep pid when known
+            // The process exited between the table lookup and the name query. Keep the pid.
+            return null;
         }
-
-        if (work.Snap.ProcessId == processId &&
-            string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        work.Snap.ProcessId = processId;
-        work.Snap.ProcessName = processName;
-        SessionUpdated?.Invoke(this, work.Snap);
     }
+
+    private readonly record struct ProcessNameCacheEntry(string? Name, long TickMs);
 
     private static void FillResponse(SessionSnapshot snap, SessionEventArgs e) // NOSONAR S3776 -- Snapshot fill walks protocol-specific body/header branches in one place.
     {
@@ -2632,7 +2974,9 @@ public sealed class InterceptionService : IDisposable
         ApplyResponseBodyCapture(snap, resp, e.HttpClient.Request, originalBody);
         SyncHttpBodySize(snap);
 
-        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
+        // Phases and TTFB can show with the headers. DurationMs stays unset until completion
+        // publishes queued events; that property is what marks the session finished.
+        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc, markFinished: false);
 
         if (GrpcJsonTranscodeSessionMark.TryGet(e.UserData, out var mark) && mark is not null)
         {
@@ -2850,12 +3194,10 @@ public sealed class InterceptionService : IDisposable
     private void StreamPlan(SessionEventArgs e, ProgressivePlan plan)
     {
         var charge = plan.ChargeWireBytes;
-        // A streamed replacement skips Core's own response processing, where Via is appended. Append it only
-        // where the buffered response would have carried it: Core's native HTTP/2 path sends a response whose
-        // body was read (as capture does) without a Via entry, so adding one here would make the throttled
-        // response differ from the unthrottled one.
-        if (!IsNativeHttp2Exchange(e)
-            && _proxy?.ViaHeaderPseudonym is { Length: > 0 } pseudonym
+        // A streamed replacement skips Core's response processing, which is where Via is appended.
+        // Passive capture no longer reads the body, so the unthrottled HTTP/2 path carries Via.
+        // The paced replacement has to append the same entry or the client sees a different header set.
+        if (_proxy?.ViaHeaderPseudonym is { Length: > 0 } pseudonym
             && !e.IsTransparent
             && !e.IsSocks)
         {
@@ -3450,7 +3792,7 @@ public sealed class InterceptionService : IDisposable
         snap.ResponseHeadersText = FormatHeaders(resp.Headers);
         snap.Protocol = SessionDisplayFormat.FormatClientServer(
             e.HttpClient.Request.HttpVersion, resp.HttpVersion);
-        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc);
+        ApplyTiming(snap, e.Timing, e.UpstreamConnectionTiming, snap.StartedUtc, markFinished: true);
         snap.TtfbMs ??= snap.DurationMs;
         snap.BodySize ??= 0;
     }
@@ -3483,6 +3825,30 @@ public sealed class InterceptionService : IDisposable
         buffer.Add(localizationKey, failure);
     }
 
+    private void PublishFinishedSession(
+        SessionSnapshot snap,
+        object noteKey,
+        HttpRequestTiming? timing,
+        UpstreamConnectionTiming? connection)
+    {
+        lock (_sessionFinishGate)
+        {
+            PublishEvents(snap, noteKey);
+            ApplyTiming(snap, timing, connection, snap.StartedUtc, markFinished: true);
+            SessionUpdated?.Invoke(this, snap);
+        }
+    }
+
+    private void PublishFinishedTunnel(SessionSnapshot snap, TunnelConnectSessionEventArgs e)
+    {
+        lock (_sessionFinishGate)
+        {
+            PublishEvents(snap, e.HttpClient);
+            ApplyConnectCompletion(snap, e);
+            SessionUpdated?.Invoke(this, snap);
+        }
+    }
+
     private void PublishEvents(SessionSnapshot snap, object key)
     {
         if (!_eventNotes.TryRemove(key, out var buffer))
@@ -3494,15 +3860,24 @@ public sealed class InterceptionService : IDisposable
         snap.Events = notes.Count == 0 ? null : notes;
     }
 
+    /// <param name="markFinished">
+    ///     When false, record phases and TTFB only. <see cref="SessionSnapshot.DurationMs"/> is the finished
+    ///     mark and is written once events have been published.
+    /// </param>
     private static void ApplyTiming(
         SessionSnapshot snap,
         HttpRequestTiming? timing,
         UpstreamConnectionTiming? connection,
-        DateTimeOffset startedUtc)
+        DateTimeOffset startedUtc,
+        bool markFinished)
     {
         if (timing is not null)
         {
-            snap.DurationMs = SessionDisplayFormat.RoundMs(timing.TotalDuration.TotalMilliseconds);
+            if (markFinished)
+            {
+                snap.DurationMs = SessionDisplayFormat.RoundMs(timing.TotalDuration.TotalMilliseconds);
+            }
+
             if (timing.TimeToFirstByte is TimeSpan ttfb)
             {
                 snap.TtfbMs = SessionDisplayFormat.RoundMs(ttfb.TotalMilliseconds);
@@ -3527,6 +3902,11 @@ public sealed class InterceptionService : IDisposable
             return;
         }
 
+        if (!markFinished)
+        {
+            return;
+        }
+
         snap.DurationMs = SessionDisplayFormat.RoundMs(
             Math.Max(0, (DateTimeOffset.UtcNow - startedUtc).TotalMilliseconds));
     }
@@ -3545,16 +3925,127 @@ public sealed class InterceptionService : IDisposable
     }
 
     /// <summary>
-    ///     Whole-body buffering for the session grid is only safe when the size is known up front.
+    ///     Whole-body buffering is only safe when the size is known up front.
     ///     <see cref="ProxyServer.MaxBufferedBodyBytes" /> is a hard abort budget: exceeding it RSTs
-    ///     HTTP/2 streams (ENHANCE_YOUR_CALM) or drops the connection. A body with no declared length
-    ///     (chunked, H2 without Content-Length, close-delimited, SSE) can exceed it at any point
-    ///     regardless of what it is, so it is relayed untouched and previewed through the bounded
-    ///     body-write tee instead. Known lengths within the budget are buffered (decompressed) as before;
-    ///     a non-positive budget means "unbounded" and always buffers. WebSocket upgrades are never buffered.
+    ///     HTTP/2 streams or drops the connection. A body with no declared length (chunked, HTTP/2
+    ///     without Content-Length, close-delimited, server-sent events) is relayed and previewed
+    ///     through the bounded body-write tee. A known length inside the budget may be buffered, but
+    ///     only when <see cref="NeedsBufferedRequestBody"/> or <see cref="NeedsBufferedResponseBody"/>
+    ///     says a tool needs the bytes. WebSocket upgrades are never buffered.
     /// </summary>
     private static bool ShouldBufferBody(RequestResponseBase message, SessionEventArgs session) =>
         session.CanBufferBody(message);
+
+    /// <summary>
+    ///     BeforeRequest must read the body when a breakpoint may edit it, a rule matches on the
+    ///     body, or an enabled throttle has to shape a buffered upload (HTTP/2 cannot sleep inside
+    ///     the body-write hook; that hook runs on the connection frame loop).
+    /// </summary>
+    private bool NeedsBufferedRequestBody(SessionEventArgs e)
+    {
+        if (e.HttpClient.Request.UpgradeToWebSocket)
+        {
+            return false;
+        }
+
+        if (Breakpoints is { Enabled: true })
+        {
+            return true;
+        }
+
+        if (AutoResponder is { Enabled: true } && AutoResponder.HasEnabledGraphQlRule())
+        {
+            return true;
+        }
+
+        if (MapRemote is { Enabled: true } && MapRemote.HasEnabledGraphQlRule())
+        {
+            return true;
+        }
+
+        return ThrottleRequiresBufferedBody();
+    }
+
+    /// <summary>
+    ///     BeforeResponse must read the body when a response breakpoint or response script may
+    ///     replace it, or when throttle must shape the download off the frame loop. Passive
+    ///     browsing leaves the body on the wire and previews it from <c>OnResponseBodyWrite</c>.
+    /// </summary>
+    private bool NeedsBufferedResponseBody(SessionEventArgs e)
+    {
+        if (e.HttpClient.Request.UpgradeToWebSocket)
+        {
+            return false;
+        }
+
+        if (BreakpointOnResponse && Breakpoints is { Enabled: true })
+        {
+            return true;
+        }
+
+        if (SessionScriptHost.HasEffect(ScriptOnResponse))
+        {
+            return true;
+        }
+
+        return ThrottleRequiresBufferedBody();
+    }
+
+    /// <summary>An enabled throttle profile shapes buffered bodies. <see cref="NetworkThrottle.None"/> does not.</summary>
+    private bool ThrottleRequiresBufferedBody() => _throttleProfile is { IsEnabled: true };
+
+    /// <summary>
+    ///     Known-length request we chose not to buffer: the body-write tee fills a bounded preview.
+    ///     Unknown-length and already-buffered bodies keep the state <see cref="ApplyRequestBodyCapture"/> set.
+    /// </summary>
+    private static void MarkPassiveKnownLengthRequest(SessionSnapshot snap, Request req)
+    {
+        if (req.IsBodyRead || !req.HasBody || req.ContentLength < 0)
+        {
+            return;
+        }
+
+        if (req.ContentLength > InspectorBodyLimits.MaxMapLocalFileBytes)
+        {
+            return;
+        }
+
+        if (snap.RequestBodyCapture is BodyCaptureState.Complete or BodyCaptureState.Truncated)
+        {
+            return;
+        }
+
+        snap.RequestContentEncoding = req.ContentEncoding;
+        snap.RequestBodyCapture = BodyCaptureState.Streaming;
+    }
+
+    /// <summary>
+    ///     Known-length response we chose not to buffer. <see cref="ApplyResponseBodyCapture"/> would
+    ///     mark it not captured; the tee only runs for <see cref="BodyCaptureState.Streaming"/>.
+    /// </summary>
+    private static void MarkPassiveKnownLengthResponse(SessionSnapshot snap, Response resp)
+    {
+        if (resp.IsBodyRead || !resp.HasBody || resp.ContentLength < 0)
+        {
+            return;
+        }
+
+        if (resp.ContentLength > InspectorBodyLimits.MaxMapLocalFileBytes)
+        {
+            return;
+        }
+
+        if (snap.ResponseBodyCapture is BodyCaptureState.Complete
+            or BodyCaptureState.Truncated
+            or BodyCaptureState.Streaming)
+        {
+            return;
+        }
+
+        snap.ResponseContentEncoding = resp.ContentEncoding;
+        snap.ResponseBodyCapture = BodyCaptureState.Streaming;
+        snap.ResponseBodyStreamOpen = true;
+    }
 
     public void Dispose() => EnsureShutdown();
 

@@ -26,7 +26,33 @@ $resultsDir = Join-Path $scriptDir 'results/spot-matrix'
     -SkipBuild:$SkipBuild
 
 $csv = Get-ChildItem $resultsDir -Filter 'rps-ramp-*.csv' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $csv) { throw "No CSV under $resultsDir" }
+# macOS .NET 11 cannot run TCP TLS 1.3 arms (upstream dotnet/runtime#138774), so the probe drops
+# those arms before the ramp. Pairs built only from dropped arms are then skipped, while a missing
+# cleartext or HTTP/3 arm still fails.
+$macTlsBlocked = $IsMacOS -and ($env:TWP_RPS_ALLOW_MACOS_TLS13 -notin @('1', 'true', 'True'))
+$runnableArms = $null
+if ($macTlsBlocked) {
+    $runnableArms = @(& dotnet run --no-build -c Release --project $scriptDir -- --ramp --mode compare-spot --print-arms 2>$null |
+        Where-Object { $_ -and $_ -notmatch '^\[' })
+}
+function Test-ArmRunnable([string] $arm) {
+    if ($null -eq $runnableArms) { return $true }
+    return ($runnableArms -contains $arm)
+}
+function Test-PairBlocked([string] $first, [string] $second = '') {
+    if (-not $macTlsBlocked) { return $false }
+    if (Test-ArmRunnable $first) { return $false }
+    if ($second -and (Test-ArmRunnable $second)) { return $false }
+    return $true
+}
+
+if (-not $csv) {
+    if ($macTlsBlocked) {
+        Write-Host 'skip OK: no CSV under results (every compare-spot arm needs macOS TCP TLS 1.3, blocked upstream by dotnet/runtime#138774).'
+        return
+    }
+    throw "No CSV under $resultsDir"
+}
 
 $rows = Import-Csv $csv.FullName
 $rpsAtC = @{}
@@ -69,6 +95,10 @@ Write-Host ''
 Write-Host "Spot matrix ($($csv.Name) @ c=$Concurrency)" -ForegroundColor Cyan
 
 foreach ($pair in $mitmPairs) {
+    if (Test-PairBlocked $pair.Full $pair.Reverse) {
+        Write-Host ("SKIP {0}: arm blocked on macOS by upstream dotnet/runtime#138774" -f $pair.Label) -ForegroundColor DarkYellow
+        continue
+    }
     $ratio = Get-Ratio $pair.Full $pair.Reverse
     if ($null -eq $ratio) {
         Write-Host ("FAIL {0}: missing arm data" -f $pair.Label) -ForegroundColor Red
@@ -82,6 +112,10 @@ foreach ($pair in $mitmPairs) {
 }
 
 foreach ($pair in $reversePairs) {
+    if (Test-PairBlocked $pair.Twp $pair.Yarp) {
+        Write-Host ("SKIP {0}: arm blocked on macOS by upstream dotnet/runtime#138774" -f $pair.Label) -ForegroundColor DarkYellow
+        continue
+    }
     if (-not $rpsAtC.ContainsKey($pair.Twp)) {
         Write-Host ("FAIL {0}: missing TWP arm data" -f $pair.Label) -ForegroundColor Red
         $failed = $true

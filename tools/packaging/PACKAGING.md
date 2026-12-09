@@ -4,7 +4,7 @@
 
 | Product | RIDs | Primary formats | Also attached |
 | --- | --- | --- | --- |
-| CLI | `win-x64`, `linux-x64`, `linux-arm64`, `linux-musl-*`, `osx-*` | win zip; linux glibc AppImage+deb+rpm; musl zip; osx zip (+ Homebrew) | All RIDs keep a **zip** for `titanium update` |
+| CLI | `win-x64`, `linux-x64`, `linux-arm64`, `linux-musl-*`, `osx-*` | win zip; linux glibc deb+rpm+zip; musl zip; osx zip (+ Homebrew) | All RIDs keep a **zip** for `titanium update` |
 | Inspector | Same RIDs | win **MSI**; osx **DMG**; linux glibc AppImage+deb+rpm; musl zip | Zip for all RIDs |
 
 HTTP/3 natives are bundled into every Linux/macOS publish via [`bundle-http3-native.ps1`](bundle-http3-native.ps1) + [`http3-native.lock.json`](http3-native.lock.json). Windows uses OS MsQuic (Win11 / Server 2022+).
@@ -60,10 +60,10 @@ CI is **gated**: if `APPLE_CERTIFICATE_P12` (and related secrets) are unset, mac
 
 | Script | Role |
 | --- | --- |
-| [`linux/build-appimage.sh`](linux/build-appimage.sh) | AppImage for `cli` or `inspector` (glibc `linux-x64` / `linux-arm64`) |
+| [`linux/build-appimage.sh`](linux/build-appimage.sh) | AppImage for Inspector only (glibc `linux-x64` / `linux-arm64`) |
 | [`linux/build-deb-rpm.sh`](linux/build-deb-rpm.sh) | `.deb` + `.rpm` via `fpm` (deb fallback without fpm) |
 
-Release asset names match the website loader: `Titanium.Cli-{rid}.{AppImage,deb,rpm}`, `TitaniumInspector-{rid}.{AppImage,deb,rpm,dmg}`.
+Release asset names match the website loader: `Titanium.Cli-{rid}.{deb,rpm,zip}`, `TitaniumInspector-{rid}.{AppImage,deb,rpm,dmg}`.
 
 ### GPG checksums
 
@@ -91,7 +91,7 @@ Release publish copies helpers into each Inspector zip:
 
 Prebuilt icons live in [`icons/`](icons/) (hicolor PNG sizes + macOS `AppIcon.icns`). Deb/rpm/AppImage/DMG packaging installs the Inspector set into the OS icon locations.
 
-CLI does not install a Start menu, Dock, or application-menu launcher. It does ship a file icon: `src/Titanium.Cli/Assets/app.ico` is the Windows `ApplicationIcon` on `titanium.exe` and `twp.exe` (copied from the same publish, so both binaries match), and `icons/titanium-cli-*.png` is the Linux AppImage icon. `build-appimage.sh` reads those PNGs from this directory at release time; the CLI zip stays a single file on Windows.
+CLI does not install a Start menu, Dock, or application-menu launcher. It does ship a file icon: `src/Titanium.Cli/Assets/app.ico` is the Windows `ApplicationIcon` on `titanium.exe` and `twp.exe` (copied from the same publish, so both binaries match). The CLI does not ship an AppImage. The CLI zip stays a single file on Windows.
 
 **Linux:** extract the zip, then `./install.sh` (default prefix `~/.local`). **macOS:** prefer the notarized **DMG** — open it, drag **Titanium Inspector** onto **Applications**, eject the volume, then launch from Applications (or Spotlight). Zip fallback: extract, then `./install-app.sh` → `~/Applications/Titanium Inspector.app`. Running the app from the DMG volume works, but Inspector offers to move itself into Applications on first open. `./uninstall-app.sh` clears a loopback system proxy, then removes both `~/Applications/Titanium Inspector.app` and `/Applications/Titanium Inspector.app`.
 
@@ -169,7 +169,8 @@ See [`.github/workflows/release.yml`](../../.github/workflows/release.yml):
 - Smoke: `linux-x64` / `linux-musl-x64` HTTP/3; `linux-x64` + `win-x64` scripting (`titanium scripting-deps status` + native files).
 - Install smoke: [`inspector-install-smoke.yml`](../../.github/workflows/inspector-install-smoke.yml) installs the packaged Inspector (MSI, deb, DMG) and CLI on Windows, Linux, and macOS. An upgrade keeps Decrypt on. A fresh install starts with Decrypt off until it is turned on. Both must record a decrypted GET. Uninstall while capturing clears the loopback system proxy (MSI custom action / `deb-prerm.sh` / `uninstall-app.sh`). All five legs run and are blocking, including `macos-15-intel`. Required contexts on beta/stable are `windows-latest`, `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`. Intel fresh installs omit Safari (known decrypt GET miss); upgrade-verify still includes it. `update-under-decrypt` and `in-app-apply` (loopback-gated `TITANIUM_UPDATE_AUTO_APPLY`) are advisory until promoted. Headless **rpm** / **AppImage** / **musl zip** upgrade+uninstall live in product-smoke via [`inspector-package-lifecycle.sh`](smoke/inspector-package-lifecycle.sh).
 - Product smoke: [`product-smoke.yml`](../../.github/workflows/product-smoke.yml) smokes staged Inspector, CLI, Plus, OCI images, and Helm charts. Lifecycle coverage includes CLI update (version assert + loopback bypass), upgrade-from-published (incl. musl), deb/rpm package upgrade+remove, package-managed update refuse, `titanium service` install/start/stop/uninstall, Plus apply/upgrade/remove-plus, chart upgrade/rollback/uninstall hygiene, manager state-volume upgrade, and arm64 image load. New steps use [`enforce.sh`](smoke/enforce.sh) / `LIFECYCLE_ENFORCE` (soft until the repo variable is `true`). Asset completeness and `release-manifest.json` verification run in `release.yml`.
-- Lifecycle limits: dragging a macOS DMG app to Trash has no uninstall hook; rely on next-launch stale-proxy clear or `tools/packaging/osx/uninstall-app.sh`. The CLI has no `--clear-system-proxy` flag; only Inspector package uninstall clears the OS proxy. winget / scoop stay manifest-lint only. musl has no systemd (`cli-service` named exception). AppImage cannot apply in-app updates while running from the image (`RefuseApplyReason`).
+- Mounted AppImage: `packages-ubuntu` runs [`appimage-mount-run.sh`](smoke/appimage-mount-run.sh) without `APPIMAGE_EXTRACT_AND_RUN`, so the FUSE mount every user gets is exercised rather than only the extract fallback. The same job runs [`installer-script.sh`](smoke/installer-script.sh) against the built images and `shellcheck`/`dash -n` on `website/public/install.sh`.
+- Lifecycle limits: dragging a macOS DMG app to Trash has no uninstall hook; rely on next-launch stale-proxy clear or `tools/packaging/osx/uninstall-app.sh`. The CLI has no `--clear-system-proxy` flag; only Inspector package uninstall clears the OS proxy. winget / scoop stay manifest-lint only. musl has no systemd (`cli-service` named exception). An AppImage replaces itself in place when its folder is writable; a read-only folder (or an inherited `APPIMAGE` that names another app) is refused by `RefuseApplyReason`.
 - Helm: the smoked `.tgz` files are attached to the Release and `helm push`ed to OCI (`setup-helm` v5). Publish does not package the charts again.
 
 Native bundling for CLI scripting runs on **release** and hard-fails the cut when incomplete.

@@ -3,7 +3,8 @@
         xmlns:loc="using:Titanium.Inspector.Localization"
         x:Class="Titanium.Inspector.Views.SimpleConfirmDialog"
         Title="{loc:Loc window.confirm}"
-        Width="440" Height="200"
+        Width="440"
+        SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         CanResize="False"
         ShowInTaskbar="False"
@@ -15,9 +16,15 @@
       <Button x:Name="CancelButton" MinWidth="88" IsCancel="True"
               AutomationProperties.AutomationId="ConfirmCancel" />
     </StackPanel>
+    <!-- Message and checkbox stay in one stack so a short confirm does not leave a gap
+         above the buttons. A fixed window height did that on install and uninstall dialogs. -->
     <ScrollViewer Classes="dialogBody">
-    <TextBlock x:Name="MessageText" TextWrapping="Wrap" VerticalAlignment="Center"
-               AutomationProperties.AutomationId="ConfirmMessage" />
+      <StackPanel>
+        <TextBlock x:Name="MessageText" TextWrapping="Wrap"
+                   AutomationProperties.AutomationId="ConfirmMessage" />
+        <CheckBox x:Name="OptionBox" IsVisible="False" Margin="0,12,0,0"
+                  AutomationProperties.AutomationId="ConfirmOption" />
+      </StackPanel>
     </ScrollViewer>
   </DockPanel>
 </Window>

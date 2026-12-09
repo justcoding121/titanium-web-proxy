@@ -412,7 +412,7 @@ internal sealed class YarpProxyHost : IDisposable
                     {
                         https.ServerCertificate = cert!;
                         // HTTP/3 needs TLS 1.3; keep 1.2 for H1/H2 terminate arms.
-                        https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                        https.SslProtocols = SslProtocols.Tls13;
                     });
                 }
             }

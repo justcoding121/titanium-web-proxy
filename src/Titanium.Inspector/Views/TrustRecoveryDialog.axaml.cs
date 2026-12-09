@@ -45,8 +45,10 @@ public partial class TrustRecoveryDialog : Window
         var dialog = new TrustRecoveryDialog
         {
             Title = title,
-            Height = height,
         };
+        // The height argument is kept for callers. A fixed height left a gap under short
+        // recovery text, so the window sizes to the message.
+        _ = height;
         dialog.MessageText.Text = message;
         dialog.PrimaryButton.Content = primary;
         if (string.IsNullOrWhiteSpace(secondary))

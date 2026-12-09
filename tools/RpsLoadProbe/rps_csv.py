@@ -65,15 +65,31 @@ def load_rows(path: str | Path) -> list[dict]:
                 "meets_slo": r.get("meets_slo") == "1",
                 "rss_bytes": _f(r.get("proxy_rss_peak_bytes", "")),
                 "cpu_pct": _f(r.get("proxy_cpu_avg_pct", "")),
+                # The CPU percentage is normalised to the logical CPU count of the machine that ran
+                # the probe, which is not necessarily this host. Older CSVs predate the column.
+                "sample_cpu_count": _f(r.get("sample_cpu_count", "")),
                 "source": str(path),
             })
     return rows
 
 
+def csv_cpu_count(rows: list[dict]) -> int | None:
+    """The logical CPU count recorded in the rows, or None if the CSV predates the column."""
+    for r in rows:
+        if r.get("sample_cpu_count"):
+            return int(r["sample_cpu_count"])
+    return None
+
+
 def cpu_us_per_request(cpu_pct: float | None, rps: float, cpus: int) -> float | None:
-    """CPU-microseconds per request: proxy_cpu_avg_pct is normalised to the whole machine
-    (100 = every logical CPU busy), so busy cores = pct * cpus / 100 and cost = busy cores / rps."""
-    if cpu_pct is None or rps <= 0:
+    """CPU-microseconds per request.
+
+    ``proxy_cpu_avg_pct`` is normalised to the whole machine (100 = every logical CPU busy), so
+    busy cores = pct * cpus / 100 and cost = busy cores / rps. Passing the *measuring* machine's CPU
+    count is what makes this dimensionally correct; passing this host's count silently rescales the
+    answer by the ratio between the two machines.
+    """
+    if cpu_pct is None or rps <= 0 or cpus <= 0:
         return None
     return cpu_pct * cpus / 100.0 / rps * 1e6
 

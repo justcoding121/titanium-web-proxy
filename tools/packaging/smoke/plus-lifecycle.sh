@@ -70,7 +70,7 @@ PY
     sleep 0.2
   done
   TITANIUM_UPDATE_FEED="http://127.0.0.1:$port/release-manifest.json" \
-    "$bin" update --plus --channel beta
+    "$bin" update --plus --accept-license --channel beta
   local rc=$?
   kill "$httpd" 2>/dev/null || true
   rm -rf "$feed"
@@ -122,6 +122,14 @@ cli_dir="$(cd "$cli_dir" && pwd)"
 plus_zip="$(cd "$(dirname "$plus_zip")" && pwd)/$(basename "$plus_zip")"
 bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
 
+# The CLI keeps Plus outside the install directory on Linux (see plus-dir.sh for why), so plus
+# files are asserted against the resolved plugin directory while the binary stays in cli_dir.
+. "$(cd "$(dirname "$0")" && pwd)/plus-dir.sh"
+plus_dir="$(plus_dir_for "$cli_dir")"
+# Before the first apply there may be nothing yet; fall back to cli_dir so the pre-apply
+# checks below keep working and apply_plus_feed is unaffected.
+: "${plus_dir:=$cli_dir}"
+
 if [[ ! -f "$plus_zip" ]]; then
   echo "ASSERT: plus zip missing" >&2
   exit 1
@@ -138,19 +146,24 @@ cp "$plus_zip" "$plus_a"
 # Always (re)apply A at a sentinel newer than any shipped Plus so the B prune
 # path is deterministic under LIFECYCLE_ENFORCE (local 8.0.9 > 0.0.0-* used to soft-skip).
 apply_plus_feed "$cli_dir" "$plus_a" "$bin" "$PLUS_VERSION_A"
+# Plus now lives in the plugin directory on Linux; re-resolve after the first apply.
+plus_dir="$(plus_dir_for "$cli_dir")"
+: "${plus_dir:=$cli_dir}"
 
-if [[ ! -f "$cli_dir/$STALE_NAME" ]]; then
+if [[ ! -f "$plus_dir/$STALE_NAME" ]]; then
   echo "NOTE: $STALE_NAME not in initial Plus bundle; stale-drop upgrade still validated when file was present" >&2
 fi
 
 build_plus_b_zip "$plus_a" "$plus_b"
 apply_plus_feed "$cli_dir" "$plus_b" "$bin" "$PLUS_VERSION_B"
+plus_dir="$(plus_dir_for "$cli_dir")"
+: "${plus_dir:=$cli_dir}"
 
-if [[ -f "$cli_dir/$STALE_NAME" ]]; then
+if [[ -f "$plus_dir/$STALE_NAME" ]]; then
   echo "ASSERT: stale Plus file still present after upgrade: $STALE_NAME" >&2
   exit 1
 fi
-if [[ ! -f "$cli_dir/$MARKER_NAME" ]]; then
+if [[ ! -f "$plus_dir/$MARKER_NAME" ]]; then
   echo "ASSERT: upgrade marker missing: $MARKER_NAME" >&2
   exit 1
 fi
@@ -170,7 +183,7 @@ if [[ "$remove_rc" -ne 0 ]]; then
   echo "ASSERT: titanium update --remove-plus failed (exit=$remove_rc)" >&2
   exit 1
 fi
-if [[ -f "$cli_dir/Titanium.Plus.dll" ]]; then
+if [[ -f "$plus_dir/Titanium.Plus.dll" ]]; then
   echo "ASSERT: Titanium.Plus.dll still present after --remove-plus" >&2
   exit 1
 fi

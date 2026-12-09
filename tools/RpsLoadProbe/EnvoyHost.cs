@@ -295,6 +295,9 @@ internal sealed class EnvoyHost : IDisposable
                 W(10,
                     "\"@type\": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext");
                 W(10, "common_tls_context:");
+                W(12, "tls_params:");
+                W(14, "tls_minimum_protocol_version: TLSv1_3");
+                W(14, "tls_maximum_protocol_version: TLSv1_3");
                 W(12, "tls_certificates:");
                 W(12, "- certificate_chain:");
                 W(16, $"filename: \"{certPath}\"");
@@ -333,6 +336,9 @@ internal sealed class EnvoyHost : IDisposable
             W(10, "\"@type\": type.googleapis.com/envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport");
             W(10, "downstream_tls_context:");
             W(12, "common_tls_context:");
+            W(14, "tls_params:");
+            W(16, "tls_minimum_protocol_version: TLSv1_3");
+            W(16, "tls_maximum_protocol_version: TLSv1_3");
             W(14, "alpn_protocols: [\"h3\"]");
             W(14, "tls_certificates:");
             W(14, "- certificate_chain:");
@@ -464,6 +470,9 @@ internal sealed class EnvoyHost : IDisposable
             W(8, "\"@type\": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext");
             W(8, "sni: localhost");
             W(8, "common_tls_context:");
+            W(10, "tls_params:");
+            W(12, "tls_minimum_protocol_version: TLSv1_3");
+            W(12, "tls_maximum_protocol_version: TLSv1_3");
             if (alpn is { Length: > 0 })
                 W(10, $"alpn_protocols: [{string.Join(", ", alpn.Select(a => $"\"{a}\""))}]");
             W(10, "validation_context:");
@@ -479,6 +488,9 @@ internal sealed class EnvoyHost : IDisposable
             W(8, "upstream_tls_context:");
             W(10, "sni: localhost");
             W(10, "common_tls_context:");
+            W(12, "tls_params:");
+            W(14, "tls_minimum_protocol_version: TLSv1_3");
+            W(14, "tls_maximum_protocol_version: TLSv1_3");
             W(12, "alpn_protocols: [\"h3\"]");
             W(12, "validation_context:");
             W(14, "trust_chain_verification: ACCEPT_UNTRUSTED");

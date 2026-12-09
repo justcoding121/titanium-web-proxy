@@ -24,7 +24,7 @@ public class ExportStatusDispatcherTests
         var settingsPath = Path.Combine(Path.GetTempPath(), "twp-disp-" + Guid.NewGuid().ToString("N") + ".json");
         var harPath = Path.Combine(Path.GetTempPath(), "twp-disp-" + Guid.NewGuid().ToString("N") + ".har");
         Environment.SetEnvironmentVariable("TITANIUM_INSPECTOR_SKIP_AUTO_MAINWINDOW", "1");
-        using var session = HeadlessUnitTestSession.StartNew(typeof(InspectorDispatcherCoverageBootstrap));
+        using var session = HeadlessSession.Start(typeof(InspectorDispatcherCoverageBootstrap));
         try
         {
             await session.Dispatch(async () =>

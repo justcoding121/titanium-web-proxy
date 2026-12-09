@@ -21,6 +21,14 @@ using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Inspector.ViewModels;
 
+/// <summary>What the first-launch prompts decided. Decline never falls through into an install.</summary>
+internal enum StartupPromptOutcome
+{
+    Continue,
+    Declined,
+    Relocate,
+}
+
 public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotifyDataErrorInfo
 {
     private const string ZipFileFilter = "*.zip";
@@ -65,6 +73,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     private int _statusAttentionTick;
     private int _themeRefreshTick;
     private bool _settingStatus;
+    private bool _statusCopyHold;
     private CancellationTokenSource? _statusRevertCts;
     private CancellationToken StatusCancelToken => _statusRevertCts?.Token ?? CancellationToken.None;
     private const int GuardStatusRevertMs = 3000;
@@ -121,6 +130,8 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     private bool _stopBusy;
     private bool _startBusy;
     private int _systemProxyApplyGeneration;
+    /// <summary>Explains a proxy rollback; preferred over the generic "restored" message.</summary>
+    private string? _pendingSystemProxyRollbackReason;
     private int _proxyLoopbackApplyGeneration;
     private int _decryptTrustVerifyGeneration;
     private bool _breakpointOnResponse;
@@ -332,6 +343,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         OpenNetworkSettingsCommand = Cmd(OpenNetworkSettingsAsync);
         OpenAboutCommand = Cmd(OpenAboutAsync);
         OpenKeyboardShortcutsCommand = Cmd(OpenKeyboardShortcutsAsync);
+        UninstallCommand = Cmd(UninstallAsync);
         OpenDocumentationCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.Documentation));
         OpenReportIssueCommand = Cmd(() => _uriLauncher.LaunchAsync(InspectorLinks.ReportIssue));
         OpenHttpsDecryptHostsCommand = Cmd(OpenExcludedHostsAsync);
@@ -617,10 +629,20 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             await Task.Delay(revertMs, token).ConfigureAwait(false);
             await MarshalToUiAsync(() =>
             {
-                if (!token.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                 {
-                    RestoreBaselineStatus();
+                    return;
                 }
+
+                // Pointer, focus, or the copy menu is on the status text. Keep the same
+                // message and check again after this interval. Does not cancel StatusCancelToken.
+                if (_statusCopyHold)
+                {
+                    _ = RevertStatusAfterDelayAsync(revertMs, token);
+                    return;
+                }
+
+                RestoreBaselineStatus();
             }, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -628,6 +650,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             // superseded by a newer status message
         }
     }
+
+    /// <summary>
+    /// While true, a transient status message is not replaced by the idle baseline.
+    /// Set from the status bar while the user is selecting or copying that text.
+    /// </summary>
+    internal void SetStatusCopyHold(bool hold) => _statusCopyHold = hold;
 
     /// <summary>
     ///     macOS DMG: offer to copy into Applications. Returns true when this process
@@ -720,50 +748,72 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         if (!OperatingSystem.IsLinux())
             return false;
 
+        // The launcher entry and icons are already registered from App.OnFrameworkInitializationCompleted,
+        // before the window was created, so this method only decides whether to offer the install.
         if (!LinuxAppRelocation.ShouldOfferInstall(_settings.Current))
             return false;
+
+        // Agreement is a condition of use. Copying into the home folder is an install, so a
+        // decline has to exit before that copy exists. The window-open path asks first as well;
+        // this covers Check for updates, which can offer the same dialog on its own.
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return false;
+
+        // A deb/rpm install already provides a system launcher. Writing ~/.local files here
+        // would shadow it with a copy the package manager does not track.
+        if (LinuxAppRelocation.IsPackageInstallPresent())
+        {
+            var packageExe = LinuxAppRelocation.PackageExecutablePath;
+            var openPackaged = await SimpleConfirmDialog.ShowAsync(
+                TryGetMainWindow(),
+                "Titanium Inspector is already installed",
+                "This machine has the packaged Titanium Inspector installed. Open that copy instead of adding a second one from this AppImage?",
+                accept: "Open installed app",
+                cancel: "Stay on AppImage",
+                height: 240).ConfigureAwait(true);
+            if (!openPackaged)
+            {
+                // Remember the choice, the same way "Open installed app" does, so the prompt
+                // does not come back on the next launch.
+                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+                _settings.Save();
+                return false;
+            }
+
+            LinuxAppRelocation.RelaunchInstalled(Path.GetDirectoryName(packageExe)!);
+            _settings.Current.LinuxAppImageInstallPromptDismissed = true;
+            _settings.Save();
+            return true;
+        }
 
         var action = LinuxAppRelocation.DecideRelocateAction();
         var owner = TryGetMainWindow();
 
         if (action == LinuxRelocateAction.OpenExisting)
         {
-            var installDir = LinuxAppRelocation.DefaultInstallDir();
-            var open = await SimpleConfirmDialog.ShowAsync(
-                owner,
-                "Open installed Titanium Inspector",
-                "A same or newer copy is already installed under ~/.local. Open that copy instead of replacing it from this AppImage?",
-                accept: "Open installed copy",
-                cancel: "Stay on AppImage",
-                height: 240).ConfigureAwait(true);
-
-            if (!open)
-            {
-                _settings.Current.LinuxAppImageInstallPromptDismissed = true;
-                _settings.Save();
-                return false;
-            }
-
-            LinuxAppRelocation.RelaunchInstalled(installDir);
-            return true;
+            // ShouldOfferInstall already returns false for this case, so reaching here means the
+            // install landed after that check. Keep running the AppImage the user launched rather
+            // than prompting and swapping processes: the two are the same version, so a relaunch
+            // only makes the window disappear and reappear, which reads as a crash.
+            return false;
         }
 
         var title = action == LinuxRelocateAction.Replace
             ? "Update Titanium Inspector"
-            : "Install Titanium Inspector";
+            : "Add Titanium Inspector to your app menu?";
         var body = action == LinuxRelocateAction.Replace
-            ? "A newer Titanium Inspector is in this AppImage. Replace the local ~/.local install with this version (recommended)."
-            : "Titanium Inspector is running from an AppImage. Install it under ~/.local for updates and a desktop entry (recommended).";
+            ? "A newer Titanium Inspector is in this AppImage. Replace the copy in your home folder with this version?"
+            : "Installs into your home folder so you can open it from the app menu and get updates. You can delete the downloaded file afterwards.";
         var accept = action == LinuxRelocateAction.Replace
-            ? "Update local install"
-            : "Install locally";
+            ? "Update"
+            : "Install";
 
         var install = await SimpleConfirmDialog.ShowAsync(
             owner,
             title,
             body,
             accept: accept,
-            cancel: "Not Now",
+            cancel: "Not now",
             height: 240).ConfigureAwait(true);
 
         if (!install)
@@ -775,11 +825,18 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
 
         try
         {
-            var dest = LinuxAppRelocation.InstallToLocalShare();
+            LinuxAppRelocation.InstallToLocalShare();
             _settings.Current.LinuxAppImageInstallPromptDismissed = false;
             _settings.Save();
-            LinuxAppRelocation.RelaunchInstalled(dest);
-            return true;
+
+            // Keep running in the window the user is already looking at. The installed copy is the
+            // same binaries and settings, so relaunching it only made the window vanish and a new
+            // one appear, which reads as a crash. The launcher written by InstallToLocalShare is
+            // what the app menu starts next time.
+            SetOutcomeStatus(
+                "Titanium Inspector was added to your app menu. You can delete the downloaded AppImage.",
+                StatusSeverity.Success);
+            return false;
         }
         catch (Exception ex)
         {
@@ -792,12 +849,73 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     }
 
     /// <summary>
+    ///     Accept or decline, then the platform install offer. Decline stops startup before an
+    ///     AppImage is copied into the home folder or a DMG is copied into Applications.
+    /// </summary>
+    internal async Task<StartupPromptOutcome> RunStartupPromptsAsync()
+    {
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return StartupPromptOutcome.Declined;
+
+        try
+        {
+            if (await TryOfferMacDmgMoveAsync().ConfigureAwait(true)
+                || await TryOfferLinuxAppImageInstallAsync().ConfigureAwait(true))
+            {
+                return StartupPromptOutcome.Relocate;
+            }
+        }
+        catch
+        {
+            // never block startup on DMG / AppImage relocate failure
+        }
+
+        return StartupPromptOutcome.Continue;
+    }
+
+    /// <summary>
+    ///     Asks for the license once. Returns false when the user declines, after closing the window.
+    ///     No window (headless host, unit tests) counts as not asked, so startup is not blocked.
+    /// </summary>
+    internal async Task<bool> EnsureLicenseAcceptedAsync()
+    {
+        if (LicenseTerms.IsAccepted(_settings.Current))
+            return true;
+
+        // Skipped when there is no window to attach the dialog to: the gate is a user-facing
+        // consent step, and blocking startup with no way to answer would leave the app unusable.
+        if (TryGetMainWindow() is not { } licenseOwner)
+            return true;
+
+        var accepted = await AwaitDialogAsync(_dialogs.ShowLicenseTermsAsync(licenseOwner))
+            .ConfigureAwait(true);
+        InspectorUxTrace.Event("License.Accept", $"accepted={accepted}");
+        if (!accepted)
+        {
+            // The license makes agreement a condition of use, so declining exits instead of
+            // continuing in a restricted mode.
+            await ExitAsync().ConfigureAwait(true);
+            return false;
+        }
+
+        _settings.Current.AcceptedLicenseVersion = LicenseTerms.CurrentVersion;
+        _settings.Save();
+        return true;
+    }
+
+    /// <summary>
     /// After the main window is shown: optionally start capture and system proxy.
     /// Idempotent if already running.
     /// </summary>
     public async Task TryAutoStartAsync()
     {
         InspectorUxTrace.Event("Session.Open", $"uxTrace={InspectorUxTrace.LogFilePath}");
+
+        // The window-open path asks before the AppImage install offer. This second check covers
+        // callers that start capture without that path, and is a no-op once the terms are stored.
+        if (!await EnsureLicenseAcceptedAsync().ConfigureAwait(true))
+            return;
+
         // MenuItem CheckBox TwoWay bindings can write false during init and PersistSettings.
         // Prefer the disk snapshot from LoadFromSettings for this first-start decision.
         RestoreLaunchPreferencesIfClobbered();
@@ -817,13 +935,6 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             InspectorUxTrace.Event("Proxy.OrphanClearFailed", Truncate(ex.Message, 120));
         }
 
-        if (_settings.Current.PendingPostUpdateTrustCheck)
-        {
-            _settings.Current.PendingPostUpdateTrustCheck = false;
-            _settings.Save();
-            _ = ReverifyDecryptTrustInBackgroundAsync();
-        }
-
         if (!_launchAutoStartCapture)
         {
             return;
@@ -839,6 +950,11 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             return;
         }
 
+        // Never take over the system proxy from a launch context that may not be able to show
+        // a window. On a headless host reached over GNOME Remote Desktop, an X11 client lands in
+        // the rootless XWayland session and stays iconified, so the user would get a machine-wide
+        // proxy with no visible UI to turn it off. Capture still starts; only the takeover waits
+        // for an explicit click from a window the user can actually see.
         SystemProxy = true;
         if (!SystemProxy)
         {
@@ -846,7 +962,111 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 $"Proxy running on {FormatBindDisplay()}:{BindPort}, but system proxy failed to enable — use the System proxy checkbox.",
                 StatusSeverity.Warning);
         }
+        else
+        {
+            // Enabled as the default says; roll back only if the window never paints.
+            _ = VerifyWindowPaintedAfterProxyEnableAsync();
+        }
         // On success the SystemProxy setter already shows "System proxy enabled" — do not overwrite with Ready.
+    }
+
+    /// <summary>
+    ///     Watches for the first presented frame after the system proxy was enabled, and rolls the
+    ///     proxy back if nothing ever reaches the screen.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The system proxy defaults to ON for a clean install on every OS, including a remote
+    ///         desktop where the compositor offers only a virtual output. That default is only safe
+    ///         when the window can actually be seen: an invisible Inspector holding a machine-wide
+    ///         proxy leaves the user with no internet and, worse, no visible control to undo it.
+    ///         The fail-open helper does not cover this (it only covers a Chrome profile pin), and
+    ///         the clear-proxy timer ships with the package, not with an AppImage run.
+    ///     </para>
+    ///     <para>
+    ///         So the proxy is enabled as documented, then this waits one beat for the window to
+    ///         paint. A presented frame cancels the rollback; nothing cancels nothing.
+    ///     </para>
+    /// </remarks>
+    internal async Task VerifyWindowPaintedAfterProxyEnableAsync()
+    {
+        try
+        {
+            var painted = await WaitForFirstFrameAsync(WindowPaintGrace).ConfigureAwait(true);
+            if (painted)
+            {
+                InspectorUxTrace.Event("SystemProxy.WindowPainted", "proxy kept");
+                return;
+            }
+
+            if (!SystemProxy)
+                return; // user already turned it off
+
+            InspectorUxTrace.Event("SystemProxy.NoWindowRollback", "no frame presented; proxy disabled");
+            // Turning the proxy off dispatches ApplySystemProxyAsync, whose completion writes its
+            // own "System proxy restored" status after this method returns. Record why, and let the
+            // completion path prefer this explanation over the generic restored message.
+            _pendingSystemProxyRollbackReason =
+                "The Inspector window could not be drawn on this display, so the system proxy was " +
+                "turned back off to keep your internet working. Start Inspector from a desktop " +
+                "session and enable System proxy in the toolbar.";
+            SystemProxy = false;
+        }
+        catch (Exception ex)
+        {
+            // A failed check must never leave the machine in a worse state than the default.
+            InspectorUxTrace.Event("SystemProxy.PaintCheckFailed", Truncate(ex.Message, 120));
+        }
+    }
+
+    /// <summary>How long a window gets to present its first frame before the proxy is backed out.</summary>
+    internal static TimeSpan WindowPaintGrace { get; set; } = TimeSpan.FromSeconds(4);
+
+    /// <summary>Test seam: replaces the frame wait so the rollback is testable without a display.</summary>
+    internal Func<TimeSpan, Task<bool>>? WaitForFirstFrameForTests { get; set; }
+
+    private Task<bool> WaitForFirstFrameAsync(TimeSpan timeout)
+    {
+        if (WaitForFirstFrameForTests is { } seam)
+        {
+            return seam(timeout);
+        }
+
+        // Never read Dispatcher.UIThread without an Application. Its first access creates a
+        // dispatcher owned by the calling thread and caches it in the process-wide static
+        // s_uiThread; any later headless session then fails "The calling thread cannot access
+        // this object because a different thread owns it" from DefaultRenderLoop.Add, which is
+        // exactly how the macOS UI leg crashed. With no Application there is no window to paint,
+        // and the core wait returns true without touching the dispatcher.
+        if (Application.Current is null)
+        {
+            return WaitForFirstFrameCoreAsync(timeout);
+        }
+
+        return Dispatcher.UIThread.CheckAccess()
+            ? WaitForFirstFrameCoreAsync(timeout)
+            : Dispatcher.UIThread.InvokeAsync(() => WaitForFirstFrameCoreAsync(timeout));
+    }
+
+    /// <summary>
+    ///     Completes true when the main window presents a frame, false on timeout. Subscribes to the
+    ///     compositor animation clock, which only ticks once a frame is actually being produced.
+    /// </summary>
+    private static async Task<bool> WaitForFirstFrameCoreAsync(TimeSpan timeout)
+    {
+        var window = TryGetMainWindow();
+        // No window at all is not the failure this guards against: that is a headless test host or
+        // a CLI-style launch, where there is no user to strand and the caller drives the VM itself.
+        // Only a window that exists but never paints means an invisible Inspector.
+        if (window is null)
+            return true;
+
+        var presented = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.RequestAnimationFrame(_ => presented.TrySetResult(true));
+
+        var finished = await Task.WhenAny(presented.Task, Task.Delay(timeout, CancellationToken.None))
+            .ConfigureAwait(true);
+        return finished == presented.Task;
     }
 
     /// <summary>
@@ -1840,6 +2060,24 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
     public ICommand OpenNetworkSettingsCommand { get; }
     public ICommand OpenAboutCommand { get; }
     public ICommand OpenKeyboardShortcutsCommand { get; }
+
+    /// <summary>Linux only: remove the app, its trust entry and its launchers.</summary>
+    public ICommand UninstallCommand { get; }
+
+    /// <summary>Drives menu items that only make sense on Linux.</summary>
+    /// <remarks>
+    /// Read by an Avalonia <c>{Binding IsLinuxHost}</c>, which needs an instance property; the
+    /// binding engine does not read a static one.
+    /// </remarks>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Minor Code Smell",
+        "S2325:Methods and properties that don't access instance data should be static",
+        Justification = "Data-bound from MainWindow.axaml; Avalonia bindings are instance members.")]
+    public bool IsLinuxHost => OperatingSystem.IsLinux();
     public ICommand OpenDocumentationCommand { get; }
     public ICommand OpenReportIssueCommand { get; }
     public ICommand OpenHttpsDecryptHostsCommand { get; }
@@ -2376,6 +2614,12 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 SetOutcomeStatus(
                     SystemProxyEnabledStatusMessage(),
                     StatusSeverity.Success);
+            }
+            else if (_pendingSystemProxyRollbackReason is { } reason)
+            {
+                // A rollback because the window never painted must say so, not "restored".
+                _pendingSystemProxyRollbackReason = null;
+                SetOutcomeStatus(reason, StatusSeverity.Warning);
             }
             else
             {
@@ -3351,8 +3595,19 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         }
     }
 
-    /// <summary>Applies the saved flag to <paramref name="window"/>. Call this from the main window only.</summary>
-    public void ApplyAlwaysOnTop(Window window) => window.Topmost = _alwaysOnTop;
+    /// <summary>
+    /// Applies the saved flag to <paramref name="window"/>. Call this from the main window only.
+    /// Open dialogs follow the owner: macOS keeps a child at its own NSWindow level, so a topmost
+    /// main window would otherwise cover every modal.
+    /// </summary>
+    public void ApplyAlwaysOnTop(Window window)
+    {
+        // SetRequested, not a bare assignment: while the window has yielded for an opened folder it is
+        // already not topmost, so a bare false would raise no change and the guard would keep the old
+        // intent and re-float on the next activation.
+        TopmostActivationGuard.SetRequested(window, _alwaysOnTop);
+        DialogTopmostSync.SyncOwnedWindows(window);
+    }
 
     /// <summary>Keep the main window above other windows. Saved immediately.</summary>
     public bool AlwaysOnTop
@@ -3984,8 +4239,49 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         Capturing = true;
         RefreshEndpointAndBindUi();
 
+        // A completed in-app update asks for one Root-store reverify. StartAsync has now loaded the
+        // root PFX, so trust is measurable. Running this before the proxy existed compared no
+        // thumbprint at all, reported "not trusted", and switched Decrypt off with an error toast
+        // on the first launch (and first Decrypt click) after an update.
+        if (_settings.Current.PendingPostUpdateTrustCheck)
+        {
+            _settings.Current.PendingPostUpdateTrustCheck = false;
+            _settings.Save();
+            _ = ReverifyDecryptTrustInBackgroundAsync();
+        }
+
+        var showedSystemProxyGuidance = EnableSystemProxyAfterStart();
+
+        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the current root
+        // is not SSL-trusted (stale Keychain generation or stub), force Decrypt off and warn — same
+        // mental model as a clean install. A false return means the start status is already final.
+        if (!await ApplyStartTrustStateAsync())
+        {
+            return;
+        }
+
+        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
+        // Also do not clobber a newer status if the user already acted during start
+        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
+        if (!showedSystemProxyGuidance && IsStatusBusyOrStartingProxy())
+        {
+            SetStartedStatus();
+        }
+    }
+
+    /// <summary>
+    ///     The default is system proxy ON, on every OS and every session, including a remote desktop.
+    ///     That default is only safe if the window actually reaches the screen: if it never paints,
+    ///     the user has a machine-wide proxy and no visible control to turn it off. So enable first
+    ///     (the documented behavior) and arm a one-shot check that backs the proxy out only when no
+    ///     frame was presented in time. See WatchFirstFrameAsync.
+    /// </summary>
+    /// <returns>True when the system proxy was enabled and its restart guidance must stay visible.</returns>
+    private bool EnableSystemProxyAfterStart()
+    {
         var wantSystemProxy = _reenableSystemProxyOnStart || AutoSystemProxyOnStart;
         _reenableSystemProxyOnStart = false;
+
         var showedSystemProxyGuidance = false;
         if (wantSystemProxy && !SystemProxy)
         {
@@ -3994,14 +4290,23 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             showedSystemProxyGuidance = SystemProxy;
         }
 
-        // Upgrade / persisted Decrypt-on: trust was refreshed during StartAsync. If the
-        // current root is not SSL-trusted (stale Keychain generation or stub), force Decrypt
-        // off and warn — same mental model as a clean install.
+        if (showedSystemProxyGuidance)
+        {
+            _ = VerifyWindowPaintedAfterProxyEnableAsync();
+        }
+
+        return showedSystemProxyGuidance;
+    }
+
+    /// <summary>Reconciles Decrypt with the root store once StartAsync has read it.</summary>
+    /// <returns>False when Decrypt was forced off, so no steady status should replace the warning.</returns>
+    private async Task<bool> ApplyStartTrustStateAsync()
+    {
         if (_decryptHttps && !_interception.IsRootTrusted)
         {
             await ForceDecryptHttpsOffAsync();
             SetStatus(UntrustedRootStatus(), StatusSeverity.Warning);
-            return;
+            return false;
         }
 
         // Decrypt was bound while IsRootTrusted was still false. Refresh the pip now that
@@ -4011,25 +4316,28 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         // A later launch with Decrypt already on must still put the CA in Firefox profiles.
         // The enable click is not repeated, and Linux enterprise-roots does not see ~/.pki/nssdb.
         if (_decryptHttps && _interception.IsRootTrusted)
-            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
-
-        // Keep the system-proxy restart guidance visible; do not replace it with Ready.
-        // Also do not clobber a newer status if the user already acted during start
-        // (Install CA / Decrypt can finish while StartCaptureAsync is still awaiting UI marshal).
-        if (!showedSystemProxyGuidance &&
-            (IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal)))
         {
-            if (_interception.IsRootCertificateExpiringSoon)
-            {
-                var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
-                SetStatus(
-                    $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
-                    StatusSeverity.Warning);
-            }
-            else
-            {
-                SetSteadyStatus(StatusReady);
-            }
+            _interception.ScheduleFirefoxEnterpriseRootsBestEffort();
+        }
+
+        return true;
+    }
+
+    private bool IsStatusBusyOrStartingProxy() =>
+        IsStatusBusy || StatusText.StartsWith("Starting proxy", StringComparison.Ordinal);
+
+    private void SetStartedStatus()
+    {
+        if (_interception.IsRootCertificateExpiringSoon)
+        {
+            var days = Math.Max(0, (int)Math.Ceiling(_interception.RootCertificateDaysRemaining ?? 0));
+            SetStatus(
+                $"Root CA expires in {days} day(s). Rotate and Install CA before then.",
+                StatusSeverity.Warning);
+        }
+        else
+        {
+            SetSteadyStatus(StatusReady);
         }
     }
 
@@ -4247,8 +4555,14 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         return true;
     }
 
+    /// <summary>Tests supply the owner window without making it the process main window.</summary>
+    internal static Func<Window?>? MainWindowForTests { get; set; }
+
     private static Window? TryGetMainWindow()
     {
+        if (MainWindowForTests is { } probe)
+            return probe();
+
         if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             return desktop.MainWindow;

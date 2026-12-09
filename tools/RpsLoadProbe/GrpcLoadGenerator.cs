@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Security;
+using System.Security.Authentication;
 using Grpc.Net.Client;
 using Titanium.Web.Proxy.RpsLoadProbe.GrpcEcho;
 
@@ -36,6 +37,7 @@ internal static class GrpcLoadGenerator
                 EnableMultipleHttp2Connections = false,
                 SslOptions = new SslClientAuthenticationOptions
                 {
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true
                 }
             };

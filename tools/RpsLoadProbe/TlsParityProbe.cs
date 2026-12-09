@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -7,7 +8,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 
 /// <summary>
 /// One throw-away TLS handshake per arm, made with the same client defaults as the
-/// <see cref="EmbeddedLoadGenerator"/> SocketsHttpHandler (OS-default protocols and cipher policy,
+/// <see cref="EmbeddedLoadGenerator"/> SocketsHttpHandler (TLS 1.3 and cipher policy,
 /// ALPN from the arm's request version). Logs the negotiated protocol, cipher suite and ALPN so a
 /// peer that negotiated a different (cheaper/dearer) suite than Titanium shows up in the artifact
 /// instead of hiding inside an RPS delta. Observation only: it never changes any arm configuration.
@@ -63,6 +64,7 @@ internal static class TlsParityProbe
             {
                 TargetHost = target.Host,
                 ApplicationProtocols = alpn,
+                EnabledSslProtocols = SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, linked.Token);

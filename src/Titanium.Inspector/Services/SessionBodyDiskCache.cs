@@ -86,15 +86,162 @@ public sealed class SessionBodyDiskCache : IDisposable
         }
     }
 
+    /// <summary>Unit tests point this at a scratch directory instead of the real profile.</summary>
+    internal static string? HomeForTests { get; set; }
+
+    /// <summary>Unit tests set this to fake <c>XDG_CACHE_HOME</c> without touching the process environment.</summary>
+    internal static string? XdgCacheHomeForTests { get; set; }
+
+    /// <summary>Unit tests replace the tree copy so a partial copy can be simulated.</summary>
+    internal static Action<string, string> CopyTreeForTests { get; set; } = CopyTree;
+
     /// <summary>
-    /// Default spill root under LocalApplicationData (Windows LocalAppData,
-    /// Linux ~/.local/share, macOS Application Support). Per-run subfolders live under this.
+    /// Test hook: forces the Linux path decision. The XDG cache layout only exists on Linux and
+    /// the coverage host is Windows, so without this the resolver cannot be exercised there.
     /// </summary>
-    public static string GetDefaultDirectory() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TitaniumInspector",
-            "session-cache");
+    internal static bool? IsLinuxForTests { get; set; }
+
+    private static bool IsLinux => IsLinuxForTests ?? OperatingSystem.IsLinux();
+
+    /// <summary>
+    ///     Unit tests force the cross-device path. On one filesystem <c>Directory.Move</c> succeeds,
+    ///     so the copy-then-rename branch that the partial-copy bug lived in would never run.
+    /// </summary>
+    internal static bool ForceCopyMigrationForTests { get; set; }
+
+    private static string Home =>
+        string.IsNullOrWhiteSpace(HomeForTests)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : HomeForTests;
+
+    /// <summary>
+    /// Default spill root. Windows LocalAppData and macOS Application Support keep the
+    /// original location. Linux uses the XDG cache directory because the cache used to sit
+    /// inside <c>~/.local/share/TitaniumInspector</c>, the AppImage local install directory,
+    /// so replacing the app deleted the user's captures.
+    /// </summary>
+    public static string GetDefaultDirectory()
+    {
+        if (!IsLinux)
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TitaniumInspector",
+                "session-cache");
+        }
+
+        return Path.Combine(XdgCacheHome(), "TitaniumInspector", "session-cache");
+    }
+
+    /// <summary>Linux cache root: absolute <c>XDG_CACHE_HOME</c>, otherwise <c>~/.cache</c>.</summary>
+    private static string XdgCacheHome()
+    {
+        var xdg = XdgCacheHomeForTests ?? Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (!string.IsNullOrWhiteSpace(xdg) && Path.IsPathRooted(xdg))
+            return xdg;
+        return Path.Combine(Home, ".cache");
+    }
+
+    /// <summary>
+    /// Linux cache root before the move to the XDG cache directory. Only used to migrate.
+    /// </summary>
+    internal static string GetLegacyLinuxDirectory() =>
+        Path.Combine(Home, ".local", "share", "TitaniumInspector", "session-cache");
+
+    /// <summary>
+    /// Moves a pre-XDG Linux cache into the current location once. Best-effort and
+    /// idempotent: a missing legacy folder, or an existing destination, does nothing.
+    /// </summary>
+    /// <returns>True when a legacy folder was moved.</returns>
+    internal static bool MigrateLegacyLinuxDirectory(string? legacyRoot = null, string? newRoot = null)
+    {
+        if (!IsLinux)
+            return false;
+
+        legacyRoot ??= GetLegacyLinuxDirectory();
+        newRoot ??= GetDefaultDirectory();
+        if (string.Equals(
+                Path.GetFullPath(legacyRoot),
+                Path.GetFullPath(newRoot),
+                StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!Directory.Exists(legacyRoot) || Directory.Exists(newRoot))
+            return false;
+
+        try
+        {
+            var parent = Path.GetDirectoryName(newRoot);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+
+            try
+            {
+                if (ForceCopyMigrationForTests)
+                    throw new IOException("cross-device move forced by a test");
+
+                Directory.Move(legacyRoot, newRoot);
+            }
+            catch (IOException)
+            {
+                // Different filesystem (cache on another mount). Copying straight into newRoot
+                // left a partial destination behind when the copy was interrupted, and the next
+                // launch then saw "destination exists" and never retried. Build it under a temp
+                // name and rename, so the destination is either absent or complete.
+                var temp = newRoot + ".migrating-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    CopyTreeForTests(legacyRoot, temp);
+                    Directory.Move(temp, newRoot);
+                }
+                catch
+                {
+                    TryDeleteTree(temp);
+                    throw;
+                }
+
+                TryDeleteTree(legacyRoot);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Leave the old cache in place; a later launch retries.
+            return false;
+        }
+    }
+
+    private static void CopyTree(string source, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, dir);
+            Directory.CreateDirectory(Path.Combine(dest, rel));
+        }
+
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(source, file);
+            File.Copy(file, Path.Combine(dest, rel), overwrite: true);
+        }
+    }
+
+    private static void TryDeleteTree(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort: a leftover .migrating-* folder is ignored by the next launch.
+        }
+    }
 
     /// <summary>Cache root that holds all run folders (Open cache folder target).</summary>
     public string RootDirectoryPath => _rootDirectory;

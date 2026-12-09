@@ -76,14 +76,19 @@ public class SystemProxySettings
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // WinINET walks left to right. An explicit localhost / 127.0.0.1 / ::1 after <-loopback>
+        // puts loopback back on the bypass list, so ProxyLoopback would not actually proxy it.
+        var omitExplicitLoopbackHosts = ProxyLoopback;
+
         if (ProxyLoopback && ProxyLoopbackPlacement == SystemProxyLoopbackPlacement.First)
             AddRule(result, seen, SubtractImplicitLoopbackRule);
 
         if (BypassRuleMode == SystemProxyBypassRuleMode.Merge && !string.IsNullOrWhiteSpace(currentProxyOverride))
             foreach (var rule in currentProxyOverride.Split(';'))
-                AddRule(result, seen, rule, ManageLoopbackRule);
+                AddRule(result, seen, rule, ManageLoopbackRule, omitExplicitLoopbackHosts);
 
-        foreach (var rule in BypassRules) AddRule(result, seen, rule, ManageLoopbackRule);
+        foreach (var rule in BypassRules)
+            AddRule(result, seen, rule, ManageLoopbackRule, omitExplicitLoopbackHosts);
 
         if (ProxyLoopback && ProxyLoopbackPlacement == SystemProxyLoopbackPlacement.Last)
             AddRule(result, seen, SubtractImplicitLoopbackRule);
@@ -92,7 +97,7 @@ public class SystemProxySettings
     }
 
     private static void AddRule(List<string> result, HashSet<string> seen, string? rule,
-        bool skipLoopbackSubtract = false)
+        bool skipLoopbackSubtract = false, bool skipExplicitLoopbackHosts = false)
     {
         if (string.IsNullOrWhiteSpace(rule)) return;
 
@@ -101,6 +106,16 @@ public class SystemProxySettings
             normalizedRule.Equals(SubtractImplicitLoopbackRule, StringComparison.OrdinalIgnoreCase))
             return;
 
+        if (skipExplicitLoopbackHosts && IsExplicitLoopbackHost(normalizedRule))
+            return;
+
         if (seen.Add(normalizedRule)) result.Add(normalizedRule);
     }
+
+    /// <summary>Hosts that re-bypass loopback when they appear after <c>&lt;-loopback&gt;</c>.</summary>
+    private static bool IsExplicitLoopbackHost(string rule) =>
+        rule.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+        || rule.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+        || rule.Equals("::1", StringComparison.OrdinalIgnoreCase)
+        || rule.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
 }

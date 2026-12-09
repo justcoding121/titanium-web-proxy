@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Quic;
+using System.Security.Authentication;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.RpsLoadProbe.Support;
@@ -772,6 +773,8 @@ internal sealed class TwpProxyHost : IDisposable
         int? maxCachedConnections = null, int? maxConcurrentStreamsPerConnection = null)
     {
         var proxy = new ProxyServer(false, false, false);
+        // RPS TLS rows are TLS 1.3 on every OS. The product default still allows 1.2.
+        proxy.SupportedSslProtocols = SslProtocols.Tls13;
         // Benchmark arms model reverse-style MITM (handler header add only), not explicit-proxy Via.
         proxy.ViaHeaderPseudonym = string.Empty;
         // Saturation runs must not format or enqueue diagnostics on session threads.

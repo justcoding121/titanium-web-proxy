@@ -78,7 +78,10 @@ try {
 
     foreach ($extra in @(
             @{ Source = (Join-Path $repo "tools\packaging\THIRD-PARTY-PLUS.txt"); Name = "THIRD-PARTY-PLUS.txt" },
-            @{ Source = (Join-Path $repo "src\Titanium.Xds\NOTICE"); Name = "Titanium.Xds.NOTICE" }
+            @{ Source = (Join-Path $repo "src\Titanium.Xds\NOTICE"); Name = "Titanium.Xds.NOTICE" },
+            # Plus is PolyForm Noncommercial. The license's Notices clause requires that anyone who
+            # receives a copy also receives the terms, and the bundle is how a user receives it.
+            @{ Source = (Join-Path $repo "licenses\PolyForm-Noncommercial-1.0.0.txt"); Name = "PolyForm-Noncommercial-1.0.0.txt" }
         )) {
         if (-not (Test-Path -LiteralPath $extra.Source)) { throw "Missing notice: $($extra.Source)" }
         Copy-Item -LiteralPath $extra.Source -Destination (Join-Path $stage $extra.Name) -Force
@@ -155,7 +158,8 @@ try {
             "Grpc.Net.Client.dll",
             "Titanium.Plus.files",
             "THIRD-PARTY-PLUS.txt",
-            "Titanium.Xds.NOTICE"
+            "Titanium.Xds.NOTICE",
+            "PolyForm-Noncommercial-1.0.0.txt"
         )
         $forbidden = @(
             "titanium.dll",

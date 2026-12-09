@@ -57,12 +57,21 @@ json.dump(doc, open(path, "w", encoding="utf-8"))
 PY
 
 TITANIUM_UPDATE_FEED="http://127.0.0.1:$port/release-manifest.json" \
-  "$bin" update --plus --channel beta
+  "$bin" update --plus --accept-license --channel beta
 
-if [[ ! -f "$cli_dir/Titanium.Plus.dll" ]]; then
-  echo "ASSERT: Titanium.Plus.dll was not applied beside the CLI" >&2
+# On Linux the CLI keeps Plus outside the install directory (see plus-dir.sh for why).
+# Resolve the location the product actually uses; the legacy beside-the-binary layout is
+# still accepted.
+. "$(cd "$(dirname "$0")" && pwd)/plus-dir.sh"
+plus_dir="$(plus_dir_for "$cli_dir")"
+if [[ -z "$plus_dir" ]]; then
+  echo "ASSERT: Titanium.Plus.dll was not applied to the CLI directory or the plugin directory" >&2
+  echo "looked in:" >&2
+  plus_dir_candidates "$cli_dir" | sed 's/^/  /' >&2
   exit 1
 fi
+echo "plus applied to $plus_dir"
+cli_dir="$plus_dir"
 if [[ -f "$cli_dir/Titanium.Plus.files" ]]; then
   while IFS= read -r name || [[ -n "$name" ]]; do
     name="${name//$'\r'/}"

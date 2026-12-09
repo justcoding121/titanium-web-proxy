@@ -226,6 +226,18 @@ if ($ArmTimeoutMin -gt 0) {
 # .NET 10 SDK host onto the 11 runtime and can break `dotnet build`.
 $prevRollForward = $env:DOTNET_ROLL_FORWARD
 $env:DOTNET_ROLL_FORWARD = 'LatestMajor'
+# macOS .NET 11 needs System.Net.Security.UseNetworkFramework for SslStream to negotiate TLS 1.3,
+# but that backend is blocked upstream (dotnet/runtime#138774: ~1-2 concurrent TLS 1.3 handshakes
+# per process, plus an unauthenticated Kestrel crash on TCP RST). TCP TLS rows are skipped on macOS
+# unless TWP_RPS_ALLOW_MACOS_TLS13=1; the probe applies that filter itself.
+# An explicit DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK is honoured, not overwritten (same rule
+# as Program.cs), so a run can deliberately select Secure Transport (=0) for diagnosis.
+$prevNetworkFramework = $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK
+$enableMacTls13 = ($PSVersionTable.PSVersion.Major -ge 6) -and $IsMacOS -and
+    [string]::IsNullOrEmpty($prevNetworkFramework)
+if ($enableMacTls13) {
+    $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = '1'
+}
 try {
     & $probeCmd @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe exited with code $LASTEXITCODE" }
@@ -236,6 +248,14 @@ finally {
     }
     else {
         $env:DOTNET_ROLL_FORWARD = $prevRollForward
+    }
+    if ($enableMacTls13) {
+        if ($null -eq $prevNetworkFramework) {
+            Remove-Item Env:\DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = $prevNetworkFramework
+        }
     }
 }
 

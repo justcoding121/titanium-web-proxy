@@ -513,7 +513,7 @@ public class ExportAndSystemProxyCoverageTests
     [TestMethod]
     public void SearchFiltersWindow_ApplyWritesSnapshot_CancelLeavesItNull()
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(DeferredUiCoverageBootstrap));
+        using var session = HeadlessSession.Start(typeof(DeferredUiCoverageBootstrap));
         session.Dispatch(() =>
         {
             var filters = new SearchFiltersWindow("login -host:cursor.sh hide:tunnel -process:Cursor");

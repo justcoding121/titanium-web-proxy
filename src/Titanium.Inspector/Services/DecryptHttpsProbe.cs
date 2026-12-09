@@ -18,6 +18,16 @@ internal static class DecryptHttpsProbe
     public const string DefaultHost = "example.com";
     public static readonly Uri DefaultUri = new("https://example.com/");
 
+    /// <summary>
+    ///     Header that marks the traffic this probe generates. The Inspector tags its verify request
+    ///     with it so the resulting session can be captured for the check without appearing in the
+    ///     user's session grid, exactly like Fiddler's own background checks.
+    /// </summary>
+    public const string ProbeHeaderName = "x-titanium-inspector-probe";
+
+    /// <summary>The value sent in <see cref="ProbeHeaderName" />.</summary>
+    public const string ProbeHeaderValue = "decrypt-verify";
+
     public sealed record Result(bool Ok, string Message, bool Inconclusive = false);
 
     /// <summary>
@@ -63,12 +73,18 @@ internal static class DecryptHttpsProbe
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             linked.CancelAfter(timeout);
 
+            using var request = new HttpRequestMessage(HttpMethod.Get, DefaultUri);
+            request.Headers.TryAddWithoutValidation(ProbeHeaderName, ProbeHeaderValue);
+
             var sw = Stopwatch.StartNew();
             Exception? requestError = null;
             HttpResponseMessage? response = null;
+            // The CONNECT is gone before a background TCP lookup can run. Hold the flag across
+            // SendAsync so that short check is labeled with this process without blocking the proxy.
+            interception.NoteOwnProbeActive(true);
             try
             {
-                response = await client.GetAsync(DefaultUri, linked.Token).ConfigureAwait(false);
+                response = await client.SendAsync(request, linked.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -81,6 +97,10 @@ internal static class DecryptHttpsProbe
             catch (AuthenticationException ex)
             {
                 requestError = ex;
+            }
+            finally
+            {
+                interception.NoteOwnProbeActive(false);
             }
 
             while (ReadCaptured(captured) is null && sw.Elapsed < timeout)

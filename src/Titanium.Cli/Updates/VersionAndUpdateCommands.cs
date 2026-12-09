@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ namespace Titanium.Cli.Updates;
 internal static class VersionCommand
 {
     internal const string StableChannel = "stable";
+
     public static async Task<int> ExecuteAsync(string[] args)
     {
         if (CliHelp.RequestsHelp(args.AsSpan(1)))
@@ -158,11 +160,9 @@ internal static class VersionCommand
 
     internal static Version? TryGetLocalPlusVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
-        {
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
             return null;
-        }
 
         try
         {
@@ -174,10 +174,28 @@ internal static class VersionCommand
         }
     }
 
+    /// <summary>
+    /// Plus assembly in use: the plugin directory on Linux, otherwise beside the CLI.
+    /// Returns null when Plus is not installed anywhere we look.
+    /// </summary>
+    internal static string? ResolveInstalledPlusDll()
+    {
+        foreach (var directory in PlusPaths.SearchDirectories())
+        {
+            var candidate = Path.Combine(directory, "Titanium.Plus.dll");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
     internal static string? TryGetLocalPlusInformationalVersion()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll");
-        if (!File.Exists(path))
+        // Same DLL the version check reads. On Linux that is the plugin directory, not the
+        // directory beside the CLI, so this used to come back null.
+        var path = ResolveInstalledPlusDll();
+        if (path is null)
         {
             return null;
         }
@@ -206,7 +224,7 @@ internal static class VersionCommand
         Print("Abstractions", typeof(Titanium.Web.Proxy.Abstractions.ReverseProxyOptions).Assembly);
         Print("Configuration", typeof(Titanium.Web.Proxy.Configuration.TwpConfigLoader).Assembly);
 
-        if (includePlus || File.Exists(Path.Combine(AppContext.BaseDirectory, "Titanium.Plus.dll")))
+        if (includePlus || ResolveInstalledPlusDll() is not null)
         {
             var module = PlusLoader.TryLoad(out var warning);
             if (warning is not null)
@@ -387,12 +405,30 @@ internal static partial class UpdateCommand
     internal const string InstallDirNotWritableMessage =
         "The install directory is not writable. Run the same command with sudo.";
 
+    /// <summary>Package-manager verb shared by dnf, yum, zypper, and apt-get.</summary>
+    private const string PackageInstallVerb = "install";
+
     /// <summary>True when this process can create a file in <paramref name="installDir"/>.</summary>
     internal static bool InstallDirectoryIsWritable(string installDir)
     {
         try
         {
             Directory.CreateDirectory(installDir);
+            // The root-owned plugin directory must be readable by every user who runs the CLI;
+            // a 0700 folder would break `titanium run` for anyone who is not root.
+            if (OperatingSystem.IsLinux()
+                && string.Equals(
+                    Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar),
+                    Path.GetFullPath(PlusPaths.SystemDirectory).TrimEnd(Path.DirectorySeparatorChar),
+                    StringComparison.Ordinal))
+            {
+                TryWidenSystemDirectory(installDir);
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                TryNarrowUserDirectory(installDir);
+            }
+
             var probe = Path.Combine(installDir, ".plus-write-" + Guid.NewGuid().ToString("N"));
             File.WriteAllText(probe, "");
             File.Delete(probe);
@@ -404,10 +440,62 @@ internal static partial class UpdateCommand
         }
     }
 
-    private static readonly string CliIdentityPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "TitaniumCli",
-        "installed-release.json");
+    /// <summary>
+    ///     Make <c>/var/lib/titanium/plus</c> mode 0755. A root-created directory is 0755 by default
+    ///     under the usual umask, but an explicit mode keeps a restrictive umask from producing a
+    ///     folder that only root can read.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    private static void TryWidenSystemDirectory(string installDir)
+    {
+        try
+        {
+            var readable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                           | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                           | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            if (File.GetUnixFileMode(installDir) != readable)
+                File.SetUnixFileMode(installDir, readable);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort; a permission problem surfaces on the write probe below.
+        }
+    }
+
+    /// <summary>
+    ///     Make the user plugin directory mode 0755. <see cref="Directory.CreateDirectory(string)"/>
+    ///     honours the ambient umask, and Ubuntu's default <c>umask 0002</c> produces 0775. The loader
+    ///     refuses a group-writable plugin directory on purpose: any member of the group could plant a
+    ///     DLL the CLI then loads. Setting the mode here fixes the install instead of relaxing that
+    ///     check, and 0755 still lets the owner write.
+    /// </summary>
+    [SupportedOSPlatform("linux")]
+    private static void TryNarrowUserDirectory(string installDir)
+    {
+        try
+        {
+            var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            if (File.GetUnixFileMode(installDir) != ownerOnly)
+                File.SetUnixFileMode(installDir, ownerOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or PlatformNotSupportedException or ArgumentException)
+        {
+            // Best effort; the loader still refuses a group-writable directory.
+        }
+    }
+
+    private static string CliIdentityPath => CliLicenseNotice.IdentityPath;
+
+    /// <summary>
+    ///     True when <c>--accept-license</c> was passed on this run. A process-wide flag because the
+    ///     Plus install happens several calls deep and threading it through every signature would
+    ///     touch unrelated update paths.
+    /// </summary>
+    internal static bool LicenseAcceptRequested { get; set; }
 
     public static async Task<int> ExecuteAsync(string[] args)
     {
@@ -417,6 +505,7 @@ internal static partial class UpdateCommand
         }
 
         var plus = args.Contains("--plus", StringComparer.OrdinalIgnoreCase);
+        LicenseAcceptRequested = args.Contains(PlusLicense.AcceptFlag, StringComparer.OrdinalIgnoreCase);
         var removePlus = args.Contains("--remove-plus", StringComparer.OrdinalIgnoreCase);
         if (plus && removePlus)
         {
@@ -475,16 +564,23 @@ internal static partial class UpdateCommand
     internal static int PrintHelp()
     {
         AsyncConsole.WriteLine("""
-            titanium update [--plus] [--remove-plus] [--channel stable|beta]
+            titanium update [--plus] [--remove-plus] [--accept-license] [--channel stable|beta]
 
               (default)      Download and install a newer CLI zip when the feed is ahead.
               --plus         Install or update the Plus bundle beside the CLI.
               --remove-plus  Delete Plus files beside the CLI (no network).
+              --accept-license
+                             Accept the Plus license terms. Required to install Plus in a script or
+                             CI; on a terminal you are prompted instead.
               --channel      stable (default) or beta. Also: TITANIUM_UPDATE_CHANNEL.
 
-            Does not use winget. If an OS service is running, stop it first so the exe can be replaced.
-            Plus is PolyForm Noncommercial — not for commercial use. Disable in config with
-            plus.enabled: false; use --remove-plus to delete the Plus files from disk.
+            A winget, Chocolatey, or Homebrew install is upgraded with that manager, not by
+            replacing files. If an OS service is running, stop it first so the exe can be replaced.
+            Plus is PolyForm Noncommercial — not for commercial use. The software is provided as is;
+            as far as the law allows, the licensor is not liable for damages arising out of the terms
+            or the use of the software. Installing it requires accepting the terms once per terms
+            version (prompted, or --accept-license). Disable in config with plus.enabled: false; use
+            --remove-plus to delete the Plus files from disk.
             """);
         CliHelp.WriteDocsFooter();
         return 0;
@@ -509,7 +605,31 @@ internal static partial class UpdateCommand
         }
 
         var rid = ResolveRid();
-        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(rid);
+        CliInstallKind kind;
+        try
+        {
+            kind = CliInstallKindDetector.Detect();
+        }
+        catch (PackageOwnershipUndecidedException ex)
+        {
+            // A hung package query must not be treated as "nobody owns this directory" and then
+            // overlay a zip on top of a package-managed install.
+            AsyncConsole.WriteError(ex.Message);
+            return 1;
+        }
+        var external = CliInstallKindDetector.ExternalUpdateCommand(kind);
+        if (external is not null)
+        {
+            // The manager recorded its own version. Overlaying the feed zip leaves that record
+            // behind, and the next upgrade puts the old files back.
+            AsyncConsole.WriteError(
+                "This install is managed by " + CliInstallKindDetector.PackageManagerFor(kind) +
+                ". Titanium will not replace its files. Update with: " + external);
+            return 1;
+        }
+
+        var assetKey = AssetKeyFor(kind, rid);
+        var asset = manifest.Products?.Cli?.Assets?.GetValueOrDefault(assetKey);
         if (asset?.Url is null)
         {
             AsyncConsole.WriteError(
@@ -522,6 +642,15 @@ internal static partial class UpdateCommand
             ? $"Update {localDisplay} → {remoteText} ({channelDisplay})"
             : $"Switching to {remoteText} ({channelDisplay})";
         AsyncConsole.WriteLine($"{action}. Installing…");
+
+        // A channel switch to an older build needs the distribution tool's downgrade flags,
+        // otherwise apt/dnf refuse the package outright.
+        var downgrade = ReleaseVersion.ParseComparable(remoteText) < ReleaseVersion.ToComparable(local);
+
+        // Package installs are not a directory overlay.
+        if (kind is CliInstallKind.Deb or CliInstallKind.Rpm)
+            return await UpdatePackageAsync(kind, asset, channelDisplay, downgrade).ConfigureAwait(false);
+
         AsyncConsole.WriteLine("Downloading…");
 
         var workDir = Path.Combine(Path.GetTempPath(), "TitaniumCli-update");
@@ -591,9 +720,18 @@ internal static partial class UpdateCommand
         return relaunch;
     }
 
-    private static async Task<int> DownloadVerifiedAssetAsync(
+    internal static async Task<int> DownloadVerifiedAssetAsync(
         AssetBlock asset, string destPath, string shaMismatchMessage)
     {
+        // Refuse an asset we cannot verify before making any network call: a missing checksum is a
+        // metadata problem, and reporting "download failed" for it hides the real cause.
+        if (string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            AsyncConsole.WriteError(
+                "Update metadata has no SHA256 checksum. Download the release from titaniumproxy.com instead.");
+            return 1;
+        }
+
         try
         {
             using var http = UpdateHttp.CreateClientForUrl(
@@ -602,15 +740,13 @@ internal static partial class UpdateCommand
                 UpdateHttp.IsLoopbackProxy);
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Titanium.Cli/7.0");
             var bytes = await http.GetByteArrayAsync(asset.Url);
+
             AsyncConsole.WriteLine("Verifying SHA256…");
-            if (!string.IsNullOrEmpty(asset.Sha256))
+            var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-                if (!hash.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    AsyncConsole.WriteError(shaMismatchMessage);
-                    return 1;
-                }
+                AsyncConsole.WriteError(shaMismatchMessage);
+                return 1;
             }
 
             await File.WriteAllBytesAsync(destPath, bytes);
@@ -642,13 +778,36 @@ internal static partial class UpdateCommand
             return 1;
         }
 
+        // Plus is PolyForm Noncommercial, so agreement is a condition of installing it. Gate before
+        // any download, and only once a package exists: a user who has not agreed must not receive
+        // a copy of the software, and a missing package is reported on its own.
+        //
+        // Refusals go to stderr because they are errors: a script that pipes stdout must still see
+        // why the install did not happen, and `update --plus` exits non-zero.
+        var license = PlusLicense.Evaluate(
+            acceptFlag: LicenseAcceptRequested,
+            alreadyAccepted: PlusLicense.IsAccepted(CliIdentityPath),
+            interactive: PlusLicense.IsInteractive(),
+            write: AsyncConsole.WriteLine,
+            writeError: AsyncConsole.WriteError,
+            confirm: PlusLicense.Confirm,
+            flush: AsyncConsole.Flush);
+        if (!license.Proceed)
+        {
+            return 1;
+        }
+
         var remoteLabel = ReleaseVersion.NormalizeTag(plus.Version ?? manifest.Version ?? "unknown");
-        var installDir = AppContext.BaseDirectory.TrimEnd(
-            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        // On Linux, Plus lives in a plugin directory outside the install dir: /opt belongs
+        // to the package manager.
+        var installDir = PlusPaths.Directory();
         var plusLocal = VersionCommand.TryGetLocalPlusVersion();
         var plusInfo = VersionCommand.TryGetLocalPlusInformationalVersion();
         if (ShouldSkipPlusUpdate(useBundle, asset, installDir, plusLocal, remoteLabel, channelDisplay, plusInfo))
         {
+            // Plus is already on disk and current. Agreement still has to be saved, or the next
+            // install asks again. A failed download never reaches this branch.
+            RecordPlusAcceptance(license);
             return 0;
         }
 
@@ -658,8 +817,30 @@ internal static partial class UpdateCommand
             : $"Updating Plus {ReleaseVersion.FormatDisplay(plusLocal)} → {remoteLabel} ({channelDisplay})…");
         AsyncConsole.WriteLine("Downloading…");
 
-        return await DownloadAndApplyPlusAsync(
+        var rc = await DownloadAndApplyPlusAsync(
             package, installDir, useBundle, remoteLabel, channelDisplay, installing).ConfigureAwait(false);
+
+        // Record agreement only after the files are in place: a failed download must not leave an
+        // identity file claiming the terms were accepted for Plus that is not installed.
+        if (rc == 0)
+            RecordPlusAcceptance(license);
+
+        return rc;
+    }
+
+    private static void RecordPlusAcceptance(PlusLicense.Decision license)
+    {
+        if (!license.Recorded)
+            return;
+
+        try
+        {
+            PlusLicense.Record(CliIdentityPath);
+        }
+        catch (Exception ex)
+        {
+            AsyncConsole.WriteError("Could not record the Plus license acceptance: " + ex.Message);
+        }
     }
 
     private static bool ShouldSkipPlusUpdate(
@@ -872,6 +1053,173 @@ internal static partial class UpdateCommand
     }
 
     private static string ResolveRid() => Http3DepsCommand.SuggestRid();
+
+    /// <summary>Manifest key for the asset that matches how this copy was installed.</summary>
+    internal static string AssetKeyFor(CliInstallKind kind, string rid) => kind switch
+    {
+        CliInstallKind.Deb => rid + ".deb",
+        CliInstallKind.Rpm => rid + ".rpm",
+        _ => rid,
+    };
+
+    private static async Task<int> UpdatePackageAsync(
+        CliInstallKind kind, AssetBlock asset, string channelDisplay, bool downgrade = false)
+    {
+        var ext = kind == CliInstallKind.Deb ? ".deb" : ".rpm";
+        // Private, owner-only folder: the package is installed as root, so a predictable shared
+        // /tmp folder would let another local user swap it after the SHA256 check.
+        var workDir = Directory.CreateTempSubdirectory("TitaniumCli-update-").FullName;
+        var package = Path.Combine(workDir, "Titanium.Cli-update" + ext);
+
+        var rc = await DownloadVerifiedAssetAsync(asset, package, "SHA256 mismatch — aborting update.")
+            .ConfigureAwait(false);
+        if (rc != 0)
+            return rc;
+
+        // The file sat on disk between the download check and this elevated install. Verify it
+        // again so a file swapped in that window is never installed as root.
+        if (!string.IsNullOrWhiteSpace(asset.Sha256))
+        {
+            var bytes = await File.ReadAllBytesAsync(package).ConfigureAwait(false);
+            var actual = Convert.ToHexString(SHA256.HashData(bytes));
+            if (!actual.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                AsyncConsole.WriteError("The downloaded package changed after it was verified; refusing to install it.");
+                return 1;
+            }
+        }
+
+        // The package manager owns /opt/titanium-cli. Overwriting files there would desync
+        // dpkg/rpm from the real binary, so always install through the tool.
+        var (tool, args) = PackageInstallCommand(kind, package, downgrade);
+        AsyncConsole.WriteLine($"Installing {Path.GetFileName(package)} with {Path.GetFileName(tool)}…");
+
+        var exit = RunElevated(tool, args);
+        if (exit != 0)
+        {
+            AsyncConsole.WriteLine(
+                "The package install did not complete without elevation. Run:\n  sudo " +
+                tool + " " + string.Join(' ', args));
+            return exit;
+        }
+
+        RestartServiceIfInstalled();
+        AsyncConsole.WriteLine($"Updated the CLI package ({channelDisplay}). Run: titanium version");
+        return 0;
+    }
+
+    /// <summary>Test hook for which package tools exist. Null uses <see cref="File.Exists(string)"/>.</summary>
+    internal static Func<string, bool>? PackageToolExistsForTests { get; set; }
+
+    private static bool ToolExists(string path) => (PackageToolExistsForTests ?? File.Exists)(path);
+
+    /// <summary>
+    ///     The distribution tool that installs <paramref name="packagePath"/>. <paramref name="downgrade"/>
+    ///     asks for "install an older version" flags so a deliberate channel switch is not refused.
+    /// </summary>
+    internal static (string Tool, string[] Args) PackageInstallCommand(
+        CliInstallKind kind, string packagePath, bool downgrade)
+    {
+        if (kind == CliInstallKind.Rpm)
+        {
+            if (ToolExists("/usr/bin/dnf"))
+            {
+                return downgrade
+                    ? ("/usr/bin/dnf", ["downgrade", "-y", packagePath])
+                    : ("/usr/bin/dnf", [PackageInstallVerb, "-y", packagePath]);
+            }
+
+            if (ToolExists("/usr/bin/yum"))
+            {
+                return downgrade
+                    ? ("/usr/bin/yum", ["downgrade", "-y", packagePath])
+                    : ("/usr/bin/yum", [PackageInstallVerb, "-y", packagePath]);
+            }
+
+            if (ToolExists("/usr/bin/zypper"))
+            {
+                return ("/usr/bin/zypper",
+                    ["--non-interactive", PackageInstallVerb, "--oldpackage", "--allow-unsigned-rpm", packagePath]);
+            }
+
+            return ("/usr/bin/rpm", ["-Uvh", "--oldpackage", packagePath]);
+        }
+
+        if (ToolExists("/usr/bin/apt-get"))
+        {
+            // --allow-downgrades is a no-op for an upgrade, so it is always safe to pass.
+            return ("/usr/bin/apt-get", [PackageInstallVerb, "-y", "--allow-downgrades", packagePath]);
+        }
+
+        return ("/usr/bin/dpkg", ["-i", packagePath]);
+    }
+
+    private static int RunElevated(string tool, string[] args)
+    {
+        try
+        {
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = tool,
+                UseShellExecute = false,
+            };
+            foreach (var arg in args)
+                info.ArgumentList.Add(arg);
+
+            // The CLI has a terminal, so an interactive sudo can prompt here.
+            if (Environment.UserName != "root" && File.Exists("/usr/bin/sudo"))
+            {
+                info.ArgumentList.Clear();
+                info.FileName = "/usr/bin/sudo";
+                info.ArgumentList.Add(tool);
+                foreach (var arg in args)
+                    info.ArgumentList.Add(arg);
+            }
+
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return 1;
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        catch (Exception ex)
+        {
+            AsyncConsole.WriteError($"Could not run {tool}: {ex.Message}");
+            return 1;
+        }
+    }
+
+    /// <summary>Bounces an installed <c>titanium service</c> so it runs the new binary.</summary>
+    internal static void RestartServiceIfInstalled()
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux() || !File.Exists("/etc/systemd/system/titanium.service"))
+                return;
+
+            var info = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "/usr/bin/systemctl",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            info.ArgumentList.Add("restart");
+            info.ArgumentList.Add("titanium.service");
+            using var process = System.Diagnostics.Process.Start(info);
+            if (process is null)
+                return;
+            process.WaitForExit(20_000);
+            AsyncConsole.WriteLine(process.ExitCode == 0
+                ? "Restarted the titanium service."
+                : "Could not restart the titanium service; run: sudo systemctl restart titanium");
+        }
+        catch
+        {
+            // best-effort
+        }
+    }
 }
 
 /// <summary>Detached helper that replaces the CLI install after this process exits.</summary>
@@ -1034,8 +1382,24 @@ internal static class CliUpdateApplyHelper
         {
             sb.AppendLine("$idDir = Split-Path -Parent $identityPath");
             sb.AppendLine("if ($idDir) { New-Item -ItemType Directory -Force -Path $idDir | Out-Null }");
-            sb.AppendLine(
-                $"Set-Content -LiteralPath $identityPath -Value '{{\"tag\":\"{EscapePs(version)}\",\"channel\":\"{EscapePs(channel)}\"}}' -Encoding utf8");
+            // Keep license acceptance across an app update. Replacing the file used to drop it,
+            // which asked for Plus again and reprinted the CLI notice after every upgrade.
+            sb.AppendLine($"$tag = '{EscapePs(version)}'");
+            sb.AppendLine($"$channel = '{EscapePs(channel)}'");
+            sb.AppendLine("$plus = $null");
+            sb.AppendLine("$cli = $null");
+            sb.AppendLine("if (Test-Path -LiteralPath $identityPath) {");
+            sb.AppendLine("  try {");
+            sb.AppendLine("    $prev = Get-Content -LiteralPath $identityPath -Raw | ConvertFrom-Json");
+            sb.AppendLine("    if ($prev.plusLicenseVersion) { $plus = [string]$prev.plusLicenseVersion }");
+            sb.AppendLine("    if ($prev.cliLicenseVersion) { $cli = [string]$prev.cliLicenseVersion }");
+            sb.AppendLine("  } catch { }");
+            sb.AppendLine("}");
+            sb.AppendLine("$json = '{\"tag\":\"' + $tag + '\",\"channel\":\"' + $channel + '\"'");
+            sb.AppendLine("if ($plus) { $json += ',\"plusLicenseVersion\":\"' + $plus + '\"' }");
+            sb.AppendLine("if ($cli) { $json += ',\"cliLicenseVersion\":\"' + $cli + '\"' }");
+            sb.AppendLine("$json += '}'");
+            sb.AppendLine("Set-Content -LiteralPath $identityPath -Value $json -Encoding utf8");
         }
 
         sb.AppendLine($"Write-Host 'Updated to {EscapePs(version)} ({EscapePs(channel)}).'");
@@ -1086,6 +1450,9 @@ internal static class CliUpdateApplyHelper
         sb.AppendLine($"package={BashQuote(zipPath)}");
         sb.AppendLine($"install_dir={BashQuote(installDir)}");
         sb.AppendLine($"relaunch={BashQuote(relaunchPath)}");
+        // Single-quoted so a version or channel that contains $(...) or backticks is data.
+        sb.AppendLine($"release_version={BashQuote(version)}");
+        sb.AppendLine($"release_channel={BashQuote(channel)}");
         if (!string.IsNullOrEmpty(donePath))
         {
             sb.AppendLine($"done_path={BashQuote(donePath)}");
@@ -1135,11 +1502,47 @@ internal static class CliUpdateApplyHelper
         if (!string.IsNullOrEmpty(identityPath))
         {
             sb.AppendLine("mkdir -p \"$(dirname \"$identity_path\")\"");
-            sb.AppendLine(
-                $"printf '%s\\n' '{{\"tag\":\"{version}\",\"channel\":\"{channel}\"}}' >\"$identity_path\"");
+            // Keep license acceptance across an app update. Replacing the file used to drop it.
+            sb.AppendLine("plus_ver=\"\"");
+            sb.AppendLine("cli_ver=\"\"");
+            sb.AppendLine("if [[ -f \"$identity_path\" ]]; then");
+            sb.AppendLine("  plus_ver=$(sed -n 's/.*\"plusLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
+            sb.AppendLine("  cli_ver=$(sed -n 's/.*\"cliLicenseVersion\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$identity_path\" | head -n 1 || true)");
+            sb.AppendLine("fi");
+            // Tag and channel are serialized in C# and passed as one single-quoted word.
+            sb.AppendLine($"base_json={BashQuote(SerializeIdentityBase(version, channel))}");
+            sb.AppendLine("json_escape() {");
+            sb.AppendLine("  local s=$1 out=\"\" i c");
+            sb.AppendLine("  for ((i=0; i<${#s}; i++)); do");
+            sb.AppendLine("    c=${s:i:1}");
+            sb.AppendLine("    case \"$c\" in");
+            sb.AppendLine("      \\\\) out+='\\\\' ;;");
+            sb.AppendLine("      \\\") out+='\\\"' ;;");
+            sb.AppendLine("      $'\\n') out+='\\n' ;;");
+            sb.AppendLine("      $'\\r') out+='\\r' ;;");
+            sb.AppendLine("      $'\\t') out+='\\t' ;;");
+            sb.AppendLine("      *) out+=\"$c\" ;;");
+            sb.AppendLine("    esac");
+            sb.AppendLine("  done");
+            sb.AppendLine("  printf '%s' \"$out\"");
+            sb.AppendLine("}");
+            // Shell-quote the values read back so $(...) and backticks stay data.
+            sb.AppendLine("plus_quoted=$(printf '%q' \"$plus_ver\")");
+            sb.AppendLine("cli_quoted=$(printf '%q' \"$cli_ver\")");
+            sb.AppendLine("{");
+            sb.AppendLine("  printf '%s' \"${base_json%?}\"");
+            sb.AppendLine("  if [[ -n \"$plus_ver\" ]]; then");
+            sb.AppendLine("    printf ',\"plusLicenseVersion\":\"%s\"' \"$(json_escape \"$plus_ver\")\"");
+            sb.AppendLine("  fi");
+            sb.AppendLine("  if [[ -n \"$cli_ver\" ]]; then");
+            sb.AppendLine("    printf ',\"cliLicenseVersion\":\"%s\"' \"$(json_escape \"$cli_ver\")\"");
+            sb.AppendLine("  fi");
+            sb.AppendLine("  printf '}\\n'");
+            sb.AppendLine("} >\"$identity_path\"");
+            sb.AppendLine(": \"$plus_quoted\" \"$cli_quoted\"");
         }
 
-        sb.AppendLine($"echo 'Updated to {version} ({channel}).'");
+        sb.AppendLine("printf 'Updated to %s (%s).\\n' \"$release_version\" \"$release_channel\"");
         sb.AppendLine("relaunch_rc=0");
         sb.AppendLine("if [[ -x \"$relaunch\" ]]; then");
         sb.AppendLine("  set +e");
@@ -1150,7 +1553,7 @@ internal static class CliUpdateApplyHelper
         if (!string.IsNullOrEmpty(donePath))
         {
             sb.AppendLine(
-                $"printf 'ok version={version} relaunch_rc=%s\\n' \"$relaunch_rc\" >\"$done_path\"");
+                "printf 'ok version=%s relaunch_rc=%s\\n' \"$release_version\" \"$relaunch_rc\" >\"$done_path\"");
         }
 
         return sb.ToString();
@@ -1160,6 +1563,22 @@ internal static class CliUpdateApplyHelper
 
     private static string BashQuote(string value) =>
         "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+    /// <summary>Compact identity JSON for tag and channel. License fields are appended by the shell.</summary>
+    private static string SerializeIdentityBase(string version, string channel)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("tag", version);
+            writer.WriteString("channel", channel);
+            writer.WriteEndObject();
+            writer.Flush();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
 }
 
 internal sealed class UpdateFeedClient

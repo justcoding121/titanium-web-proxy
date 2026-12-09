@@ -122,8 +122,11 @@ internal sealed class QuicHttp3OriginServer : IAsyncDisposable
         {
             if (cur is SocketException se &&
                 (se.SocketErrorCode == SocketError.AddressAlreadyInUse
-                 || se.NativeErrorCode is 10048 or 98))
+                 || se.SocketErrorCode == SocketError.AccessDenied
+                 || se.NativeErrorCode is 10048 or 98 or 10013 or 13))
+            {
                 return true;
+            }
         }
 
         return false;

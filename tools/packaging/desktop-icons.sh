@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared file-icon helpers for Inspector (desktop) and CLI (exe / AppImage).
+# Shared file-icon helpers for Inspector (desktop) and the Windows CLI exe icon.
 # Sourced by install/build scripts — not meant to be run standalone.
 #
 # Prebuilt assets live in tools/packaging/icons/ (committed). Fallbacks:

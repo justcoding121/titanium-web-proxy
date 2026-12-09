@@ -87,6 +87,25 @@ function Invoke-Enforce {
     return 0
 }
 
+function Restore-CallerLifecycleEnforce {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    if ([string]::IsNullOrEmpty($CallerEnforce)) {
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+    } else {
+        $env:LIFECYCLE_ENFORCE = $CallerEnforce
+    }
+}
+
+function Assert-LifecycleEnforceMatchesCaller {
+    param([AllowEmptyString()][string]$CallerEnforce)
+    $now = $env:LIFECYCLE_ENFORCE
+    $nowEmpty = [string]::IsNullOrEmpty($now)
+    $wantEmpty = [string]::IsNullOrEmpty($CallerEnforce)
+    if ($nowEmpty -ne $wantEmpty -or (-not $nowEmpty -and $now -ne $CallerEnforce)) {
+        throw "self-test: LIFECYCLE_ENFORCE is '$now' after restore; caller had '$CallerEnforce'"
+    }
+}
+
 function Invoke-EnforceSelfTest {
     # Same in-process hazard as invoke-leg.ps1: this file is sometimes called
     # from a step that still needs LIFECYCLE_ENFORCE after the self-test.
@@ -117,18 +136,23 @@ function Invoke-EnforceSelfTest {
         $hardLog = Join-Path $root 'logs\self-test-hard.log'
         if (-not (Test-Path $hardLog)) { throw 'self-test: expected persisted hard-fail log' }
 
+        # A forgotten clear must fail the restore check. The old guard set the
+        # variable to true and then asserted it was true, so this stayed green.
+        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
+        $mutationFailed = $false
+        try {
+            Assert-LifecycleEnforceMatchesCaller -CallerEnforce 'true'
+        } catch {
+            if ($_.Exception.Message -notmatch 'after restore') { throw }
+            $mutationFailed = $true
+        }
+        if (-not $mutationFailed) { throw 'self-test: clearing LIFECYCLE_ENFORCE stayed green' }
+
         Write-Host 'enforce self-test ok'
     } finally {
-        $env:LIFECYCLE_ENFORCE = 'true'
+        Restore-CallerLifecycleEnforce -CallerEnforce $callerEnforce
     }
-    if ($env:LIFECYCLE_ENFORCE -ne 'true') {
-        throw 'self-test: cleared LIFECYCLE_ENFORCE for the caller'
-    }
-    if ([string]::IsNullOrEmpty($callerEnforce)) {
-        Remove-Item Env:LIFECYCLE_ENFORCE -ErrorAction SilentlyContinue
-    } else {
-        $env:LIFECYCLE_ENFORCE = $callerEnforce
-    }
+    Assert-LifecycleEnforceMatchesCaller -CallerEnforce $callerEnforce
 }
 
 $argv = @($args)

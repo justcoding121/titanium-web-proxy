@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Titanium.Web.Proxy.Http3;
@@ -515,6 +516,7 @@ internal static class QuicHttp3LoadGenerator
             {
                 ApplicationProtocols = [SslApplicationProtocol.Http3],
                 TargetHost = sniHost,
+                EnabledSslProtocols = SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true
             }
         };

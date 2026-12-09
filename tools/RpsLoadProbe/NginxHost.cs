@@ -446,7 +446,7 @@ internal sealed class NginxHost : IDisposable
                         listen 127.0.0.1:{{port}} ssl reuseport;
                         ssl_certificate {{certDest}};
                         ssl_certificate_key {{keyDest}};
-                        ssl_protocols TLSv1.2 TLSv1.3;
+                        ssl_protocols TLSv1.3;
                         location /ws {
                             proxy_http_version 1.1;
                             proxy_set_header Upgrade $http_upgrade;
@@ -511,7 +511,7 @@ internal sealed class NginxHost : IDisposable
                         {{listenAndHttp2}}
                         ssl_certificate {{certDest}};
                         ssl_certificate_key {{keyDest}};
-                        ssl_protocols TLSv1.2 TLSv1.3;
+                        ssl_protocols TLSv1.3;
                         location / {
                             proxy_http_version 1.1;
                             proxy_set_header Connection "";
@@ -561,7 +561,7 @@ internal sealed class NginxHost : IDisposable
                         {{listenAndHttp2}}
                         ssl_certificate {{certDest}};
                         ssl_certificate_key {{keyDest}};
-                        ssl_protocols TLSv1.2 TLSv1.3;
+                        ssl_protocols TLSv1.3;
                         location / {
                             grpc_pass grpcs://127.0.0.1:{{originHttpsPort}};
                             grpc_ssl_verify off;
@@ -754,7 +754,7 @@ internal sealed class NginxHost : IDisposable
                         listen 127.0.0.1:{{port}} ssl reuseport;
                         ssl_certificate {{certDest}};
                         ssl_certificate_key {{keyDest}};
-                        ssl_protocols TLSv1.2 TLSv1.3;
+                        ssl_protocols TLSv1.3;
                         {{HttpsOriginProxyLocations().Trim()}}
                     }
                 }
@@ -801,7 +801,7 @@ internal sealed class NginxHost : IDisposable
                         {{listenAndHttp2}}
                         ssl_certificate {{certDest}};
                         ssl_certificate_key {{keyDest}};
-                        ssl_protocols TLSv1.2 TLSv1.3;
+                        ssl_protocols TLSv1.3;
                         {{HttpsOriginProxyLocationOnly().Trim()}}
                     }
                 }

@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using Titanium.Cli.Config;
 
 namespace Titanium.Cli.Updates;
 
@@ -20,14 +21,48 @@ internal static partial class UpdateCommand
     /// </summary>
     internal static int RemovePlus(string? installDir = null)
     {
+        // Linux installs Plus into the plugin directory; an older build put it beside the CLI,
+        // so clear both. A caller-supplied directory (tests) replaces the whole list.
+        if (string.IsNullOrWhiteSpace(installDir) && PlusPaths.IsLinux)
+        {
+            var withPlus = PlusPaths.SearchDirectories()
+                .Where(d => File.Exists(Path.Combine(d, PlusFileListName))
+                            || (Directory.Exists(d) && Directory.EnumerateFiles(d, "Titanium.Plus*.dll").Any()))
+                .ToList();
+            if (withPlus.Count == 0)
+            {
+                AsyncConsole.WriteLine("Plus is not installed on this system (nothing to remove).");
+                return 0;
+            }
+
+            var rc = 0;
+            foreach (var directory in withPlus)
+                rc |= RemovePlusCore(directory, announceWhenEmpty: false);
+
+            // Only say what really happened: this used to print "nothing to remove" right after
+            // deleting Plus, because it ran unconditionally.
+            return rc;
+        }
+
         var dir = string.IsNullOrWhiteSpace(installDir)
             ? AppContext.BaseDirectory
             : installDir;
-        dir = Path.GetFullPath(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        return RemovePlusCore(dir, announceWhenEmpty: true);
+    }
+
+    private static int RemovePlusCore(string installDir, bool announceWhenEmpty)
+    {
+        var dir = Path.GetFullPath(
+            installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (!Directory.Exists(dir))
         {
-            AsyncConsole.WriteError("Plus remove failed: install directory was not found.");
-            return 1;
+            if (announceWhenEmpty)
+            {
+                AsyncConsole.WriteError("Plus remove failed: install directory was not found.");
+                return 1;
+            }
+
+            return 0;
         }
 
         try

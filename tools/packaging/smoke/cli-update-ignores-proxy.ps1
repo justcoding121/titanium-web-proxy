@@ -246,7 +246,7 @@ try {
     $env:TITANIUM_UPDATE_FEED = "http://127.0.0.1:$feedPort/release-manifest.json"
 
     $updateArgs = @('update', '--channel', 'beta')
-    if ($Plus) { $updateArgs = @('update', '--plus', '--channel', 'beta') }
+    if ($Plus) { $updateArgs = @('update', '--plus', '--accept-license', '--channel', 'beta') }
 
     $applyDir = Join-Path $env:TEMP 'TitaniumCli-update'
     if (Test-Path $applyDir) { Remove-Item $applyDir -Recurse -Force -ErrorAction SilentlyContinue }

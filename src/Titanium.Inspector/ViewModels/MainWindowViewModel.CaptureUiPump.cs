@@ -40,8 +40,15 @@ public sealed partial class MainWindowViewModel
     /// <summary>Rows dropped because the grid fell more than <see cref="CaptureUiBacklogCap"/> behind.</summary>
     internal long CaptureUiRowsDropped => Interlocked.Read(ref _captureUiRowsDropped);
 
+    /// <summary>
+    /// True when captures can be published straight from the caller. Without an Application there is
+    /// no pacing and no dispatcher to post to; reading Dispatcher.UIThread here would create one on
+    /// the calling thread and cache it process-wide, breaking a headless session started later.
+    /// </summary>
     private static bool CaptureUiIsSynchronous =>
-        !CaptureUiGovernor.IsPacingActive || Dispatcher.UIThread.CheckAccess();
+        Application.Current is null
+        || !CaptureUiGovernor.IsPacingActive
+        || Dispatcher.UIThread.CheckAccess();
 
     private void EnqueueCapturedBatch(IReadOnlyList<SessionSnapshot> batch)
     {
@@ -94,8 +101,18 @@ public sealed partial class MainWindowViewModel
             TaskScheduler.Default);
     }
 
-    private void PostCaptureUiFlush() =>
+    private void PostCaptureUiFlush()
+    {
+        // No Application means nothing will pump the UI queue; schedule the flush directly rather
+        // than latch a dispatcher onto this thread (see CaptureUiIsSynchronous).
+        if (Application.Current is null)
+        {
+            RunScheduledCaptureUiFlush();
+            return;
+        }
+
         Dispatcher.UIThread.Post(RunScheduledCaptureUiFlush, DispatcherPriority.Background);
+    }
 
     private void RunScheduledCaptureUiFlush()
     {

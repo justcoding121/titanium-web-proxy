@@ -22,7 +22,7 @@ Vendored proto license: Apache-2.0 (same as upstream data-plane API). The Titani
 
 - Field numbers and messages are **trimmed** for the supported subset; this is not a full data-plane-api vendoring yet.
 - Wire interop with standard ADS control planes is the goal; today tests use a **fake ADS** server with the same trimmed messages.
-- See `FEASIBILITY.md` for the supported-field contract and follow-up to import full upstream files via `Grpc.Tools`.
+- The supported-field contract is the v1 list documented on the xDS page of the public docs site. Follow-up work imports the full upstream files via `Grpc.Tools`.
 
 ## Build size (informational)
 

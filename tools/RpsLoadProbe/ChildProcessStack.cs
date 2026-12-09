@@ -285,6 +285,20 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         {
             [LoopbackCertificateAuthority.CertDirEnvironmentVariable] = certDir
         };
+        // The probe is a test host: it must never add or remove a root through Windows CryptUI, and
+        // suppressing the interactive root-store mutations is also what enables
+        // CertificateManager's post-run scrub of CurrentUser\My and \CA. Without this every proxy
+        // child leaves a `CN=Titanium RPS LoadProbe Root CA` copy behind; after enough runs the
+        // store holds dozens of same-subject roots and X509Chain.Build starts throwing
+        // "An unknown chain building error", which fails every TLS arm for the measured proxy and
+        // its peer alike. CI and GITHUB_ACTIONS already imply this; a local run does not.
+        env["TITANIUM_SKIP_ROOT_STORE_UI"] = "1";
+        // SKIP is what QuicListenPolicy treats as "developer test host" on Windows, and a
+        // proxy child has no BeforeListen callback, so it would skip the QUIC listen and
+        // leave every local H3 arm at 100% "unreachable host" while YARP (Kestrel) still
+        // listens. CI sets both variables. ALLOW keeps the listen; the probe is started as
+        // `dotnet RpsLoadProbe.dll` so the existing dotnet.exe UDP firewall rule covers it.
+        env["TITANIUM_ALLOW_WILDCARD_BIND_TESTS"] = "1";
         if (enableHttpInterception || mutateHttpInterception
             || string.Equals(Environment.GetEnvironmentVariable("TWP_RPS_HTTP_INTERCEPTION"), "1",
                 StringComparison.Ordinal))

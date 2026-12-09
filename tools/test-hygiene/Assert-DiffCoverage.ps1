@@ -28,8 +28,11 @@ if ([string]::IsNullOrWhiteSpace($BaseRef)) {
 
 $diff = git diff --unified=0 "origin/$BaseRef...HEAD" -- '*.cs'
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "git diff could not see origin/$BaseRef. Fetch the base branch before this script."
-    exit 0
+    # Exiting 0 here hid a real failure: a shallow checkout has no merge base, so the three-dot diff
+    # cannot be computed at all - and the caller read that as "nothing to measure" instead of "the gate
+    # never ran". Say so and fail, so the workflow has to provide usable history.
+    Write-Host "::error::git diff could not compute origin/$BaseRef...HEAD (no merge base?). Deepen the checkout before this script."
+    exit 1
 }
 
 $changed = @{}
@@ -75,12 +78,20 @@ if ($changed.Count -eq 0) {
 [xml]$doc = Get-Content -LiteralPath $CoverageXml
 
 # VS coverage XML: //source_file[@id]/path and //range[@source_id].
+# Ids are per-module, not global: the merge can emit the SAME id for different paths
+# (observed: id 357 for both BoundedBodyPipe.cs and a test file). A plain hashtable keeps whichever
+# row it sees last, which silently points a file's ranges at the wrong path and makes diff coverage
+# read 0% for every changed file. Keep every path per id and match against all of them.
 $sourcesById = @{}
 foreach ($source in @($doc.SelectNodes('//source_file'))) {
     $id = [string]$source.id
     $path = ([string]$source.path) -replace '\\', '/'
-    if ($id -and $path) {
-        $sourcesById[$id] = $path
+    if (-not $id -or -not $path) { continue }
+    if (-not $sourcesById.ContainsKey($id)) {
+        $sourcesById[$id] = New-Object System.Collections.Generic.List[string]
+    }
+    if (-not $sourcesById[$id].Contains($path)) {
+        $sourcesById[$id].Add($path)
     }
 }
 
@@ -99,14 +110,17 @@ function Find-SourceIds([string]$repoPath) {
     $normalized = $repoPath.TrimStart('./')
     $fileName = [System.IO.Path]::GetFileName($normalized)
     foreach ($entry in $sourcesById.GetEnumerator()) {
-        $coveragePath = $entry.Value
-        if ($coveragePath.EndsWith($normalized, [StringComparison]::OrdinalIgnoreCase) -or
-            $coveragePath.EndsWith('/' + $normalized, [StringComparison]::OrdinalIgnoreCase) -or
-            ($fileName -and (
-                $coveragePath.EndsWith('/' + $fileName, [StringComparison]::OrdinalIgnoreCase) -or
-                $coveragePath.EndsWith('\' + $fileName, [StringComparison]::OrdinalIgnoreCase) -or
-                $coveragePath.Equals($fileName, [StringComparison]::OrdinalIgnoreCase)))) {
-            $ids.Add($entry.Key)
+        # A merged XML can reuse one id for several paths, so match any of them.
+        foreach ($coveragePath in $entry.Value) {
+            if ($coveragePath.EndsWith($normalized, [StringComparison]::OrdinalIgnoreCase) -or
+                $coveragePath.EndsWith('/' + $normalized, [StringComparison]::OrdinalIgnoreCase) -or
+                ($fileName -and (
+                    $coveragePath.EndsWith('/' + $fileName, [StringComparison]::OrdinalIgnoreCase) -or
+                    $coveragePath.EndsWith('\' + $fileName, [StringComparison]::OrdinalIgnoreCase) -or
+                    $coveragePath.Equals($fileName, [StringComparison]::OrdinalIgnoreCase)))) {
+                if (-not $ids.Contains($entry.Key)) { $ids.Add($entry.Key) }
+                break
+            }
         }
     }
     return ,$ids.ToArray()

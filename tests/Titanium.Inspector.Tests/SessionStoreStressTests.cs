@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Quic;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
@@ -131,6 +132,10 @@ public class SessionStoreStressTests
                     try
                     {
                         ctx.Response.StatusCode = 200;
+                        // HTTP/1.1 keep-alive is what lets the proxy pool this socket. Closing
+                        // without it (Connection: close / HTTP.sys DISCONNECT) turns every
+                        // capture into a new TIME_WAIT pair.
+                        ctx.Response.KeepAlive = true;
                         ctx.Response.ContentLength64 = payloadBytes.Length;
                         await ctx.Response.OutputStream.WriteAsync(payloadBytes, originCts.Token);
                         ctx.Response.Close();
@@ -165,16 +170,22 @@ public class SessionStoreStressTests
             Assert.IsTrue(InterceptionService.IsHttp3Supported);
 
             const int requests = 800;
+            // One in-flight HTTP/1.1 request per socket. An uncapped WhenAll therefore
+            // opens a client socket and an upstream socket per capture. On Windows that
+            // burst fails in ConnectAsync with WSAENOBUFS (10055) once ephemeral ports
+            // or socket buffers run out. The cap keeps these 800 captures on a reused pool.
+            const int maxConnectionsPerServer = 16;
             using var handler = new HttpClientHandler
             {
                 Proxy = new WebProxy($"http://127.0.0.1:{interception.BoundPort}"),
                 UseProxy = true,
+                MaxConnectionsPerServer = maxConnectionsPerServer,
             };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
 
             var tasks = Enumerable.Range(0, requests).Select(async i =>
             {
-                using var resp = await http.GetAsync($"http://127.0.0.1:{originPort}/r/{i}");
+                using var resp = await http.GetAsync($"http://127.0.0.1:{originPort}/r/{i}", originCts.Token);
                 resp.EnsureSuccessStatusCode();
             });
             await Task.WhenAll(tasks);
@@ -189,6 +200,15 @@ public class SessionStoreStressTests
             await store.FlushSpillAsync();
             Assert.IsTrue(store.Count > 0, "Store should contain captured sessions");
             Assert.IsTrue(store.Count <= 200, $"Store count {store.Count} should respect MaxSessionsInMemory");
+
+            // Pools are still open: client→proxy plus proxy→origin. A fresh socket per
+            // request would still be in TIME_WAIT here (hundreds, not a handful).
+            var liveSockets = CountTcpSocketsOnPort(interception.BoundPort) + CountTcpSocketsOnPort(originPort);
+            const int socketBudget = maxConnectionsPerServer * 4;
+            Assert.IsTrue(liveSockets > 0, "Pooled client and origin sockets should still be open");
+            Assert.IsTrue(liveSockets <= socketBudget,
+                $"Keep-alive should bound sockets to {socketBudget}, saw {liveSockets}");
+
             interception.Stop();
         }
         finally
@@ -382,6 +402,20 @@ public class SessionStoreStressTests
 
             TryDeleteDir(dir);
         }
+    }
+
+    private static int CountTcpSocketsOnPort(int port)
+    {
+        var sockets = 0;
+        foreach (var row in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections())
+        {
+            if (row.LocalEndPoint.Port == port || row.RemoteEndPoint.Port == port)
+            {
+                sockets++;
+            }
+        }
+
+        return sockets;
     }
 
     private static void TryDeleteDir(string dir)

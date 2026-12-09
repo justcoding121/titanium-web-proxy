@@ -3,8 +3,10 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Cli.Config;
 using Titanium.Cli.Http3;
 using Titanium.Cli.Updates;
+using Titanium.Web.Proxy.Abstractions.Updates;
 
 namespace Titanium.Cli.Tests;
 
@@ -18,6 +20,10 @@ public class VersionAndUpdateCommandBehaviorTests
 {
     private const string FeedEnv = "TITANIUM_UPDATE_FEED";
     private const string ChannelEnv = "TITANIUM_UPDATE_CHANNEL";
+
+    /// <summary>Production probe, restored after a test forces a deb or rpm install.</summary>
+    private static readonly Func<string, bool> DefaultPackageOwnedProbe =
+        CliInstallKindDetector.PackageOwnedProbeForTests;
 
     private string? _previousFeed;
     private string? _previousChannel;
@@ -35,6 +41,16 @@ public class VersionAndUpdateCommandBehaviorTests
     {
         Environment.SetEnvironmentVariable(FeedEnv, _previousFeed);
         Environment.SetEnvironmentVariable(ChannelEnv, _previousChannel);
+        CliInstallKindDetector.BaseDirectoryForTests = null;
+        CliInstallKindDetector.IsLinuxForTests = null;
+        CliInstallKindDetector.PackageOwnedProbeForTests = DefaultPackageOwnedProbe;
+        CliLicenseNotice.IdentityPathForTests = null;
+        CliLicenseNotice.ResetRecordFailureForTests();
+        PlusPaths.HomeForTests = null;
+        PlusPaths.XdgDataHomeForTests = null;
+        PlusPaths.IsRootForTests = null;
+        PlusPaths.IsLinuxForTests = null;
+        UpdateCommand.PackageToolExistsForTests = null;
     }
 
     // Bug class: `version` without --check hits the network or exits non-zero; component versions go missing.
@@ -377,10 +393,26 @@ public class VersionAndUpdateCommandBehaviorTests
         }
     }
 
-    // Bug class: a 404 on the asset URL surfaces as an unhandled exception.
+    // Bug class: a 404 on the asset URL surfaces as an unhandled exception, and a manifest with
+    // no digest must be refused up front rather than reported as a download failure.
     [TestMethod]
     [Timeout(30000)]
     public async Task Update_WhenCliAssetIsMissing_ReportsDownloadFailure()
+    {
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", ManifestWithCli(feed.Url("/missing.zip"), new string('0', 64)));
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "Download failed");
+    }
+
+    // Bug class: a manifest without a digest used to look like a network failure.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenCliAssetHasNoChecksum_RefusesBeforeDownloading()
     {
         await using var feed = await FeedServer.StartAsync();
         feed.Json("/feed.json", ManifestWithCli(feed.Url("/missing.zip"), null));
@@ -389,7 +421,33 @@ public class VersionAndUpdateCommandBehaviorTests
         var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
 
         Assert.AreEqual(1, code);
-        StringAssert.Contains(stderr, "Download failed");
+        StringAssert.Contains(stderr, "has no SHA256 checksum");
+        Assert.IsFalse(stderr.Contains("Download failed", StringComparison.Ordinal),
+            "a missing digest is a metadata problem, not a download failure: " + stderr);
+    }
+
+    // Bug class: a deb install must refuse an unverifiable package before apt runs.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenDebInstallHasNoChecksum_RefusesBeforeInstalling()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = kind => kind == "deb";
+
+        await using var feed = await FeedServer.StartAsync();
+        var rid = Http3DepsCommand.SuggestRid();
+        feed.Json(
+            "/feed.json",
+            "{\"version\":\"99.0.0\",\"products\":{\"cli\":{\"assets\":{\""
+            + rid + ".deb\":{\"url\":\"" + feed.Url("/missing.deb") + "\"}}}}}");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "has no SHA256 checksum");
+        Assert.IsFalse(stderr.Contains("sudo", StringComparison.Ordinal), stderr);
     }
 
     // Bug class: `update --plus` against a feed without Plus tries to install nothing and exits 0.
@@ -403,11 +461,205 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", manifest);
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "No Plus package on channel stable");
         StringAssert.Contains(stdout, "Checking Plus updates (stable)");
+    }
+
+    // Bug class: a missing Plus package was reported only after the license refusal, so a script
+    // without --accept-license never saw why the feed could not be installed.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UpdatePlus_WhenFeedHasNoPlusPackage_ReportsThatBeforeTheLicenseGate()
+    {
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", """{"version":"99.0.0","products":{"plus":{"version":"99.0.0"}}}""");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "No Plus package on channel stable");
+        Assert.IsFalse(stderr.Contains("requires agreement", StringComparison.Ordinal), stderr);
+        Assert.IsFalse(stdout.Contains("[y/N]", StringComparison.Ordinal), stdout);
+    }
+
+    // Bug class: accepting the terms while Plus was already current returned success and forgot the acceptance.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UpdatePlus_WhenAlreadyCurrent_RecordsLicenseAcceptance()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "twp-plus-current-" + Guid.NewGuid().ToString("N"));
+        var identity = Path.Combine(root, "installed-release.json");
+        Directory.CreateDirectory(root);
+        try
+        {
+            PlusPaths.HomeForTests = root;
+            PlusPaths.IsLinuxForTests = true;
+            PlusPaths.IsRootForTests = false;
+            var plugin = PlusPaths.Directory();
+            Directory.CreateDirectory(plugin);
+            File.Copy(typeof(PlusLicense).Assembly.Location, Path.Combine(plugin, "Titanium.Plus.dll"), overwrite: true);
+
+            var plusLocal = VersionCommand.TryGetLocalPlusVersion();
+            Assert.IsNotNull(plusLocal, "the staged DLL must be visible as the local Plus build");
+            var label = ReleaseVersion.ResolveLocalReleaseLabel(
+                plusLocal,
+                VersionCommand.TryGetLocalPlusInformationalVersion(),
+                null);
+
+            CliLicenseNotice.IdentityPathForTests = identity;
+            await using var feed = await FeedServer.StartAsync();
+            feed.Json(
+                "/feed.json",
+                "{\"version\":\"0.0.1\",\"products\":{\"plus\":{\"version\":\"" + label +
+                "\",\"bundle\":{\"url\":\"" + feed.Url("/plus.zip") + "\",\"sha256\":\"" +
+                new string('a', 64) + "\",\"size\":1}}}}");
+            Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+            var (code, stdout, stderr) = await RunAsync(() =>
+                UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
+
+            Assert.AreEqual(0, code, stderr + stdout);
+            StringAssert.Contains(stdout, "Plus is already");
+            Assert.IsTrue(PlusLicense.IsAccepted(identity), File.Exists(identity) ? File.ReadAllText(identity) : "missing identity");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    // Bug class: a failed download still wrote plusLicenseVersion, claiming terms were accepted for Plus that is not installed.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UpdatePlus_WhenDownloadFails_DoesNotRecordLicenseAcceptance()
+    {
+        if (VersionCommand.TryGetLocalPlusVersion() is not null)
+        {
+            Assert.Inconclusive("A Plus DLL sits beside the test host; the install path is not exercised here.");
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "twp-plus-norecord-" + Guid.NewGuid().ToString("N"));
+        var identity = Path.Combine(root, "installed-release.json");
+        Directory.CreateDirectory(root);
+        File.WriteAllText(identity, """{"tag":"1.2.3","channel":"stable"}""");
+        try
+        {
+            CliLicenseNotice.IdentityPathForTests = identity;
+            var bytes = Encoding.UTF8.GetBytes("bundle bytes");
+            await using var feed = await FeedServer.StartAsync();
+            feed.Bytes("/plus.zip", "application/zip", bytes);
+            feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), new string('f', 64), bytes.Length));
+            Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+            var (code, _, stderr) = await RunAsync(() =>
+                UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
+
+            Assert.AreEqual(1, code, stderr);
+            StringAssert.Contains(stderr, "SHA256 mismatch");
+            var text = File.ReadAllText(identity);
+            StringAssert.Contains(text, "1.2.3");
+            Assert.IsFalse(text.Contains("plusLicenseVersion", StringComparison.Ordinal), text);
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    // Bug class: a hung dpkg/rpm probe was treated as "not owned" and the zip was overlaid.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenPackageOwnershipIsUndecided_RefusesInsteadOfOverlaying()
+    {
+        CliInstallKindDetector.IsLinuxForTests = true;
+        CliInstallKindDetector.BaseDirectoryForTests = "/opt/titanium-cli";
+        CliInstallKindDetector.PackageOwnedProbeForTests = _ =>
+            throw new PackageOwnershipUndecidedException("dpkg-query");
+
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", """{"version":"99.0.0"}""");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "did not finish");
+        StringAssert.Contains(stderr, "Refusing to replace");
+        Assert.IsFalse(stdout.Contains("Downloading", StringComparison.Ordinal), stdout);
+    }
+
+    // Bug class: a winget/choco/brew install was overwritten with the feed zip, then the manager put the old files back.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Update_WhenInstallIsOwnedByAPackageManager_RefusesToReplaceFiles()
+    {
+        CliInstallKindDetector.BaseDirectoryForTests = "/tmp/chocolatey/lib/titanium-cli/tools";
+
+        await using var feed = await FeedServer.StartAsync();
+        feed.Json("/feed.json", """{"version":"99.0.0"}""");
+        Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update"]));
+
+        Assert.AreEqual(1, code);
+        StringAssert.Contains(stderr, "managed by chocolatey");
+        StringAssert.Contains(stderr, "choco upgrade titanium-cli");
+        Assert.IsFalse(stdout.Contains("Downloading", StringComparison.Ordinal), stdout);
+    }
+
+    // Bug class: a successful Plus update whose identity path cannot be created reported success and hid the write failure.
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task UpdatePlus_WhenAcceptanceCannotBeWritten_ReportsTheFailureAndStillSucceeds()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "twp-plus-record-" + Guid.NewGuid().ToString("N"));
+        var blocker = Path.Combine(root, "not-a-directory");
+        Directory.CreateDirectory(root);
+        File.WriteAllText(blocker, "x");
+        var identity = Path.Combine(blocker, "installed-release.json");
+        try
+        {
+            PlusPaths.HomeForTests = root;
+            PlusPaths.IsLinuxForTests = true;
+            PlusPaths.IsRootForTests = false;
+            var plugin = PlusPaths.Directory();
+            Directory.CreateDirectory(plugin);
+            File.Copy(
+                typeof(PlusLicense).Assembly.Location,
+                Path.Combine(plugin, "Titanium.Plus.dll"),
+                overwrite: true);
+
+            var plusLocal = VersionCommand.TryGetLocalPlusVersion();
+            Assert.IsNotNull(plusLocal);
+            var label = ReleaseVersion.ResolveLocalReleaseLabel(
+                plusLocal,
+                VersionCommand.TryGetLocalPlusInformationalVersion(),
+                null);
+
+            CliLicenseNotice.IdentityPathForTests = identity;
+            await using var feed = await FeedServer.StartAsync();
+            feed.Json(
+                "/feed.json",
+                "{\"version\":\"0.0.1\",\"products\":{\"plus\":{\"version\":\"" + label +
+                "\",\"bundle\":{\"url\":\"" + feed.Url("/plus.zip") + "\",\"sha256\":\"" +
+                new string('a', 64) + "\",\"size\":1}}}}");
+            Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
+
+            var (code, stdout, stderr) = await RunAsync(() =>
+                UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
+
+            Assert.AreEqual(0, code, stderr + stdout);
+            StringAssert.Contains(stderr, "Could not record the Plus license acceptance");
+            Assert.IsFalse(File.Exists(identity));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
     }
 
     // Bug class: a Plus bundle with a wrong checksum is extracted next to the CLI.
@@ -426,7 +678,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), new string('f', 64), bytes.Length));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, stdout, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "SHA256 mismatch — aborting Plus update.");
@@ -450,7 +702,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), Sha(bytes), bytes.Length + 7));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "Plus download size mismatch");
@@ -473,7 +725,7 @@ public class VersionAndUpdateCommandBehaviorTests
         feed.Json("/feed.json", ManifestWithPlusBundle(feed.Url("/plus.zip"), Sha(bytes), bytes.Length));
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreNotEqual(0, code, stderr);
         Assert.IsFalse(string.IsNullOrWhiteSpace(stderr), "the failure must be explained to the operator");
@@ -498,7 +750,7 @@ public class VersionAndUpdateCommandBehaviorTests
             + feed.Url("/Titanium.Plus.dll") + "\",\"sha256\":\"" + new string('1', 64) + "\"}}}}");
         Environment.SetEnvironmentVariable(FeedEnv, feed.Url("/feed.json"));
 
-        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus"]));
+        var (code, _, stderr) = await RunAsync(() => UpdateCommand.ExecuteAsync(["update", "--plus", "--accept-license"]));
 
         Assert.AreEqual(1, code);
         StringAssert.Contains(stderr, "SHA256 mismatch — aborting Plus update.");

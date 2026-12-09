@@ -11,8 +11,8 @@ Prefer the [Download](/download) page for buttons. This page is a short install 
 
 ## CLI (reverse proxy)
 
-1. [Download](/download) the CLI for your OS.
-2. Extract if needed so `titanium` (and `twp`) are on your PATH or in the current folder.
+1. [Download](/download) the CLI for your OS. On Linux, use `.deb` or `.rpm` for a system install, or the portable zip. AppImage, MSI, and DMG are Inspector desktop formats.
+2. Extract a zip if needed so `titanium` (and `twp`) are on your PATH or in the current folder.
 3. Create a config and run — see [Getting started](/docs/getting-started).
 
 **macOS optional:** if you use Homebrew, `brew tap justcoding121/titanium && brew install titanium`.
@@ -59,10 +59,68 @@ dotnet add package Titanium.Web.Proxy --prerelease
 
 ### Which Linux package?
 
-- Most Linux desktops and servers: **AppImage**, **`.deb`**, **`.rpm`**, or the regular Linux (64-bit) zip (`linux-x64`) or Linux (ARM) zip (`linux-arm64`).
-- **Alpine** and other musl containers: use the Alpine (64-bit) zip (`linux-musl-x64`) or Alpine (ARM) zip (`linux-musl-arm64`), not the regular Linux zip.
+**Requirements:** 64-bit x86 or ARM, a glibc-based distribution new enough for .NET 10, and X11 or XWayland for Inspector. Alpine and other musl systems use the musl zip.
+
+**Recommended: the installer.** It verifies the release signature, then installs into your home folder so the app appears in your application menu and updates work:
+
+```shell
+# Inspector
+curl -fsSL https://titaniumproxy.com/install.sh | sh
+
+# CLI
+curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- cli
+
+# Beta channel
+curl -fsSL https://titaniumproxy.com/install.sh | sh -s -- inspector --channel beta
+```
+
+Pick a package instead when you need system-wide install, dependency resolution, or fleet management. AppImage, MSI, and DMG are Inspector formats. The CLI ships:
+
+- **`.deb` / `.rpm`:** Debian, Ubuntu, Fedora, RHEL, openSUSE. Integrates with the system and has a proper uninstall hook.
+- **`linux-x64` / `linux-arm64` zip:** portable or scripted installs. This is also what `titanium update` uses for a directory install. `install.sh cli` verifies the signature and unpacks this zip.
+- **musl zip (`linux-musl-*`):** Alpine and containers. No AppImage is published for musl.
 - HTTP/3 support is bundled in the platform packages — see [HTTP/3](/docs/http3).
 - Lua / WASM scripting natives ship in the same CLI RID zip (and in the default glibc GHCR image). On musl, take the musl zip so both HTTP/3 and scripting natives match. Verify with `titanium scripting-deps status` — see [Scripting](/docs/scripting).
+
+### Running a downloaded AppImage
+
+A browser download does not keep the execute bit, so a double-click does nothing. Make it executable and run it once:
+
+```shell
+chmod +x TitaniumInspector-linux-x64.AppImage
+./TitaniumInspector-linux-x64.AppImage
+```
+
+Running an AppImage directly needs `fusermount` (package `fuse3` on Debian/Ubuntu). When Inspector starts, choose **Install** so it is added to your application menu; after that you can delete the downloaded file. The installer above does both steps for you and does not need FUSE.
+
+### Double-click did nothing, or "Disk Image Mounter" appeared
+
+Some desktops treat an AppImage as a disk image, and a downloaded file is not executable, so double-click silently does nothing. It is not a corrupt download. Run the two commands above, or use the installer.
+
+### Uninstall
+
+```shell
+titanium-inspector --uninstall              # remove the app, keep settings and captures
+titanium-inspector --uninstall --purge-data # also remove settings and captured sessions
+```
+
+This also clears the loopback system proxy and removes the Titanium root certificate from your browsers. Captured sessions live in `~/.cache/TitaniumInspector/session-cache` and survive reinstalling or updating. For a `.deb` / `.rpm` install, remove the package instead; the pre-remove script performs the same cleanup.
+
+**Help → Uninstall** exists in the app, but what it does depends on how Inspector was installed:
+
+| Install kind | Help → Uninstall |
+| --- | --- |
+| `.deb` / `.rpm` | Offers to remove the package for you behind a confirmation and a graphical password prompt. The package owns `/opt/titanium-inspector`, so deleting files directly would desync `dpkg`/`rpm` and the next upgrade would restore them — the package manager has to do it. Decline and it prints `sudo apt remove titanium-inspector` (or `sudo dnf remove titanium-inspector`) to run yourself. GNOME App Center does not list `.deb` packages, so it is not an alternative here. |
+| AppImage / zip installed to your home folder | Runs the uninstall directly — no terminal needed. |
+| AppImage you never installed | Also runs the uninstall. It clears the system proxy and the menu entry the app registered on first launch, then asks you to delete the downloaded file yourself. |
+
+So the one case that needs a command is a `.deb` / `.rpm` install, and that is deliberate: the package manager, not the app, has to own that removal.
+
+### Updates
+
+Help → Check for updates works for every Inspector install kind. An AppImage replaces itself in place when its folder is writable, a deb/rpm install goes through your package manager and may ask for your password, and a zip install unpacks over itself. `titanium update` updates a CLI `.deb` or `.rpm` through the package manager and overlays a `.zip` install in place. The CLI does not ship an AppImage.
+
+No install kind requires a typed command to update: deb and rpm raise a graphical password prompt (`pkexec`) and finish on their own, and AppImage/zip need no prompt unless the AppImage's folder is read-only.
 
 ### Trust / publisher
 

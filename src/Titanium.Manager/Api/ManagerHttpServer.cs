@@ -128,7 +128,11 @@ internal sealed class ManagerHttpServer : IAsyncDisposable
                 return;
             }
 
-            task = Task.Run(() => HandleAsync(context), _stop.Token);
+            // Opt out of _stop explicitly (CancellationToken.None): Task.Run cancels a delegate
+            // that has not started once that token is signaled, so DisposeAsync's WhenAll throws
+            // TaskCanceledException for a handler that never entered the store. The check above
+            // already refuses new work.
+            task = Task.Run(() => HandleAsync(context), CancellationToken.None);
             _inFlight.Add(task);
         }
 
@@ -1181,14 +1185,35 @@ internal sealed class ManagerHttpServer : IAsyncDisposable
             pending = _inFlight.ToArray();
         }
 
-        if (pending.Length > 0)
-        {
-            // Handlers still inside a store query must finish before the caller disposes the store.
-            // Opt out of _stop: dispose already cancelled it, and we still need the in-flight work to finish.
-            await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None)
-                .ConfigureAwait(false);
-        }
+        // Handlers still inside a store query must finish before the caller disposes the store.
+        await WaitForInFlightHandlersAsync(pending, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
         _stop.Dispose();
+    }
+
+    /// <summary>
+    /// Waits until accepted handlers finish. Cancellation is a settled shutdown: a handler
+    /// completed as canceled never entered the store, and must not fail dispose.
+    /// </summary>
+    internal static async Task WaitForInFlightHandlersAsync(Task[] pending, TimeSpan timeout)
+    {
+        if (pending.Length == 0)
+        {
+            return;
+        }
+
+        var drain = Task.WhenAll(pending);
+        try
+        {
+            // CancellationToken.None: the server stop token is already canceled. Passing it
+            // would abort this wait immediately and dispose the store under in-flight queries.
+            await drain.WaitAsync(timeout, CancellationToken.None).ConfigureAwait(false); // NOSONAR S8949 -- stop token is already canceled; this wait must drain store use
+        }
+        catch (OperationCanceledException) when (drain.IsCanceled)
+        {
+            // WhenAll completes as canceled when a handler was canceled and none faulted.
+            // Every pending handler has settled; observe that outcome and let shutdown continue.
+            await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 }

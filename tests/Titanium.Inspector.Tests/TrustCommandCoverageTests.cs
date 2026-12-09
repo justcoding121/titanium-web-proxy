@@ -324,6 +324,10 @@ public class TrustCommandCoverageTests
             using var interception = new InterceptionService(new RecordingSystemProxyController())
             {
                 UseInMemoryTrustState = true,
+                // StartAsync recreates the ProxyServer with explicit trust flags disabled, so a
+                // root installed before start is not preserved. This is the production path for
+                // "trust on start", and what keeps the pip reading "CA trusted".
+                AutoTrustRootOnStart = true,
             };
             typeof(InterceptionService)
                 .GetField("_inMemoryTrusted", BindingFlags.NonPublic | BindingFlags.Instance)!
@@ -352,7 +356,14 @@ public class TrustCommandCoverageTests
                     healthNotified = true;
             };
 
-            await ExecuteUntilAsync(vm.ToggleInterceptCommand, () => interception.IsRunning);
+            // IsRunning flips inside ProxyServer.Start, before StartAsync records trust.
+            // Waiting only on the listener lets this assert sample that window.
+            await ExecuteUntilAsync(
+                vm.ToggleInterceptCommand,
+                () => interception.IsRunning
+                    && interception.IsRootTrusted
+                    && healthNotified
+                    && vm.DecryptTrustHealthText == "CA trusted");
             Assert.IsTrue(interception.IsRootTrusted);
             Assert.IsTrue(healthNotified);
             Assert.AreEqual("CA trusted", vm.DecryptTrustHealthText);

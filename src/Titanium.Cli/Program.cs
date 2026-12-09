@@ -29,6 +29,16 @@ internal static class Program
         // library loads until a configuration names a script kind.
         ScriptingBootstrap.Register();
 
+        // MIT disclaimer, once per terms version. A failure to record it must not stop the command.
+        try
+        {
+            CliLicenseNotice.ShowOnce(AsyncConsole.WriteError);
+        }
+        catch (Exception)
+        {
+            // The proxy still runs when the notice cannot be shown.
+        }
+
         try
         {
             if (args.Length == 0)

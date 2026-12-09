@@ -36,15 +36,19 @@ verify_checksum
 
 case "$base" in
   *.deb)
-    sudo dpkg -i "$pkg" >&2 || sudo apt-get install -y -f >&2
+    # The postinst offers to launch the app on a fresh install; this harness drives the binary
+    # itself and must not have a second window appear.
+    sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "$pkg" >&2 || sudo apt-get install -y -f >&2
     test -x /opt/titanium-inspector/TitaniumInspector
     echo /opt/titanium-inspector/TitaniumInspector >&3
     ;;
   *.rpm)
+    # Same opt-out as the .deb branch: the postinst launches the app on a fresh install and this
+    # harness drives the binary itself, so a launched window would be a second one.
     if command -v dnf >/dev/null 2>&1; then
-      sudo dnf install -y "$pkg" >&2
+      sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dnf install -y "$pkg" >&2
     else
-      sudo rpm -Uvh "$pkg" >&2
+      sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 rpm -Uvh "$pkg" >&2
     fi
     test -x /opt/titanium-inspector/TitaniumInspector
     echo /opt/titanium-inspector/TitaniumInspector >&3

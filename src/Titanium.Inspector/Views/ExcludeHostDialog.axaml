@@ -4,7 +4,8 @@
         x:Class="Titanium.Inspector.Views.ExcludeHostDialog"
         AutomationProperties.AutomationId="ExcludeHostDialog"
         Title="{loc:Loc window.excludeHost}"
-        Width="440" Height="220"
+        Width="440"
+        SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         CanResize="False">
   <DockPanel Margin="16">

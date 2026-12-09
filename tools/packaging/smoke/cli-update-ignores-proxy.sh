@@ -246,7 +246,7 @@ export no_proxy=""
 
 update_cmd=("$bin" update --channel beta)
 if [[ "$plus" -eq 1 ]]; then
-  update_cmd=("$bin" update --plus --channel beta)
+  update_cmd=("$bin" update --plus --accept-license --channel beta)
 fi
 
 # Prove the loopback feed answers before blaming titanium / proxy bypass.

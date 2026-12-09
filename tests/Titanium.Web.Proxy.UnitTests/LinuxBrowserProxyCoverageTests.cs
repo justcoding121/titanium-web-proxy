@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -15,11 +16,151 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class LinuxBrowserProxyCoverageTests
 {
+    /// <summary>
+    ///     Scratch home every test in this class writes into. These tests exercise proxy helpers
+    ///     that rewrite real browser configuration, so pointing them at the developer's profile
+    ///     would edit the live Chrome/Firefox/Edge settings and leave launcher entries behind.
+    ///     The sandbox makes that impossible even if a test forgets to clean up.
+    /// </summary>
+    private string _home = "";
+    private string? _savedHome;
+    private bool _savedLinux;
+
+    [TestInitialize]
+    public void SandboxTheHomeDirectory()
+    {
+        _home = Path.Combine(Path.GetTempPath(), "twp-browser-cov-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_home);
+        _savedHome = CoverageOs.HomeForTests;
+        _savedLinux = CoverageOs.TreatAsLinuxForTests;
+        CoverageOs.HomeForTests = _home;
+    }
+
+    [TestCleanup]
+    public void RestoreTheHomeDirectory()
+    {
+        CoverageOs.HomeForTests = _savedHome;
+        CoverageOs.TreatAsLinuxForTests = _savedLinux;
+        try
+        {
+            Directory.Delete(_home, recursive: true);
+        }
+        catch
+        {
+            // best-effort scratch cleanup
+        }
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_DeletesOnlyTheNamedHome()
+    {
+        var managed = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(managed);
+        var policy = Path.Combine(managed, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(policy, """{"CACertificates":[]}""");
+        var linuxBefore = CoverageOs.TreatAsLinuxForTests;
+
+        var removed = CertificateManager.RemoveLinuxBrowserCaPolicy(_home);
+
+        Assert.IsTrue(removed);
+        Assert.IsFalse(File.Exists(policy));
+        Assert.AreEqual(linuxBefore, CoverageOs.TreatAsLinuxForTests);
+        Assert.AreEqual(_home, CoverageOs.HomeForTests);
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_WithoutAHome_UsesTheSandboxWhenTreatedAsLinux()
+    {
+        var linux = CoverageOs.TreatAsLinuxForTests;
+        var hook = CertificateManager.OnRemoveLinuxBrowserCaPolicyException;
+        try
+        {
+            CoverageOs.TreatAsLinuxForTests = true;
+            CertificateManager.OnRemoveLinuxBrowserCaPolicyException = static _ => { };
+            Assert.AreEqual(_home, CoverageOs.HomeForTests);
+            Assert.IsFalse(CertificateManager.RemoveLinuxBrowserCaPolicy());
+
+            Assert.IsFalse(LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy(" "));
+            if (!OperatingSystem.IsLinux())
+            {
+                CoverageOs.TreatAsLinuxForTests = false;
+                Assert.IsFalse(LinuxBrowserLaunchProxy.RemoveCaCertificatesPolicy());
+            }
+        }
+        finally
+        {
+            CoverageOs.TreatAsLinuxForTests = linux;
+            CertificateManager.OnRemoveLinuxBrowserCaPolicyException = hook;
+        }
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_NamedHome_DoesNotMutateProcessGlobals()
+    {
+        var other = Path.Combine(Path.GetTempPath(), "twp-ca-home-" + Guid.NewGuid().ToString("N"));
+        var otherManaged = Path.Combine(other, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(otherManaged);
+        var otherPolicy = Path.Combine(otherManaged, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(otherPolicy, "{}");
+
+        var keptDir = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(keptDir);
+        var keptPolicy = Path.Combine(keptDir, LinuxBrowserLaunchProxy.CaPolicyFileName);
+        File.WriteAllText(keptPolicy, "{}");
+
+        var homeBefore = CoverageOs.HomeForTests;
+        var linuxBefore = CoverageOs.TreatAsLinuxForTests;
+        var mutated = 0;
+        var done = 0;
+        var sampler = Task.Run(() =>
+        {
+            while (Volatile.Read(ref done) == 0)
+            {
+                if (!string.Equals(CoverageOs.HomeForTests, homeBefore, StringComparison.Ordinal)
+                    || CoverageOs.TreatAsLinuxForTests != linuxBefore)
+                    Interlocked.Exchange(ref mutated, 1);
+            }
+        });
+
+        try
+        {
+            Assert.IsTrue(CertificateManager.RemoveLinuxBrowserCaPolicy(other));
+        }
+        finally
+        {
+            Volatile.Write(ref done, 1);
+            sampler.GetAwaiter().GetResult();
+            try
+            {
+                Directory.Delete(other, recursive: true);
+            }
+            catch
+            {
+                // best-effort scratch cleanup
+            }
+        }
+
+        Assert.AreEqual(0, mutated);
+        Assert.AreEqual(homeBefore, CoverageOs.HomeForTests);
+        Assert.AreEqual(linuxBefore, CoverageOs.TreatAsLinuxForTests);
+        Assert.IsFalse(File.Exists(otherPolicy));
+        Assert.IsTrue(File.Exists(keptPolicy));
+    }
+
+    [TestMethod]
+    public void RemoveLinuxBrowserCaPolicy_WithoutAHome_LeavesANonLinuxHostAlone()
+    {
+        if (OperatingSystem.IsLinux())
+            Assert.Inconclusive("The non-Linux return is covered on the Windows coverage host.");
+
+        Assert.IsFalse(CertificateManager.RemoveLinuxBrowserCaPolicy());
+    }
+
     [TestMethod]
     public async Task ChromeProfile_ApplyClearAndWatcherReassert_OnAnyOs()
     {
         LiveProxySessionGuard.InconclusiveIfDesktopDependsOnInspector();
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var chromeRoot = Path.Combine(home, ".config", "google-chrome");
         var createdRoot = !Directory.Exists(chromeRoot);
         var profileDir = Path.Combine(chromeRoot, "Profile TWP-COV");
@@ -68,7 +209,7 @@ public class LinuxBrowserProxyCoverageTests
     public void BrowserLaunch_ApplyClearWritePoliciesAndDesktopHelpers()
     {
         LiveProxySessionGuard.InconclusiveIfDesktopDependsOnInspector();
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var policyDir = Path.Combine(home, ".config", "google-chrome", "policies", "managed");
         var desktopDir = Path.Combine(home, ".local", "share", "applications");
         Directory.CreateDirectory(desktopDir);
@@ -229,7 +370,7 @@ public class LinuxBrowserProxyCoverageTests
         Assert.IsFalse(LinuxBrowserLaunchProxy.TryValidatePolicyJson(
             """{"ProxyMode":"fixed_servers"}""", "127.0.0.1", 8866, out _));
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = _home;
         var roots = ((IEnumerable<string>)InvokeOn(
             typeof(LinuxChromeProfileProxy), "BrowserConfigRoots", [typeof(string)], home)!).ToList();
         Assert.IsTrue(roots.Count >= 8);
@@ -268,7 +409,9 @@ public class LinuxBrowserProxyCoverageTests
         var root = Path.Combine(Path.GetTempPath(), "twp-linux-cov-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var tool = FakeOsExecutable.Ensure("twp-sonar-fake-tool-proxy.exe");
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // _home points at the sandbox, so UserXfceHelpersRcPath / UserXfceChromeHelperPath below
+        // resolve inside scratch instead of the developer's real ~/.config/xfce4.
+        var home = _home;
         var rcPath = (string)Invoke("UserXfceHelpersRcPath", Type.EmptyTypes)!;
         var helperPath = (string)Invoke("UserXfceChromeHelperPath", Type.EmptyTypes)!;
         string? rcBackup = File.Exists(rcPath) ? File.ReadAllText(rcPath) : null;

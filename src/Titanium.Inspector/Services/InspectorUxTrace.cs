@@ -78,9 +78,7 @@ internal static class InspectorUxTrace
     }
 
     private static string ResolvePath() =>
-        System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "TitaniumInspector", "logs", "ux-trace.log");
+        System.IO.Path.Combine(InspectorPaths.ConfigDirectory(), "logs", "ux-trace.log");
 
     private sealed class ScopeEnd(string name, string? detail, Stopwatch sw, long id) : IDisposable
     {

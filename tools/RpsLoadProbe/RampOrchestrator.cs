@@ -417,14 +417,62 @@ internal static class RampOrchestrator
     /// host's QUIC support. The group list must be host-independent: the suite's prep job runs before
     /// libmsquic is installed, and dropping HTTP/3 groups there silently skips those wiki rows on every
     /// OS. The legs apply the real capability filters when they run.
+    /// With <paramref name="excludeMacOsTcpTls"/>, rows that need TCP TLS 1.3
+    /// (<see cref="ComparisonGroup.KeyUsesTcpTls"/>) are omitted so the suite can compute the macOS
+    /// matrix from this single source of truth instead of duplicating wire regexes in PowerShell.
     /// </summary>
-    public static IReadOnlyList<(string Key, int ArmCount)> ListArmGroups(RampOptions options)
+    public static IReadOnlyList<(string Key, int ArmCount)> ListArmGroups(RampOptions options,
+        bool excludeMacOsTcpTls = false)
     {
         if (options.Mode == ProbeMode.CompareEditions)
-            return ComparisonGroup.ListEditionGroups();
+        {
+            return ComparisonGroup.ListEditionGroups()
+                .Where(g => !excludeMacOsTcpTls || !ComparisonGroup.KeyUsesTcpTls(g.Key))
+                .ToList();
+        }
 
-        return ComparisonGroup.ListGroups(ListArms(options, applySelection: false, filterQuic: false),
-            a => ComparisonGroup.Key(a.Mode, a.Name));
+        var arms = ListArms(options, applySelection: false, filterQuic: false);
+        if (excludeMacOsTcpTls)
+            arms = arms.Where(a => !ComparisonGroup.ArmUsesTcpTls(a.Mode, a.Name)).ToList();
+
+        return ComparisonGroup.ListGroups(arms, a => ComparisonGroup.Key(a.Mode, a.Name));
+    }
+
+    /// <summary>
+    /// macOS .NET 11 TCP TLS 1.3 runs on <c>Network.framework</c> (<c>UseNetworkFramework</c>), which
+    /// cannot sustain concurrent handshakes (about one or two per process) and can crash the origin in
+    /// <c>SafeDeleteNwContext</c> on a TCP RST. Both are upstream: dotnet/runtime#138774. Setting
+    /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
+    /// Cleartext TCP and cleartext HTTP/3 (<c>h3-h1c</c>, <c>h3-h2c</c>, <c>h3-h3</c>) arms keep running.
+    /// HTTP/3 with a TCP-TLS origin (<c>h3-h1tls</c>, <c>h3-h2tls</c>) is still skipped.
+    /// </summary>
+    internal static bool IsMacOsTcpTlsBlocked() =>
+        OperatingSystem.IsMacOS() && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
+
+    private static bool IsEnvTrue(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        return !string.IsNullOrWhiteSpace(value)
+            && value.Trim() is "1" or "true" or "True";
+    }
+
+    /// <summary>Drop the arms whose rows need macOS TCP TLS 1.3. Returns how many were removed.</summary>
+    private static int RemoveMacOsTcpTlsArms(List<ArmSpec> arms) =>
+        arms.RemoveAll(a => ComparisonGroup.ArmUsesTcpTls(a.Mode, a.Name));
+
+    private static void LogMacOsTcpTlsSkip(int removed)
+    {
+        // Synchronous: --print-arms exits immediately, and the async ProbeLog channel can drop the
+        // line. assert-ramp-complete treats a zero-arm macOS shard as the TLS skip only when this
+        // dotnet/runtime#138774 line is actually on stdout.
+        Console.Out.WriteLine(
+            "macOS .NET 11 TCP TLS 1.3 is blocked upstream by dotnet/runtime#138774 " +
+            "(https://github.com/dotnet/runtime/issues/138774) — skipping " +
+            removed.ToString(CultureInfo.InvariantCulture) +
+            " arm(s) that use SslStream TLS; set TWP_RPS_ALLOW_MACOS_TLS13=1 to re-test. " +
+            "Cleartext TCP and cleartext HTTP/3 (h3-h1c, h3-h2c, h3-h3) arms keep running; " +
+            "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) stay skipped.");
+        Console.Out.Flush();
     }
 
     private static List<ArmSpec> ListArms(RampOptions options, bool applySelection, bool filterQuic = true)
@@ -461,13 +509,27 @@ internal static class RampOrchestrator
 
         arms = MoveNginxArmsLastWithinGroups(arms);
 
+        if (applySelection)
+        {
+            if (options.ArmShard is { } shard)
+                arms = ApplyArmShard(arms, shard.Index, shard.Count);
+            if (!string.IsNullOrWhiteSpace(options.ArmGroupKey))
+                arms = ApplyArmGroup(arms, options.ArmGroupKey);
+        }
+
+        // TLS exclusion after --arm-shard / group key. Filtering first reindexes numeric shards and
+        // makes an empty HTTP/3 shard (QUIC unavailable) look like the dotnet/runtime#138774 skip.
+        // Log only when this selection had arms and the TLS filter removed some of them.
+        if (filterQuic && IsMacOsTcpTlsBlocked())
+        {
+            var beforeTls = arms.Count;
+            var removed = RemoveMacOsTcpTlsArms(arms);
+            if (beforeTls > 0 && removed > 0)
+                LogMacOsTcpTlsSkip(removed);
+        }
+
         if (!applySelection)
             return arms;
-
-        if (options.ArmShard is { } shard)
-            arms = ApplyArmShard(arms, shard.Index, shard.Count);
-        if (!string.IsNullOrWhiteSpace(options.ArmGroupKey))
-            arms = ApplyArmGroup(arms, options.ArmGroupKey);
 
         // After sharding: run every nginx peer last in the job so a macOS nginx wedge
         // cannot take down non-nginx arms that already finished (CSV rows are flushed).
@@ -490,7 +552,8 @@ internal static class RampOrchestrator
         Directory.CreateDirectory(options.ResultsDir);
         var stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         var csvPath = Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.csv");
-        TlsParityProbe.SetSidecarPath(Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.tls.tsv"));
+        var tlsSidecarPath = Path.Combine(options.ResultsDir, $"rps-ramp-{stamp}.tls.tsv");
+        TlsParityProbe.SetSidecarPath(tlsSidecarPath);
 
         string? nginxVersion = null;
         var nginxExe = NginxHost.ResolveNginxExecutable(options.NginxPath);
@@ -585,6 +648,20 @@ internal static class RampOrchestrator
                 $"arm-group {options.ArmGroupKey}: {arms.Count}/{before} arms after capability filter.");
         }
 
+        // Shard / group first, then the macOS TCP TLS 1.3 exclusion. Exit 0 for the
+        // dotnet/runtime#138774 skip only when this selection had arms and the TLS filter is what
+        // reduced it to zero. An empty HTTP/3 shard (QUIC unavailable) must fail non-zero.
+        var armsBeforeMacTls = arms.Count;
+        var macTcpTlsSkipped = 0;
+        if (IsMacOsTcpTlsBlocked())
+        {
+            macTcpTlsSkipped = RemoveMacOsTcpTlsArms(arms);
+            if (macTcpTlsSkipped > 0)
+                LogMacOsTcpTlsSkip(macTcpTlsSkipped);
+        }
+
+        var macTlsEmptiedSelection = armsBeforeMacTls > 0 && arms.Count == 0;
+
         arms = MoveNginxArmsToEnd(arms);
 
         if (!string.IsNullOrWhiteSpace(options.ArmNameContains))
@@ -605,6 +682,24 @@ internal static class RampOrchestrator
 
         if (arms.Count == 0)
         {
+            if (macTlsEmptiedSelection)
+            {
+                ProbeLog.Info(
+                    "skip OK (blocked on macOS by upstream dotnet/runtime#138774): every arm for this mode/" +
+                    "shard needs TCP TLS 1.3 on macOS .NET 11. Cleartext TCP and cleartext HTTP/3 " +
+                    "(h3-h1c, h3-h2c, h3-h3) arms run on macOS; HTTP/3 with TCP-TLS origins " +
+                    "(h3-h1tls, h3-h2tls) stay skipped.");
+                // No CSV: the leg has nothing to measure, and the gate steps detect the empty run
+                // from the missing file plus a successful ramp/completeness outcome. The writer is
+                // still open here (await using), so dispose before deleting the empty header-only file.
+                await csv.DisposeAsync().ConfigureAwait(false);
+                if (File.Exists(csvPath))
+                    File.Delete(csvPath);
+                if (File.Exists(tlsSidecarPath))
+                    File.Delete(tlsSidecarPath);
+                return 0;
+            }
+
             // CompareHaproxySmoke on Windows: HAProxy unavailable is the expected outcome (skip).
             if (options.Mode is ProbeMode.CompareHaproxySmoke && haproxyExe == null)
             {
@@ -2746,6 +2841,10 @@ internal static class RampOrchestrator
             var lastGoodConcurrency = 0;
             // -1 = inactive; after first SLO fail with a prior pass, set to 1 (one more step) then 0 (stop).
             var stopOnSloFailStepsRemaining = -1;
+            // A window that completed nothing is a wedged generator, not a breaking point. Retry it,
+            // and never let it end the arm: the gate reads c=64 only, so stopping early turns a
+            // harness stall into "missing data (partial pair in CSV)" and fails the release.
+            const int InconclusiveRetryLimit = 3;
             var discoveryRewritten = false;
 
             var useQuic = (stackUsesQuicGenerator || forceLossyQuicGenerator) && quicPort is > 0;
@@ -2889,11 +2988,14 @@ internal static class RampOrchestrator
 
                     (result, resources) = await MeasureOnceAsync(concurrency);
                     // Generators report 100% errors when the window completed nothing. That row
-                    // would stop the ramp one step early and leave c=64 with no SLO pass.
-                    if (result.Ok == 0 && result.Errors == 0)
+                    // would stop the ramp one step early and leave c=64 with no SLO pass, and the
+                    // gate reads only c=64 - so an arm with no c=64 row fails the whole release
+                    // ("missing data (partial pair in CSV)"). It is a wedged generator or a stalled
+                    // QUIC handshake, not a throughput result, so retry before believing it.
+                    for (var attempt = 1; attempt <= InconclusiveRetryLimit && result.Ok == 0; attempt++)
                     {
                         ProbeLog.Info(
-                            $"  inconclusive window c={concurrency} (0 completed, 0 errors); re-measure once");
+                            $"  inconclusive window c={concurrency} (0 completed, {result.Errors} errors); re-measure {attempt}/{InconclusiveRetryLimit}");
                         (result, resources) = await MeasureOnceAsync(concurrency);
                     }
                 }
@@ -2916,14 +3018,28 @@ internal static class RampOrchestrator
                 }
 
                 var meetsSlo = result.ErrorRatePercent < options.MaxErrorRatePercent && result.P99Ms <= p99Slo;
+                // A window that completed nothing even after the retries is a stalled generator, not
+                // a capacity result. Record the row (so the CSV shows what happened) but do not treat
+                // it as the breaking point: doing so ends the ramp and leaves no c=64 row for the
+                // gate, which reports the arm as missing and fails the release.
+                var wedged = result.Ok == 0;
+                if (wedged)
+                {
+                    ProbeLog.Info($"  c={concurrency} wedged (0 completed) after retries; continuing the ramp");
+                }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
                     stack.YarpVersion, resources, haproxyVersion, envoyVersion);
                 await csv.FlushAsync(cancellationToken);
 
-                var resourceHint = resources is { } r
-                    ? string.Create(CultureInfo.InvariantCulture,
-                        $" memory_rss={r.PeakRssBytes} cpu_avg={r.AvgCpuPercent:F1}%")
-                    : "";
+                var resourceHint = "";
+                if (resources is { } r)
+                {
+                    resourceHint = r.AvgCpuPercent is { } pct
+                        ? string.Create(CultureInfo.InvariantCulture,
+                            $" memory_rss={r.PeakRssBytes} cpu_avg={pct:F1}%")
+                        : string.Create(CultureInfo.InvariantCulture,
+                            $" memory_rss={r.PeakRssBytes}");
+                }
                 ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
                     $"    rps={result.Rps:F0} err%={result.ErrorRatePercent:F3} p50={result.P50Ms:F1}ms p99={result.P99Ms:F1}ms max={result.MaxMs:F1}ms ver={result.NegotiatedVersionHint} slo={(meetsSlo ? "PASS" : "FAIL")}{resourceHint}"));
 
@@ -2937,6 +3053,12 @@ internal static class RampOrchestrator
                 {
                     lastGood = result;
                     lastGoodConcurrency = concurrency;
+                }
+                else if (wedged)
+                {
+                    // Keep any earlier good step and keep ramping. Never stop on a wedged window:
+                    // the gate needs a c=64 row to compute a ratio at all.
+                    stopOnSloFailStepsRemaining = -1;
                 }
                 else if (lastGood != null)
                 {

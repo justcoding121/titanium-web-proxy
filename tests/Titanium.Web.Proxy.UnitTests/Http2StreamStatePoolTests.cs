@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Collections.Generic;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
@@ -61,5 +63,34 @@ public class Http2StreamStatePoolTests
         var second = pool.RentCompressed(2);
         Assert.AreSame(first, second);
         Assert.AreEqual(2, second.StreamId);
+    }
+
+    [TestMethod]
+    public void CompleteAndDrainRequestBodyChannel_SkipsReadWhenThePumpAlreadyOwnsIt()
+    {
+        var state = new Http2StreamState(3);
+        var channel = Channel.CreateUnbounded<(byte[] Buffer, int Length)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        state.InboundRequestBodyChannel = channel;
+        var rented = ArrayPool<byte>.Shared.Rent(8);
+        Assert.IsTrue(channel.Writer.TryWrite((rented, 4)));
+        Assert.IsTrue(state.TryClaimRequestBodyReader());
+
+        state.CompleteAndDrainRequestBodyChannel();
+
+        Assert.IsFalse(channel.Writer.TryWrite((rented, 1)));
+        Assert.IsTrue(channel.Reader.TryRead(out var stillQueued));
+        Assert.AreSame(rented, stillQueued.Buffer);
+        ArrayPool<byte>.Shared.Return(stillQueued.Buffer);
+
+        var drained = new Http2StreamState(5);
+        var second = Channel.CreateUnbounded<(byte[] Buffer, int Length)>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        drained.InboundRequestBodyChannel = second;
+        var leftover = ArrayPool<byte>.Shared.Rent(8);
+        Assert.IsTrue(second.Writer.TryWrite((leftover, 2)));
+        drained.CompleteAndDrainRequestBodyChannel();
+        Assert.IsFalse(second.Reader.TryRead(out _));
+        Assert.IsFalse(drained.TryClaimRequestBodyReader());
     }
 }

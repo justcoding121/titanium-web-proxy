@@ -76,10 +76,52 @@ internal sealed class OsElevationPrompt : IElevationPrompt
         return _runner.Run("/usr/bin/osascript", $"-e {QuoteForProcess(script)}");
     }
 
-    private ProcessRunResult? RunLinuxElevated(string fileName, string arguments)
+    /// <summary>
+    ///     How long an elevated package install may run. The trust-tool default is 15 seconds,
+    ///     which is shorter than a polkit prompt plus <c>dnf</c>/<c>apt-get</c> and would SIGKILL
+    ///     the package manager mid-transaction.
+    /// </summary>
+    internal static readonly TimeSpan LinuxElevationTimeout = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    ///     Passwordless <c>sudo -n</c> never touches the terminal. Otherwise
+    ///     <c>pkexec --disable-internal-agent</c> uses the graphical polkit agent only.
+    ///     A bare <c>pkexec</c> starts its text agent, which reads the controlling terminal.
+    ///     The kernel then stops that process group with SIGTTIN. On xrdp that group is the
+    ///     whole desktop (Xvnc, the window manager, Chrome), so the remote session freezes
+    ///     and the machine looks offline. The same command installs <c>libnss3-tools</c> on
+    ///     Debian and <c>nss-tools</c> on Fedora, so both paths must avoid the text agent.
+    /// </summary>
+    internal static (string FileName, string Arguments) BuildLinuxElevationCommand(
+        bool passwordlessSudo, string fileName, string arguments)
     {
-        // pkexec shows a polkit dialog when a display session is available.
-        return _runner.Run("pkexec", $"{QuoteForProcess(fileName)} {arguments}");
+        var command = $"{QuoteForProcess(fileName)} {arguments}";
+        return passwordlessSudo
+            ? ("sudo", "-n " + command)
+            : ("pkexec", "--disable-internal-agent " + command);
+    }
+
+    internal ProcessRunResult? RunLinuxElevated(string fileName, string arguments)
+    {
+        var passwordless = HasPasswordlessSudoFor(_runner, fileName, arguments);
+        var launch = BuildLinuxElevationCommand(passwordless, fileName, arguments);
+        return _runner.Run(launch.FileName, launch.Arguments, timeout: LinuxElevationTimeout);
+    }
+
+    /// <summary>
+    ///     True when <c>sudo -n</c> can run <paramref name="fileName"/> without a password.
+    ///     <c>sudo -n true</c> is not that check: a host may allow passwordless <c>true</c> while the
+    ///     package manager still needs a password, and <c>sudo -n</c> would then fail instead of
+    ///     falling back to the graphical polkit agent. <c>sudo -n -l -- command</c> exits 0 only when
+    ///     sudo can list that command without prompting; the listed text must name the command so an
+    ///     empty success is not treated as permission.
+    /// </summary>
+    internal static bool HasPasswordlessSudoFor(IProcessRunner runner, string fileName, string arguments)
+    {
+        var command = $"{QuoteForProcess(fileName)} {arguments}".TrimEnd();
+        var listed = runner.Run("sudo", "-n -l -- " + command, timeout: TimeSpan.FromSeconds(5));
+        return listed is { Succeeded: true }
+               && listed.StandardOutput.Contains(fileName, StringComparison.Ordinal);
     }
 
     private static string EscapeSingleQuotes(string value) => value.Replace("'", "'\\''");

@@ -23,10 +23,30 @@ function Median([double[]]$vals) {
     return $s[[math]::Floor(($s.Count - 1) / 2)]
 }
 
+function Convert-CsvDouble($value) {
+    if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) { return 0.0 }
+    return [double]$value
+}
+
+function Convert-SampleCpuCount($value) {
+    if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) { return $null }
+    $n = 0
+    if (-not [int]::TryParse(([string]$value).Trim(), [ref]$n) -or $n -le 0) { return $null }
+    return $n
+}
+
+function Get-MetricCpus($metrics, [int]$Fallback) {
+    if ($null -eq $metrics) { return $Fallback }
+    if (-not $metrics.ContainsKey('Cpus') -or $null -eq $metrics.Cpus) { return $Fallback }
+    $n = [int]$metrics.Cpus
+    if ($n -le 0) { return $Fallback }
+    return $n
+}
+
 function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
     $rows = @(Import-Csv $CsvPath | Where-Object { $_.arm -eq $Arm })
     if ($rows.Count -eq 0) { return $null }
-    $sustains = @(); $peaks = @(); $rss = @(); $cpu = @(); $bytes = @()
+    $sustains = @(); $peaks = @(); $rss = @(); $cpu = @(); $bytes = @(); $cpuCount = @()
     $sawC64 = $false
     for ($i = 0; $i + $Steps -le $rows.Count; $i += $Steps) {
         $chunk = $rows[$i..($i + $Steps - 1)]
@@ -34,9 +54,11 @@ function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
         if ($c64Ok) {
             $sustains += [double]$c64Ok.rps
             $peaks += [double]$c64Ok.rps
-            $rss += [double]$c64Ok.proxy_rss_peak_bytes
-            $cpu += [double]$c64Ok.proxy_cpu_avg_pct
+            $rss += (Convert-CsvDouble $c64Ok.proxy_rss_peak_bytes)
+            $cpu += (Convert-CsvDouble $c64Ok.proxy_cpu_avg_pct)
             $bytes += (Get-PayloadBytes $c64Ok)
+            $n = Convert-SampleCpuCount $c64Ok.sample_cpu_count
+            if ($null -ne $n) { $cpuCount += $n }
             $sawC64 = $true
             continue
         }
@@ -45,11 +67,14 @@ function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
         if ($c64Any) {
             $sawC64 = $true
             $peaks += [double]$c64Any.rps
-            $rss += [double]$c64Any.proxy_rss_peak_bytes
-            $cpu += [double]$c64Any.proxy_cpu_avg_pct
+            $rss += (Convert-CsvDouble $c64Any.proxy_rss_peak_bytes)
+            $cpu += (Convert-CsvDouble $c64Any.proxy_cpu_avg_pct)
             $bytes += (Get-PayloadBytes $c64Any)
+            $n = Convert-SampleCpuCount $c64Any.sample_cpu_count
+            if ($null -ne $n) { $cpuCount += $n }
         }
     }
+    $measuredCpus = if ($cpuCount.Count -gt 0) { Median ([double[]]$cpuCount) } else { $null }
     if ($sustains.Count -gt 0) {
         return @{
             Sustain = Median $sustains
@@ -57,21 +82,24 @@ function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
             Rss = Median $rss
             Cpu = Median $cpu
             Bytes = Median $bytes
+            Cpus = $measuredCpus
         }
     }
     # Misaligned repeats (missing c=64 in a pass): use any SLO-pass c=64 rows.
     $okAny = @($rows | Where-Object { $_.concurrency -eq '64' -and $_.meets_slo -eq '1' })
     if ($okAny.Count -gt 0) {
         $s = @($okAny | ForEach-Object { [double]$_.rps })
-        $r = @($okAny | ForEach-Object { [double]$_.proxy_rss_peak_bytes })
-        $c = @($okAny | ForEach-Object { [double]$_.proxy_cpu_avg_pct })
+        $r = @($okAny | ForEach-Object { Convert-CsvDouble $_.proxy_rss_peak_bytes })
+        $c = @($okAny | ForEach-Object { Convert-CsvDouble $_.proxy_cpu_avg_pct })
         $b = @($okAny | ForEach-Object { Get-PayloadBytes $_ })
+        $counts = @($okAny | ForEach-Object { Convert-SampleCpuCount $_.sample_cpu_count } | Where-Object { $null -ne $_ })
         return @{
             Sustain = Median $s
             Peak = Median $s
             Rss = Median $r
             Cpu = Median $c
             Bytes = Median $b
+            Cpus = $(if ($counts.Count -gt 0) { Median ([double[]]$counts) } else { $null })
         }
     }
     if (-not $sawC64 -or $peaks.Count -eq 0) { return $null }
@@ -81,6 +109,7 @@ function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
         Rss = Median $rss
         Cpu = Median $cpu
         Bytes = Median $bytes
+        Cpus = $measuredCpus
     }
 }
 
@@ -111,7 +140,10 @@ function Format-CostSuffix($metrics, [int]$Cpus) {
         $parts += $mib.ToString('N0', $inv) + ' MiB/s'
     }
     if ($metrics.Cpu -ge 0.05) {
-        $us = $metrics.Cpu * $Cpus / 100.0 / $metrics.Sustain * 1000000
+        # sample_cpu_count is the machine that produced the percentage. The OS constant is only
+        # the fallback when that column is absent or blank.
+        $n = Get-MetricCpus $metrics $Cpus
+        $us = $metrics.Cpu * $n / 100.0 / $metrics.Sustain * 1000000
         $parts += ($us.ToString('N1', $inv) + ' µs CPU/req')
     }
     if ($parts.Count -eq 0) { return '' }

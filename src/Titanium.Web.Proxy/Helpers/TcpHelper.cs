@@ -51,7 +51,9 @@ internal static class TcpHelper
             try
             {
                 tcpTable = Marshal.AllocHGlobal(tcpTableLength);
-                if (NativeMethods.GetExtendedTcpTable(tcpTable, ref tcpTableLength, true, addressFamilyValue, allPid,
+                // bOrder false: a port match does not need a sorted table, and sorting the OS TCP
+                // table on every lookup dominates this call on a busy host.
+                if (NativeMethods.GetExtendedTcpTable(tcpTable, ref tcpTableLength, false, addressFamilyValue, allPid,
                         0) == 0)
                 {
                     var rowCount = *(int*)tcpTable;
@@ -91,23 +93,62 @@ internal static class TcpHelper
 
     private static int GetProcessIdByLocalPortLinux(AddressFamily addressFamily, int localPort)
     {
-        var path = addressFamily == AddressFamily.InterNetwork ? "/proc/net/tcp" : "/proc/net/tcp6";
-        string contents;
+        // A listener bound to IPAddress.Any is usually a dual-stack IPv6 socket, so an IPv4 browser
+        // connection appears in /proc/net/tcp6 as an IPv4-mapped address (::ffff:127.0.0.1) while the
+        // accepted socket still reports AddressFamily.InterNetwork. Reading only the family's own table
+        // then never finds the port and the Process column stays empty for every CONNECT. Prefer the
+        // matching table, and open the other one only when that table has no live row. TIME_WAIT and
+        // CLOSE are consulted after live rows so /proc/*/fd is not walked for a dead socket first.
+        var preferV4 = addressFamily == AddressFamily.InterNetwork;
+        var primary = preferV4 ? "/proc/net/tcp" : "/proc/net/tcp6";
+        var secondary = preferV4 ? "/proc/net/tcp6" : "/proc/net/tcp";
+        return ResolveLinuxProcessId(localPort, ReadLinuxProcNetFile(primary), ReadLinuxProcNetFile(secondary),
+            static inode => LinuxProcNetTcp.FindProcessIdByInode(inode));
+    }
+
+    /// <summary>
+    ///     Resolves <paramref name="localPort"/> from already-loaded tcp tables.
+    ///     <paramref name="primaryTable"/> is the address family that was requested.
+    ///     A live row (anything other than TIME_WAIT or CLOSE) wins inside a table, and the secondary
+    ///     table is used only when the primary table has no live match. The inode walk runs once.
+    /// </summary>
+    internal static int ResolveLinuxProcessId(int localPort, string? primaryTable, string? secondaryTable,
+        Func<long, int> resolveInode)
+    {
+        if (TryLiveLinuxInode(primaryTable, localPort, out var inode)
+            || TryLiveLinuxInode(secondaryTable, localPort, out inode)
+            || TryAnyLinuxInode(primaryTable, localPort, out inode)
+            || TryAnyLinuxInode(secondaryTable, localPort, out inode))
+            return resolveInode(inode);
+
+        return 0;
+    }
+
+    private static bool TryLiveLinuxInode(string? table, int localPort, out long inode)
+    {
+        inode = 0;
+        return !string.IsNullOrEmpty(table)
+               && LinuxProcNetTcp.TryFindPreferredInode(table, localPort, out inode, out var live)
+               && live;
+    }
+
+    private static bool TryAnyLinuxInode(string? table, int localPort, out long inode)
+    {
+        inode = 0;
+        return !string.IsNullOrEmpty(table)
+               && LinuxProcNetTcp.TryFindPreferredInode(table, localPort, out inode, out _);
+    }
+
+    private static string? ReadLinuxProcNetFile(string path)
+    {
         try
         {
-            contents = File.ReadAllText(path);
+            return File.ReadAllText(path);
         }
         catch
         {
-            return 0;
+            return null;
         }
-
-        if (!LinuxProcNetTcp.TryFindInodeForLocalPort(contents, localPort, out var inode))
-        {
-            return 0;
-        }
-
-        return LinuxProcNetTcp.FindProcessIdByInode(inode);
     }
 
     [SupportedOSPlatform("macos")]

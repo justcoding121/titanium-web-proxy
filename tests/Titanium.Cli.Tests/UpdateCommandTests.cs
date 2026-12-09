@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Cli.Config;
 using Titanium.Cli.Updates;
 using Titanium.Web.Proxy.Abstractions.Updates;
 
@@ -173,6 +174,10 @@ public class UpdateCommandTests
 
             var donePath = Path.Combine(root, "apply.done");
             var identityPath = Path.Combine(root, "identity", "installed-release.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(identityPath)!);
+            File.WriteAllText(
+                identityPath,
+                """{"tag":"0.0.1","channel":"stable","plusLicenseVersion":"PolyForm-Noncommercial-1.0.0","cliLicenseVersion":"MIT"}""");
             var script = CliUpdateApplyHelper.BuildWindowsScript(
                 2147483646,
                 new CliUpdateApplyHelper.ApplyScriptTarget(
@@ -214,7 +219,10 @@ public class UpdateCommandTests
             StringAssert.Contains(doneText, "ok version=99.0.0-smoke");
             Assert.IsFalse(doneText.Contains("fail ", StringComparison.Ordinal));
             Assert.IsTrue(File.Exists(Path.Combine(root, "apply.log")));
-            StringAssert.Contains(File.ReadAllText(identityPath), "99.0.0-smoke");
+            var identity = File.ReadAllText(identityPath);
+            StringAssert.Contains(identity, "99.0.0-smoke");
+            StringAssert.Contains(identity, "PolyForm-Noncommercial-1.0.0");
+            StringAssert.Contains(identity, "\"cliLicenseVersion\":\"MIT\"");
         }
         finally
         {
@@ -246,6 +254,17 @@ public class UpdateCommandTests
                 "beta"));
         StringAssert.Contains(script, "unzip");
         StringAssert.Contains(script, "beta");
+        var withIdentity = CliUpdateApplyHelper.BuildUnixScript(
+            3,
+            new CliUpdateApplyHelper.ApplyScriptTarget(
+                "/tmp/cli.zip",
+                "/opt/titanium",
+                "/opt/titanium/titanium",
+                "7.0.4-beta",
+                "beta",
+                IdentityPath: "/tmp/installed-release.json"));
+        StringAssert.Contains(withIdentity, "plusLicenseVersion");
+        StringAssert.Contains(withIdentity, "cliLicenseVersion");
         StringAssert.Contains(script, "chmod -R u+w \"$install_dir\"");
         StringAssert.Contains(script, "rm -f \"$target\"");
         StringAssert.Contains(script, "cp -Pp \"$f\" \"$target\"");
@@ -257,6 +276,143 @@ public class UpdateCommandTests
         Assert.IsFalse(script.Contains("find \"$tmp\" -type f -print0", StringComparison.Ordinal));
         Assert.IsFalse(script.Contains("libssl", StringComparison.Ordinal));
         Assert.IsFalse(script.Contains("libcrypto", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void CliHelper_UnixScript_DoesNotExpandVersionAndPreservesLicenseFields()
+    {
+        var marker = "twp-inject-" + Guid.NewGuid().ToString("N");
+        var payload = "$(touch /tmp/" + marker + ")";
+        var script = CliUpdateApplyHelper.BuildUnixScript(
+            3,
+            new CliUpdateApplyHelper.ApplyScriptTarget(
+                "/tmp/cli.zip",
+                "/opt/titanium",
+                "/opt/titanium/titanium",
+                payload,
+                "stable",
+                IdentityPath: "/tmp/installed-release.json"));
+
+        Assert.IsTrue(script.Contains(payload, StringComparison.Ordinal), "the version is still recorded as data");
+        Assert.IsFalse(ContainsUnquoted(script, payload), script);
+        Assert.IsFalse(script.Contains("json=\"{\\\"tag\\\":\\\"", StringComparison.Ordinal), script);
+        StringAssert.Contains(script, "plusLicenseVersion");
+        StringAssert.Contains(script, "cliLicenseVersion");
+        StringAssert.Contains(script, "printf '%q'");
+        StringAssert.Contains(script, "base_json=");
+
+        var bash = FindBash();
+        if (bash is null)
+            return;
+
+        var folder = "twp-unix-inject-" + Guid.NewGuid().ToString("N");
+        var root = Path.Combine(Path.GetTempPath(), folder);
+        // Git bash maps /tmp to the Windows temp directory. Linux /tmp is the same path.
+        var unixRoot = OperatingSystem.IsWindows() ? "/tmp/" + folder : root;
+        var installDir = Path.Combine(root, "install");
+        var packageDir = Path.Combine(root, "pkg");
+        var zipPath = Path.Combine(root, "candidate.zip");
+        var scriptPath = Path.Combine(root, "apply.sh");
+        var identityPath = Path.Combine(root, "identity", "installed-release.json");
+        var unixInstall = unixRoot + "/install";
+        var unixZip = unixRoot + "/candidate.zip";
+        var unixIdentity = unixRoot + "/identity/installed-release.json";
+        var unixDone = unixRoot + "/apply.done";
+        Directory.CreateDirectory(installDir);
+        Directory.CreateDirectory(packageDir);
+        Directory.CreateDirectory(Path.GetDirectoryName(identityPath)!);
+        try
+        {
+            File.WriteAllText(Path.Combine(packageDir, "titanium"), "#!/bin/sh\nexit 0\n");
+            ZipFile.CreateFromDirectory(packageDir, zipPath);
+            File.WriteAllText(
+                identityPath,
+                """{"tag":"0.0.1","channel":"stable","plusLicenseVersion":"PolyForm-Noncommercial-1.0.0","cliLicenseVersion":"MIT"}""");
+
+            var ran = CliUpdateApplyHelper.BuildUnixScript(
+                2147483646,
+                new CliUpdateApplyHelper.ApplyScriptTarget(
+                    unixZip,
+                    unixInstall,
+                    unixInstall + "/titanium",
+                    payload,
+                    "stable",
+                    unixDone,
+                    unixIdentity));
+            File.WriteAllText(scriptPath, ran, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            RunBashFile(bash, scriptPath);
+
+            Assert.IsFalse(File.Exists(Path.Combine(Path.GetTempPath(), marker)), "the version must not be executed");
+            var identity = File.ReadAllText(identityPath);
+            StringAssert.Contains(identity, "PolyForm-Noncommercial-1.0.0");
+            StringAssert.Contains(identity, "\"cliLicenseVersion\":\"MIT\"");
+            StringAssert.Contains(identity, payload);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(root))
+                    Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+                // Best-effort.
+            }
+        }
+    }
+
+    private static bool ContainsUnquoted(string script, string token)
+    {
+        var inSingle = false;
+        for (var i = 0; i + token.Length <= script.Length; i++)
+        {
+            if (script[i] == '\'')
+            {
+                inSingle = !inSingle;
+                continue;
+            }
+
+            if (!inSingle && string.CompareOrdinal(script, i, token, 0, token.Length) == 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string? FindBash()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // system32\bash.exe is the WSL launcher, which is not a script host here.
+            var git = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "Git", "usr", "bin", "bash.exe");
+            return File.Exists(git) ? git : null;
+        }
+
+        foreach (var candidate in new[] { "/bin/bash", "/usr/bin/bash" })
+        {
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static void RunBashFile(string bash, string scriptPath)
+    {
+        using var process = new System.Diagnostics.Process();
+        process.StartInfo.FileName = bash;
+        process.StartInfo.ArgumentList.Add(scriptPath);
+        process.StartInfo.RedirectStandardOutput = true;
+        process.StartInfo.RedirectStandardError = true;
+        process.StartInfo.UseShellExecute = false;
+        process.Start();
+        var stdout = process.StandardOutput.ReadToEnd();
+        var stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit(60_000);
+        Assert.AreEqual(0, process.ExitCode, $"bash failed: {stderr}\n{stdout}");
     }
 
     [TestMethod]
@@ -383,6 +539,35 @@ public class UpdateCommandTests
     }
 
     [TestMethod]
+    public void NarrowUserDirectory_SwallowsPlatformsThatHaveNoUnixMode()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "twp-narrow-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var method = typeof(UpdateCommand).GetMethod(
+                "TryNarrowUserDirectory",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.IsNotNull(method, "TryNarrowUserDirectory must stay available to the install path");
+
+            method.Invoke(null, [dir]);
+
+            Assert.IsTrue(Directory.Exists(dir), "a platform without Unix file modes leaves the directory in place");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup when the directory is still in use.
+            }
+        }
+    }
+
+    [TestMethod]
     public void InstallDirectoryIsWritable_RejectsAPathBlockedByAFile()
     {
         var root = Path.Combine(Path.GetTempPath(), "twp-nowrite-" + Guid.NewGuid().ToString("N"));
@@ -395,6 +580,34 @@ public class UpdateCommandTests
             Assert.IsFalse(
                 UpdateCommand.InstallDirectoryIsWritable(Path.Combine(blocker, "install")),
                 UpdateCommand.InstallDirNotWritableMessage);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void InstallDirectoryIsWritable_LeavesAPluginDirectoryTheLoaderAccepts()
+    {
+        // Ubuntu's default umask 0002 makes CreateDirectory produce 0775, and the loader
+        // refuses a group-writable plugin directory because any group member could plant a
+        // DLL the CLI then loads. The install must create a directory it will accept.
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Needs real Unix file modes.");
+            return;
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "twp-mode-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var plugin = Path.Combine(root, "plus");
+            Assert.IsTrue(UpdateCommand.InstallDirectoryIsWritable(plugin));
+            Assert.IsFalse(
+                PlusLoader.IsWritableByOtherUsers(plugin),
+                "the install directory Inspector's loader reads must not be writable by other users");
         }
         finally
         {

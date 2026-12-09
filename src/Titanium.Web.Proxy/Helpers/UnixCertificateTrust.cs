@@ -40,13 +40,16 @@ internal static partial class UnixCertificateTrust
         "/usr/local/opt/nss/bin/certutil",
     ];
 
-    private static readonly string[] MacBrewCandidates =
-    [
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".homebrew", "bin", "brew"),
-        "/opt/homebrew/bin/brew",
-        "/usr/local/bin/brew",
-    ];
+    /// <summary>
+    ///     Homebrew binaries, with the user-local path resolved from <see cref="CoverageOs.Home"/>
+    ///     on each lookup. A static array would freeze the home directory at type initialization.
+    /// </summary>
+    internal static IEnumerable<string> MacBrewCandidatePaths()
+    {
+        yield return Path.Combine(CoverageOs.Home, ".homebrew", "bin", "brew");
+        yield return "/opt/homebrew/bin/brew";
+        yield return "/usr/local/bin/brew";
+    }
 
     // User domain only. `dump-trust-settings -d` and `trust-settings-export -d`
     // read the admin trust domain and pop an administrator password dialog on
@@ -490,7 +493,7 @@ internal static partial class UnixCertificateTrust
         if (which is { Succeeded: true } && !string.IsNullOrWhiteSpace(which.StandardOutput))
             return which.StandardOutput.Trim().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0];
 
-        return MacBrewCandidates.FirstOrDefault(File.Exists);
+        return MacBrewCandidatePaths().FirstOrDefault(File.Exists);
     }
 
     private static bool CommandExists(IProcessRunner runner, string name)
@@ -996,7 +999,7 @@ internal static partial class UnixCertificateTrust
     private static IEnumerable<string> MacTrustSettingsPlistCandidates()
     {
         yield return "/Library/Security/Trust Settings/Admin.plist";
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = CoverageOs.Home;
         if (string.IsNullOrEmpty(home))
             yield break;
         var dir = Path.Combine(home, "Library", "Security", "Trust Settings");
@@ -1383,7 +1386,7 @@ internal static partial class UnixCertificateTrust
 
     internal static IEnumerable<string> LinuxNssDatabaseDirectories()
     {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = CoverageOs.Home;
         yield return Path.Combine(home, ".pki", NssDbDirName);
         yield return Path.Combine(home, "snap", "chromium", "common", ".pki", NssDbDirName);
         yield return Path.Combine(home, "snap", "chromium", "current", ".pki", NssDbDirName);
@@ -1465,17 +1468,17 @@ internal static partial class UnixCertificateTrust
 
     private static string UserLoginKeychainDbPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            CoverageOs.Home,
             LibraryDirName, KeychainsDirName, LoginKeychainDbFile);
 
     private static string UserLoginKeychainPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            CoverageOs.Home,
             LibraryDirName, KeychainsDirName, LoginKeychainFile);
 
     private static string UserPkiNssDbPath() =>
         Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pki", NssDbDirName);
+            CoverageOs.Home, ".pki", NssDbDirName);
 
     private static string Escape(string value) => value.Replace("\"", "\\\"");
 

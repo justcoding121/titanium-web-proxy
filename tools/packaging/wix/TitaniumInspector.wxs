@@ -16,6 +16,8 @@
     <Icon Id="AppIcon" SourceFile="app.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPHELPLINK" Value="https://github.com/justcoding121/titanium-web-proxy" />
+    <!-- Help → Uninstall matches this exe to the product by InstallLocation. -->
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Condition="NOT REMOVE" />
 
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Titanium Inspector" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
@@ -27,17 +29,19 @@
                            RebootPrompt="no"
                            Timeout="10" />
 
-    <!-- Uninstall: clear leftover WinINET loopback proxy (HKCU) after CloseApplication.
-         Must impersonate the interactive user — ForceClear writes CurrentUser, not SYSTEM.
-         Immediate so the exe is still on disk before RemoveFiles. Return ignore. -->
-    <CustomAction Id="ClearSystemProxy"
+    <!-- Uninstall: clear the loopback proxy and the Current User root CA after CloseApplication.
+         The exe command is uninstall without purge-data, so settings stay and MSI-owned files stay.
+         Must impersonate the interactive user: both writes hit CurrentUser, not SYSTEM.
+         Immediate so the exe is still on disk before RemoveFiles. Return ignore so a missing
+         certificate does not roll back file removal. -->
+    <CustomAction Id="UninstallCleanup"
                   FileRef="InspectorExe"
-                  ExeCommand="--clear-system-proxy"
+                  ExeCommand="--uninstall"
                   Execute="immediate"
                   Impersonate="yes"
                   Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="ClearSystemProxy" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="UninstallCleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
     <!-- Launch the installed apphost (type 18). WixShellExec can reopen this MSI when the
@@ -57,6 +61,12 @@
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <UI>
+      <!-- One click-through on every OS: the app asks on first launch of a terms version.
+           This skips the installer license page so Windows is not asked a second time.
+           The PolyForm text still ships in the package. Order 2 overrides the built-in
+           WelcomeDlg to LicenseAgreementDlg publish. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="NOT Installed" />
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"
