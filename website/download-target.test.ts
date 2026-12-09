@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   DOWNLOAD_ROWS,
+  bannerKindFor,
   joinList,
   linuxAltParts,
   prefersRpm,
@@ -39,30 +40,58 @@ test('macOS without a chip hint suggests Apple silicon instead of detecting it',
   assert.equal(targetKeyFor(platform), 'macos')
 })
 
-test('Linux with no distro hint badges the .deb, never the AppImage', () => {
+test('Linux with no distro hint suggests the .deb, never the AppImage', () => {
   // A browser download is not executable, so the AppImage needs chmod +x and
   // desktops may hand it to a disk-image mounter. Chromium freezes the UA, so
-  // its distro is unknowable; Debian/Ubuntu is the better default.
+  // its distro is unknowable; Debian/Ubuntu is the better default, but the
+  // badge must say Suggested rather than claim the distro was detected.
   assert.deepEqual(rowFor({ os: 'linux', arch: 'x64', distro: 'unknown' }), {
+    row: 'linux-x64-deb',
+    certain: false,
+  })
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64', distro: 'unknown' }), {
+    row: 'linux-arm-deb',
+    certain: false,
+  })
+})
+
+test('Linux on a Debian-family distro badges the .deb as detected', () => {
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'x64', distro: 'deb' }), {
     row: 'linux-x64-deb',
     certain: true,
   })
-  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64', distro: 'unknown' }), {
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64', distro: 'deb' }), {
     row: 'linux-arm-deb',
     certain: true,
   })
 })
 
-test('Linux on a Debian-family distro badges the .deb', () => {
-  assert.equal(rowFor({ os: 'linux', arch: 'x64', distro: 'deb' })?.row, 'linux-x64-deb')
-  assert.equal(rowFor({ os: 'linux', arch: 'arm64', distro: 'deb' })?.row, 'linux-arm-deb')
-})
-
-test('Linux on an RPM-family distro badges the .rpm instead', () => {
+test('Linux on an RPM-family distro badges the .rpm as detected', () => {
   // The .deb cannot install on Fedora, so badging it there would be wrong even
   // though it is the generic default.
-  assert.equal(rowFor({ os: 'linux', arch: 'x64', distro: 'rpm' })?.row, 'linux-x64-rpm')
-  assert.equal(rowFor({ os: 'linux', arch: 'arm64', distro: 'rpm' })?.row, 'linux-arm-rpm')
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'x64', distro: 'rpm' }), {
+    row: 'linux-x64-rpm',
+    certain: true,
+  })
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64', distro: 'rpm' }), {
+    row: 'linux-arm-rpm',
+    certain: true,
+  })
+})
+
+test('banner says Detected for a proven OS and architecture, Suggested otherwise', () => {
+  // Chromium on Linux proved the OS and architecture; only the package is a guess.
+  assert.equal(bannerKindFor({ os: 'linux', arch: 'x64', distro: 'unknown' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'linux', arch: 'arm64', distro: 'rpm' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'linux', arch: 'unknown', distro: 'unknown' }), 'Suggested')
+  assert.equal(bannerKindFor({ os: 'windows', arch: 'x64', distro: 'unknown' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'windows', arch: 'arm64', distro: 'unknown' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'macos', arch: 'arm64', distro: 'unknown' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'macos', arch: 'x64', distro: 'unknown' }), 'Detected')
+  assert.equal(bannerKindFor({ os: 'macos', arch: 'unknown', distro: 'unknown' }), 'Suggested')
+  assert.equal(bannerKindFor({ os: 'chromeos', arch: 'x64', distro: 'unknown' }), 'Suggested')
+  assert.equal(bannerKindFor({ os: 'mobile', arch: 'unknown', distro: 'unknown' }), 'Suggested')
+  assert.equal(bannerKindFor(null), 'Suggested')
 })
 
 test('exactly one Linux row is badged, and never the AppImage', () => {
@@ -141,10 +170,10 @@ test('every declared row key is exercised by a platform', () => {
 test('linuxAltParts names only the formats the row is not already offering', () => {
   // The alt line sits right after the primary link, so repeating that format or
   // the architecture already in the label would read as a mistake.
-  assert.deepEqual(linuxAltParts(false, false), ['rpm', 'AppImage', 'ARM', 'Alpine'])
-  assert.deepEqual(linuxAltParts(true, false), ['.deb', 'AppImage', 'ARM', 'Alpine'])
-  assert.deepEqual(linuxAltParts(false, true), ['rpm', 'AppImage', 'Alpine'])
-  assert.deepEqual(linuxAltParts(true, true), ['.deb', 'AppImage', 'Alpine'])
+  assert.deepEqual(linuxAltParts(false, false), ['rpm', 'AppImage', 'zip', 'ARM', 'Alpine'])
+  assert.deepEqual(linuxAltParts(true, false), ['.deb', 'AppImage', 'zip', 'ARM', 'Alpine'])
+  assert.deepEqual(linuxAltParts(false, true), ['rpm', 'AppImage', 'zip', 'Alpine'])
+  assert.deepEqual(linuxAltParts(true, true), ['.deb', 'AppImage', 'zip', 'Alpine'])
 })
 
 test('joinList uses the page\'s "a, b, and c" phrasing', () => {

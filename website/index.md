@@ -13,9 +13,6 @@ hero:
       text: Get started
       link: /docs/getting-started#embed-in-net-library
     - theme: alt
-      text: Download Inspector or CLI
-      link: /download/
-    - theme: alt
       text: GitHub
       link: https://github.com/justcoding121/titanium-web-proxy
 ---

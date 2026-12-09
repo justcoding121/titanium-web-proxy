@@ -73,9 +73,11 @@ export interface RowMatch {
  *     distro is unknowable; Debian/Ubuntu is the larger desktop population and
  *     matches the quick-pick default, making it the better guess.
  *
- * `certain` stays true either way: the OS and architecture are proven, and the
- * package choice follows a stated rule rather than claiming a distro the
- * browser never reported.
+ * `certain` is true only when the browser proved the package, not merely the
+ * OS. An unknown Linux distro still badges `.deb`, but as a suggestion: a
+ * Fedora or Arch visitor in Chromium must not see "Detected" on a `.deb`.
+ * The banner uses `bannerKindFor`, which can still say Detected for a proven
+ * OS and architecture while this row stays Suggested.
  */
 export function rowFor(platform: Platform | null): RowMatch | null {
   if (!platform) return null
@@ -88,13 +90,38 @@ export function rowFor(platform: Platform | null): RowMatch | null {
       return { row: 'mac-arm', certain: false }
     case 'linux': {
       const arm = platform.arch === 'arm64'
+      const certain = platform.distro !== 'unknown'
       if (platform.distro === 'rpm') {
-        return { row: arm ? 'linux-arm-rpm' : 'linux-x64-rpm', certain: true }
+        return { row: arm ? 'linux-arm-rpm' : 'linux-x64-rpm', certain }
       }
-      return { row: arm ? 'linux-arm-deb' : 'linux-x64-deb', certain: true }
+      return { row: arm ? 'linux-arm-deb' : 'linux-x64-deb', certain }
     }
     default:
       return null
+  }
+}
+
+export type BannerKind = 'Detected' | 'Suggested'
+
+/**
+ * Wording for the quick-picks banner. This is about the OS and architecture,
+ * not which Linux package was chosen.
+ *
+ * A Chromium visitor on Linux has a proven OS and architecture even when the
+ * distro is frozen out of the UA, so the banner says Detected while the `.deb`
+ * row stays Suggested. macOS (and Linux) without an architecture hint stays
+ * Suggested, because that detail itself was not proven.
+ */
+export function bannerKindFor(platform: Platform | null): BannerKind {
+  if (!platform) return 'Suggested'
+  switch (platform.os) {
+    case 'windows':
+      return 'Detected'
+    case 'macos':
+    case 'linux':
+      return platform.arch === 'unknown' ? 'Suggested' : 'Detected'
+    default:
+      return 'Suggested'
   }
 }
 
@@ -127,10 +154,13 @@ export function targetKeyFor(platform: Platform | null): PickTargetKey | null {
 /**
  * The formats the Linux quick-pick row is *not* leading with, so the alt line
  * never repeats the primary link and never names an architecture the row is
- * already offering.
+ * already offering. The row leads with a system package for Inspector and CLI,
+ * so the portable zip belongs in this list.
  */
 export function linuxAltParts(rpm: boolean, arm: boolean): string[] {
-  return [...(rpm ? ['.deb'] : ['rpm']), 'AppImage', ...(arm ? [] : ['ARM']), 'Alpine']
+  // `zip` is listed because the quick-pick CLI link leads with .deb or .rpm,
+  // matching the badged CLI row, and the portable zip is the other format.
+  return [...(rpm ? ['.deb'] : ['rpm']), 'AppImage', 'zip', ...(arm ? [] : ['ARM']), 'Alpine']
 }
 
 /** "a, b, c" -> "a, b, and c", matching the rest of the page's prose. */

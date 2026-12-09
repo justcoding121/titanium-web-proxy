@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import inspectorScreenshot from '../../../../wiki/images/inspector-screenshot.jpg'
+import InspectorDownloadButton from './InspectorDownloadButton.vue'
 
 const tabs = [
   { id: 'library', label: 'C# Library' },
@@ -78,9 +79,12 @@ helm install titanium deploy/helm/titanium -n proxy --create-namespace -f my-val
         />
         <figcaption>Session grid, HTTPS decrypt, and inspectors.</figcaption>
       </figure>
-      <p class="home-quick-start__links">
-        <a class="home-quick-start__cta" href="/download/#stable-inspector">Download Inspector →</a>
-      </p>
+      <div class="home-quick-start__links">
+        <InspectorDownloadButton
+          more-href="/download/#stable-inspector"
+          fallback-href="/download/#stable-inspector"
+        />
+      </div>
     </div>
   </section>
 </template>

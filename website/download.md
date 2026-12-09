@@ -6,7 +6,8 @@ import { data as links } from './download.data.ts'
 import inspectorScreenshot from '../wiki/images/inspector-screenshot.jpg'
 import DownloadPicks from './.vitepress/theme/components/DownloadPicks.vue'
 import { usePlatform } from './.vitepress/theme/platform'
-import { joinList, linuxAltParts, rowFor } from './.vitepress/theme/download-target'
+import { joinList, linuxAltParts, prefersRpm, rowFor } from './.vitepress/theme/download-target'
+import { stableDownloadLinks } from './.vitepress/theme/stable-downloads'
 
 const channels = [
   { id: 'stable', label: 'Stable', hint: 'Recommended for production', data: links.stable },
@@ -24,42 +25,7 @@ const stable = links.stable
 // Declared before the pick groups, which read the detected architecture.
 const platform = usePlatform()
 
-function fileOr(asset, section) {
-  return asset?.url || section
-}
-
-const picks = {
-  winInspector: fileOr(stable.inspector.msi, '#stable-inspector'),
-  winCli: fileOr(stable.cli['win-x64'], '#stable-cli'),
-  macArmInspector: fileOr(
-    stable.inspector.dmg?.['osx-arm64'] ?? stable.inspector['osx-arm64'],
-    '#stable-inspector',
-  ),
-  macArmCli: fileOr(stable.cli['osx-arm64'], '#stable-cli'),
-  macIntelInspector: fileOr(
-    stable.inspector.dmg?.['osx-x64'] ?? stable.inspector['osx-x64'],
-    '#stable-inspector',
-  ),
-  macIntelCli: fileOr(stable.cli['osx-x64'], '#stable-cli'),
-  // .deb first: it is the only Linux format a browser download can install by
-  // double-click (it opens the system package manager). AppImage needs chmod +x,
-  // so it stays as the fallback rather than the primary pick.
-  linuxInspector: fileOr(
-    stable.inspector.deb?.['linux-x64'] ?? stable.inspector.appimage?.['linux-x64'] ?? stable.inspector['linux-x64'],
-    '#stable-inspector',
-  ),
-  linuxCli: fileOr(stable.cli['linux-x64'], '#stable-cli'),
-  linuxArmInspector: fileOr(
-    stable.inspector.deb?.['linux-arm64'] ?? stable.inspector.appimage?.['linux-arm64'] ?? stable.inspector['linux-arm64'],
-    '#stable-inspector',
-  ),
-  linuxArmCli: fileOr(stable.cli['linux-arm64'], '#stable-cli'),
-  // RPM equivalents, used when the browser reports an RPM-family distro.
-  linuxRpmInspector: fileOr(stable.inspector.rpm?.['linux-x64'], '#stable-inspector'),
-  linuxRpmCli: fileOr(stable.cli.rpm?.['linux-x64'], '#stable-cli'),
-  linuxArmRpmInspector: fileOr(stable.inspector.rpm?.['linux-arm64'], '#stable-inspector'),
-  linuxArmRpmCli: fileOr(stable.cli.rpm?.['linux-arm64'], '#stable-cli'),
-}
+const picks = stableDownloadLinks(stable)
 
 /**
  * Row to highlight, from the one shared helper. Channel-independent, so Stable
@@ -68,11 +34,9 @@ const picks = {
  */
 const rowMatch = computed(() => rowFor(platform.value))
 
-// Order and wording are frozen; detection only adds emphasis. The one thing that
-// does follow detection is which architecture the Linux row names: an ARM
-// visitor must not be handed the x64 package. It reads the same helper that
-// drives the badge, so the quick pick, the banner, and the badged row cannot
-// disagree about the architecture.
+// Detection chooses the Linux architecture and, when the browser names an RPM
+// distro, the package format. An ARM visitor must not be handed the x64
+// package, and the CLI link matches the badged CLI row.
 const pickGroups = computed(() => {
   const row = rowMatch.value?.row
   const linuxArm = row === 'linux-arm-deb' || row === 'linux-arm-rpm'
@@ -115,7 +79,16 @@ const pickGroups = computed(() => {
           text: linuxRpm ? 'Inspector .rpm' : 'Inspector .deb',
           href: linuxInspector,
         },
-        { text: 'CLI zip', href: linuxArm ? picks.linuxArmCli : picks.linuxCli },
+        {
+          text: linuxRpm ? 'CLI .rpm' : 'CLI .deb',
+          href: linuxRpm
+            ? linuxArm
+              ? picks.linuxArmRpmCli
+              : picks.linuxRpmCli
+            : linuxArm
+              ? picks.linuxArmDebCli
+              : picks.linuxDebCli,
+        },
       ],
       alt: {
         links: [
@@ -131,63 +104,63 @@ const pickGroups = computed(() => {
 })
 
 const linuxNote =
-  'Inspector: .deb opens your software centre; .rpm is for Fedora, RHEL and openSUSE; AppImage runs on any glibc distro but needs chmod +x first. CLI: .deb or .rpm for a system install, or the portable zip. Alpine uses the musl zip.'
+  '.deb and .rpm install with a double-click; AppImage needs chmod +x, and the portable zip plus Alpine builds are listed below.'
 
-const pickTargets = {
-  windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
-  'windows-arm': {
-    label: 'Windows',
-    detail: 'Arm',
-    inspector: picks.winInspector,
-    cli: picks.winCli,
-    note: 'Only an x64 build is published for Windows, so this runs under x64 emulation on Arm.',
-  },
-  'macos-arm': {
-    label: 'macOS',
-    detail: 'Apple silicon',
-    inspector: picks.macArmInspector,
-    cli: picks.macArmCli,
-  },
-  // Arch unreported (Safari, Firefox). Recommend the Apple silicon DMG but do
-  // not claim to have detected a chip.
-  macos: {
-    label: 'macOS',
-    inspector: picks.macArmInspector,
-    cli: picks.macArmCli,
-  },
-  'macos-intel': {
-    label: 'macOS',
-    detail: 'Intel',
-    inspector: picks.macIntelInspector,
-    cli: picks.macIntelCli,
-  },
-  'linux-x64': {
-    label: 'Linux',
-    detail: '64-bit',
-    inspector: picks.linuxInspector,
-    cli: picks.linuxCli,
-    note: linuxNote,
-  },
-  'linux-arm': {
-    label: 'Linux',
-    detail: 'ARM',
-    inspector: picks.linuxArmInspector,
-    cli: picks.linuxArmCli,
-    note: linuxNote,
-  },
-}
+// Linux CLI follows the same package the row badge uses. Other platforms stay
+// on the portable zip, which is what their badged CLI row links to.
+const pickTargets = computed(() => {
+  const rpm = prefersRpm(platform.value)
+  return {
+    windows: { label: 'Windows', inspector: picks.winInspector, cli: picks.winCli },
+    'windows-arm': {
+      label: 'Windows',
+      detail: 'Arm',
+      inspector: picks.winInspector,
+      cli: picks.winCli,
+      note: 'Only an x64 build is published for Windows, so this runs under x64 emulation on Arm.',
+    },
+    'macos-arm': {
+      label: 'macOS',
+      detail: 'Apple silicon',
+      inspector: picks.macArmInspector,
+      cli: picks.macArmCli,
+    },
+    // Arch unreported (Safari, Firefox). Recommend the Apple silicon DMG but do
+    // not claim to have detected a chip.
+    macos: {
+      label: 'macOS',
+      inspector: picks.macArmInspector,
+      cli: picks.macArmCli,
+      note: 'Downloads the Apple silicon (M-series) build. On an Intel Mac? Use the Intel link below.',
+    },
+    'macos-intel': {
+      label: 'macOS',
+      detail: 'Intel',
+      inspector: picks.macIntelInspector,
+      cli: picks.macIntelCli,
+    },
+    'linux-x64': {
+      label: 'Linux',
+      detail: '64-bit',
+      inspector: rpm ? picks.linuxRpmInspector : picks.linuxInspector,
+      cli: rpm ? picks.linuxRpmCli : picks.linuxDebCli,
+      cliLabel: rpm ? 'CLI .rpm' : 'CLI .deb',
+      note: linuxNote,
+    },
+    'linux-arm': {
+      label: 'Linux',
+      detail: 'ARM',
+      inspector: rpm ? picks.linuxArmRpmInspector : picks.linuxArmInspector,
+      cli: rpm ? picks.linuxArmRpmCli : picks.linuxArmDebCli,
+      cliLabel: rpm ? 'CLI .rpm' : 'CLI .deb',
+      note: linuxNote,
+    },
+  }
+})
 
 // Linux gets a chooser dialog: it is the only platform with both a package-format
 // and an architecture choice. Windows has one MSI; macOS is settled by the arch hint.
-const linuxDownloads = {
-  deb: stable.inspector.deb,
-  rpm: stable.inspector.rpm,
-  appimage: stable.inspector.appimage,
-  zip: {
-    'linux-x64': stable.inspector['linux-x64'],
-    'linux-arm64': stable.inspector['linux-arm64'],
-  },
-}
+const linuxDownloads = picks.linuxDownloads
 
 function isMatch(key) {
   return rowMatch.value?.row === key
@@ -202,7 +175,7 @@ function rowClass(key) {
   return rowMatch.value.certain ? 'is-detected' : 'is-suggested'
 }
 
-/** "Detected" only when the browser proved it; Safari/Firefox on macOS suggest. */
+/** "Detected" only when the browser proved the package; a guess says Suggested. */
 function badgeText(key) {
   if (!isMatch(key)) return ''
   return rowMatch.value.certain ? 'Detected' : 'Suggested'
@@ -227,7 +200,7 @@ Download **Inspector** (desktop debugger) or the **CLI** (reverse proxy) for you
 
 Pick **Stable** for production or **Beta** for the newest builds. Then choose Inspector or CLI below.
 
-<DownloadPicks :groups="pickGroups" :targets="pickTargets" :version="stable.tag" :linux-downloads="linuxDownloads" />
+<DownloadPicks :groups="pickGroups" :targets="pickTargets" :version="stable.tag" :beta-version="links.beta.tag" :linux-downloads="linuxDownloads" />
 
 <div
   v-for="ch in channels"

@@ -304,6 +304,70 @@
   font-size: 0.9rem;
 }
 
+.home-hero-downloads {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.35rem;
+  margin-top: 1rem;
+}
+
+.home-hero-downloads .copy-package {
+  margin-top: 0.35rem;
+}
+
+.inspector-download {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.85rem;
+}
+
+/* Same brand button in the hero (outside `.vp-doc`) and in the quick-start tab. */
+.inspector-download__cta,
+.inspector-download .download-picks__cta,
+.vp-doc .inspector-download a.inspector-download__cta,
+.vp-doc .inspector-download .download-picks__cta {
+  display: inline-block;
+  padding: 0.5rem 1.1rem;
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #fff;
+  background: var(--vp-c-brand-cta);
+  border: 1px solid var(--vp-c-brand-cta);
+  border-radius: 8px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.inspector-download__cta:hover,
+.inspector-download .download-picks__cta:hover,
+.vp-doc .inspector-download a.inspector-download__cta:hover,
+.vp-doc .inspector-download .download-picks__cta:hover {
+  color: #fff;
+  background: var(--vp-c-brand-cta-hover);
+  border-color: var(--vp-c-brand-cta-hover);
+}
+
+.inspector-download__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--vp-c-text-2);
+}
+
+.inspector-download__meta a,
+.vp-doc .inspector-download__meta a {
+  color: var(--vp-c-text-2);
+  font-weight: 500;
+  text-decoration: underline;
+}
+
 .copy-package {
   display: inline-flex;
   align-items: center;
@@ -469,6 +533,18 @@
     width: 100%;
     margin-left: 0;
     justify-content: center;
+  }
+
+  .home-hero-downloads,
+  .inspector-download {
+    width: 100%;
+  }
+
+  .inspector-download__cta,
+  .inspector-download .download-picks__cta {
+    width: 100%;
+    box-sizing: border-box;
+    text-align: center;
   }
 
   .copy-package {

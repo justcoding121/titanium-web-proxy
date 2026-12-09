@@ -18,7 +18,7 @@ export interface LinuxDownloads {
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 
 /**
  * Linux package chooser.
@@ -46,6 +46,9 @@ const props = defineProps<{
 
 const open = ref(false)
 const dialogEl = ref<HTMLDialogElement | null>(null)
+// The home page renders two choosers. Radios are grouped by name across the
+// whole document, so each instance needs its own group.
+const group = useId()
 
 const format = ref<LinuxFormat>(props.detectedFormat ?? 'deb')
 
@@ -163,7 +166,7 @@ function onClose() {
         <label v-for="f in formats" :key="f.id" class="linux-picker__option">
           <input
             type="radio"
-            name="linux-format"
+            :name="'linux-format-' + group"
             :value="f.id"
             :checked="format === f.id"
             @change="chooseFormat(f.id)"
@@ -178,7 +181,7 @@ function onClose() {
         <label v-for="a in arches" :key="a.id" class="linux-picker__option linux-picker__option--inline">
           <input
             type="radio"
-            name="linux-arch"
+            :name="'linux-arch-' + group"
             :value="a.id"
             :checked="arch === a.id"
             @change="chooseArch(a.id)"
