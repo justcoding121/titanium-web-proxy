@@ -20,6 +20,10 @@ const channels = [
 
 const stable = links.stable
 
+// Null until mount, so SSR emits the neutral page and hydration cannot mismatch.
+// Declared before the pick groups, which read the detected architecture.
+const platform = usePlatform()
+
 function fileOr(asset, section) {
   return asset?.url || section
 }
@@ -52,42 +56,61 @@ const picks = {
   linuxArmCli: fileOr(stable.cli['linux-arm64'], '#stable-cli'),
 }
 
-// Frozen order and wording: detection adds emphasis, it never reshuffles the list.
-const pickGroups = [
-  {
-    label: 'Windows:',
-    links: [
-      { text: 'Inspector MSI', href: picks.winInspector },
-      { text: 'CLI zip', href: picks.winCli },
-    ],
-  },
-  {
-    label: 'macOS (Apple silicon):',
-    links: [
-      { text: 'Inspector DMG', href: picks.macArmInspector },
-      { text: 'CLI zip', href: picks.macArmCli },
-    ],
-    alt: {
-      prefix: 'Intel:',
+/**
+ * Row to highlight, from the one shared helper. Channel-independent, so Stable
+ * and Beta always mark the same artefacts. Declared above the pick groups
+ * because the Linux quick pick names the detected architecture.
+ */
+const rowMatch = computed(() => rowFor(platform.value))
+
+// Order and wording are frozen; detection only adds emphasis. The one thing that
+// does follow detection is which architecture the Linux row names: an ARM
+// visitor must not be handed the x64 package. It reads the same helper that
+// drives the badge, so the quick pick, the banner, and the badged row cannot
+// disagree about the architecture.
+const pickGroups = computed(() => {
+  const linuxArm = rowMatch.value?.row === 'linux-arm-deb'
+  return [
+    {
+      label: 'Windows:',
       links: [
-        { text: 'Inspector', href: picks.macIntelInspector },
-        { text: 'CLI', href: picks.macIntelCli },
+        { text: 'Inspector MSI', href: picks.winInspector },
+        { text: 'CLI zip', href: picks.winCli },
       ],
     },
-    tail: { text: 'Homebrew', href: '#homebrew-macos-cli' },
-  },
-  {
-    label: 'Linux (64-bit):',
-    links: [
-      // Order matches the chooser dialog's priority: .deb first, then rpm, AppImage.
-      { text: 'Inspector .deb', href: picks.linuxInspector },
-      { text: 'CLI zip', href: picks.linuxCli },
-    ],
-    alt: {
-      links: [{ text: 'rpm, AppImage, ARM, and Alpine', href: '#stable' }],
+    {
+      label: 'macOS (Apple silicon):',
+      links: [
+        { text: 'Inspector DMG', href: picks.macArmInspector },
+        { text: 'CLI zip', href: picks.macArmCli },
+      ],
+      alt: {
+        prefix: 'Intel:',
+        links: [
+          { text: 'Inspector', href: picks.macIntelInspector },
+          { text: 'CLI', href: picks.macIntelCli },
+        ],
+      },
+      tail: { text: 'Homebrew', href: '#homebrew-macos-cli' },
     },
-  },
-]
+    {
+      label: linuxArm ? 'Linux (ARM):' : 'Linux (64-bit):',
+      links: [
+        // Order matches the chooser dialog's priority: .deb first, then rpm, AppImage.
+        { text: 'Inspector .deb', href: linuxArm ? picks.linuxArmInspector : picks.linuxInspector },
+        { text: 'CLI zip', href: linuxArm ? picks.linuxArmCli : picks.linuxCli },
+      ],
+      alt: {
+        links: [
+          {
+            text: linuxArm ? 'rpm, AppImage, and Alpine' : 'rpm, AppImage, ARM, and Alpine',
+            href: '#stable',
+          },
+        ],
+      },
+    },
+  ]
+})
 
 const linuxNote =
   'Inspector: .deb opens your software centre; .rpm is for Fedora, RHEL and openSUSE; AppImage runs on any glibc distro but needs chmod +x first. CLI: .deb or .rpm for a system install, or the portable zip. Alpine uses the musl zip.'
@@ -147,16 +170,6 @@ const linuxDownloads = {
     'linux-arm64': stable.inspector['linux-arm64'],
   },
 }
-
-// Null until mount, so SSR emits the neutral page and hydration cannot mismatch.
-const platform = usePlatform()
-
-/**
- * Row to highlight, from the one shared helper. Channel-independent, so Stable
- * and Beta always mark the same artefacts — the badge used to be computed per
- * row and drifted between channels.
- */
-const rowMatch = computed(() => rowFor(platform.value))
 
 function isMatch(key) {
   return rowMatch.value?.row === key
