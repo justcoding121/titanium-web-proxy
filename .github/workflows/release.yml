@@ -1235,6 +1235,10 @@ jobs:
       - name: compare-product-smoke (Linux)
         shell: pwsh
         run: |
+          # -NoStopOnSloFail: the gate compares arms at c=64 only. Stop-on-slo-fail ends an arm at
+          # its first bad step, so a slow c=16 leaves no c=64 row and validate-compare-product-gates
+          # reports "missing data (partial pair in CSV)" and fails the release. A full ramp costs a
+          # few extra minutes per arm and yields a comparable number for every arm.
           pwsh tools/RpsLoadProbe/run-rps.ps1 `
             -Mode compare-product-smoke `
             -Concurrency '8,16,32,64' `
@@ -1242,6 +1246,7 @@ jobs:
             -DurationSec 8 `
             -Repeats 1 `
             -ResultsDir tools/RpsLoadProbe/results `
+            -NoStopOnSloFail `
             -BombardierCheck
           $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
