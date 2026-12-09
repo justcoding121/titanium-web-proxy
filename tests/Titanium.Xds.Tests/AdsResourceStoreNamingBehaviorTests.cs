@@ -1,8 +1,8 @@
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Endpoint.V3;
-using Envoy.Config.Listener.V3;
-using Envoy.Config.Route.V3;
-using Envoy.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Abstractions.Clusters;
@@ -51,16 +51,16 @@ public class AdsResourceStoreNamingBehaviorTests
                 new LocalityLbEndpoints
                 {
                     Priority = 2,
-                    Locality = new Envoy.Config.Core.V3.Locality { Zone = "z1" },
+                    Locality = new Titanium.Xds.Wire.Config.Core.V3.Locality { Zone = "z1" },
                     LbEndpoints =
                     {
                         new LbEndpoint
                         {
-                            Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                            Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                             {
-                                Address = new Envoy.Config.Core.V3.Address
+                                Address = new Titanium.Xds.Wire.Config.Core.V3.Address
                                 {
-                                    SocketAddress = new Envoy.Config.Core.V3.SocketAddress
+                                    SocketAddress = new Titanium.Xds.Wire.Config.Core.V3.SocketAddress
                                     {
                                         Address = "10.0.0.1",
                                         PortValue = 8080,
@@ -71,11 +71,11 @@ public class AdsResourceStoreNamingBehaviorTests
                         new LbEndpoint
                         {
                             LoadBalancingWeight = 0,
-                            Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                            Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                             {
-                                Address = new Envoy.Config.Core.V3.Address
+                                Address = new Titanium.Xds.Wire.Config.Core.V3.Address
                                 {
-                                    SocketAddress = new Envoy.Config.Core.V3.SocketAddress
+                                    SocketAddress = new Titanium.Xds.Wire.Config.Core.V3.SocketAddress
                                     {
                                         Address = "10.0.0.2",
                                         PortValue = 8080,

@@ -37,11 +37,11 @@ public sealed class AdsResourceStore
     {
         return typeUrl switch
         {
-            XdsTypeUrls.Cluster => resource.Unpack<Envoy.Config.Cluster.V3.Cluster>().Name,
-            XdsTypeUrls.ClusterLoadAssignment => resource.Unpack<Envoy.Config.Endpoint.V3.ClusterLoadAssignment>().ClusterName,
-            XdsTypeUrls.RouteConfiguration => resource.Unpack<Envoy.Config.Route.V3.RouteConfiguration>().Name,
-            XdsTypeUrls.Secret => resource.Unpack<Envoy.Extensions.TransportSockets.Tls.V3.Secret>().Name,
-            XdsTypeUrls.Listener => resource.Unpack<Envoy.Config.Listener.V3.Listener>().Name,
+            XdsTypeUrls.Cluster => resource.Unpack<Titanium.Xds.Wire.Config.Cluster.V3.Cluster>().Name,
+            XdsTypeUrls.ClusterLoadAssignment => resource.Unpack<Titanium.Xds.Wire.Config.Endpoint.V3.ClusterLoadAssignment>().ClusterName,
+            XdsTypeUrls.RouteConfiguration => resource.Unpack<Titanium.Xds.Wire.Config.Route.V3.RouteConfiguration>().Name,
+            XdsTypeUrls.Secret => resource.Unpack<Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3.Secret>().Name,
+            XdsTypeUrls.Listener => resource.Unpack<Titanium.Xds.Wire.Config.Listener.V3.Listener>().Name,
             _ => resource.TypeUrl,
         };
     }

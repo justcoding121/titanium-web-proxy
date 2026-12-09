@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package envoy.extensions.filters.network.tcp_proxy.v3;
+
+option csharp_namespace = "Titanium.Xds.Wire.Extensions.Filters.Network.TcpProxy.V3";
+
+message TcpProxy {
+  string cluster = 1;
+}

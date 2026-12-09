@@ -75,7 +75,7 @@ public static class XdsSnapshotBuilder
 
         foreach (var (_, any) in clusterResources)
         {
-            var cluster = any.Unpack<Envoy.Config.Cluster.V3.Cluster>();
+            var cluster = any.Unpack<Titanium.Xds.Wire.Config.Cluster.V3.Cluster>();
             var translated = ClusterTranslator.Translate(cluster);
             if (!translated.IsSuccess)
             {
@@ -97,7 +97,7 @@ public static class XdsSnapshotBuilder
 
         foreach (var (_, any) in endpointResources)
         {
-            var assignment = any.Unpack<Envoy.Config.Endpoint.V3.ClusterLoadAssignment>();
+            var assignment = any.Unpack<Titanium.Xds.Wire.Config.Endpoint.V3.ClusterLoadAssignment>();
             var translated = EndpointTranslator.Translate(assignment);
             if (!translated.IsSuccess)
             {
@@ -129,7 +129,7 @@ public static class XdsSnapshotBuilder
 
         foreach (var (_, any) in routeResources)
         {
-            var routeConfiguration = any.Unpack<Envoy.Config.Route.V3.RouteConfiguration>();
+            var routeConfiguration = any.Unpack<Titanium.Xds.Wire.Config.Route.V3.RouteConfiguration>();
             var translated = RouteTranslator.Translate(routeConfiguration);
             if (!translated.IsSuccess)
             {
@@ -151,7 +151,7 @@ public static class XdsSnapshotBuilder
 
         foreach (var (_, any) in listenerResources)
         {
-            var listener = any.Unpack<Envoy.Config.Listener.V3.Listener>();
+            var listener = any.Unpack<Titanium.Xds.Wire.Config.Listener.V3.Listener>();
             var translated = ListenerTranslator.Translate(listener);
             if (!translated.IsSuccess)
             {
@@ -174,7 +174,7 @@ public static class XdsSnapshotBuilder
 
         foreach (var (_, any) in secretResources)
         {
-            var secret = any.Unpack<Envoy.Extensions.TransportSockets.Tls.V3.Secret>();
+            var secret = any.Unpack<Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3.Secret>();
             var translated = SecretTranslator.Translate(secret, stateDirectory);
             if (!translated.IsSuccess)
             {

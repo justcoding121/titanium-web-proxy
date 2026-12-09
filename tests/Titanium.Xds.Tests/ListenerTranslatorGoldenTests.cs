@@ -1,11 +1,11 @@
-using Envoy.Config.Core.V3;
-using Envoy.Config.Listener.V3;
-using Envoy.Extensions.Filters.Network.HttpConnectionManager.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
+using Titanium.Xds.Wire.Extensions.Filters.Network.HttpConnectionManager.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Xds.Translation;
-using Hcm = Envoy.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
-using TcpProxy = Envoy.Extensions.Filters.Network.TcpProxy.V3.TcpProxy;
+using Hcm = Titanium.Xds.Wire.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
+using TcpProxy = Titanium.Xds.Wire.Extensions.Filters.Network.TcpProxy.V3.TcpProxy;
 
 namespace Titanium.Xds.Tests;
 

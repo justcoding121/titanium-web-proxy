@@ -1,10 +1,10 @@
 using System.Linq;
-using Envoy.Config.Listener.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
 using Google.Protobuf;
 using Google.Protobuf.WellKnownTypes;
 using Titanium.Web.Proxy.Configuration.Models;
-using TcpProxy = Envoy.Extensions.Filters.Network.TcpProxy.V3.TcpProxy;
-using Hcm = Envoy.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
+using TcpProxy = Titanium.Xds.Wire.Extensions.Filters.Network.TcpProxy.V3.TcpProxy;
+using Hcm = Titanium.Xds.Wire.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
 
 namespace Titanium.Xds.Translation;
 

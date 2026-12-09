@@ -1,10 +1,10 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Core.V3;
-using Envoy.Config.Endpoint.V3;
-using Envoy.Config.Listener.V3;
-using Envoy.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Abstractions.Clusters;
@@ -32,13 +32,13 @@ public class XdsSnapshotBuilderTests
         ClusterName = cluster,
         Endpoints =
         {
-            new Envoy.Config.Endpoint.V3.LocalityLbEndpoints
+            new Titanium.Xds.Wire.Config.Endpoint.V3.LocalityLbEndpoints
             {
                 LbEndpoints =
                 {
-                    new Envoy.Config.Endpoint.V3.LbEndpoint
+                    new Titanium.Xds.Wire.Config.Endpoint.V3.LbEndpoint
                     {
-                        Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                        Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                         {
                             Address = new Address
                             {
@@ -215,7 +215,7 @@ public class XdsSnapshotBuilderTests
         var store = new AdsResourceStore();
         store.Replace(XdsTypeUrls.RouteConfiguration,
         [
-            Any.Pack(new global::Envoy.Config.Route.V3.RouteConfiguration()),
+            Any.Pack(new global::Titanium.Xds.Wire.Config.Route.V3.RouteConfiguration()),
         ]);
 
         var result = XdsSnapshotBuilder.Build(store, _stateDir, new TwpConfig());

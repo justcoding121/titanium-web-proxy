@@ -1,5 +1,5 @@
-using Envoy.Config.Cluster.V3;
-using Envoy.Service.Discovery.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Service.Discovery.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Xds.Ads;

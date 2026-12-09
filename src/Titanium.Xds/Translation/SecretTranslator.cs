@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Envoy.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
 
 namespace Titanium.Xds.Translation;
 

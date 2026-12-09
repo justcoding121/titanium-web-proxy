@@ -1,11 +1,11 @@
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Core.V3;
-using Envoy.Config.Listener.V3;
-using Envoy.Config.Route.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Xds.Translation;
-using XdsRoute = Envoy.Config.Route.V3.Route;
+using XdsRoute = Titanium.Xds.Wire.Config.Route.V3.Route;
 
 namespace Titanium.Xds.Tests;
 

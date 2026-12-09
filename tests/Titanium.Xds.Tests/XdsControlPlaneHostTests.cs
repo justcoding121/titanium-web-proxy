@@ -1,20 +1,20 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Core.V3;
-using Envoy.Config.Endpoint.V3;
-using Envoy.Config.Listener.V3;
-using Envoy.Config.Route.V3;
-using Envoy.Extensions.TransportSockets.Tls.V3;
-using Envoy.Service.Discovery.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Listener.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Service.Discovery.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Configuration;
 using Titanium.Web.Proxy.Configuration.Models;
 using Titanium.Xds.Ads;
-using Hcm = Envoy.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
-using XdsRoute = Envoy.Config.Route.V3.Route;
-using XdsRouteMatch = Envoy.Config.Route.V3.RouteMatch;
+using Hcm = Titanium.Xds.Wire.Extensions.Filters.Network.HttpConnectionManager.V3.HttpConnectionManager;
+using XdsRoute = Titanium.Xds.Wire.Config.Route.V3.Route;
+using XdsRouteMatch = Titanium.Xds.Wire.Config.Route.V3.RouteMatch;
 
 namespace Titanium.Xds.Tests;
 
@@ -281,7 +281,7 @@ public class XdsControlPlaneHostTests
                             {
                                 new LbEndpoint
                                 {
-                                    Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                                    Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                                     {
                                         Address = new Address
                                         {

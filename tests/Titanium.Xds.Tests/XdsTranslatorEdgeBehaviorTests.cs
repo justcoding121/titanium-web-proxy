@@ -1,13 +1,13 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Route.V3;
-using Envoy.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Xds.Ads;
 using Titanium.Xds.Translation;
-using XdsRoute = Envoy.Config.Route.V3.Route;
+using XdsRoute = Titanium.Xds.Wire.Config.Route.V3.Route;
 
 namespace Titanium.Xds.Tests;
 
@@ -75,7 +75,7 @@ public class XdsTranslatorEdgeBehaviorTests
     [TestMethod]
     public void ListenerTranslator_MissingSocketAddress_Nacks()
     {
-        var result = ListenerTranslator.Translate(new Envoy.Config.Listener.V3.Listener { Name = "no-addr" });
+        var result = ListenerTranslator.Translate(new Titanium.Xds.Wire.Config.Listener.V3.Listener { Name = "no-addr" });
         Assert.IsFalse(result.IsSuccess);
         Assert.AreEqual("address.socket_address", result.Error!.FieldPath);
         StringAssert.Contains(result.Error.Message, "listener address is required");
@@ -126,14 +126,14 @@ public class XdsTranslatorEdgeBehaviorTests
     [TestMethod]
     public void EndpointTranslator_EmptyEndpoints_ReturnsZeroDestinations()
     {
-        var result = EndpointTranslator.Translate(new Envoy.Config.Endpoint.V3.ClusterLoadAssignment
+        var result = EndpointTranslator.Translate(new Titanium.Xds.Wire.Config.Endpoint.V3.ClusterLoadAssignment
         {
             ClusterName = "c1",
         });
         Assert.IsTrue(result.IsSuccess, result.Error?.Message);
         Assert.AreEqual(0, result.Value!.Count);
 
-        var blank = EndpointTranslator.Translate(new Envoy.Config.Endpoint.V3.ClusterLoadAssignment
+        var blank = EndpointTranslator.Translate(new Titanium.Xds.Wire.Config.Endpoint.V3.ClusterLoadAssignment
         {
             ClusterName = "  ",
         });

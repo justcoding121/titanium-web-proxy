@@ -1,5 +1,5 @@
-using Envoy.Config.Core.V3;
-using Envoy.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Xds.Translation;
 

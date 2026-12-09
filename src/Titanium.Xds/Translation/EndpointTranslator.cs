@@ -1,4 +1,4 @@
-using Envoy.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 
 namespace Titanium.Xds.Translation;

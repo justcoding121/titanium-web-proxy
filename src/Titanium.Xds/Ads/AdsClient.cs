@@ -1,4 +1,4 @@
-using Envoy.Service.Discovery.V3;
+using Titanium.Xds.Wire.Service.Discovery.V3;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Net.Client;
 

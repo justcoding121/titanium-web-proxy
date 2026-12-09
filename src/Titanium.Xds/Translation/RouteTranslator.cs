@@ -1,7 +1,7 @@
-using Envoy.Config.Route.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
 using Titanium.Web.Proxy.Abstractions.Routing;
-using XdsRoute = Envoy.Config.Route.V3.Route;
-using XdsRouteMatch = Envoy.Config.Route.V3.RouteMatch;
+using XdsRoute = Titanium.Xds.Wire.Config.Route.V3.Route;
+using XdsRouteMatch = Titanium.Xds.Wire.Config.Route.V3.RouteMatch;
 
 namespace Titanium.Xds.Translation;
 

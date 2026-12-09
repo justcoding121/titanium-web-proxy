@@ -2,15 +2,19 @@ Titanium.Xds — third-party notices
 ==================================
 
 This assembly vendors a trimmed subset of Protocol Buffer definitions under
-`protos/envoy/`. Those definitions are derived from the Apache License 2.0
+`protos/wire/`. Those definitions are derived from the Apache License 2.0
 data-plane API published at:
 
   https://github.com/envoyproxy/data-plane-api
 
 Reference tag used for the initial subset: v1.32.2 (2024-10).
 
-Protobuf package names, import paths, and type URL prefixes that appear in the
-wire protocol are retained for Aggregated Discovery Service (ADS) interop.
+https://github.com/cncf/xds covers only the neutral xds.* and udpa.* packages
+and is not the source of these ADS resource protos.
+
+Trimmed files keep data-plane API wire package names and type URLs. Local
+imports are under protos/wire/. Generated C# namespaces are Titanium.Xds.Wire.*.
+
 Product documentation refers to this feature as Titanium's xDS / ADS client.
 
 Full license text: LICENSE.Apache-2.0.txt
