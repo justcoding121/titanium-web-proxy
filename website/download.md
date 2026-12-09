@@ -6,7 +6,7 @@ import { data as links } from './download.data.ts'
 import inspectorScreenshot from '../wiki/images/inspector-screenshot.jpg'
 import DownloadPicks from './.vitepress/theme/components/DownloadPicks.vue'
 import { usePlatform } from './.vitepress/theme/platform'
-import { rowFor } from './.vitepress/theme/download-target'
+import { joinList, linuxAltParts, rowFor } from './.vitepress/theme/download-target'
 
 const channels = [
   { id: 'stable', label: 'Stable', hint: 'Recommended for production', data: links.stable },
@@ -54,6 +54,11 @@ const picks = {
     '#stable-inspector',
   ),
   linuxArmCli: fileOr(stable.cli['linux-arm64'], '#stable-cli'),
+  // RPM equivalents, used when the browser reports an RPM-family distro.
+  linuxRpmInspector: fileOr(stable.inspector.rpm?.['linux-x64'], '#stable-inspector'),
+  linuxRpmCli: fileOr(stable.cli.rpm?.['linux-x64'], '#stable-cli'),
+  linuxArmRpmInspector: fileOr(stable.inspector.rpm?.['linux-arm64'], '#stable-inspector'),
+  linuxArmRpmCli: fileOr(stable.cli.rpm?.['linux-arm64'], '#stable-cli'),
 }
 
 /**
@@ -69,7 +74,16 @@ const rowMatch = computed(() => rowFor(platform.value))
 // drives the badge, so the quick pick, the banner, and the badged row cannot
 // disagree about the architecture.
 const pickGroups = computed(() => {
-  const linuxArm = rowMatch.value?.row === 'linux-arm-deb'
+  const row = rowMatch.value?.row
+  const linuxArm = row === 'linux-arm-deb' || row === 'linux-arm-rpm'
+  const linuxRpm = row === 'linux-x64-rpm' || row === 'linux-arm-rpm'
+  const linuxInspector = linuxRpm
+    ? linuxArm
+      ? picks.linuxArmRpmInspector
+      : picks.linuxRpmInspector
+    : linuxArm
+      ? picks.linuxArmInspector
+      : picks.linuxInspector
   return [
     {
       label: 'Windows:',
@@ -94,16 +108,20 @@ const pickGroups = computed(() => {
       tail: { text: 'Homebrew', href: '#homebrew-macos-cli' },
     },
     {
+      // The label and the format follow detection; order and phrasing do not.
       label: linuxArm ? 'Linux (ARM):' : 'Linux (64-bit):',
       links: [
-        // Order matches the chooser dialog's priority: .deb first, then rpm, AppImage.
-        { text: 'Inspector .deb', href: linuxArm ? picks.linuxArmInspector : picks.linuxInspector },
+        {
+          text: linuxRpm ? 'Inspector .rpm' : 'Inspector .deb',
+          href: linuxInspector,
+        },
         { text: 'CLI zip', href: linuxArm ? picks.linuxArmCli : picks.linuxCli },
       ],
       alt: {
         links: [
           {
-            text: linuxArm ? 'rpm, AppImage, and Alpine' : 'rpm, AppImage, ARM, and Alpine',
+            // Name the formats this row is not already offering.
+            text: joinList(linuxAltParts(linuxRpm, linuxArm)),
             href: '#stable',
           },
         ],
@@ -278,11 +296,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span class="vp-muted">Debian, Ubuntu, Mint</span>
       <span v-if="isMatch('linux-x64-deb')" class="badge-pre" :class="badgeClass('linux-x64-deb')">{{ badgeText('linux-x64-deb') }}</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="rowClass('linux-x64-rpm')">
       <strong>Linux (64-bit) .rpm</strong>
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-x64']" :href="ch.data.inspector.rpm['linux-x64'].url">{{ ch.data.inspector.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+      <span v-if="isMatch('linux-x64-rpm')" class="badge-pre" :class="badgeClass('linux-x64-rpm')">{{ badgeText('linux-x64-rpm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) AppImage</strong>
@@ -298,11 +317,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span class="vp-muted">Debian, Ubuntu, Mint</span>
       <span v-if="isMatch('linux-arm-deb')" class="badge-pre" :class="badgeClass('linux-arm-deb')">{{ badgeText('linux-arm-deb') }}</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="rowClass('linux-arm-rpm')">
       <strong>Linux (ARM) .rpm</strong>
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-arm64']" :href="ch.data.inspector.rpm['linux-arm64'].url">{{ ch.data.inspector.rpm['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+      <span v-if="isMatch('linux-arm-rpm')" class="badge-pre" :class="badgeClass('linux-arm-rpm')">{{ badgeText('linux-arm-rpm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) AppImage</strong>
@@ -354,11 +374,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span class="vp-muted">Debian, Ubuntu, Mint</span>
       <span v-if="isMatch('linux-x64-deb')" class="badge-pre" :class="badgeClass('linux-x64-deb')">{{ badgeText('linux-x64-deb') }}</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="rowClass('linux-x64-rpm')">
       <strong>Linux (64-bit) .rpm</strong>
       <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-x64']" :href="ch.data.cli.rpm['linux-x64'].url">{{ ch.data.cli.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+      <span v-if="isMatch('linux-x64-rpm')" class="badge-pre" :class="badgeClass('linux-x64-rpm')">{{ badgeText('linux-x64-rpm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .zip</strong>
@@ -372,10 +393,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-else class="vp-muted">Not published yet</span>
       <span v-if="isMatch('linux-arm-deb')" class="badge-pre" :class="badgeClass('linux-arm-deb')">{{ badgeText('linux-arm-deb') }}</span>
     </div>
-    <div class="download-row">
+    <div class="download-row" :class="rowClass('linux-arm-rpm')">
       <strong>Linux (ARM) .rpm</strong>
       <a v-if="ch.data.cli.rpm && ch.data.cli.rpm['linux-arm64']" :href="ch.data.cli.rpm['linux-arm64'].url">{{ ch.data.cli.rpm['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+      <span v-if="isMatch('linux-arm-rpm')" class="badge-pre" :class="badgeClass('linux-arm-rpm')">{{ badgeText('linux-arm-rpm') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .zip</strong>

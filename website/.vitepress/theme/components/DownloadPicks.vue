@@ -28,7 +28,7 @@ export interface PickTarget {
 <script setup lang="ts">
 import { computed, type PropType } from 'vue'
 import { usePlatform } from '../platform'
-import { rowFor, targetKeyFor } from '../download-target'
+import { prefersRpm, rowFor, targetKeyFor } from '../download-target'
 import LinuxDownloadPicker, { type LinuxDownloads } from './LinuxDownloadPicker.vue'
 
 const props = defineProps({
@@ -91,6 +91,16 @@ const showLinuxPicker = computed(
   () => platform.value?.os === 'linux' && !!props.linuxDownloads,
 )
 
+/**
+ * Package format to preselect in the chooser. `.rpm` when the browser reported
+ * an RPM-family distro (the .deb cannot install there); `.deb` otherwise, which
+ * is the generic default. Same rule the badge uses, so the button beside the
+ * banner and the badged row never name different packages.
+ */
+const linuxFormat = computed<'deb' | 'rpm'>(() =>
+  prefersRpm(platform.value) ? 'rpm' : 'deb',
+)
+
 /** Detected architecture for the chooser; 'unknown' when no hint was available. */
 const linuxArch = computed(() => {
   const a = platform.value?.arch
@@ -129,6 +139,7 @@ const linuxArch = computed(() => {
           v-if="showLinuxPicker && linuxDownloads"
           :downloads="linuxDownloads"
           :arch="linuxArch"
+          :detected-format="linuxFormat"
           :version="version"
         />
         <a v-else class="download-picks__cta" :href="target.inspector">

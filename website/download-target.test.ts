@@ -1,69 +1,105 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DOWNLOAD_ROWS, rowFor, targetKeyFor } from './.vitepress/theme/download-target.ts'
+import {
+  DOWNLOAD_ROWS,
+  joinList,
+  linuxAltParts,
+  prefersRpm,
+  rowFor,
+  targetKeyFor,
+} from './.vitepress/theme/download-target.ts'
 
 test('Windows highlights the Windows row and target', () => {
-  const platform = { os: 'windows' as const, arch: 'x64' as const }
+  const platform = { os: 'windows' as const, arch: 'x64' as const, distro: 'unknown' as const }
   assert.deepEqual(rowFor(platform), { row: 'win', certain: true })
   assert.equal(targetKeyFor(platform), 'windows')
 })
 
 test('Windows on ARM still points at the x64 artefacts', () => {
-  const platform = { os: 'windows' as const, arch: 'arm64' as const }
+  const platform = { os: 'windows' as const, arch: 'arm64' as const, distro: 'unknown' as const }
   assert.deepEqual(rowFor(platform), { row: 'win', certain: true })
   assert.equal(targetKeyFor(platform), 'windows-arm')
 })
 
 test('macOS with an arm hint is a certain Apple silicon match', () => {
-  const platform = { os: 'macos' as const, arch: 'arm64' as const }
+  const platform = { os: 'macos' as const, arch: 'arm64' as const, distro: 'unknown' as const }
   assert.deepEqual(rowFor(platform), { row: 'mac-arm', certain: true })
   assert.equal(targetKeyFor(platform), 'macos-arm')
 })
 
 test('macOS with an Intel hint is a certain Intel match', () => {
-  const platform = { os: 'macos' as const, arch: 'x64' as const }
+  const platform = { os: 'macos' as const, arch: 'x64' as const, distro: 'unknown' as const }
   assert.deepEqual(rowFor(platform), { row: 'mac-intel', certain: true })
   assert.equal(targetKeyFor(platform), 'macos-intel')
 })
 
 test('macOS without a chip hint suggests Apple silicon instead of detecting it', () => {
-  const platform = { os: 'macos' as const, arch: 'unknown' as const }
+  const platform = { os: 'macos' as const, arch: 'unknown' as const, distro: 'unknown' as const }
   assert.deepEqual(rowFor(platform), { row: 'mac-arm', certain: false })
   assert.equal(targetKeyFor(platform), 'macos')
 })
 
-test('Linux badges the .deb row, not the AppImage', () => {
+test('Linux with no distro hint badges the .deb, never the AppImage', () => {
   // A browser download is not executable, so the AppImage needs chmod +x and
-  // desktops may hand it to a disk-image mounter. The .deb installs from a
-  // double-click, so it is the row the badge and the quick pick must name.
-  assert.deepEqual(rowFor({ os: 'linux', arch: 'x64' }), { row: 'linux-x64-deb', certain: true })
-  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64' }), { row: 'linux-arm-deb', certain: true })
+  // desktops may hand it to a disk-image mounter. Chromium freezes the UA, so
+  // its distro is unknowable; Debian/Ubuntu is the better default.
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'x64', distro: 'unknown' }), {
+    row: 'linux-x64-deb',
+    certain: true,
+  })
+  assert.deepEqual(rowFor({ os: 'linux', arch: 'arm64', distro: 'unknown' }), {
+    row: 'linux-arm-deb',
+    certain: true,
+  })
 })
 
-test('Linux badges exactly one row per architecture, and it is the .deb', () => {
-  // Regression guard: .deb and .rpm both install on Linux, but the browser
-  // cannot tell Debian from Fedora, so only .deb may carry the badge, and the
-  // AppImage must never be the badged row.
-  const x64 = rowFor({ os: 'linux', arch: 'x64' })
-  const arm = rowFor({ os: 'linux', arch: 'arm64' })
-  assert.equal(x64?.row, 'linux-x64-deb')
-  assert.equal(arm?.row, 'linux-arm-deb')
+test('Linux on a Debian-family distro badges the .deb', () => {
+  assert.equal(rowFor({ os: 'linux', arch: 'x64', distro: 'deb' })?.row, 'linux-x64-deb')
+  assert.equal(rowFor({ os: 'linux', arch: 'arm64', distro: 'deb' })?.row, 'linux-arm-deb')
+})
+
+test('Linux on an RPM-family distro badges the .rpm instead', () => {
+  // The .deb cannot install on Fedora, so badging it there would be wrong even
+  // though it is the generic default.
+  assert.equal(rowFor({ os: 'linux', arch: 'x64', distro: 'rpm' })?.row, 'linux-x64-rpm')
+  assert.equal(rowFor({ os: 'linux', arch: 'arm64', distro: 'rpm' })?.row, 'linux-arm-rpm')
+})
+
+test('exactly one Linux row is badged, and never the AppImage', () => {
+  const seen = new Set<string>()
+  for (const distro of ['deb', 'rpm', 'unknown'] as const) {
+    for (const arch of ['x64', 'arm64'] as const) {
+      const hit = rowFor({ os: 'linux', arch, distro })
+      assert.ok(hit, `no row for ${distro}/${arch}`)
+      assert.ok(!/appimage/.test(hit.row), `AppImage badged for ${distro}/${arch}`)
+      seen.add(hit.row)
+    }
+  }
+  assert.equal(seen.size, 4, 'expected deb and rpm rows for both architectures')
+})
+
+test('prefersRpm only true for an RPM-family distro', () => {
+  assert.equal(prefersRpm({ os: 'linux', arch: 'x64', distro: 'rpm' }), true)
+  assert.equal(prefersRpm({ os: 'linux', arch: 'x64', distro: 'deb' }), false)
+  assert.equal(prefersRpm({ os: 'linux', arch: 'x64', distro: 'unknown' }), false)
+  assert.equal(prefersRpm({ os: 'macos', arch: 'arm64', distro: 'unknown' }), false)
+  assert.equal(prefersRpm(null), false)
 })
 
 test('Linux quick-pick targets still name the platform, not a package format', () => {
-  assert.equal(targetKeyFor({ os: 'linux', arch: 'x64' }), 'linux-x64')
-  assert.equal(targetKeyFor({ os: 'linux', arch: 'arm64' }), 'linux-arm')
+  assert.equal(targetKeyFor({ os: 'linux', arch: 'x64', distro: 'unknown' }), 'linux-x64')
+  assert.equal(targetKeyFor({ os: 'linux', arch: 'arm64', distro: 'rpm' }), 'linux-arm')
 })
 
 test('ChromeOS matches nothing: no published artefact installs there', () => {
-  const platform = { os: 'chromeos' as const, arch: 'unknown' as const }
+  const platform = { os: 'chromeos' as const, arch: 'unknown' as const, distro: 'unknown' as const }
   assert.equal(rowFor(platform), null)
   assert.equal(targetKeyFor(platform), null)
 })
 
 test('phones and unknown visitors match nothing', () => {
-  assert.equal(rowFor({ os: 'mobile', arch: 'unknown' }), null)
-  assert.equal(rowFor({ os: 'unknown', arch: 'unknown' }), null)
+  assert.equal(rowFor({ os: 'mobile', arch: 'unknown', distro: 'unknown' }), null)
+  assert.equal(rowFor({ os: 'unknown', arch: 'unknown', distro: 'unknown' }), null)
   assert.equal(rowFor(null), null)
   assert.equal(targetKeyFor(null), null)
 })
@@ -91,11 +127,32 @@ test('every declared row key is exercised by a platform', () => {
   const produced = new Set<string>()
   for (const os of ['windows', 'macos', 'linux'] as const) {
     for (const arch of ['x64', 'arm64', 'unknown'] as const) {
-      const hit = rowFor({ os, arch })
-      if (hit) produced.add(hit.row)
+      for (const distro of ['deb', 'rpm', 'unknown'] as const) {
+        const hit = rowFor({ os, arch, distro })
+        if (hit) produced.add(hit.row)
+      }
     }
   }
   for (const row of DOWNLOAD_ROWS) {
     assert.ok(produced.has(row), `row "${row}" is declared but no platform selects it`)
   }
+})
+
+test('linuxAltParts names only the formats the row is not already offering', () => {
+  // The alt line sits right after the primary link, so repeating that format or
+  // the architecture already in the label would read as a mistake.
+  assert.deepEqual(linuxAltParts(false, false), ['rpm', 'AppImage', 'ARM', 'Alpine'])
+  assert.deepEqual(linuxAltParts(true, false), ['.deb', 'AppImage', 'ARM', 'Alpine'])
+  assert.deepEqual(linuxAltParts(false, true), ['rpm', 'AppImage', 'Alpine'])
+  assert.deepEqual(linuxAltParts(true, true), ['.deb', 'AppImage', 'Alpine'])
+})
+
+test('joinList uses the page\'s "a, b, and c" phrasing', () => {
+  assert.equal(joinList(['Alpine']), 'Alpine')
+  assert.equal(joinList(['.deb', 'Alpine']), '.deb, and Alpine')
+  assert.equal(
+    joinList(['rpm', 'AppImage', 'ARM', 'Alpine']),
+    'rpm, AppImage, ARM, and Alpine',
+  )
+  assert.deepEqual(joinList([]), '')
 })
