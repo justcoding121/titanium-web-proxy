@@ -5,8 +5,8 @@ namespace Titanium.Cli.Config;
 
 /// <summary>
 /// Where the Plus bundle lives on Linux. It has to sit outside the CLI install directory:
-/// an AppImage mount is read-only, and a deb/rpm install under /opt is owned by the package
-/// manager, so writing there either fails or leaves a file dpkg/rpm does not track.
+/// a deb/rpm install under /opt is owned by the package manager, so writing there either
+/// fails or leaves a file dpkg/rpm does not track.
 /// </summary>
 internal static class PlusPaths
 {

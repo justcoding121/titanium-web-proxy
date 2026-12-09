@@ -155,7 +155,7 @@ Prints local CLI / Core / Abstractions / Configuration versions. With `--check`,
 titanium update [--plus] [--remove-plus] [--channel stable|beta]
 ```
 
-Downloads the CLI zip (or Plus with `--plus`), verifies SHA256, and replaces the install. `--remove-plus` deletes Plus beside the CLI (no network; mutually exclusive with `--plus`). If an OS service is running, stop it first so the executable can be replaced:
+Downloads the matching CLI package (or Plus with `--plus`), verifies SHA256, and replaces the install. On Linux, a `.deb` or `.rpm` install downloads that package and runs `apt-get`, `dnf`, or `zypper` (prompting with `sudo` when the command is not already root). A portable `.zip` install overlays the files in place. A winget or Homebrew install is upgraded with that package manager, not with `titanium update`. `--remove-plus` deletes Plus (no network; mutually exclusive with `--plus`). If an OS service is running, stop it first so the executable can be replaced:
 
 ```shell
 titanium service stop
@@ -163,7 +163,7 @@ titanium update
 titanium service start
 ```
 
-Channels: `stable` (default) or `beta` via `--channel` or `TITANIUM_UPDATE_CHANNEL` (other values are rejected). Messages always label the channel and print local → remote versions. `titanium update` installs when the feed build is **newer** than your install (SemVer-ish: `7.0.6-beta` is newer than Stable `7.0.5`, but same-core `7.0.5-beta` is **not** newer than Stable `7.0.5`). Switching channel to Stable at the same version promotes off beta. It does not reinstall when already current. `titanium update` uses the product download feed on every OS (not OS package managers).
+Channels: `stable` (default) or `beta` via `--channel` or `TITANIUM_UPDATE_CHANNEL` (other values are rejected). Messages always label the channel and print local → remote versions. `titanium update` installs when the feed build is **newer** than your install (SemVer-ish: `7.0.6-beta` is newer than Stable `7.0.5`, but same-core `7.0.5-beta` is **not** newer than Stable `7.0.5`). Switching channel to Stable at the same version promotes off beta. It does not reinstall when already current. A directory or `.deb`/`.rpm` install uses the product download feed. winget and Homebrew stay with their own upgrade commands.
 
 ### `http3-deps`
 
@@ -185,8 +185,14 @@ titanium scripting-deps status|install
 
 ```shell
 titanium update --plus
+titanium update --plus --accept-license   # scripts and CI
 titanium update --remove-plus
 ```
+
+Plus is licensed under **PolyForm Noncommercial 1.0.0**, so installing it requires accepting those
+terms. On a terminal the CLI prints them and asks `y/N`; in a script or CI, where there is nothing to
+prompt, pass `--accept-license`. Without either, the install is refused and nothing is downloaded. The
+accepted version is recorded next to the CLI, so you are asked once per terms version.
 
 Enable in config (`plus.enabled: true` + control-plane shared secret); disable with `plus.enabled: false`. Use `--remove-plus` to delete Plus from disk. Details: [Plus](/docs/plus).
 

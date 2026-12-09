@@ -4,7 +4,7 @@
 
 | Product | RIDs | Primary formats | Also attached |
 | --- | --- | --- | --- |
-| CLI | `win-x64`, `linux-x64`, `linux-arm64`, `linux-musl-*`, `osx-*` | win zip; linux glibc AppImage+deb+rpm; musl zip; osx zip (+ Homebrew) | All RIDs keep a **zip** for `titanium update` |
+| CLI | `win-x64`, `linux-x64`, `linux-arm64`, `linux-musl-*`, `osx-*` | win zip; linux glibc deb+rpm+zip; musl zip; osx zip (+ Homebrew) | All RIDs keep a **zip** for `titanium update` |
 | Inspector | Same RIDs | win **MSI**; osx **DMG**; linux glibc AppImage+deb+rpm; musl zip | Zip for all RIDs |
 
 HTTP/3 natives are bundled into every Linux/macOS publish via [`bundle-http3-native.ps1`](bundle-http3-native.ps1) + [`http3-native.lock.json`](http3-native.lock.json). Windows uses OS MsQuic (Win11 / Server 2022+).
@@ -60,10 +60,10 @@ CI is **gated**: if `APPLE_CERTIFICATE_P12` (and related secrets) are unset, mac
 
 | Script | Role |
 | --- | --- |
-| [`linux/build-appimage.sh`](linux/build-appimage.sh) | AppImage for `cli` or `inspector` (glibc `linux-x64` / `linux-arm64`) |
+| [`linux/build-appimage.sh`](linux/build-appimage.sh) | AppImage for Inspector only (glibc `linux-x64` / `linux-arm64`) |
 | [`linux/build-deb-rpm.sh`](linux/build-deb-rpm.sh) | `.deb` + `.rpm` via `fpm` (deb fallback without fpm) |
 
-Release asset names match the website loader: `Titanium.Cli-{rid}.{AppImage,deb,rpm}`, `TitaniumInspector-{rid}.{AppImage,deb,rpm,dmg}`.
+Release asset names match the website loader: `Titanium.Cli-{rid}.{deb,rpm,zip}`, `TitaniumInspector-{rid}.{AppImage,deb,rpm,dmg}`.
 
 ### GPG checksums
 
@@ -91,7 +91,7 @@ Release publish copies helpers into each Inspector zip:
 
 Prebuilt icons live in [`icons/`](icons/) (hicolor PNG sizes + macOS `AppIcon.icns`). Deb/rpm/AppImage/DMG packaging installs the Inspector set into the OS icon locations.
 
-CLI does not install a Start menu, Dock, or application-menu launcher. It does ship a file icon: `src/Titanium.Cli/Assets/app.ico` is the Windows `ApplicationIcon` on `titanium.exe` and `twp.exe` (copied from the same publish, so both binaries match), and `icons/titanium-cli-*.png` is the Linux AppImage icon. `build-appimage.sh` reads those PNGs from this directory at release time; the CLI zip stays a single file on Windows.
+CLI does not install a Start menu, Dock, or application-menu launcher. It does ship a file icon: `src/Titanium.Cli/Assets/app.ico` is the Windows `ApplicationIcon` on `titanium.exe` and `twp.exe` (copied from the same publish, so both binaries match). The CLI does not ship an AppImage. The CLI zip stays a single file on Windows.
 
 **Linux:** extract the zip, then `./install.sh` (default prefix `~/.local`). **macOS:** prefer the notarized **DMG** — open it, drag **Titanium Inspector** onto **Applications**, eject the volume, then launch from Applications (or Spotlight). Zip fallback: extract, then `./install-app.sh` → `~/Applications/Titanium Inspector.app`. Running the app from the DMG volume works, but Inspector offers to move itself into Applications on first open. `./uninstall-app.sh` clears a loopback system proxy, then removes both `~/Applications/Titanium Inspector.app` and `/Applications/Titanium Inspector.app`.
 

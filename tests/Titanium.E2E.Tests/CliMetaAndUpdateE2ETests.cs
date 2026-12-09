@@ -113,6 +113,34 @@ public class CliMetaAndUpdateE2ETests
 
     [TestMethod]
     [TestCategory("E2E")]
+    public async Task Update_Plus_WithoutAcceptingTheTerms_RefusesAndInstallsNothing()
+    {
+        // The license makes agreement a condition of use, so the real binary must fail closed when a
+        // script or CI runs the install with no terminal to prompt on. Unit tests cover the decision
+        // table; this proves the wiring: exit code, message, and nothing written.
+        using var harness = CliProcessHarness.CreateIsolatedCopy(copyPlus: false);
+        harness.EnsurePlusDllBesideCli(copy: false);
+        var dir = harness.CliDirectory;
+
+        var plusSource = CliProcessHarness.LocatePlusDll();
+        using var feed = new FakeUpdateFeed(dir, plusSource, version: "99.0.0");
+        var env = new Dictionary<string, string?> { ["TITANIUM_UPDATE_FEED"] = feed.ManifestUrl };
+        var (code, stdout, stderr) = await harness.RunOnceAsync(
+            ["update", "--plus"],
+            timeout: TimeSpan.FromMinutes(2),
+            env: env);
+
+        var text = stdout + stderr;
+        Assert.AreNotEqual(0, code, "installing Plus without accepting the terms must fail: " + text);
+        StringAssert.Contains(text, "--accept-license",
+            "the refusal must name the flag so the failure is actionable");
+        Assert.IsFalse(
+            File.Exists(Path.Combine(harness.PlusDirectory, "Titanium.Plus.dll")),
+            "no Plus file may be written when the terms were not accepted");
+    }
+
+    [TestMethod]
+    [TestCategory("E2E")]
     public async Task Update_Plus_FromFakeFeed_InstallsBundle_RemoveRestores()
     {
         using var harness = CliProcessHarness.CreateIsolatedCopy(copyPlus: false);
@@ -124,14 +152,16 @@ public class CliMetaAndUpdateE2ETests
         var plusSource = CliProcessHarness.LocatePlusDll();
         using var feed = new FakeUpdateFeed(dir, plusSource, version: "99.0.0");
         var env = new Dictionary<string, string?> { ["TITANIUM_UPDATE_FEED"] = feed.ManifestUrl };
+        // Plus is PolyForm Noncommercial, so the CLI refuses to install it without agreement.
+        // Passing the flag here is also what proves the documented non-interactive path works.
         var (code, stdout, stderr) = await harness.RunOnceAsync(
-            ["update", "--plus"],
+            ["update", "--plus", "--accept-license"],
             timeout: TimeSpan.FromMinutes(2),
             env: env);
         Assert.AreEqual(0, code, stdout + stderr);
 
         // Linux installs Plus into the plugin directory, never into the CLI install directory,
-        // because an AppImage mount is read-only and /opt belongs to the package manager.
+        // because /opt belongs to the package manager.
         var plusDir = harness.PlusDirectory;
         Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.dll")), "Plus.dll should be installed");
         Assert.IsTrue(File.Exists(Path.Combine(plusDir, "Titanium.Plus.files")), "bundle file list should be installed");
@@ -173,8 +203,10 @@ public class CliMetaAndUpdateE2ETests
         using var feed = new FakeUpdateFeed(
             dir, plusSource, version: "99.0.0", layout: PlusFeedLayout.AssetOnly);
         var env = new Dictionary<string, string?> { ["TITANIUM_UPDATE_FEED"] = feed.ManifestUrl };
+        // Plus is PolyForm Noncommercial, so the CLI refuses to install it without agreement.
+        // Passing the flag here is also what proves the documented non-interactive path works.
         var (code, stdout, stderr) = await harness.RunOnceAsync(
-            ["update", "--plus"],
+            ["update", "--plus", "--accept-license"],
             timeout: TimeSpan.FromMinutes(2),
             env: env);
         Assert.AreEqual(0, code, stdout + stderr);
@@ -208,8 +240,10 @@ public class CliMetaAndUpdateE2ETests
 
         using var feed = new FakeUpdateFeed(harness.CliDirectory, plusPath, version: "0.0.1");
         var env = new Dictionary<string, string?> { ["TITANIUM_UPDATE_FEED"] = feed.ManifestUrl };
+        // Plus is PolyForm Noncommercial, so the CLI refuses to install it without agreement.
+        // Passing the flag here is also what proves the documented non-interactive path works.
         var (code, stdout, stderr) = await harness.RunOnceAsync(
-            ["update", "--plus"],
+            ["update", "--plus", "--accept-license"],
             timeout: TimeSpan.FromMinutes(2),
             env: env);
         Assert.AreEqual(0, code, stdout + stderr);

@@ -117,11 +117,11 @@ Heavier reverse load (64 KB GET/POST on typical wires):
 
 ![Practical reverse proxy throughput on Linux (64 KB)](wiki/images/rps-practical-heavier-linux.png)
 
-**RPS** is requests per second (gRPC bars are **RPC/s**). **45,499** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out (4 vCPU / 16 GiB, median of 3, sustain at concurrency 64), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
+**RPS** is requests per second (gRPC bars are **RPC/s**). **50,027** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out (4 vCPU / 16 GiB, median of 3, sustain at concurrency 64), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
 
 ## Installation
 
-**Inspector and CLI** (Windows, Linux, macOS): use [Download](https://titaniumproxy.com/download) — MSI / DMG / AppImage / `.deb` / `.rpm` / zip. Short walkthrough: [Install](https://titaniumproxy.com/docs/install).
+**Inspector** (Windows, Linux, macOS): [Download](https://titaniumproxy.com/download) — MSI / DMG / AppImage / `.deb` / `.rpm` / zip. **CLI:** `.deb` / `.rpm` / zip, plus Homebrew, winget, Chocolatey, Docker, and Helm. Short walkthrough: [Install](https://titaniumproxy.com/docs/install).
 
 After the CLI is on your PATH (or in the current folder):
 

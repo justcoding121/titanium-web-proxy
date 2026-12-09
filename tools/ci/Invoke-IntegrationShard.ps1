@@ -146,6 +146,25 @@ $rspDir = Join-Path $ResultsRoot 'rsp'
 New-Item -ItemType Directory -Force -Path $rspDir | Out-Null
 
 $retryHelper = Join-Path $PSScriptRoot 'Invoke-DotnetTestRetry.ps1'
+$flakeGuard = Join-Path $PSScriptRoot '..\test-hygiene\Assert-FlakeLedger.ps1'
+
+# A test that only passes on retry is a broken test, not a green one. Enforce the flake ledger
+# over the reports this shard's retry helper wrote, so a masked flake fails the shard instead of
+# being absorbed. Reports live under this shard's result dir; shards are one job each, so a
+# retried test here is attributed to the ledger exactly once.
+function Assert-ShardFlakes {
+    $reports = @(Get-ChildItem -Path $results -Recurse -Filter 'flaky-retried.json' -ErrorAction SilentlyContinue)
+    if ($reports.Count -eq 0) { return }
+    foreach ($report in $reports) {
+        Write-Host "Flake ledger: checking $($report.FullName)"
+        & $flakeGuard -Report $report.FullName
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::a test in shard $ShardIndex only passed on retry; see tools/test-hygiene/flake-ledger.md"
+            exit $LASTEXITCODE
+        }
+    }
+}
+Assert-ShardFlakes
 
 if ($batch.Count -gt 0) {
     $parts = New-Object System.Collections.Generic.List[string]
@@ -175,5 +194,10 @@ foreach ($class in $solo) {
     & $retryHelper -Arguments $soloArgs -ResultsDir $soloResults
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+
+# After the tests: a test that only passed on retry is a broken test, not a green one. Enforce the
+# flake ledger over the reports the retry helper just wrote, so a masked flake fails the shard
+# instead of being absorbed. Shards are one job each, so each retried test is attributed once.
+Assert-ShardFlakes
 
 exit 0

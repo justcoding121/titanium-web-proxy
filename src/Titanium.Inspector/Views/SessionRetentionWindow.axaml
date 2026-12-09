@@ -21,7 +21,7 @@
           <TextBlock FontWeight="SemiBold" Text="{loc:Loc retention.max}" />
           <TextBlock Opacity="0.75" TextWrapping="Wrap"
                      Text="{loc:Loc retention.maxHelp}" />
-          <TextBox x:Name="MaxSessionsBox" Width="120" HorizontalAlignment="Left" Watermark="10000"
+          <TextBox x:Name="MaxSessionsBox" Width="120" HorizontalAlignment="Left" PlaceholderText="10000"
                    AutomationProperties.AutomationId="RetentionMaxSessions" />
         </StackPanel>
 
@@ -55,7 +55,7 @@
             <TextBlock FontWeight="SemiBold" Text="{loc:Loc retention.disk}" />
             <TextBlock Opacity="0.75" TextWrapping="Wrap"
                        Text="{loc:Loc retention.diskHelp}" />
-            <TextBox x:Name="DiskCacheMaxMbBox" Width="120" HorizontalAlignment="Left" Watermark="2048"
+            <TextBox x:Name="DiskCacheMaxMbBox" Width="120" HorizontalAlignment="Left" PlaceholderText="2048"
                      AutomationProperties.AutomationId="RetentionDiskCacheMb" />
           </StackPanel>
         </Expander>

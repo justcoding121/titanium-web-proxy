@@ -48,6 +48,15 @@ internal static class LinuxUninstall
 
     private static readonly string[] IconSizes = ["16x16", "32x32", "48x48", "128x128", "256x256", "512x512"];
 
+    /// <summary>Icon id installed by <see cref="LinuxAppRelocation.TryInstallIcons" />.</summary>
+    internal static string IconIdForTests { get; set; } = LinuxAppRelocation.IconId;
+
+    /// <summary>
+    ///     Test seam: the user hicolor directory the launcher icons were written into. Empty means
+    ///     the real <c>~/.local/share/icons/hicolor</c>.
+    /// </summary>
+    internal static string? IconRootOverrideForTests { get; set; }
+
     /// <summary>Runs the uninstall. Never throws; every step is best-effort.</summary>
     /// <param name="options">What to remove.</param>
     /// <param name="write">Receives one line per action; defaults to stdout.</param>
@@ -57,7 +66,7 @@ internal static class LinuxUninstall
     {
         options ??= new LinuxUninstallOptions();
         var log = write ?? Console.WriteLine;
-        var home = options.HomeOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = options.HomeOverride ?? ResolveProcessHome();
 
         if (options.IsSandboxed)
         {
@@ -75,9 +84,30 @@ internal static class LinuxUninstall
         if (options.PurgeData)
             RemoveUserData(home, options, log);
         else
+        {
+            // Settings stay, including a "Not now" on the AppImage install prompt. The local
+            // install is gone, so the next time that AppImage opens it is a first run again.
+            RearmAppImageInstallPrompt(home, options, log);
             log("Kept settings and captured sessions. Pass --purge-data to remove them.");
+        }
         return 0;
     }
+
+    /// <summary>
+    ///     The home a production (non-overridden) run cleans. Honors the same environment override the
+    ///     proxy helpers read, so a test that exercises the real path cannot delete the developer's
+    ///     launchers. Production never sets that variable.
+    /// </summary>
+    private static string ResolveProcessHome()
+    {
+        var overridden = Environment.GetEnvironmentVariable(HomeOverrideEnvironmentVariable);
+        return string.IsNullOrWhiteSpace(overridden)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : overridden;
+    }
+
+    /// <summary>Mirrors <c>CoverageOs.HomeOverrideEnvironmentVariable</c>, which is internal to the proxy.</summary>
+    private const string HomeOverrideEnvironmentVariable = "TITANIUM_TEST_HOME";
 
     private static void ClearSystemProxy(Action<string> log)
     {
@@ -133,10 +163,40 @@ internal static class LinuxUninstall
         if (!options.IsSandboxed)
             removed |= FirefoxCertificateTrust.UntrustInstalledProfiles(options.FriendlyName);
 
+        // The Chromium managed CA policy is separate from NSS: decrypt writes it into each
+        // browser's policies/managed directory, and it survives removal of the NSS entry.
+        // Leaving it in place keeps a deleted install's CA trusted by every Chromium browser,
+        // which is exactly the interception the uninstall is meant to revoke.
+        //
+        // Runs even for a sandboxed home: RemoveBrowserCaPolicy points the policy resolver at this
+        // run's home, so it only ever deletes files under that directory.
+        removed |= RemoveBrowserCaPolicy(home, log);
+
         if (options.System)
             removed |= RemoveSystemTrust(options.FriendlyName, log);
 
         log(removed ? "Untrusted the Titanium root CA." : "No Titanium root CA trust entries were found.");
+    }
+
+    /// <summary>
+    ///     Removes the Chromium/Edge/Brave managed CA policy files. Separate from the NSS untrust so a
+    ///     CA installed only as browser policy is still revoked.
+    /// </summary>
+    /// <param name="home">Home whose browser policy directories are cleared.</param>
+    /// <param name="log">Receives one line per failure.</param>
+    private static bool RemoveBrowserCaPolicy(string home, Action<string> log)
+    {
+        try
+        {
+            // CertificateManager owns the resolver and the file name, so a real run clears the real
+            // browsers and a sandboxed run can only touch files under the supplied home.
+            return CertificateManager.RemoveLinuxBrowserCaPolicy(home);
+        }
+        catch (Exception ex)
+        {
+            log("Could not remove the browser CA policy: " + ex.Message);
+            return false;
+        }
     }
 
     /// <summary>Mirrors UnixCertificateTrust.SanitizeFileName so the name matches what TrustLinuxSystem wrote.</summary>
@@ -311,17 +371,65 @@ internal static class LinuxUninstall
             TryDelete(Path.Combine(home, relative), log);
         }
 
-        foreach (var size in IconSizes)
+        var iconRoot = string.IsNullOrEmpty(IconRootOverrideForTests)
+            ? Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor")
+            : IconRootOverrideForTests;
+        foreach (var path in IconPathsToRemove(iconRoot))
         {
-            TryDelete(
-                Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor", size, "apps",
-                    LinuxAppRelocation.IconId + ".png"),
-                log);
+            TryDelete(path, log);
         }
 
         var apps = Path.Combine(home, LocalDirName, ShareDirName, "applications");
         Run("update-desktop-database", apps);
-        Run("gtk-update-icon-cache", "-f", "-t", Path.Combine(home, LocalDirName, ShareDirName, "icons", "hicolor"));
+        Run("gtk-update-icon-cache", "-f", "-t", iconRoot);
+    }
+
+    /// <summary>
+    ///     Every launcher icon <see cref="LinuxAppRelocation.TryInstallIcons" /> could have written.
+    /// </summary>
+    /// <remarks>
+    ///     Derived from the directory rather than a hardcoded size list: install copies whatever
+    ///     sizes the AppImage ships, so a new size would otherwise be left behind in the icon theme
+    ///     after uninstall. The fixed size list stays as a fallback for a pruned theme tree.</remarks>
+    internal static IEnumerable<string> IconPathsToRemove(string iconRoot)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var icon in InstalledIconFiles(iconRoot).Where(seen.Add))
+        {
+            yield return icon;
+        }
+
+        // Keep the known sizes as a fallback for an install whose theme directory was pruned.
+        foreach (var size in IconSizes)
+        {
+            var known = Path.Combine(iconRoot, size, "apps", IconIdForTests + ".png");
+            if (seen.Add(known))
+            {
+                yield return known;
+            }
+        }
+    }
+
+    /// <summary>Every icon this app could have written into an existing hicolor theme tree.</summary>
+    private static IEnumerable<string> InstalledIconFiles(string iconRoot)
+    {
+        if (!Directory.Exists(iconRoot))
+        {
+            yield break;
+        }
+
+        foreach (var sizeDir in Directory.GetDirectories(iconRoot))
+        {
+            var appsDir = Path.Combine(sizeDir, "apps");
+            if (!Directory.Exists(appsDir))
+                continue;
+
+            foreach (var icon in Directory.GetFiles(appsDir, IconIdForTests + ".*"))
+            {
+                yield return icon;
+            }
+        }
     }
 
     private static void RemoveInstallDirectory(string home, Action<string> log)
@@ -352,14 +460,44 @@ internal static class LinuxUninstall
         }
     }
 
+    /// <summary>
+    ///     Clears <see cref="InspectorSettings.LinuxAppImageInstallPromptDismissed"/> when settings
+    ///     are kept. "Not now" only applies while the user is still choosing not to install; once
+    ///     the install has been removed, opening the AppImage must offer Install locally again.
+    /// </summary>
+    private static void RearmAppImageInstallPrompt(string home, LinuxUninstallOptions options, Action<string> log)
+    {
+        try
+        {
+            var path = Path.Combine(ConfigDirectory(home, options), "settings.json");
+            if (!File.Exists(path))
+                return;
+
+            var settings = new SettingsService(path);
+            if (!settings.Current.LinuxAppImageInstallPromptDismissed)
+                return;
+
+            settings.Current.LinuxAppImageInstallPromptDismissed = false;
+            settings.Save();
+            log("The AppImage install prompt will be offered the next time the AppImage is opened.");
+        }
+        catch (Exception ex)
+        {
+            log("Could not re-arm the AppImage install prompt: " + ex.Message);
+        }
+    }
+
     private static void RemoveUserData(string home, LinuxUninstallOptions options, Action<string> log)
     {
         TryDeleteDirectory(ConfigDirectory(home, options), log);
-        TryDeleteDirectory(SessionCacheDirectory(home, options), log);
-        TryDeleteDirectory(
-            Path.Combine(home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
-                LinuxAppRelocation.SessionCacheFolderName),
-            log);
+        var sessionCache = SessionCacheDirectory(home, options);
+        TryDeleteDirectory(sessionCache, log);
+        RemoveEmptyParent(sessionCache, log);
+        var legacyCache = Path.Combine(
+            home, LocalDirName, ShareDirName, LinuxAppRelocation.AppDirName,
+            LinuxAppRelocation.SessionCacheFolderName);
+        TryDeleteDirectory(legacyCache, log);
+        RemoveEmptyParent(legacyCache, log);
     }
 
     /// <summary>Config directory for <paramref name="home"/>, honouring the override in tests.</summary>
@@ -388,6 +526,31 @@ internal static class LinuxUninstall
         {
             log($"Could not remove {path}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    ///     Deletes <paramref name="path"/>'s parent when the purge left it empty. Session files live
+    ///     in <c>TitaniumInspector/session-cache</c>, so removing only that folder leaves
+    ///     <c>~/.cache/TitaniumInspector</c> behind.
+    /// </summary>
+    private static void RemoveEmptyParent(string path, Action<string> log)
+    {
+        var parent = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+            return;
+
+        try
+        {
+            if (Directory.EnumerateFileSystemEntries(parent).Any())
+                return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log("Could not inspect " + parent + ": " + ex.Message);
+            return;
+        }
+
+        TryDeleteDirectory(parent, log);
     }
 
     private static void TryDeleteDirectory(string path, Action<string> log)

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -158,6 +159,37 @@ internal sealed class Http2StreamState
     internal Channel<(byte[] Buffer, int Length)>? InboundRequestBodyChannel { get; set; }
 
     /// <summary>
+    ///     1 once a single reader owns <see cref="InboundRequestBodyChannel"/>. The body pump and
+    ///     reset/teardown drain both claim it; the loser must not <c>TryRead</c>.
+    /// </summary>
+    internal int RequestBodyReaderClaimed;
+
+    /// <summary>Claims the single reader. False when reset/teardown or the pump already owns it.</summary>
+    internal bool TryClaimRequestBodyReader() =>
+        Interlocked.CompareExchange(ref RequestBodyReaderClaimed, 1, 0) == 0;
+
+    /// <summary>
+    ///     Completes the request-body writer. Drains and returns rented buffers only when this call
+    ///     wins the single-reader claim. A pump that already owns the channel drains in its finally.
+    /// </summary>
+    internal void CompleteAndDrainRequestBodyChannel()
+    {
+        var channel = InboundRequestBodyChannel;
+        if (channel == null)
+            return;
+
+        channel.Writer.TryComplete();
+        if (!TryClaimRequestBodyReader())
+            return;
+
+        while (channel.Reader.TryRead(out var item))
+        {
+            if (item.Buffer != null)
+                ArrayPool<byte>.Shared.Return(item.Buffer);
+        }
+    }
+
+    /// <summary>
     ///     Completes when the queued origin HEADERS write for this stream has finished (or failed).
     ///     Client→origin DATA must await this so frames never overtake HEADERS on the wire.
     /// </summary>
@@ -234,6 +266,7 @@ internal sealed class Http2StreamState
         ExtendedConnectEstablished = false;
         InboundTunnelChannel = null;
         InboundRequestBodyChannel = null;
+        RequestBodyReaderClaimed = 0;
         OriginHeadersFlushed = null;
         IsExternalBridge = false;
         CapturedCompressedHeaders = null;

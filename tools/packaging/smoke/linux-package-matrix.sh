@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CLI and Inspector packages for one Linux RID.
-# deb/AppImage run on the host. rpm runs in fedora:41. musl zips run in alpine:3.24.
+# deb runs on the host. rpm runs in fedora:41. musl zips run in alpine:3.24.
 # Usage: linux-package-matrix.sh <dist-dir> <rid>
 set -euo pipefail
 dist="${1:?dist}"
@@ -20,7 +20,6 @@ find_pkgs() {
 
 mapfile -t debs < <(find_pkgs "Titanium.Cli-$rid.deb")
 mapfile -t rpms < <(find_pkgs "Titanium.Cli-$rid.rpm")
-mapfile -t images < <(find_pkgs "Titanium.Cli-$rid.AppImage")
 mapfile -t zips < <(find_pkgs "Titanium.Cli-$rid.zip")
 mapfile -t idebs < <(find_pkgs "TitaniumInspector-$rid.deb")
 mapfile -t irpms < <(find_pkgs "TitaniumInspector-$rid.rpm")
@@ -54,7 +53,7 @@ require_first() {
 if [[ "$rid" == linux-x64 || "$rid" == linux-arm64 ]]; then
   require_first "cli deb" "${debs[@]}" >/dev/null
   require_first "cli rpm" "${rpms[@]}" >/dev/null
-  require_first "cli AppImage" "${images[@]}" >/dev/null
+  require_first "cli zip" "${zips[@]}" >/dev/null
   require_first "inspector deb" "${idebs[@]}" >/dev/null
   require_first "inspector rpm" "${irpms[@]}" >/dev/null
   require_first "inspector AppImage" "${iimages[@]}" >/dev/null
@@ -81,17 +80,6 @@ if cli_deb="$(first "${debs[@]}")"; then
     bash "$here/append-lifecycle-proof.sh" "$LIFECYCLE_PROOF" cli "$rid" deb uninstall "" "" "" true
   fi
   echo "cli deb uninstall ok"
-fi
-if cli_img="$(first "${images[@]}")"; then
-  "$here/appimage-run.sh" "$cli_img" "$log/cli-appimage"
-  # The one-line installer is shipped to users verbatim; run it against the real image.
-  bash "$here/installer-script.sh" "$cli_img" cli
-  # AppImage is a single file; removal is deleting the file.
-  if [[ ! -f "$cli_img" ]]; then
-    echo "ASSERT: CLI AppImage missing before removal check" >&2
-    exit 1
-  fi
-  echo "cli AppImage present ok"
 fi
 if ins_img="$(first "${iimages[@]}")"; then
   if [[ -n "${PREV_INS_APPIMAGE:-}" && -f "$PREV_INS_APPIMAGE" ]]; then
@@ -131,6 +119,8 @@ if cli_zip="$(first "${zips[@]}")"; then
       bash "$here/append-lifecycle-proof.sh" "$LIFECYCLE_PROOF" cli "$rid" zip upgrade \
         "published" "${RELEASE_VERSION:-candidate}" "${RELEASE_VERSION:-candidate}" false
     fi
+  elif [[ "$rid" == linux-x64 || "$rid" == linux-arm64 ]]; then
+    bash "$here/installer-script.sh" "$cli_zip" cli
   fi
 fi
 if cli_rpm="$(first "${rpms[@]}")"; then
@@ -172,7 +162,7 @@ if ins_rpm="$(first "${irpms[@]}")"; then
     stage="$(mktemp -d)"
     cp -f "$ins_rpm" "$stage/"
     docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
-      bash -c "dnf install -y '/pkg/$(basename "$ins_rpm")' && test -x /opt/titanium-inspector/TitaniumInspector && rpm -e titanium-inspector && ! test -x /opt/titanium-inspector/TitaniumInspector && echo 'inspector rpm uninstall ok'"
+      bash -c "TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dnf install -y '/pkg/$(basename "$ins_rpm")' && test -x /opt/titanium-inspector/TitaniumInspector && rpm -e titanium-inspector && ! test -x /opt/titanium-inspector/TitaniumInspector && echo 'inspector rpm uninstall ok'"
     if [[ -n "${LIFECYCLE_PROOF:-}" ]]; then
       bash "$here/append-lifecycle-proof.sh" "$LIFECYCLE_PROOF" inspector "$rid" rpm uninstall "" "" "" true
     fi

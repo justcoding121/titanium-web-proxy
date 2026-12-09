@@ -136,9 +136,18 @@ internal static class MachineInfo
 
 internal static class CsvWriter
 {
+    /// <summary>
+    /// One row per measure step.
+    /// </summary>
+    /// <remarks>
+    /// <c>proxy_cpu_avg_pct</c> is normalised to <c>sample_cpu_count</c> logical CPUs (100 = the whole
+    /// machine busy). The column is emitted next to it because a percentage without its denominator
+    /// cannot be converted back to busy cores, and the analysis scripts previously assumed the
+    /// measuring host had the same CPU count as the machine that produced the file.
+    /// </remarks>
     public static Task WriteHeaderAsync(StreamWriter writer) =>
         writer.WriteLineAsync(
-            "timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,client_connections");
+            "timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count,client_connections");
 
     public static Task WriteRowAsync(StreamWriter writer, string arm, LoadResult result, bool meetsSlo,
         string? nginxVersion, int? maxCachedConnections = null, WorkloadOptions? workload = null,
@@ -147,11 +156,12 @@ internal static class CsvWriter
     {
         workload ??= WorkloadOptions.TinyGet;
         var rss = resources is { } r ? r.PeakRssBytes.ToString(CultureInfo.InvariantCulture) : "";
-        var cpu = resources is { } c
-            ? c.AvgCpuPercent.ToString("F2", CultureInfo.InvariantCulture)
+        // Null CPU (no samples) stays blank. A real 0% is still written as 0.00.
+        var cpu = resources?.AvgCpuPercent is { } pct
+            ? pct.ToString("F2", CultureInfo.InvariantCulture)
             : "";
         return writer.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
-            $"{DateTime.UtcNow:O},{arm},{result.Generator},{result.Concurrency},{result.DurationSeconds:F3},{result.Ok},{result.Errors},{result.Rps:F1},{result.ErrorRatePercent:F4},{result.P50Ms:F2},{result.P99Ms:F2},{result.MaxMs:F2},{(meetsSlo ? 1 : 0)},{Escape(nginxVersion)},{Escape(haproxyVersion)},{Escape(envoyVersion)},{Escape(yarpVersion)},{Escape(result.NegotiatedVersionHint)},{(maxCachedConnections?.ToString(CultureInfo.InvariantCulture) ?? "")},{workload.Method},{workload.ResponseBytes},{workload.RequestBytes},{workload.DelayMs},{workload.LossPercent:F2},{(workload.KeepAlive ? 1 : 0)},{rss},{cpu},{result.ClientConnections}"));
+            $"{DateTime.UtcNow:O},{arm},{result.Generator},{result.Concurrency},{result.DurationSeconds:F3},{result.Ok},{result.Errors},{result.Rps:F1},{result.ErrorRatePercent:F4},{result.P50Ms:F2},{result.P99Ms:F2},{result.MaxMs:F2},{(meetsSlo ? 1 : 0)},{Escape(nginxVersion)},{Escape(haproxyVersion)},{Escape(envoyVersion)},{Escape(yarpVersion)},{Escape(result.NegotiatedVersionHint)},{(maxCachedConnections?.ToString(CultureInfo.InvariantCulture) ?? "")},{workload.Method},{workload.ResponseBytes},{workload.RequestBytes},{workload.DelayMs},{workload.LossPercent:F2},{(workload.KeepAlive ? 1 : 0)},{rss},{cpu},{Environment.ProcessorCount},{result.ClientConnections}"));
     }
 
     private static string Escape(string? value)

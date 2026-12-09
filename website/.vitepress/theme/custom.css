@@ -538,3 +538,110 @@
     overflow-wrap: anywhere;
   }
 }
+
+/* Linux package chooser. Only Linux opens a dialog: it is the only platform with
+   both a package-format and an architecture choice. Styles mirror the CTA button. */
+.vp-doc .linux-picker {
+  max-width: 34rem;
+  padding: 1.25rem 1.4rem;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+}
+
+.vp-doc .linux-picker::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.linux-picker__title {
+  margin: 0 0 1rem;
+  font-size: 1.15rem;
+  line-height: 1.3;
+}
+
+.linux-picker__group {
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 0;
+}
+
+.linux-picker__group legend {
+  padding: 0;
+  margin-bottom: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--vp-c-text-2);
+}
+
+.linux-picker__option {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.4rem 0.5rem;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.linux-picker__option:hover {
+  background: var(--vp-c-default-soft);
+}
+
+.linux-picker__option--inline {
+  display: inline-grid;
+  grid-template-columns: auto auto;
+  margin-right: 0.75rem;
+}
+
+.linux-picker__label {
+  font-weight: 600;
+}
+
+.linux-picker__hint {
+  font-size: 0.85rem;
+  color: var(--vp-c-text-2);
+}
+
+.linux-picker__note {
+  margin: 0 0 1rem;
+  font-size: 0.85rem;
+  color: var(--vp-c-text-2);
+}
+
+.linux-picker__actions {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+.linux-picker__primary {
+  padding: 0.5rem 1.1rem;
+  font-weight: 600;
+  color: #fff;
+  background: var(--vp-c-brand-cta);
+  border: 1px solid var(--vp-c-brand-cta);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.linux-picker__primary:hover:not(:disabled) {
+  background: var(--vp-c-brand-cta-hover);
+  border-color: var(--vp-c-brand-cta-hover);
+}
+
+.linux-picker__primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.linux-picker__cancel {
+  padding: 0.5rem 0.9rem;
+  color: var(--vp-c-text-2);
+  background: transparent;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  cursor: pointer;
+}

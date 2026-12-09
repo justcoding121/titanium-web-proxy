@@ -17,6 +17,10 @@ root="$(cd "$here/../../.." && pwd)"
 
 self_test() {
   bash -n "$0"
+  sh -n "$root/tools/packaging/linux/deb-postinst.sh"
+  sh -n "$root/tools/packaging/linux/deb-postrm.sh"
+  bash -n "$root/tools/packaging/linux/deb-prerm.sh"
+  bash -n "$root/tools/packaging/linux/open-downloaded-package.sh"
   echo "inspector-package-lifecycle self-test ok"
 }
 
@@ -119,13 +123,15 @@ case "$kind" in
       echo "ASSERT: could not read deb Version fields" >&2
       exit 1
     fi
-    sudo dpkg -i "$prev" >&2 || sudo apt-get install -y -f >&2
+    sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "$prev" >&2 \
+      || sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 apt-get install -y -f >&2
     prev_installed="$(dpkg-query -W -f='${Version}' titanium-inspector 2>/dev/null || true)"
     if [[ -z "$prev_installed" ]]; then
       echo "ASSERT: titanium-inspector not registered after prev deb install" >&2
       exit 1
     fi
-    sudo dpkg -i "$candidate" >&2 || sudo apt-get install -y -f >&2
+    sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "$candidate" >&2 \
+      || sudo env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 apt-get install -y -f >&2
     installed="$(dpkg-query -W -f='${Version}' titanium-inspector)"
     if [[ "$installed" != "$to_v" ]]; then
       echo "ASSERT: dpkg-query version '$installed' != candidate '$to_v'" >&2
@@ -155,6 +161,7 @@ case "$kind" in
     cp -f "$candidate" "$stage/candidate.rpm"
     docker run --rm -v "$stage:/pkg:ro" "fedora:41" \
       bash -c "set -euo pipefail
+        export TITANIUM_SKIP_POSTINSTALL_LAUNCH=1
         dnf install -y -q libicu /pkg/prev.rpm
         prev_i=\$(rpm -q --queryformat '%{VERSION}' titanium-inspector)
         test -n \"\$prev_i\"

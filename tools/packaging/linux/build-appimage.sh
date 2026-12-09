@@ -3,7 +3,7 @@
 # Runs on x86_64 GHA runners for both target arches: download host appimagetool, set ARCH=target.
 set -euo pipefail
 
-PRODUCT="${1:?cli|inspector}"
+PRODUCT="${1:?inspector}"
 PAYLOAD_DIR="${2:?payload dir}"
 OUT_APPIMAGE="${3:?output .AppImage path}"
 VERSION="${4:-0.0.0}"
@@ -26,12 +26,6 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 case "${PRODUCT}" in
-  cli)
-    EXE_NAME="titanium"
-    DESKTOP_NAME="Titanium CLI"
-    ICON_ID="titanium-cli"
-    ICON_ICO="${ROOT}/src/Titanium.Cli/Assets/app.ico"
-    ;;
   inspector)
     EXE_NAME="TitaniumInspector"
     DESKTOP_NAME="Titanium Inspector"
@@ -39,7 +33,7 @@ case "${PRODUCT}" in
     ICON_ICO="${ROOT}/src/Titanium.Inspector/Assets/app.ico"
     ;;
   *)
-    echo "error: product must be cli or inspector" >&2
+    echo "error: product must be inspector (CLI no longer ships an AppImage)" >&2
     exit 1
     ;;
 esac
@@ -63,15 +57,18 @@ EOF
 chmod +x "${APPDIR}/AppRun"
 
 # One main category only (appimagetool warns on multiple)
-cat > "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" <<EOF
+{
+  cat <<EOF
 [Desktop Entry]
 Type=Application
 Name=${DESKTOP_NAME}
 Exec=${EXE_NAME}
 Icon=${ICON_ID}
 Categories=Development;
-Terminal=$([ "${PRODUCT}" = "cli" ] && echo true || echo false)
+StartupWMClass=TitaniumInspector
+Terminal=false
 EOF
+} > "${APPDIR}/usr/share/applications/${ICON_ID}.desktop"
 cp "${APPDIR}/usr/share/applications/${ICON_ID}.desktop" "${APPDIR}/${ICON_ID}.desktop"
 
 ICON_PNG="${APPDIR}/usr/share/icons/hicolor/256x256/apps/${ICON_ID}.png"
@@ -92,6 +89,24 @@ if [[ ! -f "${ICON_PNG}" ]]; then
 fi
 cp -f "${ICON_PNG}" "${APPDIR}/${ICON_ID}.png"
 cp -f "${ICON_PNG}" "${APPDIR}/.DirIcon"
+
+# AppStream metadata so a software centre that indexes AppImages lists the app
+# with its name, icon and screenshot instead of a bare executable. appimagetool
+# validates this file when it is present, so keep it valid.
+METAINFO="${ROOT}/tools/packaging/linux/${ICON_ID}.metainfo.xml"
+if [[ -f "${METAINFO}" ]]; then
+  mkdir -p "${APPDIR}/usr/share/metainfo"
+  # Rewrite the template <release> so this AppImage advertises its own version.
+  release_version="${VERSION#v}"
+  release_date="$(date -u +%Y-%m-%d)"
+  awk -v ver="${release_version}" -v rel_date="${release_date}" '
+    /<release version=/ {
+      sub(/version="[^"]*"/, "version=\"" ver "\"")
+      sub(/date="[^"]*"/, "date=\"" rel_date "\"")
+    }
+    { print }
+  ' "${METAINFO}" > "${APPDIR}/usr/share/metainfo/${ICON_ID}.metainfo.xml"
+fi
 
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in

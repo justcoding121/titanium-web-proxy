@@ -1,16 +1,16 @@
 #!/bin/sh
 # Smoke test for website/public/install.sh.
-# Installs from a locally built AppImage into a throwaway HOME and checks the result.
+# Installs from a local package into a throwaway HOME and checks the result.
 #
-# Usage: installer-script.sh <AppImage> [inspector|cli]
+# Usage: installer-script.sh <package (.AppImage for inspector, .zip for cli)> [inspector|cli]
 set -eu
 
-img="${1:?path to a built AppImage}"
+img="${1:?path to a built package}"
 product="${2:-inspector}"
 script="$(cd "$(dirname "$0")/../../.." && pwd)/website/public/install.sh"
 
 [ -f "$script" ] || { echo "ASSERT: install.sh missing" >&2; exit 1; }
-[ -f "$img" ] || { echo "ASSERT: AppImage missing: $img" >&2; exit 1; }
+[ -f "$img" ] || { echo "ASSERT: package missing: $img" >&2; exit 1; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -36,6 +36,9 @@ fi
 if [ "$product" = "cli" ]; then
   [ -x "$HOME/.local/lib/titanium-cli/titanium" ] || { echo "ASSERT: CLI payload missing" >&2; exit 1; }
   [ -L "$HOME/.local/bin/titanium" ] || { echo "ASSERT: titanium symlink missing" >&2; exit 1; }
+  if [ -f "$HOME/.local/lib/titanium-cli/twp" ]; then
+    [ -L "$HOME/.local/bin/twp" ] || { echo "ASSERT: twp symlink missing" >&2; exit 1; }
+  fi
   # The identity/Plus directory must not be used as the payload directory.
   if [ -d "$HOME/.local/share/TitaniumCli/titanium" ]; then
     echo "ASSERT: CLI payload was written into the identity directory" >&2
@@ -43,6 +46,8 @@ if [ "$product" = "cli" ]; then
   fi
   sh "$script" cli --uninstall >/dev/null 2>&1 || true
   [ ! -e "$HOME/.local/lib/titanium-cli" ] || { echo "ASSERT: CLI uninstall left the payload" >&2; exit 1; }
+  [ ! -e "$HOME/.local/bin/titanium" ] || { echo "ASSERT: CLI uninstall left the titanium symlink" >&2; exit 1; }
+  [ ! -e "$HOME/.local/bin/twp" ] || { echo "ASSERT: CLI uninstall left the twp symlink" >&2; exit 1; }
   echo "installer cli ok"
   exit 0
 fi

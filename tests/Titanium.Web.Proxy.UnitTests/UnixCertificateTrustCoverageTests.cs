@@ -20,6 +20,36 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class UnixCertificateTrustCoverageTests
 {
+    /// <summary>
+    ///     Scratch home for every test here. The trust helpers create <c>~/.pki/nssdb</c> and the
+    ///     snap Chromium database before touching certutil, so without a sandbox they write into the
+    ///     developer's real browser certificate store.
+    /// </summary>
+    private string _home = "";
+    private string? _savedHome;
+
+    [TestInitialize]
+    public void SandboxTheHomeDirectory()
+    {
+        _home = Path.Combine(Path.GetTempPath(), "twp-trust-cov-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_home);
+        _savedHome = CoverageOs.HomeForTests;
+        CoverageOs.HomeForTests = _home;
+    }
+
+    [TestCleanup]
+    public void RestoreTheHomeDirectory()
+    {
+        CoverageOs.HomeForTests = _savedHome;
+        try
+        {
+            Directory.Delete(_home, recursive: true);
+        }
+        catch
+        {
+            // best-effort scratch cleanup
+        }
+    }
     private static readonly BindingFlags PrivStatic = BindingFlags.NonPublic | BindingFlags.Static;
 
     [TestMethod]
@@ -28,10 +58,11 @@ public class UnixCertificateTrustCoverageTests
         using var planted = PlantedCertutil.Acquire();
         using var cert = CreateEphemeralRoot();
         var cerPath = UnixCertificateTrust.WriteTempCer(cert);
-        var nssHome = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pki", "nssdb");
+        // Resolve from the sandboxed home: the trust helpers create these databases before
+        // invoking certutil, so the developer's real ~/.pki/nssdb must not be touched.
+        var nssHome = Path.Combine(CoverageOs.Home, ".pki", "nssdb");
         var extraNss = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            CoverageOs.Home,
             "snap", "chromium", "common", ".pki", "nssdb");
         Directory.CreateDirectory(nssHome);
         Directory.CreateDirectory(extraNss);
@@ -416,6 +447,33 @@ public class UnixCertificateTrustCoverageTests
             "Friendly CA", cert)!).ToList();
         Assert.IsTrue(names.Count >= 2);
 
+        var firstHome = UnixCertificateTrust.MacBrewCandidatePaths().First();
+        StringAssert.Contains(firstHome, _home);
+        var otherHome = Path.Combine(Path.GetTempPath(), "twp-brew-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(otherHome, ".homebrew", "bin"));
+        var brew = Path.Combine(otherHome, ".homebrew", "bin", "brew");
+        File.WriteAllText(brew, string.Empty);
+        var saved = CoverageOs.HomeForTests;
+        try
+        {
+            CoverageOs.HomeForTests = otherHome;
+            var resolved = UnixCertificateTrust.MacBrewCandidatePaths().First();
+            Assert.AreEqual(brew, resolved);
+            Assert.AreNotEqual(firstHome, resolved);
+        }
+        finally
+        {
+            CoverageOs.HomeForTests = saved;
+            try
+            {
+                Directory.Delete(otherHome, recursive: true);
+            }
+            catch
+            {
+                // best-effort scratch cleanup
+            }
+        }
+
         Assert.IsTrue((bool)Invoke("VerifyMacSslTrust", [typeof(IProcessRunner), typeof(X509Certificate2)], runner, cert)!);
 
         using var unused = CreateEphemeralRoot();
@@ -687,7 +745,7 @@ public class UnixCertificateTrustCoverageTests
         Assert.IsFalse(UnixCertificateTrust.TrustExportTextHasPoliciesForSha1(
             sha + " trustSettings kSecTrustSettingsResult=12", sha));
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = CoverageOs.Home;
         var trustDir = Path.Combine(home, "Library", "Security", "Trust Settings");
         var keychainDir = Path.Combine(home, "Library", "Keychains");
         Directory.CreateDirectory(trustDir);

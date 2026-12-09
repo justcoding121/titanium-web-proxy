@@ -644,6 +644,11 @@ jobs:
           $rid = "${{ matrix.rid }}"
           $out = "artifacts/cli/$rid"
           Copy-Item tools/packaging/THIRD-PARTY-CLI.txt "$out/THIRD-PARTY-CLI.txt"
+          # The CLI is MIT; its notice above satisfies that license.
+          Copy-Item LICENSE "$out/LICENSE"
+          # Plus is PolyForm Noncommercial and needs agreement, so the text travels with the CLI
+          # that installs it (Plus is fetched later by `titanium update --plus`).
+          Copy-Item licenses/PolyForm-Noncommercial-1.0.0.txt "$out/PolyForm-Noncommercial-1.0.0.txt"
           if ($IsWindows) {
             Compress-Archive -Path "$out/*" -DestinationPath "Titanium.Cli-$rid.zip"
           } else {
@@ -697,26 +702,20 @@ jobs:
           rm -f "Titanium.Cli-$rid.zip"
           (cd "$out" && zip -r "../../../Titanium.Cli-$rid.zip" .)
           ./tools/packaging/osx/sign-and-notarize.sh "Titanium.Cli-$rid.zip"
-      - name: Linux packages (AppImage + deb/rpm)
+      - name: Linux packages (deb/rpm)
         if: matrix.rid == 'linux-x64' || matrix.rid == 'linux-arm64'
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
           rid="${{ matrix.rid }}"
-          ver="${RELEASE_VERSION%%-*}"
           # Keep the prerelease suffix so 8.0.4-beta sorts below 8.0.4 in apt/rpm.
           pkg_ver="$RELEASE_VERSION"
-          arch=x86_64
-          [[ "$rid" == *arm64* ]] && arch=aarch64
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rsync imagemagick ruby ruby-dev build-essential rpm squashfs-tools file || true
+          sudo apt-get install -y -qq rsync ruby ruby-dev build-essential rpm file || true
           sudo gem install --no-document fpm
           command -v fpm >/dev/null
-          chmod +x tools/packaging/linux/build-appimage.sh tools/packaging/linux/build-deb-rpm.sh
-          # AppImage is required for glibc RIDs (fail hard — no soft-fail).
-          ./tools/packaging/linux/build-appimage.sh cli "artifacts/cli/$rid" \
-            "Titanium.Cli-$rid.AppImage" "$ver" "$arch"
+          chmod +x tools/packaging/linux/build-deb-rpm.sh
           ./tools/packaging/linux/build-deb-rpm.sh cli "artifacts/cli/$rid" . "$pkg_ver" "$rid"
       - name: Stage CLI artifacts
         shell: bash
@@ -725,7 +724,7 @@ jobs:
           rid="${{ matrix.rid }}"
           mkdir -p "staged-cli-$rid"
           cp "Titanium.Cli-$rid.zip" "staged-cli-$rid/"
-          for ext in AppImage deb rpm; do
+          for ext in deb rpm; do
             f="Titanium.Cli-$rid.$ext"
             [[ -f "$f" ]] && cp "$f" "staged-cli-$rid/" || true
           done
@@ -861,6 +860,9 @@ jobs:
           }
           ./tools/packaging/bundle-http3-native.ps1 -Rid $rid -PublishDir $out
           Copy-Item -Force tools/packaging/THIRD-PARTY-INSPECTOR.txt (Join-Path $out "THIRD-PARTY-INSPECTOR.txt")
+          # Inspector is PolyForm Noncommercial. Shipping the terms beside the binary satisfies the
+          # license's Notices clause, so a copy obtained from the zip carries the text, not just a URL.
+          Copy-Item -Force licenses/PolyForm-Noncommercial-1.0.0.txt (Join-Path $out "PolyForm-Noncommercial-1.0.0.txt")
           Copy-Item -Force src/Titanium.Inspector/Assets/app.ico (Join-Path $out "app.ico")
           Copy-Item -Force tools/packaging/desktop-icons.sh $out
           if ($rid -like 'linux*') {
@@ -1105,7 +1107,13 @@ jobs:
       - name: Lint, template, and package once
         env:
           RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: bash tools/packaging/smoke/helm-static.sh "$PWD/charts"
+        run: |
+          set -euo pipefail
+          # Beta publishes only the full container tag (for example 8.0.12-beta).
+          # helm-static.sh passes --app-version for that prerelease so the chart
+          # pulls a tag that exists. Stable keeps Chart.yaml appVersion: a
+          # beta -> stable cut does not bump Chart.yaml a second time.
+          bash tools/packaging/smoke/helm-static.sh "$PWD/charts"
       - name: Assert charts release assets
         shell: pwsh
         run: ./tools/ci/assert-release-assets.ps1 -StageDir charts -Product charts

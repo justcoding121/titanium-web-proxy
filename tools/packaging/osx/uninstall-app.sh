@@ -101,6 +101,51 @@ if pgrep -x TitaniumInspector >/dev/null 2>&1; then
   fi
 fi
 
+# The Dock tile and its Launch Services record live outside the bundle, so deleting the app does
+# not delete them. A tile left behind points into ~/.Trash and reports the app is trashed when
+# clicked.
+#
+# The in-app helper runs first because it knows the bundle's own path, but it is not trusted to
+# have worked: it is a managed process, and if it cannot load its assemblies (or the bundle was
+# moved by an earlier attempt) it exits non-zero having cleaned nothing. The Python pass therefore
+# runs unconditionally and is safe to repeat, so a failed helper still leaves no tile behind.
+if [[ -n "${EXE}" && -x "${EXE}" ]]; then
+  "${EXE}" --remove-dock-shortcut || true
+fi
+python3 - ${BUNDLE_IDS} <<'PY' || true
+import plistlib, subprocess, sys
+from urllib.parse import unquote
+ids = set(sys.argv[1:])
+# Dock _CFURLString is sometimes percent-encoded (Titanium%20Inspector.app).
+names = ("Titanium Inspector.app", "TitaniumInspector.app", "Titanium%20Inspector.app")
+try:
+    raw = subprocess.run(["defaults", "export", "com.apple.dock", "-"],
+                         capture_output=True, check=True).stdout
+    dock = plistlib.loads(raw)
+except Exception:
+    sys.exit(0)
+removed = 0
+for key in ("persistent-apps", "recent-apps", "persistent-others"):
+    if key not in dock:
+        continue
+    kept = []
+    for tile in dock.get(key) or []:
+        data = tile.get("tile-data") or {}
+        url = (data.get("file-data") or {}).get("_CFURLString", "") or ""
+        bare = url.rstrip("/")
+        decoded = unquote(bare).rstrip("/")
+        if data.get("bundle-identifier") in ids or bare.endswith(names) or decoded.endswith(names):
+            removed += 1
+        else:
+            kept.append(tile)
+    dock[key] = kept
+if removed:
+    updated = plistlib.dumps(dock)
+    subprocess.run(["defaults", "import", "com.apple.dock", "-"], input=updated, check=False)
+    subprocess.run(["killall", "Dock"], check=False)
+    print("Removed %d Dock shortcut(s)." % removed)
+PY
+
 clear_loopback_proxies
 remove_app "${APP_PATH}"
 remove_app "${SYSTEM_APP}"

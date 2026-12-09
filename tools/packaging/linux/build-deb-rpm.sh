@@ -7,6 +7,9 @@ PRODUCT="${1:?cli|inspector}"
 PAYLOAD_DIR="${2:?payload dir}"
 OUT_DIR="${3:?output directory}"
 VERSION="${4:-0.0.0}"
+# AppStream <release> uses this upstream version. deb_version() below rewrites
+# VERSION into a Debian/RPM sort key (8.0.12-beta -> 8.0.12~beta+stamp).
+PRODUCT_VERSION="${VERSION#v}"
 RID="${5:-linux-x64}" # linux-x64 | linux-arm64
 # Optional UTC stamp (YYYYMMDDHHMMSS). A later stamp sorts as a newer Debian/RPM
 # version, so App Center offers Update instead of "already installed".
@@ -41,11 +44,13 @@ case "${PRODUCT}" in
     NAME="titanium-cli"
     EXE="titanium"
     DESC="Titanium Web Proxy CLI"
+    PKG_LICENSE="MIT"
     ;;
   inspector)
     NAME="titanium-inspector"
     EXE="TitaniumInspector"
     DESC="Titanium Inspector MITM debugger"
+    PKG_LICENSE="PolyForm-Noncommercial-1.0.0"
     ;;
   *)
     echo "error: product must be cli or inspector" >&2
@@ -92,6 +97,27 @@ if [[ "${PRODUCT}" == "inspector" ]]; then
   fi
   sed -e "s|@EXEC@|/opt/${NAME}/${EXE}|g" -e "s|@ICON@|titanium-inspector|g" \
     "${DESKTOP_IN}" > "${STAGE}/usr/share/applications/titanium-inspector.desktop"
+
+  # AppStream metadata: this is what makes the app visible in GNOME App Center and
+  # other software centres. A .desktop file alone only reaches the application menu.
+  # The component <id> and <launchable> name the desktop file above, so both must
+  # stay in step if that filename ever changes.
+  METAINFO_SRC="${HERE_PKG}/titanium-inspector.metainfo.xml"
+  if [[ ! -f "${METAINFO_SRC}" ]]; then
+    echo "error: titanium-inspector.metainfo.xml missing under ${HERE_PKG}" >&2
+    exit 1
+  fi
+  mkdir -p "${STAGE}/usr/share/metainfo"
+  # The source file's <release> is a template. Every package advertises the
+  # version it was built for, plus today's UTC date.
+  release_date="$(date -u +%Y-%m-%d)"
+  awk -v ver="${PRODUCT_VERSION}" -v rel_date="${release_date}" '
+    /<release version=/ {
+      sub(/version="[^"]*"/, "version=\"" ver "\"")
+      sub(/date="[^"]*"/, "date=\"" rel_date "\"")
+    }
+    { print }
+  ' "${METAINFO_SRC}" > "${STAGE}/usr/share/metainfo/titanium-inspector.metainfo.xml"
   # Double-clicking a newer .deb opens App Center, which shows a disabled
   # "Installed" button even when the file version is higher. This handler asks
   # to update Titanium packages and forwards every other package to App Center.
@@ -135,10 +161,27 @@ RPM_OUT="${OUT_DIR}/${NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
 
 POSTINST=""
 PRERM=""
+POSTRM=""
+
+# Ship the license text with the payload. PolyForm Noncommercial (Inspector, Plus) requires that
+# anyone who receives a copy also receives the terms; the MIT CLI needs its notice. Both live under
+# /usr/share/doc so they are present on disk, not only behind a URL.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+DOC_DIR="${STAGE}/usr/share/doc/${NAME}"
+mkdir -p "${DOC_DIR}"
+if [[ "${PRODUCT}" == "inspector" && -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" ]]; then
+  cp -f "${REPO_ROOT}/licenses/PolyForm-Noncommercial-1.0.0.txt" \
+    "${DOC_DIR}/PolyForm-Noncommercial-1.0.0.txt"
+fi
+if [[ "${PRODUCT}" == "cli" && -f "${REPO_ROOT}/LICENSE" ]]; then
+  cp -f "${REPO_ROOT}/LICENSE" "${DOC_DIR}/LICENSE"
+fi
+
 if [[ "${PRODUCT}" == "inspector" ]]; then
   POSTINST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postinst.sh"
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-prerm.sh"
-  chmod 755 "${POSTINST}" "${PRERM}"
+  POSTRM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deb-postrm.sh"
+  chmod 755 "${POSTINST}" "${PRERM}" "${POSTRM}"
 elif [[ "${PRODUCT}" == "cli" ]]; then
   # Stop and remove `titanium service` units before /opt/titanium-cli disappears.
   PRERM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cli-prerm.sh"
@@ -153,27 +196,56 @@ fi
 if command -v fpm >/dev/null 2>&1; then
   fpm_post=()
   fpm_pre=()
+  fpm_postrm=()
   if [[ -n "${POSTINST}" ]]; then
     fpm_post=(--after-install "${POSTINST}")
   fi
   if [[ -n "${PRERM}" ]]; then
     fpm_pre=(--before-remove "${PRERM}")
   fi
+  if [[ -n "${POSTRM}" ]]; then
+    fpm_postrm=(--after-remove "${POSTRM}")
+  fi
+  # zenity is the Inspector double-click dialog. The CLI has no GUI, so it
+  # must not depend on it (the no-fpm fallback below already gates this).
+  deb_depends=(
+    --depends "libnuma1"
+    --depends "libssl3t64 | libssl3"
+  )
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    deb_depends+=(--depends "zenity")
+  fi
   fpm -s dir -t deb -n "${NAME}" -v "${VERSION}" -a "${DEB_ARCH}" \
-    --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
+    --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
-    --depends "libnuma1" \
-    --depends "libssl3t64 | libssl3" \
+    "${deb_depends[@]}" \
+    --deb-no-default-config-files \
     "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
+    "${fpm_postrm[@]}" \
     -C "${STAGE}" -p "${DEB_OUT}" \
     "${pkg_dirs[@]}"
+  # --deb-no-default-config-files: the only file this package puts under /etc is the autostart
+  # cleanup entry, and dpkg keeps config files on `remove`. That left the entry behind pointing at
+  # a deleted Exec, so it errored at every later login. Nothing here is user-editable state, so
+  # the file should be removed with the package.
+  # Same postinst as the deb: without it Fedora's Software app keeps a stale
+  # AppStream cache, so the screenshot and the installed-app entry stay missing
+  # after dnf/PackageKit finishes.
+  rpm_depends=(
+    --depends "libssl.so.3()(64bit)"
+    --depends "libnuma.so.1()(64bit)"
+  )
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    rpm_depends+=(--depends "zenity")
+  fi
   fpm -s dir -t rpm -n "${NAME}" -v "${VERSION}" -a "${RPM_ARCH}" \
-    --description "${DESC}" --license "PolyForm-Noncommercial-1.0.0" \
+    --description "${DESC}" --license "${PKG_LICENSE}" \
     --url "https://github.com/justcoding121/titanium-web-proxy" \
-    --depends "libssl.so.3()(64bit)" \
-    --depends "libnuma.so.1()(64bit)" \
+    "${rpm_depends[@]}" \
+    "${fpm_post[@]}" \
     "${fpm_pre[@]}" \
+    "${fpm_postrm[@]}" \
     -C "${STAGE}" -p "${RPM_OUT}" \
     "${pkg_dirs[@]}"
 else
@@ -181,6 +253,11 @@ else
   DEB_ROOT="$(mktemp -d)"
   mkdir -p "${DEB_ROOT}/DEBIAN"
   cp -a "${STAGE}/." "${DEB_ROOT}/"
+  if [[ "${PRODUCT}" == "inspector" ]]; then
+    DEB_DEPENDS="libnuma1, libssl3t64 | libssl3, zenity"
+  else
+    DEB_DEPENDS="libnuma1, libssl3t64 | libssl3"
+  fi
   cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: ${NAME}
 Version: ${VERSION}
@@ -189,7 +266,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Jehonathan Thomas <jehonathan@live.com>
 Description: ${DESC}
-Depends: libnuma1, libssl3t64 | libssl3, zenity
+Depends: ${DEB_DEPENDS}
 EOF
   if [[ -n "${POSTINST}" ]]; then
     cp "${POSTINST}" "${DEB_ROOT}/DEBIAN/postinst"
@@ -198,6 +275,10 @@ EOF
   if [[ -n "${PRERM}" ]]; then
     cp "${PRERM}" "${DEB_ROOT}/DEBIAN/prerm"
     chmod 755 "${DEB_ROOT}/DEBIAN/prerm"
+  fi
+  if [[ -n "${POSTRM}" ]]; then
+    cp "${POSTRM}" "${DEB_ROOT}/DEBIAN/postrm"
+    chmod 755 "${DEB_ROOT}/DEBIAN/postrm"
   fi
   dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${DEB_OUT}"
   rm -rf "${DEB_ROOT}"

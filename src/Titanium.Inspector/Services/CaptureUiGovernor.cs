@@ -57,6 +57,15 @@ internal static class CaptureUiGovernor
     /// <summary>Call right after a flush that touched the grid, with the timestamp taken before it started.</summary>
     internal static void MeasureAfterFlush(long startTimestamp)
     {
+        // Posting needs the UI dispatcher. Reading Dispatcher.UIThread with no Application creates
+        // one owned by this thread and caches it process-wide, which then breaks any headless
+        // session started later ("The calling thread cannot access this object..."). Pacing only
+        // runs inside a desktop lifetime, so with no Application there is nothing to measure.
+        if (Application.Current is null)
+        {
+            return;
+        }
+
         Dispatcher.UIThread.Post(() =>
         {
             var costMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;

@@ -164,6 +164,138 @@ public class UpdateServiceTests
     }
 
     [TestMethod]
+    public void ChocolateyManaged_RequiresThisProductNotAStaleLibFolder()
+    {
+        var pf = Path.Combine(Path.GetTempPath(), "Program Files", "Titanium Inspector");
+        var portable = Path.Combine(Path.GetTempPath(), "TitaniumInspector-portable");
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.ProductCodeForTests = path =>
+            path is not null && path.Contains("Program Files", StringComparison.OrdinalIgnoreCase)
+                ? "{E83BC5BA-CB95-4C1C-A162-4C485E81BBAD}"
+                : null;
+        try
+        {
+            Assert.IsTrue(UpdateService.IsChocolateyManagedInstall(pf));
+            Assert.IsFalse(UpdateService.IsChocolateyManagedInstall(portable));
+            Assert.AreEqual(
+                "upgrade titanium-inspector -y --version 9.1.0-beta --pre",
+                WindowsMsiProduct.ChocolateyUpgradeArguments("9.1.0-beta", prerelease: true));
+            Assert.AreEqual(
+                "upgrade titanium-inspector -y --version 9.1.0",
+                WindowsMsiProduct.ChocolateyUpgradeArguments("9.1.0", prerelease: false));
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+            WindowsMsiProduct.ProductCodeForTests = null;
+        }
+
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => true;
+        WindowsMsiProduct.ProductCodeForTests = _ => null;
+        WindowsMsiProduct.ChocolateyOwnsExeForTests = _ => false;
+        try
+        {
+            Assert.IsFalse(
+                UpdateService.IsChocolateyManagedInstall(pf),
+                "a stale lib folder must not make a Program Files copy Chocolatey-managed");
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+            WindowsMsiProduct.ProductCodeForTests = null;
+            WindowsMsiProduct.ChocolateyOwnsExeForTests = null;
+        }
+
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        WindowsMsiProduct.ChocolateyRegisteredForTests = () => false;
+        try
+        {
+            Assert.IsFalse(
+                UpdateService.IsChocolateyManagedInspector(pf),
+                "a direct MSI install keeps the Windows Installer update");
+        }
+        finally
+        {
+            WindowsMsiProduct.ChocolateyRegisteredForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task ChocolateyUpgrade_WaitsForExitZeroBeforeReportingSuccess()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ti-choco-up-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var settings = new SettingsService(Path.Combine(dir, "settings.json"));
+        var service = new UpdateService(settings);
+        string? seen = null;
+        WindowsMsiProduct.RunChocolateyUpgradeForTests = args =>
+        {
+            seen = args;
+            return 0;
+        };
+        try
+        {
+            var (ok, message) = await service.DownloadAndStartApplyAsync(new UpdateCheckResult
+            {
+                UpdateAvailable = true,
+                AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                RemoteVersion = "9.2.0-beta",
+                ChannelDisplay = "Stable",
+                ApplyKind = UpdateApplyKind.Chocolatey,
+            });
+
+            Assert.IsTrue(ok);
+            StringAssert.Contains(message, "updated");
+            Assert.AreEqual("upgrade titanium-inspector -y --version 9.2.0-beta --pre", seen);
+
+            WindowsMsiProduct.RunChocolateyUpgradeForTests = args =>
+            {
+                seen = args;
+                return 1;
+            };
+            (ok, message) = await service.DownloadAndStartApplyAsync(new UpdateCheckResult
+            {
+                UpdateAvailable = true,
+                AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                RemoteVersion = "9.2.0",
+                ChannelDisplay = "Beta",
+                ApplyKind = UpdateApplyKind.Chocolatey,
+            });
+            Assert.IsFalse(ok, "a non-zero Chocolatey exit must keep the app running");
+            StringAssert.Contains(message, "exit code 1");
+            Assert.AreEqual("upgrade titanium-inspector -y --version 9.2.0", seen);
+            Assert.IsFalse(seen!.Contains("--pre", StringComparison.Ordinal));
+
+            WindowsMsiProduct.RunChocolateyUpgradeForTests = _ => null;
+            (ok, message) = await service.DownloadAndStartApplyAsync(new UpdateCheckResult
+            {
+                UpdateAvailable = true,
+                AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                RemoteVersion = "9.2.0",
+                ApplyKind = UpdateApplyKind.Chocolatey,
+            });
+            Assert.IsFalse(ok);
+            StringAssert.Contains(message, "could not start");
+
+            (ok, _) = await service.DownloadAndStartApplyAsync(new UpdateCheckResult
+            {
+                UpdateAvailable = true,
+                AssetUrl = "https://community.chocolatey.org/packages/titanium-inspector",
+                RemoteVersion = "  ",
+                ApplyKind = UpdateApplyKind.Chocolatey,
+            });
+            Assert.IsFalse(ok);
+        }
+        finally
+        {
+            WindowsMsiProduct.RunChocolateyUpgradeForTests = null;
+            try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    [TestMethod]
     public void BuildWindowsScript_RefusesAppBundleTarget()
     {
         // Same class of bug as the macOS zip overlay: never write publish output into a bundle.
@@ -502,6 +634,40 @@ public class UpdateServiceTests
         {
             Environment.SetEnvironmentVariable("APPIMAGE", previous);
             UpdateService.AppDirForTests = null;
+        }
+    }
+
+    [TestMethod]
+    public void RunningAppImagePath_AcceptsOnlyTheMountThisProcessRunsFrom()
+    {
+        var previousImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        var previousDir = Environment.GetEnvironmentVariable("APPDIR");
+        var previousInjected = UpdateService.AppImagePathForTests;
+        var previousAppDir = UpdateService.AppDirForTests;
+        var image = Path.Combine(Path.GetTempPath(), "TitaniumInspector.AppImage");
+        try
+        {
+            UpdateService.AppImagePathForTests = null;
+            UpdateService.AppDirForTests = null;
+            Environment.SetEnvironmentVariable("APPIMAGE", image);
+            Environment.SetEnvironmentVariable("APPDIR", AppContext.BaseDirectory);
+            Assert.AreEqual(image, UpdateService.RunningAppImagePath());
+
+            var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+            var parent = Path.GetDirectoryName(baseDir);
+            Assert.IsFalse(string.IsNullOrEmpty(parent));
+            UpdateService.AppDirForTests = parent;
+            Assert.AreEqual(image, UpdateService.RunningAppImagePath());
+
+            UpdateService.AppDirForTests = "x\0y";
+            Assert.IsNull(UpdateService.RunningAppImagePath());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", previousImage);
+            Environment.SetEnvironmentVariable("APPDIR", previousDir);
+            UpdateService.AppImagePathForTests = previousInjected;
+            UpdateService.AppDirForTests = previousAppDir;
         }
     }
 

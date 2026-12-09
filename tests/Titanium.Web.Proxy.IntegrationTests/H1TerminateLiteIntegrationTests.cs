@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Diagnostics;
@@ -709,26 +710,23 @@ public class H1TerminateLiteIntegrationTests
                     duration++;
             });
             listener.Start();
-            var enabledBy = Environment.TickCount64 + 1_000;
-            while (!ProxyMetrics.RequestMetricsEnabled && Environment.TickCount64 < enabledBy)
-                await Task.Delay(1);
-            Assert.IsTrue(ProxyMetrics.RequestMetricsEnabled, "the listener did not attach before the request");
+            // The listener publishes asynchronously; wait for the product to see it rather than
+            // guessing at a deadline.
+            await Wait.UntilAsync(
+                () => ProxyMetrics.RequestMetricsEnabled,
+                "the metrics listener attaches (ProxyMetrics.RequestMetricsEnabled)",
+                timeout: TimeSpan.FromSeconds(10));
             using var client = MakeClient();
             var response = await client.GetAsync($"https://127.0.0.1:{ep.Port}/");
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-            // The response bytes are on the wire before the counter is updated, so wait for that update.
-            var countedBy = Environment.TickCount64 + 2_000;
-            while (requests == 0 && Environment.TickCount64 < countedBy)
-                await Task.Delay(1);
-            // NoteLiteReply runs after the response is flushed, so the client can
-            // observe the status before the counter callback.
-            // ProxyMetrics.RecordRequest adds the request counter before it records the duration
-            // histogram, so waiting only on `requests` can reach Assert.AreEqual(1, duration) while
-            // the duration callback is still pending. Wait on the duration sample too: it is the
-            // later of the two and therefore the honest readiness signal for both assertions.
-            var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while ((requests < 1 || duration < 1) && DateTime.UtcNow < metricDeadline)
-                await Task.Delay(15);
+            // The response bytes reach the client before the metric is recorded, so wait for the
+            // metric. ProxyMetrics.RecordRequest adds the request counter before it records the
+            // duration histogram, so waiting on the counter alone races the histogram and produced
+            // Expected:<1> Actual:<0> on both attempt and retry. Wait on everything asserted below.
+            await Wait.UntilAsync(
+                () => requests >= 1 && duration >= 1,
+                "the lite reply is recorded once, with its duration sample",
+                () => $"requests={requests} duration={duration} protocol={protocol ?? "<none>"} active={active}");
             Assert.AreEqual(1, requests);
             Assert.AreEqual("h1", protocol);
             Assert.AreEqual(1, duration);
@@ -783,15 +781,12 @@ public class H1TerminateLiteIntegrationTests
             using var client = MakeClient();
             var response = await client.GetAsync($"https://127.0.0.1:{ep.Port}/");
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-            // Lite must not record the fallback. The session path records after the body is written.
-            var countedBy = Environment.TickCount64 + 2_000;
-            while (requests == 0 && Environment.TickCount64 < countedBy)
-                await Task.Delay(1);
-            // NoteLiteReply runs after the response is flushed, so the client can
-            // observe the status before the counter callback.
-            var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while (requests < 1 && DateTime.UtcNow < metricDeadline)
-                await Task.Delay(15);
+            // Lite must not record the fallback. The session path records after the body is written,
+            // so wait for the metric rather than sleeping at it.
+            await Wait.UntilAsync(
+                () => requests >= 1,
+                "the lite reply is recorded exactly once",
+                () => $"requests={requests}");
             Assert.AreEqual(1, requests);
         }
         finally { proxy.Stop(); proxy.Dispose(); }
@@ -858,15 +853,10 @@ public class H1TerminateLiteIntegrationTests
             {
             }
 
-            var countedBy = Environment.TickCount64 + 2_000;
-            while (requests == 0 && Environment.TickCount64 < countedBy)
-                await Task.Delay(1);
-
-            // NoteLiteReply runs after the response is flushed, so the client can
-            // observe the status before the counter callback.
-            var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while (requests < 1 && DateTime.UtcNow < metricDeadline)
-                await Task.Delay(15);
+            await Wait.UntilAsync(
+                () => requests >= 1,
+                "the cancelled reply is recorded once, with its status class",
+                () => $"requests={requests} statusClass={statusClass ?? "<none>"}");
             Assert.AreEqual(1, requests);
             Assert.AreEqual("none", statusClass);
         }
@@ -934,11 +924,12 @@ public class H1TerminateLiteIntegrationTests
 
             // A replayable GET whose origin closes before a status line is RetryableServerConnectionException
             // with no inner exception. The existing classifier labels that Other, not a socket error.
-            // NoteLiteReply runs after the response is flushed, so the client can
-            // observe the status before the counter callback.
-            var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while (requests < 1 && DateTime.UtcNow < metricDeadline)
-                await Task.Delay(15);
+            // NoteLiteReply runs after the response is flushed, so the client can observe the status
+            // before the counter callback; wait for the recorded sample instead of assuming a delay.
+            await Wait.UntilAsync(
+                () => requests >= 1,
+                "the failed origin is recorded once, with its error tag",
+                () => $"requests={requests} error={error ?? "<none>"}");
             Assert.AreEqual(1, requests);
             Assert.AreEqual(ForwarderError.Other.ToString(), error);
         }
@@ -1013,11 +1004,12 @@ public class H1TerminateLiteIntegrationTests
             using var client = MakeClient();
             var response = await client.GetAsync($"https://127.0.0.1:{ep.Port}/");
             Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
-            // NoteLiteReply runs after the response is flushed, so the client can
-            // observe the status before the counter callback.
-            var metricDeadline = DateTime.UtcNow.AddSeconds(2);
-            while (requests < 1 && DateTime.UtcNow < metricDeadline)
-                await Task.Delay(15);
+            // NoteLiteReply runs after the response is flushed, so the client can observe the status
+            // before the counter callback; wait for the failure to be recorded.
+            await Wait.UntilAsync(
+                () => requests >= 1,
+                "the policy denial is recorded as a failed request",
+                () => $"requests={requests} error={error ?? "<none>"}");
             Assert.AreEqual(1, requests);
             Assert.AreEqual(ForwarderError.PolicyDenied.ToString(), error);
         }

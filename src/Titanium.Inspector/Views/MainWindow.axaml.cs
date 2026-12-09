@@ -53,6 +53,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        AttachStatusTextCopyHold();
         LanguageService.AttachWindow(this);
         ApplyShortcutGestures();
         MacOsNativeMenu.AttachIfMac(this, MainMenu);
@@ -157,10 +158,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        ControlTheme? toastTheme = null;
+        if (Application.Current?.TryGetResource("SelectableToastTheme", ActualThemeVariant, out var toastResource) == true)
+        {
+            toastTheme = toastResource as ControlTheme;
+        }
+
         _notificationManager = new WindowNotificationManager(this)
         {
             Position = NotificationPosition.BottomRight,
             MaxItems = 3,
+            Theme = toastTheme,
         };
 
         if (DataContext is MainWindowViewModel vm)
@@ -330,24 +338,15 @@ public partial class MainWindow : Window
         }
 
         _autoStartStarted = true;
-        try
+        switch (await vm.RunStartupPromptsAsync())
         {
-            if (await vm.TryOfferMacDmgMoveAsync())
-            {
-                // Installed copy is launching — exit this DMG-hosted process.
+            case StartupPromptOutcome.Declined:
+                // The license dialog already closed the window. Nothing may be installed after a decline.
+                return;
+            case StartupPromptOutcome.Relocate:
+                // Installed copy is launching — exit this DMG- or AppImage-hosted process.
                 ExitAfterInstallOffer();
                 return;
-            }
-
-            if (await vm.TryOfferLinuxAppImageInstallAsync())
-            {
-                ExitAfterInstallOffer();
-                return;
-            }
-        }
-        catch
-        {
-            // never block startup on DMG / AppImage relocate failure
         }
 
         try
@@ -667,6 +666,64 @@ public partial class MainWindow : Window
         {
             _statusVm.PropertyChanged += OnStatusVmPropertyChanged;
         }
+    }
+
+    private FlyoutBase? _statusCopyFlyout;
+
+    private void AttachStatusTextCopyHold()
+    {
+        StatusTextBlock.PointerEntered += (_, _) => UpdateStatusCopyHold();
+        StatusTextBlock.PointerExited += (_, _) => Dispatcher.UIThread.Post(UpdateStatusCopyHold);
+        StatusTextBlock.GotFocus += (_, _) => UpdateStatusCopyHold();
+        StatusTextBlock.LostFocus += (_, _) => Dispatcher.UIThread.Post(UpdateStatusCopyHold);
+        StatusTextBlock.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == Control.ContextFlyoutProperty)
+            {
+                HookStatusCopyFlyout(e.NewValue as FlyoutBase);
+            }
+        };
+        HookStatusCopyFlyout(StatusTextBlock.ContextFlyout);
+    }
+
+    private void HookStatusCopyFlyout(FlyoutBase? flyout)
+    {
+        if (ReferenceEquals(_statusCopyFlyout, flyout))
+        {
+            return;
+        }
+
+        if (_statusCopyFlyout is not null)
+        {
+            _statusCopyFlyout.Opened -= OnStatusCopyFlyoutChanged;
+            _statusCopyFlyout.Closed -= OnStatusCopyFlyoutChanged;
+        }
+
+        _statusCopyFlyout = flyout;
+        if (flyout is null)
+        {
+            return;
+        }
+
+        flyout.Opened += OnStatusCopyFlyoutChanged;
+        flyout.Closed += OnStatusCopyFlyoutChanged;
+    }
+
+    private void OnStatusCopyFlyoutChanged(object? sender, EventArgs e) =>
+        Dispatcher.UIThread.Post(UpdateStatusCopyHold);
+
+    private void UpdateStatusCopyHold()
+    {
+        if (DataContext is not MainWindowViewModel vm)
+        {
+            return;
+        }
+
+        var copying = StatusTextBlock.ContextFlyout?.IsOpen == true
+            || StatusTextBlock.IsFocused
+            || StatusTextBlock.IsPointerOver
+            || StatusTextHost.IsPointerOver;
+        vm.SetStatusCopyHold(copying);
     }
 
     private void OnStatusVmPropertyChanged(object? sender, PropertyChangedEventArgs e)

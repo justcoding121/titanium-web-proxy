@@ -465,15 +465,8 @@ namespace Titanium.Web.Proxy.Http2
             Action<int> removeAndFinalizeStream = RemoveAndFinalizeStream;
             Func<Func<ValueTask>, ValueTask> lockedOutputWriteFn = lockedOutputWrite;
 
-            static void CompleteAndDrainRequestBodyChannel(Http2StreamState state)
-            {
-                var channel = state.InboundRequestBodyChannel;
-                if (channel == null)
-                    return;
-                channel.Writer.TryComplete();
-                while (channel.Reader.TryRead(out var item))
-                    ArrayPool<byte>.Shared.Return(item.Buffer);
-            }
+            static void CompleteAndDrainRequestBodyChannel(Http2StreamState state) =>
+                state.CompleteAndDrainRequestBodyChannel();
 
             byte[] buffer = new byte[MaxAcceptableFrameSize];
             // Typical HTTP/2 server stacks read a large Pipe buffer then peel frames with

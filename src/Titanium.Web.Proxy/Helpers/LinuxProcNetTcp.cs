@@ -12,10 +12,19 @@ internal static class LinuxProcNetTcp
     /// <summary>
     ///     Tries to parse local port (host order) and inode from a single <c>/proc/net/tcp[6]</c> data line.
     /// </summary>
-    internal static bool TryParseLocalPortAndInode(ReadOnlySpan<char> line, out int localPort, out long inode)
+    internal static bool TryParseLocalPortAndInode(ReadOnlySpan<char> line, out int localPort, out long inode) =>
+        TryParseLocalPortInodeAndState(line, out localPort, out inode, out _);
+
+    /// <summary>
+    ///     Parses local port, inode, and the hex TCP state (<c>st</c>) from one data line.
+    ///     State <c>01</c> is ESTABLISHED, <c>06</c> is TIME_WAIT, and <c>07</c> is CLOSE.
+    /// </summary>
+    internal static bool TryParseLocalPortInodeAndState(ReadOnlySpan<char> line, out int localPort, out long inode,
+        out int state)
     {
         localPort = 0;
         inode = 0;
+        state = 0;
 
         line = line.Trim();
         if (line.IsEmpty || line.StartsWith("sl", StringComparison.Ordinal))
@@ -47,8 +56,19 @@ internal static class LinuxProcNetTcp
             return false;
         }
 
-        // rem_address, st, tx_queue:rx_queue, tr:tm->when, retrnsmt, uid, timeout, inode
-        for (var i = 0; i < 7; i++)
+        if (!TryTakeField(ref rest, out _))
+        {
+            return false;
+        }
+
+        if (!TryTakeField(ref rest, out var stateField)
+            || !int.TryParse(stateField, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out state))
+        {
+            return false;
+        }
+
+        // tx_queue:rx_queue, tr:tm->when, retrnsmt, uid, timeout, then inode
+        for (var i = 0; i < 5; i++)
         {
             if (!TryTakeField(ref rest, out _))
             {
@@ -63,6 +83,9 @@ internal static class LinuxProcNetTcp
 
         return long.TryParse(inodeField, NumberStyles.Integer, CultureInfo.InvariantCulture, out inode) && inode > 0;
     }
+
+    /// <summary>True for a row that is still a usable socket: not TIME_WAIT (<c>06</c>) or CLOSE (<c>07</c>).</summary>
+    internal static bool IsLiveTcpState(int state) => state != 0x06 && state != 0x07;
 
     /// <summary>
     ///     Finds the inode for <paramref name="localPort"/> in a <c>/proc/net/tcp[6]</c> file body.
@@ -79,6 +102,67 @@ internal static class LinuxProcNetTcp
                 inode = found;
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     Picks an inode for <paramref name="localPort"/>. ESTABLISHED (<c>01</c>) wins over other live
+    ///     states, and those win over TIME_WAIT / CLOSE. <paramref name="live"/> is false only when every
+    ///     match is TIME_WAIT or CLOSE.
+    /// </summary>
+    internal static bool TryFindPreferredInode(string procNetTcpContents, int localPort, out long inode, out bool live)
+    {
+        inode = 0;
+        live = false;
+        long liveInode = 0;
+        var haveLive = false;
+        long closedInode = 0;
+        var haveClosed = false;
+
+        using var reader = new StringReader(procNetTcpContents);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (!TryParseLocalPortInodeAndState(line, out var port, out var found, out var state) || port != localPort)
+            {
+                continue;
+            }
+
+            if (state == 0x01)
+            {
+                inode = found;
+                live = true;
+                return true;
+            }
+
+            if (IsLiveTcpState(state))
+            {
+                if (!haveLive)
+                {
+                    liveInode = found;
+                    haveLive = true;
+                }
+            }
+            else if (!haveClosed)
+            {
+                closedInode = found;
+                haveClosed = true;
+            }
+        }
+
+        if (haveLive)
+        {
+            inode = liveInode;
+            live = true;
+            return true;
+        }
+
+        if (haveClosed)
+        {
+            inode = closedInode;
+            return true;
         }
 
         return false;

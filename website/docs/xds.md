@@ -43,7 +43,7 @@ clusters: []
 
 ## Supported fields (v1)
 
-See `src/Titanium.Xds/FEASIBILITY.md` in the repository for the authoritative table. Highlights:
+This is the authoritative v1 field list. Anything outside it is NACKed with a resource name and field path:
 
 - **Clusters:** `STATIC`, `STRICT_DNS`, `EDS`; `ROUND_ROBIN`, `LEAST_REQUEST`, `RANDOM`; connect timeout.
 - **Endpoints:** IP, port, weight, priority, zone.

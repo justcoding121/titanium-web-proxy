@@ -4,7 +4,8 @@
         x:Class="Titanium.Inspector.Views.AboutWindow"
         AutomationProperties.AutomationId="AboutWindow"
         Title="{loc:Loc window.about}"
-        Width="420" Height="280"
+        Width="420"
+        SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         CanResize="False"
         ShowInTaskbar="False">

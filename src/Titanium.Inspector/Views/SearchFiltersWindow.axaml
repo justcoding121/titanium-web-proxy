@@ -25,7 +25,7 @@
                      Text="{loc:Loc filters.searchHelp}" />
           <views:SearchQueryTextBox x:Name="RemainderBox" Classes="searchQuery"
                    Height="{DynamicResource SearchQueryBoxHeight}"
-                   Watermark="{loc:Loc filters.searchWatermark}"
+                   PlaceholderText="{loc:Loc filters.searchWatermark}"
                    AutomationProperties.AutomationId="SearchFiltersRemainder" />
         </StackPanel>
 
@@ -50,7 +50,7 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
           <Grid ColumnDefinitions="*,Auto">
-            <TextBox x:Name="HostAddBox" Grid.Column="0" Margin="0,0,8,0" Watermark="{loc:Loc filters.addHostWatermark}"
+            <TextBox x:Name="HostAddBox" Grid.Column="0" Margin="0,0,8,0" PlaceholderText="{loc:Loc filters.addHostWatermark}"
                      AutomationProperties.AutomationId="SearchFiltersHostAdd" />
             <Button x:Name="HostAddButton" Grid.Column="1" Content="{loc:Loc filters.addHost}" MinWidth="88"
                     AutomationProperties.AutomationId="SearchFiltersAddHost" />
@@ -72,7 +72,7 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
           <Grid ColumnDefinitions="*,Auto">
-            <TextBox x:Name="ProcessAddBox" Grid.Column="0" Margin="0,0,8,0" Watermark="{loc:Loc filters.addProcessWatermark}"
+            <TextBox x:Name="ProcessAddBox" Grid.Column="0" Margin="0,0,8,0" PlaceholderText="{loc:Loc filters.addProcessWatermark}"
                      AutomationProperties.AutomationId="SearchFiltersProcessAdd" />
             <Button x:Name="ProcessAddButton" Grid.Column="1" Content="{loc:Loc filters.addProcess}" MinWidth="88"
                     AutomationProperties.AutomationId="SearchFiltersAddProcess" />

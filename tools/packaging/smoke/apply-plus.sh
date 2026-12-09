@@ -57,7 +57,7 @@ json.dump(doc, open(path, "w", encoding="utf-8"))
 PY
 
 TITANIUM_UPDATE_FEED="http://127.0.0.1:$port/release-manifest.json" \
-  "$bin" update --plus --channel beta
+  "$bin" update --plus --accept-license --channel beta
 
 # On Linux the CLI keeps Plus outside the install directory (see plus-dir.sh for why).
 # Resolve the location the product actually uses; the legacy beside-the-binary layout is

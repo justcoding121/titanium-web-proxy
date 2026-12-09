@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Titanium.Cli.Updates;
 
 /// <summary>How this CLI copy was installed. Decides how an update may be applied.</summary>
@@ -6,14 +8,20 @@ internal enum CliInstallKind
     /// <summary>Plain directory (zip, or the installer's ~/.local payload).</summary>
     Zip,
 
-    /// <summary>Running from an AppImage mount; only the image file can be replaced.</summary>
-    AppImage,
-
     /// <summary>Installed by the deb package under /opt/titanium-cli.</summary>
     Deb,
 
     /// <summary>Installed by the rpm package under /opt/titanium-cli.</summary>
     Rpm,
+
+    /// <summary>winget portable package. The manifest owns the version, so a zip overlay would be replaced on the next upgrade.</summary>
+    Winget,
+
+    /// <summary>Chocolatey zip package under the Chocolatey lib folder.</summary>
+    Chocolatey,
+
+    /// <summary>Homebrew formula. The cellar copy is replaced by <c>brew upgrade</c>.</summary>
+    Homebrew,
 }
 
 /// <summary>
@@ -24,15 +32,6 @@ internal static class CliInstallKindDetector
 {
     /// <summary>Package-managed install root written by the deb/rpm packaging.</summary>
     internal const string PackageRoot = "/opt/titanium-cli";
-
-    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPIMAGE.</summary>
-    internal static string? AppImageEnvForTests { get; set; }
-
-    /// <summary>Test hook: overrides <see cref="Environment.GetEnvironmentVariable"/> for APPDIR.</summary>
-    internal static string? AppDirForTests { get; set; }
-
-    /// <summary>Test hook: replaces the AppImage existence probe.</summary>
-    internal static Func<string, bool> AppImageExistsForTests { get; set; } = File.Exists;
 
     /// <summary>Test hook: overrides <c>AppContext.BaseDirectory</c>.</summary>
     internal static string? BaseDirectoryForTests { get; set; }
@@ -67,45 +66,18 @@ internal static class CliInstallKindDetector
         (BaseDirectoryForTests ?? AppContext.BaseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-    /// <summary>
-    ///     The running AppImage path, or null when not AppImage-hosted.
-    /// </summary>
-    /// <remarks>
-    ///     <c>APPIMAGE</c> is inherited by every child process, so a deb or zip CLI started from
-    ///     an AppImage app's terminal would otherwise believe it is that AppImage and replace the
-    ///     wrong file. Require <c>APPDIR</c> to be the mount this process runs from.
-    /// </remarks>
-    internal static string? RunningAppImage()
+    internal static CliInstallKind Detect() => Detect(BaseDirectory, PackageOwnedProbeForTests);
+
+    internal static CliInstallKind Detect(string baseDirectory, Func<string, bool> packageOwned)
     {
-        var value = AppImageEnvForTests ?? Environment.GetEnvironmentVariable("APPIMAGE");
-        if (string.IsNullOrWhiteSpace(value))
-            return null;
+        // These managers keep their own copy of the files. A directory overlay desyncs them
+        // on every OS, so the path is checked before the Linux package-root decision.
+        var external = DetectExternalManager(baseDirectory);
+        if (external is not null)
+            return external.Value;
 
-        var appDir = AppDirForTests ?? Environment.GetEnvironmentVariable("APPDIR");
-        if (string.IsNullOrWhiteSpace(appDir))
-            return null;
-
-        // Compare on one separator so the decision matches on every host (the coverage host is
-        // Windows, where the separator differs from the Linux paths in the tests).
-        static string Normalize(string path) => path.Replace('\\', '/').TrimEnd('/');
-
-        var mount = Normalize(appDir);
-        var baseDir = Normalize(BaseDirectory);
-        if (!baseDir.StartsWith(mount + "/", StringComparison.Ordinal))
-            return null;
-
-        return AppImageExistsForTests(value) ? value : null;
-    }
-
-    internal static CliInstallKind Detect() => Detect(BaseDirectory, RunningAppImage(), PackageOwnedProbeForTests);
-
-    internal static CliInstallKind Detect(string baseDirectory, string? appImage, Func<string, bool> packageOwned)
-    {
         if (!IsLinux)
             return CliInstallKind.Zip;
-
-        if (appImage is not null)
-            return CliInstallKind.AppImage;
 
         var full = Path.GetFullPath(baseDirectory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -127,35 +99,81 @@ internal static class CliInstallKindDetector
         return CliInstallKind.Zip;
     }
 
-    /// <summary>True when installing a service from here would point at a temporary path.</summary>
-    internal static bool ServiceInstallIsUnsafe(string? programPath)
+    /// <summary>
+    ///     Winget, Chocolatey, or Homebrew when <paramref name="baseDirectory"/> is inside that
+    ///     install. Null for a direct zip, deb, or rpm.
+    /// </summary>
+    internal static CliInstallKind? DetectExternalManager(string baseDirectory)
     {
-        if (string.IsNullOrWhiteSpace(programPath))
-            return false;
+        var path = baseDirectory.Replace('\\', '/');
+        if (ContainsSegment(path, "chocolatey") && HasConsecutive(path, "lib", "titanium-cli"))
+            return CliInstallKind.Chocolatey;
 
-        // Build the mount prefix from the platform temp path rather than a hardcoded /tmp, so the
-        // check is the same on every host and does not name a publicly writable directory.
-        var tempRoot = NormalizeSlashes(Path.GetTempPath()).TrimEnd('/');
-        var normalized = NormalizeSlashes(Path.GetFullPath(programPath));
-        if (normalized.StartsWith(tempRoot + "/.mount_", StringComparison.Ordinal)
-            || normalized.Contains("/.mount_", StringComparison.Ordinal))
-        {
-            return true;
-        }
+        // A custom ChocolateyInstall root does not contain the default "chocolatey" segment.
+        if (IsUnderChocolateyInstall(path))
+            return CliInstallKind.Chocolatey;
 
-        // Anywhere else under the temp root can be cleared by the system at any time, which
-        // would leave the service pointing at a path that no longer exists.
-        return normalized.StartsWith(tempRoot + "/", StringComparison.Ordinal) && RunningAppImage() is not null;
+        if (HasConsecutive(path, "WinGet", "Packages") || HasConsecutive(path, "WinGet", "Links"))
+            return CliInstallKind.Winget;
+
+        // Cellar/titanium is the formula layout on macOS and Linux. A direct /opt/titanium-cli
+        // install does not use that directory.
+        if (HasConsecutive(path, "Cellar", "titanium"))
+            return CliInstallKind.Homebrew;
+
+        return null;
     }
 
-    private static string NormalizeSlashes(string path) =>
-        path.Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/');
+    /// <summary>
+    ///     The command that updates a manager-owned install. Null when this copy updates itself.
+    /// </summary>
+    internal static string? ExternalUpdateCommand(CliInstallKind kind) => kind switch
+    {
+        CliInstallKind.Chocolatey => "choco upgrade titanium-cli",
+        CliInstallKind.Winget => "winget upgrade --id justcoding121.TitaniumCli",
+        CliInstallKind.Homebrew => "brew upgrade titanium",
+        _ => null,
+    };
+
+    private static bool IsUnderChocolateyInstall(string slashPath)
+    {
+        var root = Environment.GetEnvironmentVariable("ChocolateyInstall");
+        if (string.IsNullOrWhiteSpace(root))
+            return false;
+
+        var prefix = root.Replace('\\', '/').TrimEnd('/');
+        var lib = prefix + "/lib/titanium-cli";
+        return slashPath.Equals(lib, StringComparison.OrdinalIgnoreCase)
+            || slashPath.StartsWith(lib + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsSegment(string path, string segment) =>
+        path.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Any(part => part.Equals(segment, StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasConsecutive(string path, string first, string second)
+    {
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            if (parts[i].Equals(first, StringComparison.OrdinalIgnoreCase)
+                && parts[i + 1].Equals(second, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>Package that owns the current install, used in user-facing messages.</summary>
     internal static string PackageManagerFor(CliInstallKind kind) => kind switch
     {
         CliInstallKind.Deb => "apt",
         CliInstallKind.Rpm => "dnf",
+        CliInstallKind.Winget => "winget",
+        CliInstallKind.Chocolatey => "chocolatey",
+        CliInstallKind.Homebrew => "homebrew",
         _ => "",
     };
 
@@ -164,33 +182,83 @@ internal static class CliInstallKindDetector
 
     private static bool DefaultPackageOwned(string kind) => QueryOwnershipForTests(kind, PackageQuerySucceeds);
 
-    private static bool PackageQuerySucceeds(string fileName, params string[] args)
+    private static bool PackageQuerySucceeds(string fileName, params string[] args) =>
+        RunOwnershipProbe(fileName, args, timeoutMs: 10_000);
+
+    /// <summary>
+    ///     Runs a package-manager ownership query. A timeout is an undecided install, not "unowned":
+    ///     callers must not fall through to a zip overlay.
+    /// </summary>
+    internal static bool RunOwnershipProbe(string fileName, IReadOnlyList<string> args, int timeoutMs)
     {
-        try
-        {
-            if (!File.Exists(fileName))
-                return false;
-
-            var info = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = fileName,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            foreach (var arg in args)
-                info.ArgumentList.Add(arg);
-
-            using var process = System.Diagnostics.Process.Start(info);
-            if (process is null)
-                return false;
-            process.WaitForExit(10_000);
-            return process.ExitCode == 0;
-        }
-        catch
-        {
+        if (!File.Exists(fileName))
             return false;
+
+        var info = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args)
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info);
+        if (process is null)
+            return false;
+
+        // Drain while waiting. A full unread pipe deadlocks WaitForExit and used to look like a hang
+        // that then fell through as "not owned".
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // Already exited between the timeout and the kill.
+            }
+
+            try
+            {
+                process.WaitForExit(2_000);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // The process is gone.
+            }
+
+            try
+            {
+                Task.WhenAll(stdout, stderr).Wait(1_000);
+            }
+            catch (Exception ex) when (ex is AggregateException or IOException or ObjectDisposedException)
+            {
+                // The pipes closed when the process was killed.
+            }
+
+            throw new PackageOwnershipUndecidedException(fileName);
         }
+
+        // No-timeout WaitForExit finishes redirected output after a successful timed wait.
+        process.WaitForExit();
+        _ = stdout.GetAwaiter().GetResult();
+        _ = stderr.GetAwaiter().GetResult();
+        return process.ExitCode == 0;
+    }
+}
+
+/// <summary>The package query did not finish, so install ownership is unknown.</summary>
+public sealed class PackageOwnershipUndecidedException : Exception
+{
+    internal PackageOwnershipUndecidedException(string tool)
+        : base("Could not decide how this CLI was installed: '" + tool +
+               "' did not finish. Refusing to replace files.")
+    {
     }
 }

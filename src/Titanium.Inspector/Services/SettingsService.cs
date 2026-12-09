@@ -187,13 +187,27 @@ public sealed class InspectorSettings
     /// </summary>
     public bool MacDmgMovePromptDismissed { get; set; }
 
-    /// <summary>User dismissed AppImage "Install locally" (cleared when a newer AppImage is launched).</summary>
+    /// <summary>
+    ///     User chose "Not now" on the AppImage install prompt. Uninstall clears it, because the
+    ///     home-folder copy is gone and the next AppImage open is a first run again.
+    /// </summary>
     public bool LinuxAppImageInstallPromptDismissed { get; set; }
 
     /// <summary>
     ///     Set when an in-app update apply starts; cleared after the next-launch trust reverify.
     /// </summary>
     public bool PendingPostUpdateTrustCheck { get; set; }
+
+    /// <summary>
+    ///     Version of the license terms the user accepted, or null when they have not accepted any.
+    /// </summary>
+    /// <remarks>
+    ///     Stored as the terms version rather than a bool. An app update keeps this value, so the
+    ///     dialog is not shown again. Raising <c>LicenseTerms.CurrentVersion</c> when the legal text
+    ///     changes re-prompts on every platform. Inspector is PolyForm Noncommercial, which requires
+    ///     accepting the terms once per terms version.
+    /// </remarks>
+    public string? AcceptedLicenseVersion { get; set; }
 
     /// <summary>Optional FileDescriptorSet path for protobuf decode on inspect.</summary>
     public string? ProtobufDescriptorSetPath { get; set; }
@@ -264,8 +278,20 @@ public sealed class SettingsService
 
     public static SettingsService Load() => new();
 
+    /// <summary>
+    ///     Once set, <see cref="Save"/> does nothing. Uninstall with "also delete settings" sets this
+    ///     so closing the window cannot write the file back after it was removed.
+    /// </summary>
+    private bool _suppressSaves;
+
+    /// <summary>Stops later saves from restoring settings a purge just deleted.</summary>
+    internal void SuppressSaves() => _suppressSaves = true;
+
     public void Save()
     {
+        if (_suppressSaves)
+            return;
+
         File.WriteAllText(_path, JsonSerializer.Serialize(Current, JsonOptions));
     }
 

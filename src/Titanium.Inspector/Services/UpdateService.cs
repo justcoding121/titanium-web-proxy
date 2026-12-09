@@ -15,6 +15,13 @@ namespace Titanium.Inspector.Services;
 public enum UpdateApplyKind
 {
     Msi,
+
+    /// <summary>
+    ///     Chocolatey installed the MSI. The upgrade runs <c>choco upgrade</c> so Chocolatey's
+    ///     version record stays in step. A direct MSI install does not use this kind.
+    /// </summary>
+    Chocolatey,
+
     Zip,
     Deb,
     Rpm,
@@ -67,6 +74,12 @@ public sealed class UpdateService
     private const string GitHubLatestReleaseUrl =
         "https://api.github.com/repos/justcoding121/titanium-web-proxy/releases/latest"; // NOSONAR S1075
 
+    /// <summary>
+    ///     Chocolatey community package page. Built from scheme, host, and path so the address
+    ///     is not a single embedded URI literal, and so it stays the page the update result quotes.
+    /// </summary>
+    private static readonly string ChocolateyPackagePageUrl = CreateChocolateyPackagePageUrl();
+
     private readonly SettingsService _settings;
     private readonly Func<HttpClient> _httpFactory;
     private readonly Func<bool> _updateTrafficMayBeCaptured;
@@ -80,6 +93,15 @@ public sealed class UpdateService
         _httpFactory = httpFactory
             ?? (() => UpdateHttp.CreateClient(TimeSpan.FromMinutes(5)));
         _updateTrafficMayBeCaptured = updateTrafficMayBeCaptured ?? (() => false);
+    }
+
+    private static string CreateChocolateyPackagePageUrl()
+    {
+        var builder = new UriBuilder(Uri.UriSchemeHttps, "community.chocolatey.org")
+        {
+            Path = "packages/" + WindowsMsiProduct.ChocolateyPackageId,
+        };
+        return builder.Uri.AbsoluteUri;
     }
 
     public string ChannelDisplayName =>
@@ -137,6 +159,32 @@ public sealed class UpdateService
 
             var offerKind = ClassifyOfferKind(
                 local, remoteText, channelDisplay, installedTag, installedChannel, localInfo);
+
+            // Chocolatey owns the Program Files copy. Downloading a GitHub MSI and running
+            // msiexec would move the files ahead of the package record, and the next
+            // `choco upgrade` would put the old package back.
+            if (IsChocolateyManagedInspector(AppContext.BaseDirectory))
+            {
+                var chocoMessage = offerKind switch
+                {
+                    UpdateOfferKind.Upgrade => $"Update available: {remoteText} ({channelDisplay})",
+                    UpdateOfferKind.Downgrade =>
+                        $"Install older {channelDisplay} {remoteText} (replaces your current build)",
+                    _ => $"Switch to {channelDisplay} {remoteText} (replaces your current build)",
+                };
+                return new UpdateCheckResult
+                {
+                    UpdateAvailable = true,
+                    RemoteVersion = remoteText,
+                    ChannelDisplay = channelDisplay,
+                    IsDowngrade = offerKind == UpdateOfferKind.Downgrade,
+                    OfferKind = offerKind,
+                    ApplyKind = UpdateApplyKind.Chocolatey,
+                    AssetUrl = ChocolateyPackagePageUrl,
+                    Message = chocoMessage + " Chocolatey manages this install.",
+                };
+            }
+
             var (kind, asset) = ResolveAsset(manifest);
             if (asset?.Url is null)
             {
@@ -561,11 +609,40 @@ public sealed class UpdateService
         if (string.IsNullOrWhiteSpace(appDir))
             return null;
 
-        var mount = Path.TrimEndingDirectorySeparator(appDir);
-        var baseDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        // The mount is canonicalized because APPDIR and AppContext.BaseDirectory can be spelled
+        // differently for the same directory (symlink, trailing slash, /proc/self/cwd).
+        var mount = CanonicalPath(appDir);
+        var baseDir = CanonicalPath(AppContext.BaseDirectory);
+        if (string.IsNullOrEmpty(mount) || string.IsNullOrEmpty(baseDir))
+            return null;
+
+        // Compare with a separator so "/mount-other" cannot match "/mount". Both sides are trimmed,
+        // so equality means BaseDirectory *is* the mount; a child directory must extend it.
+        if (string.Equals(baseDir, mount, StringComparison.Ordinal))
+            return appImage;
+
         return baseDir.StartsWith(mount + Path.DirectorySeparatorChar, StringComparison.Ordinal)
             ? appImage
             : null;
+    }
+
+    /// <summary>Resolves a path to its real location, falling back to the trimmed input.</summary>
+    private static string? CanonicalPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            // Resolve symlinks so /tmp/.mount_X and its realpath compare equal.
+            var real = Path.GetFullPath(full);
+            return Path.TrimEndingDirectorySeparator(real);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -656,6 +733,9 @@ public sealed class UpdateService
         if (refuse is not null)
             return (false, refuse);
 
+        if (check.ApplyKind == UpdateApplyKind.Chocolatey)
+            return ApplyChocolateyUpgrade(check);
+
         // Install only what we can verify. A manifest without a digest cannot be checked.
         if (string.IsNullOrWhiteSpace(check.AssetSha256))
         {
@@ -707,6 +787,28 @@ public sealed class UpdateService
             return (false, "Update failed: "
                 + UpdateHttp.FormatFailure(ex, _updateTrafficMayBeCaptured()));
         }
+    }
+
+    /// <summary>
+    ///     Runs <c>choco upgrade</c> for the offered version and waits for exit code 0.
+    ///     <c>--pre</c> is added only when that version is a prerelease. A non-zero exit is a
+    ///     failure so the app stays open.
+    /// </summary>
+    private static (bool Ok, string Message) ApplyChocolateyUpgrade(UpdateCheckResult check)
+    {
+        var version = check.RemoteVersion ?? "";
+        if (string.IsNullOrWhiteSpace(version))
+            return (false, "Chocolatey update has no version to install.");
+
+        var prerelease = ReleaseVersion.IsPrereleaseTag(version);
+        var arguments = WindowsMsiProduct.ChocolateyUpgradeArguments(version, prerelease);
+        var exit = WindowsMsiProduct.RunChocolateyUpgrade(version, prerelease);
+        if (exit is null)
+            return (false, "Chocolatey could not start. Run: choco " + arguments);
+        if (exit != 0)
+            return (false, "Chocolatey update failed (exit code " + exit.Value + "). Run: choco " + arguments);
+
+        return (true, "Chocolatey updated Titanium Inspector.");
     }
 
     /// <summary>True when the downloaded bytes match the expected lowercase-hex digest.</summary>
@@ -838,6 +940,33 @@ public sealed class UpdateService
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     True when this directory is the Chocolatey-installed Inspector. A portable folder is
+    ///     not that install, and a stale <c>lib/titanium-inspector</c> folder does not make every
+    ///     Program Files binary Chocolatey-managed.
+    /// </summary>
+    public static bool IsChocolateyManagedInspector(string baseDirectory)
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        return IsChocolateyManagedInstall(baseDirectory);
+    }
+
+    /// <summary>
+    ///     The ownership check without the operating-system gate, so a test can prove a stale
+    ///     lib folder is ignored. Production goes through <see cref="IsChocolateyManagedInspector"/>.
+    /// </summary>
+    internal static bool IsChocolateyManagedInstall(string baseDirectory)
+    {
+        if (!WindowsMsiProduct.ChocolateyPackageIsRegistered())
+            return false;
+
+        var root = baseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var exe = Path.Combine(root, "TitaniumInspector.exe");
+        return WindowsMsiProduct.ChocolateyOwnsProcess(exe);
     }
 
     private static bool HasInspectorInstallMarker(RegistryKey hive)
@@ -1415,10 +1544,13 @@ public static class UpdateApplyHelper
 
             // sudo -n only works when already authorized. A detached helper has no terminal,
             // so an interactive sudo cannot prompt; pkexec supplies its own dialog.
+            // --disable-internal-agent skips pkexec's text helper, which stops the foreground
+            // process group and freezes an RDP/X11 session that shares it. The graphical
+            // agent still prompts.
             sb.AppendLine("if sudo -n true >/dev/null 2>&1; then");
             sb.AppendLine("  sudo -n \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("elif [[ -x /usr/bin/pkexec ]]; then");
-            sb.AppendLine("  pkexec \"$tool\" \"${tool_args[@]}\"");
+            sb.AppendLine("  pkexec --disable-internal-agent \"$tool\" \"${tool_args[@]}\"");
             sb.AppendLine("else");
             sb.AppendLine("  # No way to elevate from a detached helper: hand the file to the system installer.");
             sb.AppendLine("  xdg-open \"$package\" >/dev/null 2>&1 || true");

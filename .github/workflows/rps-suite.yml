@@ -52,6 +52,11 @@ on:
         required: false
         default: ''
         type: string
+      allow_macos_tls13:
+        description: 'Re-enable macOS TCP TLS 1.3 rows (only after dotnet/runtime#138774 is fixed)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -63,6 +68,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       keys: ${{ steps.groups.outputs.keys }}
+      macos_keys: ${{ steps.groups.outputs.macos_keys }}
+      has_macos_keys: ${{ steps.groups.outputs.has_macos_keys }}
     steps:
       - uses: actions/checkout@v7
 
@@ -78,26 +85,51 @@ jobs:
         env:
           SUITE_MODE: ${{ inputs.mode }}
           ONLY_KEYS: ${{ inputs.only_keys }}
+          ALLOW_MACOS_TLS13: ${{ inputs.allow_macos_tls13 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774), so the
+          # macOS matrix keeps cleartext TCP and cleartext HTTP/3 (h3-h1c, h3-h2c, h3-h3).
+          # HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) is skipped. The probe
+          # owns that classification (ComparisonGroup.KeyUsesTcpTls); do not re-derive it here.
+          function Get-Groups([string] $Mode, [switch] $ForMac) {
+            $extra = if ($ForMac) { @('--for-os', 'macos') } else { @() }
+            $lines = & dotnet run --project tools/RpsLoadProbe/RpsLoadProbe.csproj --no-build -c Release -- `
+              --ramp --mode $Mode --print-groups @extra 2>$null
+            return @($lines | Where-Object { $_ -match '^\S+\t\d+$' } | ForEach-Object {
+                $p = $_ -split "`t"
+                [pscustomobject]@{ Key = $p[0]; Arms = [int]$p[1] }
+              })
+          }
           # Saturation compares proxy arms against origin-direct from the same job.
           $unsharded = @('compare-saturation')
+          $macosKeys = @()
           if ($unsharded -contains $env:SUITE_MODE) {
             $keys = @('all')
+            $macosKeys = @('all')
           }
           else {
             dotnet build -c Release tools/RpsLoadProbe/RpsLoadProbe.csproj --nologo -v q | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'Probe build failed' }
-            $lines = & dotnet run --project tools/RpsLoadProbe/RpsLoadProbe.csproj --no-build -c Release -- `
-              --ramp --mode $env:SUITE_MODE --print-groups 2>$null
-            $groups = @($lines | Where-Object { $_ -match '^\S+\t\d+$' } | ForEach-Object {
-                $p = $_ -split "`t"
-                [pscustomobject]@{ Key = $p[0]; Arms = [int]$p[1] }
-              })
+            $groups = @(Get-Groups $env:SUITE_MODE)
             if ($groups.Count -eq 0) { throw "No comparison groups for $($env:SUITE_MODE)" }
             if ($groups.Count -gt 256) { throw "$($groups.Count) groups exceeds the 256-job matrix limit" }
             # Longest rows first so the slowest work starts in the first wave.
             $keys = @($groups | Sort-Object Arms -Descending | Select-Object -ExpandProperty Key)
+
+            # compare-editions is Linux only, so it never needs a macOS matrix.
+            if ($env:SUITE_MODE -ne 'compare-editions') {
+              if ($env:ALLOW_MACOS_TLS13 -eq 'true') {
+                # Maintainer re-test after the upstream fix: macOS runs every row.
+                $macosKeys = $keys
+              }
+              else {
+                $macGroups = @(Get-Groups $env:SUITE_MODE -ForMac)
+                $macosKeys = @($macGroups | Sort-Object Arms -Descending | Select-Object -ExpandProperty Key)
+                $skipped = $keys.Count - $macosKeys.Count
+                Write-Host ("macOS: {0} of {1} group(s) run; {2} skipped on TCP TLS 1.3 (dotnet/runtime#138774)." -f $macosKeys.Count, $keys.Count, $skipped)
+              }
+            }
           }
           if (-not [string]::IsNullOrWhiteSpace($env:ONLY_KEYS)) {
             $want = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -107,8 +139,10 @@ jobs:
             }
             $keys = @($keys | Where-Object { $want.Contains($_) })
             if ($keys.Count -eq 0) { throw "only_keys matched no groups: $($env:ONLY_KEYS)" }
+            $macosKeys = @($macosKeys | Where-Object { $want.Contains($_) })
           }
           Write-Host ("{0}: {1} group(s): {2}" -f $env:SUITE_MODE, $keys.Count, ($keys -join ', '))
+          Write-Host ("{0}: {1} macOS group(s): {2}" -f $env:SUITE_MODE, $macosKeys.Count, ($macosKeys -join ', '))
           # Piping a one-element array into ConvertTo-Json unwraps it to a JSON string.
           # fromJSON then is not an array, and the OS matrices are skipped (saturation,
           # editions, and any mode with a single comparison group).
@@ -116,6 +150,13 @@ jobs:
           $roundTrip = @($keysJson | ConvertFrom-Json)
           if ($roundTrip.Count -ne $keys.Count) { throw "keys output must be a JSON array of $($keys.Count): $keysJson" }
           "keys=$keysJson" >> $env:GITHUB_OUTPUT
+          # An empty macOS matrix is a syntax error for fromJSON, so the job is gated on has_macos_keys.
+          $macKeysJson = '[' + (($macosKeys | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) }) -join ',') + ']'
+          $macRoundTrip = @($macKeysJson | ConvertFrom-Json | Where-Object { $_ })
+          if ($macRoundTrip.Count -ne $macosKeys.Count) { throw "macos_keys output must be a JSON array of $($macosKeys.Count): $macKeysJson" }
+          "macos_keys=$macKeysJson" >> $env:GITHUB_OUTPUT
+          $hasMacosKeys = ($macosKeys.Count -gt 0 -and $env:SUITE_MODE -ne 'compare-editions')
+          "has_macos_keys=$($hasMacosKeys.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
   linux:
     name: ${{ inputs.mode }} / ${{ matrix.key }} / linux
@@ -152,12 +193,14 @@ jobs:
   macos:
     name: ${{ inputs.mode }} / ${{ matrix.key }} / macos
     needs: prep
-    if: ${{ inputs.mode != 'compare-editions' }}
+    # macOS .NET 11 runs only the rows that do not need TCP TLS 1.3 (blocked upstream by
+    # dotnet/runtime#138774). An empty matrix is a fromJSON error, so gate the job on has_macos_keys.
+    if: ${{ inputs.mode != 'compare-editions' && needs.prep.outputs.has_macos_keys == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel_mac) }}
       matrix:
-        key: ${{ fromJSON(needs.prep.outputs.keys) }}
+        key: ${{ fromJSON(needs.prep.outputs.macos_keys) }}
     uses: ./.github/workflows/rps-saturation.yml
     with:
       mode: ${{ inputs.mode }}
@@ -165,6 +208,7 @@ jobs:
       arm_shard: ${{ matrix.key }}
       repeats: ${{ inputs.repeats }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
+      allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
   aggregate:
     name: aggregate ${{ inputs.mode }}
@@ -178,30 +222,46 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SUITE_MODE: ${{ inputs.mode }}
           KEYS_JSON: ${{ needs.prep.outputs.keys }}
+          MACOS_KEYS_JSON: ${{ needs.prep.outputs.macos_keys }}
+          HAS_MACOS_KEYS: ${{ needs.prep.outputs.has_macos_keys }}
           LINUX_RESULT: ${{ needs.linux.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
         run: |
           $ErrorActionPreference = 'Stop'
           $keys = @($env:KEYS_JSON | ConvertFrom-Json)
+          $macosKeys = @($env:MACOS_KEYS_JSON | ConvertFrom-Json | Where-Object { $_ })
           $arts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.name | startswith("rps-status-")) | .name'
           if ($LASTEXITCODE -ne 0) { throw "Could not list status artifacts (gh exit $LASTEXITCODE)" }
           $statusNames = @($arts | Where-Object { $_ })
           $linuxOnly = $env:SUITE_MODE -eq 'compare-editions'
-          $osLabels = [ordered]@{ linux = 'ubuntu-26.04' }
-          if (-not $linuxOnly) {
-            $osLabels.windows = 'windows-latest'
-            $osLabels.macos = 'macos-15'
-          }
+          # macOS .NET 11 skips the rows that need TCP TLS 1.3 (upstream dotnet/runtime#138774),
+          # so only $macosKeys get a macos-15 status artifact.
+          if ($linuxOnly -or $env:HAS_MACOS_KEYS -ne 'true') { $macosKeys = @() }
           $missing = @()
           foreach ($key in $keys) {
             $label = ($key -replace '/', '-')
-            foreach ($os in $osLabels.Values) {
-              $name = "rps-status-$os-shard-$label"
+            $name = "rps-status-ubuntu-26.04-shard-$label"
+            if ($statusNames -notcontains $name) { $missing += $name }
+          }
+          if (-not $linuxOnly) {
+            foreach ($key in $keys) {
+              $label = ($key -replace '/', '-')
+              $name = "rps-status-windows-latest-shard-$label"
+              if ($statusNames -notcontains $name) { $missing += $name }
+            }
+            foreach ($key in $macosKeys) {
+              $label = ($key -replace '/', '-')
+              $name = "rps-status-macos-15-shard-$label"
               if ($statusNames -notcontains $name) { $missing += $name }
             }
           }
-          $expected = if ($linuxOnly) { "$($keys.Count) x Linux only" } else { "$($keys.Count) x 3 OS" }
+          $macSkipped = if ($linuxOnly) { 0 } else { $keys.Count - $macosKeys.Count }
+          $expected = if ($linuxOnly) {
+            "$($keys.Count) x Linux only"
+          } else {
+            "$($keys.Count) x Linux + $($keys.Count) x Windows + $($macosKeys.Count) x macOS"
+          }
           $summary = @(
             "### RPS suite: $env:SUITE_MODE",
             "",
@@ -214,6 +274,13 @@ jobs:
             "Expected rows: $expected.",
             "Status artifacts found: $($statusNames.Count)."
           )
+          if ($macSkipped -gt 0) {
+            $summary += ""
+            $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
+              "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +
+              "Cleartext TCP rows still run. Cleartext HTTP/3 rows (h3-h1c, h3-h2c, h3-h3) run on macOS; " +
+              "HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) are skipped. Re-enable with allow_macos_tls13=true.")
+          }
           if ($missing) {
             $summary += ""
             $summary += "Missing status artifacts:"
@@ -221,8 +288,19 @@ jobs:
           }
           $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
           $checked = @($env:LINUX_RESULT)
-          if (-not $linuxOnly) { $checked += @($env:WINDOWS_RESULT, $env:MACOS_RESULT) }
-          $osFailed = @($checked | Where-Object { $_ -ne 'success' })
+          $osFailed = @()
+          if (-not $linuxOnly) {
+            $checked += @($env:WINDOWS_RESULT)
+            # 'skipped' is the expected macOS result when every row needs TCP TLS 1.3
+            # (dotnet/runtime#138774) and no macOS leg was dispatched.
+            if ($macosKeys.Count -eq 0) {
+              if ($env:MACOS_RESULT -notin @('skipped', 'success')) { $osFailed += "macos=$env:MACOS_RESULT" }
+            }
+            else {
+              $checked += @($env:MACOS_RESULT)
+            }
+          }
+          $osFailed += @($checked | Where-Object { $_ -ne 'success' })
           if ($missing -or $osFailed) {
             throw "Suite incomplete: $($missing.Count) status artifact(s) missing, OS results: linux=$env:LINUX_RESULT windows=$env:WINDOWS_RESULT macos=$env:MACOS_RESULT"
           }

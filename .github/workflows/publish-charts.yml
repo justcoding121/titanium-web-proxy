@@ -36,10 +36,13 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p charts
-          helm package deploy/helm/titanium -d charts
-          helm package deploy/helm/titanium-gateway -d charts
-          helm package deploy/helm/titanium-manager -d charts
+          # Same packager as release.yml. Prerelease tags get --app-version set
+          # to the full version so the chart pulls the container tag that was
+          # published. helm-static.sh also refuses to overwrite a chart version
+          # already attached to a GitHub release (stale Chart.yaml included).
+          release_version="${TAG#v}"
+          export RELEASE_VERSION="$release_version"
+          bash tools/packaging/smoke/helm-static.sh charts
           gh release upload "$TAG" charts/*.tgz --clobber
           for tgz in charts/*.tgz; do
             helm push "$tgz" oci://ghcr.io/justcoding121/charts

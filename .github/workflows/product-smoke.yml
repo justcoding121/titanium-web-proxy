@@ -516,13 +516,12 @@ jobs:
           bash tools/packaging/smoke/enforce.sh linux-packages-musl-x64 -- \
             bash tools/packaging/smoke/linux-package-matrix.sh dist linux-musl-x64
           deb="$(find dist -name 'Titanium.Cli-linux-x64.deb' | head -1)"
-          appimg="$(find dist -name 'Titanium.Cli-linux-x64.AppImage' | head -1)"
           zip="$(find dist -name 'Titanium.Cli-linux-x64.zip' | head -1)"
           plus="$(find dist -name 'Titanium.Plus-*.zip' | head -1)"
           test -n "$zip" && test -n "$plus"
-          if [[ -n "${deb:-}" && -n "${appimg:-}" ]]; then
+          if [[ -n "${deb:-}" ]]; then
             bash tools/packaging/smoke/enforce.sh cli-update-package-managed -- \
-              bash tools/packaging/smoke/cli-update-package-managed.sh "$deb" "$zip" "$appimg"
+              bash tools/packaging/smoke/cli-update-package-managed.sh "$deb" "$zip"
           fi
           cli="${RUNNER_TEMP}/plus-cli"
           bin="$(bash tools/packaging/smoke/install-cli.sh "$zip" "$cli")"

@@ -14,27 +14,27 @@
 class Titanium < Formula
   desc "MITM and reverse proxy command-line"
   homepage "https://github.com/justcoding121/titanium-web-proxy"
-  version "8.0.10-beta"
+  version "8.0.11-beta"
   license "MIT"
   on_macos do
     on_arm do
-      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.10-beta/Titanium.Cli-osx-arm64.zip"
-      sha256 "341ce7de19331ad8c42844b547e72d7cd3d1003714c37334cb505887ddbb1358"
+      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.11-beta/Titanium.Cli-osx-arm64.zip"
+      sha256 "03ec4d9ee3e33c2a0eb666f791a365c57b718fb2cf5582a374a2164b14bca0c3"
     end
     on_intel do
-      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.10-beta/Titanium.Cli-osx-x64.zip"
-      sha256 "d211385a62841810f36b5f9a26abb97c57af0d6d3dd9f9aac7c7c64762aa1480"
+      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.11-beta/Titanium.Cli-osx-x64.zip"
+      sha256 "42cc7196481eff7a9eff8633cf6f135d5737e2e2ea053210d0073d92e5a25824"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.10-beta/Titanium.Cli-linux-arm64.zip"
-      sha256 "40787ef84ff90184f9f3174a3907762822bb45687419930c0ebb5f7fbe7ca3fd"
+      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.11-beta/Titanium.Cli-linux-arm64.zip"
+      sha256 "dbe48f268b2cde7d735fcccb3bbf4b585ddcab5ecb2c8279f27f32529de24dfc"
     end
     on_intel do
-      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.10-beta/Titanium.Cli-linux-x64.zip"
-      sha256 "ca24c7749c6a90f3070b9e4033df5281c24a7c8761ea0421f2f63c78bc306698"
+      url "https://github.com/justcoding121/titanium-web-proxy/releases/download/v8.0.11-beta/Titanium.Cli-linux-x64.zip"
+      sha256 "405c12abfca96b1787f1986abf37db078aac3747546c6f349d2f9f403ad39a59"
     end
   end
 

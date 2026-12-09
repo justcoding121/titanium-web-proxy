@@ -12,6 +12,18 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class BoundedBodyPipeTests
 {
     [TestMethod]
+    public void Dispose_AfterBothEndsCompleted_IgnoresTheSecondComplete()
+    {
+        var pipe = new BoundedBodyPipe(maxBytes: 64, applyBackpressure: false);
+        pipe.CompleteWriter();
+        pipe.CompleteReader();
+
+        pipe.Dispose();
+
+        Assert.AreEqual(0, pipe.TotalWritten);
+    }
+
+    [TestMethod]
     [Timeout(5_000)]
     public async Task WriteAsync_WithoutBackpressure_DoesNotWaitForAReader()
     {
@@ -38,6 +50,198 @@ public class BoundedBodyPipeTests
         public void OnBytesConsumed(int bytes) => Consumed += bytes;
 
         public void OnReadCompleted() => Completed++;
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task PoolOverflowAndAbandonedBodies_AreDroppedWithoutThrowing()
+    {
+        // Exercises the pool's non-happy paths: a shape pool that hits MaxPooledPerShape stops
+        // accepting, a body disposed without completing both ends is dropped rather than pooled, and
+        // disposing twice is a no-op. None of these may throw, and a later body must still work.
+        for (var round = 0; round < 40; round++)
+        {
+            var abandoned = new BoundedBodyPipe(maxBytes: 4096, applyBackpressure: false);
+            await abandoned.WriteAsync(new byte[16]);
+            abandoned.Dispose(); // writer and reader both still open -> not recyclable
+            abandoned.Dispose(); // idempotent
+
+            using var healthy = new BoundedBodyPipe(maxBytes: 4096, applyBackpressure: false);
+            await healthy.WriteAsync(new byte[64]);
+            healthy.CompleteWriter();
+            using var destination = new MemoryStream();
+            await healthy.CopyToAsync(destination);
+            Assert.AreEqual(64, destination.Length, $"round {round}");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20_000)]
+    public async Task WriterFaultedBySizeLimit_PropagatesToReader()
+    {
+        // A body that faults its writer must not be recycled, and the reader must see the failure
+        // rather than a silent empty body.
+        for (var round = 0; round < 8; round++)
+        {
+            using var body = new BoundedBodyPipe(maxBytes: 32, applyBackpressure: false);
+            await Assert.ThrowsExactlyAsync<BodySizeLimitExceededException>(
+                async () => await body.WriteAsync(new byte[64]));
+
+            using var destination = new MemoryStream();
+            await Assert.ThrowsExactlyAsync<BodySizeLimitExceededException>(
+                async () => await body.CopyToAsync(destination));
+
+            // Still usable for exactly the declared limit afterwards.
+            using var next = new BoundedBodyPipe(maxBytes: 32, applyBackpressure: false);
+            await next.WriteAsync(new byte[32]);
+            next.CompleteWriter();
+            using var d2 = new MemoryStream();
+            await next.CopyToAsync(d2);
+            Assert.AreEqual(32, d2.Length, $"round {round}");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20_000)]
+    public async Task RecycledPipes_DoNotLeakBytesBetweenBodiesUnderChurn()
+    {
+        // The contract the H2 origin path uses: drain, then dispose (pending.Dispose() runs in the
+        // finally after CopyToAsync). With the pipe recycled this must still return exactly the body's own
+        // bytes — the failure mode of a premature pool return is a truncated or empty body.
+        for (var round = 0; round < 24; round++)
+        {
+            var payload = new byte[64 * 1024];
+            for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(round * 7 + (i % 251));
+
+            using var destination = new MemoryStream();
+            using (var body = new BoundedBodyPipe(maxBytes: payload.Length, applyBackpressure: false))
+            {
+                await body.WriteAsync(payload);
+                body.CompleteWriter();
+                await body.CopyToAsync(destination);
+            }
+
+            Assert.AreEqual(payload.Length, destination.Length, $"round {round} length");
+            var actual = destination.ToArray();
+            for (var i = 0; i < actual.Length; i++)
+                Assert.AreEqual(payload[i], actual[i], $"round {round} byte {i}");
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20_000)]
+    public async Task ConcurrentWriteDisposeAndRent_DoesNotRecycleUnderTheWriter()
+    {
+        // A pending WriteAsync must hold the lease. Dispose may complete the pipe, but it must not
+        // Reset and hand that pipe to the next renter until the writer has left.
+        // A positive limit sets a real pause threshold. Unlimited pipes use pause 0, which does
+        // not wait, so the writer would never still be in flight when Dispose runs.
+        var blocking = new BoundedBodyPipe(maxBytes: 1024 * 1024, applyBackpressure: true);
+        var chunk = new byte[32 * 1024];
+        ValueTask pending = default;
+        var started = false;
+        for (var i = 0; i < 64 && !started; i++)
+        {
+            var write = blocking.WriteAsync(chunk);
+            if (!write.IsCompletedSuccessfully)
+            {
+                pending = write;
+                started = true;
+                break;
+            }
+
+            write.GetAwaiter().GetResult();
+        }
+
+        Assert.IsTrue(started, "expected a write to wait on backpressure");
+
+        var active = typeof(BoundedBodyPipe).GetField("activeOperations",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var released = typeof(BoundedBodyPipe).GetField("poolReleased",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.IsNotNull(active);
+        Assert.IsNotNull(released);
+        Assert.IsTrue((int)active.GetValue(blocking)! > 0,
+            "in-flight WriteAsync must hold the active-operation lease");
+
+        blocking.Dispose();
+        var opsAfterDispose = (int)active.GetValue(blocking)!;
+        var releasedAfterDispose = (int)released.GetValue(blocking)!;
+        Assert.IsFalse(opsAfterDispose > 0 && releasedAfterDispose != 0,
+            "the pipe was returned to the pool while a writer was still in flight");
+
+        var marker = new byte[] { 9, 8, 7, 6, 5 };
+        using (var rented = new BoundedBodyPipe(maxBytes: 1024 * 1024, applyBackpressure: true))
+        {
+            if (opsAfterDispose > 0)
+            {
+                var pipeField = typeof(BoundedBodyPipe).GetField("pipe",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.AreNotSame(pipeField!.GetValue(blocking), pipeField.GetValue(rented));
+            }
+
+            await rented.WriteAsync(marker);
+            rented.CompleteWriter();
+            using var destination = new MemoryStream();
+            await rented.CopyToAsync(destination);
+            CollectionAssert.AreEqual(marker, destination.ToArray());
+        }
+
+        try
+        {
+            await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException or IOException)
+        {
+            // Completing the reader from Dispose unblocks the flush; a fault here is acceptable.
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20_000)]
+    public async Task DisposeRacingCopy_StillDeliversTheWholeBody()
+    {
+        // Concurrency check: dispose from another thread while the consumer is draining. The lease must
+        // keep the pipe out of the pool until the reader finishes, so the body is never cut short.
+        for (var round = 0; round < 12; round++)
+        {
+            var payload = new byte[64 * 1024];
+            for (var i = 0; i < payload.Length; i++) payload[i] = (byte)(round * 11 + (i % 241));
+
+            using var destination = new SlowSink();
+            var body = new BoundedBodyPipe(maxBytes: payload.Length, applyBackpressure: false);
+            await body.WriteAsync(payload);
+            body.CompleteWriter();
+
+            var reader = body.CopyToAsync(destination);
+            body.Dispose(); // deliberately early: races the drain
+            await reader;
+
+            Assert.AreEqual(payload.Length, destination.Length, $"round {round} length");
+        }
+    }
+
+    /// <summary>Slow destination so Dispose reliably lands mid-drain.</summary>
+    private sealed class SlowSink : Stream
+    {
+        private readonly MemoryStream inner = new();
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Thread.Sleep(1); // widen the window between dispose and drain
+            inner.Write(buffer.Span);
+            return default;
+        }
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
     }
 
     [TestMethod]
@@ -269,6 +473,19 @@ public class BoundedBodyPipeTests
     public async Task Dispose_Twice_IsIdempotent()
     {
         var pipe = new BoundedBodyPipe(maxBytes: 0);
+        pipe.Dispose();
+        pipe.Dispose();
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            async () => await pipe.WriteAsync(new byte[] { 1 }));
+    }
+
+    [TestMethod]
+    public async Task Dispose_WhenBothEndsAreAlreadyComplete_SwallowsInvalidOperation()
+    {
+        var pipe = new BoundedBodyPipe(maxBytes: 0);
+        pipe.CompleteWriter();
+        pipe.CompleteReader();
         pipe.Dispose();
         pipe.Dispose();
 

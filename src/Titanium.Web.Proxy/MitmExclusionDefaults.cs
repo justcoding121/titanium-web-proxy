@@ -16,6 +16,13 @@ public static class MitmExclusionDefaults
     /// <summary>WinINET / system-proxy bypass patterns for Microsoft identity endpoints (Entra / WAM / RDP).</summary>
     public static readonly string[] SystemProxyBypassRules =
     [
+        // The editor/agent control plane runs on loopback. Enabling the system proxy must never
+        // route it through Inspector: a proxy that stops, crashes, or is uninstalled mid-session
+        // would cut the remote-control connection and lock the user out of their own machine.
+        // These are also the hosts GNOME lists by default, so keeping them matches the OS.
+        "localhost",
+        "127.0.0.1",
+        "::1",
         "*.microsoftonline.com",
         "*.microsoftonline-p.com",
         "login.windows.net",
@@ -208,7 +215,11 @@ public static class MitmExclusionDefaults
     /// <summary>True when <paramref name="hostname"/> matches factory OS-bypass or tunnel-only defaults.</summary>
     public static bool IsBuiltInSslBypass(string hostname)
     {
-        if (SystemProxyBypassRules.Any(rule => HostnameMatches(hostname, rule)))
+        // localhost, 127.0.0.1, and ::1 stay on the system-proxy bypass list so a dead proxy
+        // cannot cut off a loopback control plane. They are not TLS decrypt bypasses: Merge mode
+        // still decrypts them unless the caller lists them.
+        if (SystemProxyBypassRules.Any(rule =>
+                !IsExplicitLoopbackBypass(rule) && HostnameMatches(hostname, rule)))
         {
             return true;
         }
@@ -216,6 +227,15 @@ public static class MitmExclusionDefaults
         return TunnelOnlyPinningDomains.Any(domain =>
             hostname.Equals(domain, StringComparison.OrdinalIgnoreCase)
             || hostname.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsExplicitLoopbackBypass(string rule)
+    {
+        var normalized = rule.Trim();
+        return normalized.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("::1", StringComparison.OrdinalIgnoreCase)
+               || normalized.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool MatchesAny(string hostname, IEnumerable<string>? patterns)

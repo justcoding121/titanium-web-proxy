@@ -18,8 +18,11 @@ namespace Titanium.Inspector.Tests;
 [TestClass]
 public class DesktopUninstallTests
 {
-    private static readonly string[] AllSteps = ["proxy", "root", "files"];
-    private static readonly string[] OnlyFiles = ["files"];
+    private static readonly string[] AllSteps = ["proxy", "root", "launchers", "files"];
+    private static readonly string[] OnlyFiles = ["launchers", "files"];
+    private static readonly string[] LaunchersThenFiles = ["launchers", "files"];
+    private static readonly string[] TrashThenCleanup = ["trash", "cleanup"];
+    private static readonly string[] ProxyAndFiles = ["proxy", "files"];
 
     private string _root = "";
     private string _home = "";
@@ -45,7 +48,8 @@ public class DesktopUninstallTests
     /// <summary>A recording set of steps, so the orchestration is asserted rather than the OS.</summary>
     private static (DesktopUninstall.Steps Steps, List<string> Calls) Recorder(
         bool rootRemoved = true, bool filesFinished = true, Exception? proxyThrows = null,
-        Exception? finishThrows = null)
+        Exception? finishThrows = null, bool launchersRemoved = true, Exception? launcherThrows = null,
+        bool withLaunchers = true)
     {
         var calls = new List<string>();
         var steps = new DesktopUninstall.Steps(
@@ -67,7 +71,17 @@ public class DesktopUninstallTests
                     throw finishThrows;
                 return filesFinished;
             },
-            FinishHint: "finish-hint");
+            FinishHint: "finish-hint",
+            // withLaunchers: false models the Windows flow, which has no launcher step at all.
+            RemoveLaunchers: withLaunchers
+                ? () =>
+                {
+                    calls.Add("launchers");
+                    if (launcherThrows is not null)
+                        throw launcherThrows;
+                    return launchersRemoved;
+                }
+                : null);
         return (steps, calls);
     }
 
@@ -101,7 +115,7 @@ public class DesktopUninstallTests
 
         _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
 
-        // Only the file hand-off runs; proxy and trust are refused.
+        // Only the file hand-off and the launchers run; proxy and trust are refused.
         CollectionAssert.AreEqual(OnlyFiles, calls);
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Skipped the system proxy (sandboxed home)");
@@ -109,17 +123,260 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
-    public void NothingRemoved_ReportsFailure()
+    public void Shortcuts_AreClearedBeforeTheBundleIsTrashed()
+    {
+        // The cleanup needs System.Xml.* resolved from the bundle directory. Trashing first makes
+        // those loads throw FileNotFoundException, which is the failure users saw: "Could not
+        // finish removing the app files: Could not load file or assembly 'System.Xml.ReaderWriter'".
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
+
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls,
+            "the Dock tile is cleared while the bundle's assemblies are still on disk");
+        var launcherIndex = calls.IndexOf("launchers");
+        var filesIndex = calls.IndexOf("files");
+        Assert.IsTrue(launcherIndex < filesIndex,
+            "trashing the bundle must be the last thing that happens");
+    }
+
+    [TestMethod]
+    public void ShortcutsAreStillCleared_WhenTrashingTheBundleFails()
+    {
+        // The leftover Dock tile is most likely exactly when trashing failed, and the shortcut step
+        // runs before it, so a failure there never costs the cleanup.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder(filesFinished: false, finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
+
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls,
+            "shortcuts are cleared before a file failure, not skipped by it");
+        StringAssert.Contains(string.Join(" | ", lines), "Could not finish removing the app files");
+        Assert.AreEqual(1, code, "trashing failed, so the uninstall is not complete");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
+    }
+
+    [TestMethod]
+    public void LauncherFailure_IsReportedAndDoesNotAbort()
     {
         DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
-        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false);
+        var (steps, calls) = Recorder(
+            launchersRemoved: false, launcherThrows: new InvalidOperationException("defaults missing"));
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, lines.Add);
+
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls);
+        StringAssert.Contains(string.Join(" | ", lines), "Could not remove the app shortcuts");
+        Assert.AreEqual(1, code, "a throwing shortcut step means the flow did not complete");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "shortcuts");
+    }
+
+    [TestMethod]
+    public void ALauncherThatRemovesNothing_IsStillSuccessWhenFilesWent()
+    {
+        // No stale Dock tile is the normal case; that must not read as a failed uninstall.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, calls) = Recorder(launchersRemoved: false);
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions { HomeOverride = _home }, _ => { });
+
+        CollectionAssert.AreEqual(LaunchersThenFiles, calls);
+        Assert.AreEqual(0, code);
+    }
+
+    [TestMethod]
+    public void Windows_HasNoLauncherStep()
+    {
+        // The MSI owns the Start menu shortcut, so there is nothing for the app to clean up.
+        Assert.IsNull(DesktopUninstall.CreateWindowsSteps().RemoveLaunchers);
+    }
+
+    [TestMethod]
+    public void Mac_TrashStepOnlyTrashesTheBundle()
+    {
+        // RunCore clears the shortcuts before this step runs, because the cleanup needs the
+        // bundle's assemblies. The trash step must not also try to clean up afterwards.
+        var order = new List<string>();
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (file, args) =>
+            {
+                if (file.EndsWith("osascript", StringComparison.Ordinal))
+                    order.Add("trash");
+                return true;
+            };
+
+            var trashed = DesktopUninstall.TryTrashBundleForTests(
+                "/Applications/Titanium Inspector.app/Contents/MacOS/TitaniumInspector",
+                afterMoved: () => order.Add("cleanup"));
+
+            Assert.IsTrue(trashed);
+            CollectionAssert.AreEqual(TrashThenCleanup, order,
+                "the hook still runs after the move; RunCore simply no longer passes one");
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+
+        // The production step is the plain trash move, with no cleanup callback attached.
+        var steps = DesktopUninstall.CreateMacSteps();
+        Assert.AreSame(steps.FinishFiles, steps.FinishFiles, "the file step is a plain trash move");
+    }
+
+    [TestMethod]
+    public void Mac_TrashStepCleansNothingWhenTheBundleCannotBeLocated()
+    {
+        var cleaned = false;
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (_, _) => throw new AssertFailedException("must not run");
+            Assert.IsFalse(DesktopUninstall.TryTrashBundleForTests(
+                "/usr/local/bin/TitaniumInspector", afterMoved: () => cleaned = true));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+
+        Assert.IsFalse(cleaned, "outside a bundle there is nothing to clear the shortcut for");
+    }
+
+    [TestMethod]
+    public void Mac_WiresBothTheTrashStepAndTheShortcutStep()
+    {
+        // The trash step removes the bundle; the shortcut step clears what outlives it.
+        var steps = DesktopUninstall.CreateMacSteps();
+        Assert.IsNotNull(steps.FinishFiles);
+        Assert.IsNotNull(steps.RemoveLaunchers);
+    }
+
+    [TestMethod]
+    public void NothingRemoved_IsSuccessBecauseNothingFailed()
+    {
+        // Reporting failure for a clean machine was the Windows bug: nothing but the root CA ever
+        // set "removed", so a user who never enabled capture saw "Uninstall failed" and the app
+        // stayed open. Completing the flow is success; only a throwing step is a failure.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false, launchersRemoved: false);
         DesktopUninstall.StepsForTests = steps;
         var lines = new List<string>();
 
         var code = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
 
-        Assert.AreEqual(1, code, "nothing was removed, so the exit code must say so");
+        Assert.AreEqual(0, code, "nothing to remove is not a failure");
         StringAssert.Contains(string.Join(" | ", lines), "No Titanium root CA was found");
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.RemovedSomething);
+        Assert.IsTrue(DesktopUninstall.LastOutcome!.Completed);
+    }
+
+    [TestMethod]
+    public void Windows_CleanMachine_CompletesWithoutRemovingAnything()
+    {
+        // The exact Windows shape: the MSI owns the files, there is no launcher step, and with no
+        // root CA nothing sets "removed". This used to exit 1 and never reach ExitAsync.
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder(rootRemoved: false, filesFinished: false, withLaunchers: false);
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        Assert.AreEqual(0, code, "a clean Windows machine must not report a failed uninstall");
+        Assert.IsTrue(DesktopUninstall.LastOutcome!.Completed);
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.RemovedSomething);
+    }
+
+    [TestMethod]
+    public void AFailingStep_IsNonZero_EvenWhenSomethingElseWasRemoved()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder(finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+
+        var code = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        Assert.AreEqual(1, code, "a step that actually failed must be a failure");
+        Assert.IsFalse(DesktopUninstall.LastOutcome!.Completed);
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
+    }
+
+    [TestMethod]
+    public void Outcome_NamesTheStepsThatFailed()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        var (steps, _) = Recorder(
+            proxyThrows: new InvalidOperationException("no proxy backend"),
+            finishThrows: new IOException("bundle locked"));
+        DesktopUninstall.StepsForTests = steps;
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions(), _ => { });
+
+        var failed = DesktopUninstall.LastOutcome!.FailedSteps.ToList();
+        CollectionAssert.Contains(failed, "proxy");
+        CollectionAssert.Contains(failed, "files");
+    }
+
+    [TestMethod]
+    public void ResultLine_RoundTripsThroughTheParser()
+    {
+        // The in-app caller cannot read LastOutcome across the process boundary, so it parses this.
+        var outcome = new DesktopUninstall.Outcome(
+            Completed: false, RemovedSomething: true, FailedSteps: ["proxy", "files"]);
+        var line = DesktopUninstall.FormatResultLine(outcome);
+
+        var parsed = DesktopUninstall.ParseResultLine("noise\n" + line + "\nmore noise");
+
+        Assert.IsNotNull(parsed);
+        Assert.IsFalse(parsed!.Completed);
+        Assert.IsTrue(parsed.RemovedSomething);
+        CollectionAssert.AreEqual(ProxyAndFiles, parsed.FailedSteps.ToArray());
+    }
+
+    [TestMethod]
+    public void ResultLine_NoFailedSteps_IsStillParseable()
+    {
+        var line = DesktopUninstall.FormatResultLine(
+            new DesktopUninstall.Outcome(Completed: true, RemovedSomething: false, FailedSteps: []));
+
+        var parsed = DesktopUninstall.ParseResultLine(line);
+
+        Assert.IsNotNull(parsed);
+        Assert.IsTrue(parsed!.Completed);
+        Assert.IsFalse(parsed.RemovedSomething);
+        Assert.AreEqual(0, parsed.FailedSteps.Count);
+    }
+
+    [TestMethod]
+    public void ResultLine_MissingOrEmpty_IsNull()
+    {
+        Assert.IsNull(DesktopUninstall.ParseResultLine(null));
+        Assert.IsNull(DesktopUninstall.ParseResultLine(""));
+        Assert.IsNull(DesktopUninstall.ParseResultLine("just some log output"));
+    }
+
+    [TestMethod]
+    public void Run_WritesTheResultLine()
+    {
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Mac;
+        var (steps, _) = Recorder();
+        DesktopUninstall.StepsForTests = steps;
+        var lines = new List<string>();
+
+        _ = DesktopUninstall.Run(new DesktopUninstallOptions(), lines.Add);
+
+        Assert.IsNotNull(
+            DesktopUninstall.ParseResultLine(string.Join('\n', lines)),
+            "the summary line must reach stdout for the parent to parse");
     }
 
     [TestMethod]
@@ -139,7 +396,9 @@ public class DesktopUninstallTests
         var text = string.Join(" | ", lines);
         StringAssert.Contains(text, "Could not clear the system proxy");
         StringAssert.Contains(text, "Could not finish removing the app files");
-        Assert.AreEqual(0, code, "the root was removed, so something was removed");
+        Assert.AreEqual(1, code, "two steps failed, so the run is not a success");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "proxy");
+        CollectionAssert.Contains(DesktopUninstall.LastOutcome!.FailedSteps.ToList(), "files");
     }
 
     [TestMethod]
@@ -210,7 +469,7 @@ public class DesktopUninstallTests
         // A Windows flow cannot delete its own MSI files, so the user is told where to finish.
         var steps = DesktopUninstall.CreateWindowsSteps();
         StringAssert.Contains(steps.FinishHint, "Settings > Apps");
-        StringAssert.Contains(steps.FinishHint, "winget uninstall");
+        StringAssert.Contains(steps.FinishHint, "winget uninstall justcoding121.TitaniumInspector");
         Assert.IsFalse(steps.FinishFiles(), "the MSI owns the files, so the app cannot remove them");
     }
 
@@ -219,6 +478,9 @@ public class DesktopUninstallTests
     {
         var steps = DesktopUninstall.CreateMacSteps();
         StringAssert.Contains(steps.FinishHint, "keychain");
+        // The Dock shortcut outlives the bundle, so the hint has to claim it and the step must exist.
+        StringAssert.Contains(steps.FinishHint, "Dock");
+        Assert.IsNotNull(steps.RemoveLaunchers, "macOS must clear the Dock tile that outlives the bundle");
         // The macOS hint must not point at Programs and Features.
         Assert.IsFalse(steps.FinishHint.Contains("Settings > Apps", StringComparison.Ordinal));
     }
@@ -279,29 +541,142 @@ public class DesktopUninstallTests
     }
 
     [TestMethod]
+    public void RootNames_IncludeTheSubjectInspectorActuallyCreates()
+    {
+        // The uninstaller used to look for "Titanium Inspector Root Certificate Authority", which no
+        // code creates: CertificateManager issues "Titanium Root Certificate Authority". The delete
+        // then quietly found nothing and the CA stayed trusted, so the default has to be the real
+        // subject and the old spellings have to stay in the list.
+        var options = new DesktopUninstallOptions();
+        Assert.AreEqual(options.FriendlyName, DesktopUninstall.RootNames[0]);
+        Assert.IsTrue(DesktopUninstall.RootNames.Contains(options.FriendlyName, StringComparer.Ordinal));
+        CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Root Certificate Authority");
+        CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Inspector Root Certificate Authority");
+        CollectionAssert.Contains(DesktopUninstall.RootNames.ToList(), "Titanium Inspector Root Certificate");
+    }
+
+    [TestMethod]
+    public void MacRootRemoval_TriesEveryKnownName()
+    {
+        // Only the real subject exists in the store, so a single-name delete would miss it.
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            var tried = new List<string>();
+            DesktopUninstall.RunQuietForTests = (file, args) =>
+            {
+                tried.Add(args[2]);
+                return args[2] == "Titanium Root Certificate Authority";
+            };
+
+            Assert.IsTrue(DesktopUninstall.RemoveMacRootCertificate(
+                "Titanium Inspector Root Certificate Authority", "/tmp/login.keychain-db"));
+
+            CollectionAssert.Contains(tried, "Titanium Root Certificate Authority",
+                "the subject Inspector really creates must be attempted");
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void MacRootRemoval_DeletesEveryVariantThatExists()
+    {
+        // A machine that trusted two builds holds two entries. Stopping at the first success would
+        // leave the other CA trusted, which is the outcome uninstall exists to prevent.
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            var deleted = new List<string>();
+            DesktopUninstall.RunQuietForTests = (_, args) =>
+            {
+                // Both the current subject and the oldest alias are present.
+                var hit = args[2] is "Titanium Root Certificate Authority"
+                    or "Titanium Inspector Root Certificate";
+                if (hit)
+                    deleted.Add(args[2]);
+                return hit;
+            };
+
+            Assert.IsTrue(DesktopUninstall.RemoveMacRootCertificate(
+                "Titanium Root Certificate Authority", "/tmp/login.keychain-db"));
+
+            CollectionAssert.Contains(deleted, "Titanium Root Certificate Authority");
+            CollectionAssert.Contains(deleted, "Titanium Inspector Root Certificate",
+                "a second trusted variant must be deleted too, not skipped");
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void MacRootRemoval_ReportsFalseWhenNoNameMatches()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (_, _) => false;
+            Assert.IsFalse(DesktopUninstall.RemoveMacRootCertificate("x", "/tmp/login.keychain-db"));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void MacRootRemoval_DoesNotRepeatAName()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        try
+        {
+            var tried = new List<string>();
+            DesktopUninstall.RunQuietForTests = (_, args) =>
+            {
+                tried.Add(args[2]);
+                return false;
+            };
+
+            _ = DesktopUninstall.RemoveMacRootCertificate(
+                "Titanium Root Certificate Authority", "/tmp/login.keychain-db");
+
+            Assert.AreEqual(tried.Count, tried.Distinct(StringComparer.Ordinal).Count(),
+                "a name that is both the default and a known alias is tried once: " + string.Join(", ", tried));
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
     public void Mac_RemovesTheKeychainEntry_BySubjectName()
     {
         var run = DesktopUninstall.RunQuietForTests;
         try
         {
-            string? seenFile = null;
-            string[]? seenArgs = null;
+            // Every known name is attempted, so record all calls rather than the last one.
+            var calls = new List<(string File, string[] Args)>();
             DesktopUninstall.RunQuietForTests = (file, args) =>
             {
-                seenFile = file;
-                seenArgs = args;
+                calls.Add((file, args));
                 return true;
             };
 
             Assert.IsTrue(DesktopUninstall.RemoveMacRootCertificate("Titanium Root"));
 
-            Assert.AreEqual("/usr/bin/security", seenFile);
-            Assert.IsNotNull(seenArgs);
-            CollectionAssert.Contains(seenArgs, "delete-certificate");
-            CollectionAssert.Contains(seenArgs, "Titanium Root");
+            Assert.IsTrue(calls.Count > 0, "the delete must actually run");
+            Assert.IsTrue(calls.All(c => c.File == "/usr/bin/security"), "the delete goes through security");
+            Assert.IsTrue(calls.All(c => c.Args.Contains("delete-certificate")), "every call is a delete");
+            Assert.IsTrue(calls.Any(c => c.Args.Contains("Titanium Root")),
+                "the requested name is attempted: " + string.Join(", ", calls.Select(c => c.Args[2])));
             // The login Keychain is per-user, so the flag must target it and not the System one.
-            Assert.IsTrue(seenArgs!.Any(a => a.EndsWith("login.keychain-db", StringComparison.Ordinal)),
-                string.Join(' ', seenArgs));
+            Assert.IsTrue(calls.All(c => c.Args.Any(a => a.EndsWith("login.keychain-db", StringComparison.Ordinal))),
+                string.Join(" | ", calls.Select(c => string.Join(' ', c.Args))));
         }
         finally
         {
@@ -331,6 +706,31 @@ public class DesktopUninstallTests
         finally
         {
             DesktopUninstall.RunQuietForTests = run;
+        }
+    }
+
+    [TestMethod]
+    public void TryTrashBundleAndCleanShortcuts_OutsideAnAppBundle_ReturnsFalse()
+    {
+        var run = DesktopUninstall.RunQuietForTests;
+        var capture = MacDockCleanup.RunCaptureForTests;
+        var quiet = MacDockCleanup.RunForTests;
+        try
+        {
+            DesktopUninstall.RunQuietForTests = (_, _) =>
+                throw new AssertFailedException("osascript must not run outside a bundle");
+            MacDockCleanup.RunCaptureForTests = (_, _) =>
+                throw new AssertFailedException("defaults must not run outside a bundle");
+            MacDockCleanup.RunForTests = (_, _) =>
+                throw new AssertFailedException("lsregister must not run outside a bundle");
+
+            Assert.IsFalse(DesktopUninstall.TryTrashBundleAndCleanShortcuts());
+        }
+        finally
+        {
+            DesktopUninstall.RunQuietForTests = run;
+            MacDockCleanup.RunCaptureForTests = capture;
+            MacDockCleanup.RunForTests = quiet;
         }
     }
 

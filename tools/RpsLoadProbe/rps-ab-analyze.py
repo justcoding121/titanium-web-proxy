@@ -43,9 +43,12 @@ def collect(out: Path, concurrency: int | None, cpus: int):
                 continue
             errors[arm][run["side"]] += sum(r["errors"] for r in arm_rows
                                             if concurrency is None or r["concurrency"] == concurrency)
+            # Prefer the CPU count recorded in the row over any host-level guess: the percentage is
+            # normalised to the machine that ran the probe, which need not be this one.
+            row_cpus = rps_csv.csv_cpu_count(arm_rows) or cpus
             data[arm][run["pair"]][run["side"]] = {
                 "rps": best["rps"],
-                "cpu_us_per_req": rps_csv.cpu_us_per_request(best["cpu_pct"], best["rps"], cpus),
+                "cpu_us_per_req": rps_csv.cpu_us_per_request(best["cpu_pct"], best["rps"], row_cpus),
                 "rss_mb": None if best["rss_bytes"] is None else best["rss_bytes"] / (1024 * 1024),
                 "p99_ms": best["p99_ms"],
             }

@@ -15,16 +15,28 @@ public class AlwaysOnTopHeadlessTests
         await fx.StartAsync();
         await fx.DispatchAsync(() =>
         {
+            // The headless session is shared across the whole assembly, so this second window must
+            // be closed here: an abandoned TopLevel keeps a dispatcher/visual registration alive,
+            // and its eventual finalizer then touches platform state from the finalizer thread.
+            // Every later test in the run then fails with "the calling thread cannot access this
+            // object because a different thread owns it".
             var dialog = new Avalonia.Controls.Window();
-            Assert.IsFalse(fx.Window.Topmost);
-            Assert.IsFalse(dialog.Topmost);
-            fx.ViewModel.AlwaysOnTop = true;
-            fx.ViewModel.ApplyAlwaysOnTop(fx.Window);
-            Assert.IsTrue(fx.Window.Topmost);
-            Assert.IsFalse(dialog.Topmost);
-            fx.ViewModel.AlwaysOnTop = false;
-            fx.ViewModel.ApplyAlwaysOnTop(fx.Window);
-            Assert.IsFalse(fx.Window.Topmost);
+            try
+            {
+                Assert.IsFalse(fx.Window.Topmost);
+                Assert.IsFalse(dialog.Topmost);
+                fx.ViewModel.AlwaysOnTop = true;
+                fx.ViewModel.ApplyAlwaysOnTop(fx.Window);
+                Assert.IsTrue(fx.Window.Topmost);
+                Assert.IsFalse(dialog.Topmost);
+                fx.ViewModel.AlwaysOnTop = false;
+                fx.ViewModel.ApplyAlwaysOnTop(fx.Window);
+                Assert.IsFalse(fx.Window.Topmost);
+            }
+            finally
+            {
+                dialog.Close();
+            }
         });
     }
 

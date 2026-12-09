@@ -54,7 +54,7 @@ def build_manifest(
         entry = {"url": url, "sha256": meta["sha256"]}
         if name.startswith("Titanium.Cli-"):
             stem = name.removeprefix("Titanium.Cli-")
-            for ext in (".zip", ".AppImage", ".deb", ".rpm"):
+            for ext in (".zip", ".deb", ".rpm"):
                 if stem.endswith(ext):
                     rid = stem[: -len(ext)]
                     key = rid if ext == ".zip" else f"{rid}{ext}"

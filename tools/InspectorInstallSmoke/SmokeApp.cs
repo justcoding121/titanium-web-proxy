@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Titanium.Inspector.DesktopProbe.Shared;
 using Titanium.Inspector.Services;
@@ -18,6 +19,13 @@ internal static class SmokeApp
     /// "is the CA trusted" refers to the certificate the package's prerm will delete.
     /// </summary>
     internal const string ProductRootNickname = "Titanium Root Certificate Authority";
+
+    /// <summary>
+    ///     Matches <c>LicenseTerms.CurrentVersion</c>. Written in camelCase as
+    ///     <c>InspectorSettings.AcceptedLicenseVersion</c> so a fresh or upgraded launch
+    ///     does not stop on the license dialog.
+    /// </summary>
+    private const string AcceptedLicenseVersionValue = "PolyForm-Noncommercial-1.0.0";
 
     private static readonly int[] ForbiddenPorts = [8000, 8866, 9080, 9464];
     private static readonly JsonSerializerOptions SettingsJson = new()
@@ -144,6 +152,9 @@ internal static class SmokeApp
     {
         var exe = Require(opt.Exe, "--exe");
         var port = ReadBindPort();
+        // The 8.0.9 seed has already exited. Its settings have no accepted terms, so the
+        // candidate would sit on the license dialog and never open a port.
+        AcceptCurrentLicenseTerms();
         var app = await InspectorProcess.StartAsync(exe, port);
         try
         {
@@ -1468,8 +1479,36 @@ internal static class SmokeApp
             AutoStartCapture = true,
             AutoSystemProxyOnStart = true,
             CheckForUpdatesOnStartup = checkUpdatesOnStartup,
+            AcceptedLicenseVersion = AcceptedLicenseVersionValue,
         };
         File.WriteAllText(Path.Combine(ProfileDir(), "settings.json"), JsonSerializer.Serialize(settings, SettingsJson));
+    }
+
+    /// <summary>
+    ///     Sets <c>acceptedLicenseVersion</c> on the settings the previous build wrote, without
+    ///     dropping the decrypt and port values upgrade verification still checks.
+    /// </summary>
+    private static void AcceptCurrentLicenseTerms()
+    {
+        var path = Path.Combine(ProfileDir(), "settings.json");
+        if (!File.Exists(path))
+            return;
+
+        JsonNode? node;
+        try
+        {
+            node = JsonNode.Parse(File.ReadAllText(path));
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        if (node is not JsonObject settings)
+            return;
+
+        settings["acceptedLicenseVersion"] = AcceptedLicenseVersionValue;
+        File.WriteAllText(path, settings.ToJsonString(SettingsJson));
     }
 
     /// <summary>
@@ -1810,6 +1849,7 @@ internal static class SmokeApp
             CheckForUpdatesOnStartup = true,
             InstalledReleaseTag = tag,
             InstalledReleaseChannel = "Stable",
+            AcceptedLicenseVersion = AcceptedLicenseVersionValue,
         };
         File.WriteAllText(Path.Combine(ProfileDir(), "settings.json"), JsonSerializer.Serialize(settings, SettingsJson));
     }
@@ -2032,7 +2072,7 @@ internal static class SmokeApp
                 return 0;
             }
 
-            // Graceful: leave the process running for msiexec CloseApplication + ClearSystemProxy.
+            // Graceful: leave the process running for msiexec CloseApplication + UninstallCleanup.
             Console.WriteLine($"uninstall-proxy-clear graceful ready port={port} pid={app.Pid}");
             return 0;
         }

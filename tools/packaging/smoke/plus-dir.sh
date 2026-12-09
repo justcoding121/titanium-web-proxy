@@ -7,8 +7,8 @@
 #   dir="$(plus_dir_for "$cli_dir" "$HOME")"
 #
 # Why this exists: on Linux the CLI deliberately keeps Plus OUTSIDE the install directory
-# (Titanium.Cli/Config/PlusPaths). The install directory is an AppImage mount or is owned by
-# the package manager, so writing there either fails or leaves files dpkg/rpm do not track.
+# (Titanium.Cli/Config/PlusPaths). /opt/titanium-cli is owned by the package manager,
+# so writing there either fails or leaves files dpkg/rpm do not track.
 #   - root (a `titanium service`):  /var/lib/titanium/plus
 #   - normal user:                  $XDG_DATA_HOME/TitaniumCli/plus
 #   - Windows and macOS:            beside the executable

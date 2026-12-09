@@ -102,6 +102,14 @@ internal sealed class ConnectionBudget
 
     public void ExitWait() => Interlocked.Decrement(ref waiters);
 
-    public Task<bool> WaitAsync(TimeSpan remaining, CancellationToken cancellationToken) =>
-        signal.WaitAsync(remaining, cancellationToken);
+    public Task<bool> WaitAsync(TimeSpan remaining, CancellationToken cancellationToken)
+    {
+        // The deadline is sampled before the claim attempt, so remaining can already
+        // be negative. SemaphoreSlim rejects that (unless it is exactly Infinite),
+        // and the throw aborted the HTTP/3 stream instead of a capacity 503.
+        if (remaining < TimeSpan.Zero)
+            return Task.FromResult(false);
+
+        return signal.WaitAsync(remaining, cancellationToken);
+    }
 }

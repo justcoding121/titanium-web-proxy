@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Inspector.Tests;
 
@@ -19,6 +20,9 @@ public class LinuxUninstallTests
         _root = Path.Combine(Path.GetTempPath(), "ti-uninst-" + Guid.NewGuid().ToString("N"));
         _home = Path.Combine(_root, "home");
         Directory.CreateDirectory(_home);
+        // The whole suite runs on every CI OS (heavy-suites is windows-latest). The browser policy
+        // step is Linux-only in production; force that branch so the removal is exercised here too.
+        CoverageOs.TreatAsLinuxForTests = true;
     }
 
     [TestCleanup]
@@ -31,6 +35,7 @@ public class LinuxUninstallTests
         LinuxUninstall.CertutilPath = null;
         LinuxUninstall.CertutilRunForTests = null;
         LinuxUninstall.CertutilCaptureForTests = null;
+        CoverageOs.TreatAsLinuxForTests = false;
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -91,6 +96,29 @@ public class LinuxUninstallTests
             File.Exists(Path.Combine(install, LinuxAppRelocation.SessionCacheFolderName,
                 "20260101-000000-000", "1.har")),
             "Uninstall must keep captured sessions.");
+    }
+
+    [TestMethod]
+    public void Run_KeepsSettings_RearmsAppImageInstallPrompt()
+    {
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        Directory.CreateDirectory(config);
+        File.WriteAllText(
+            Path.Combine(config, "settings.json"),
+            """{"linuxAppImageInstallPromptDismissed":true,"bindPort":8866}""");
+
+#pragma warning disable CA1416
+        var code = LinuxUninstall.Run(
+            new LinuxUninstallOptions { HomeOverride = _home },
+            _ => { });
+#pragma warning restore CA1416
+
+        Assert.AreEqual(0, code);
+        var settings = new SettingsService(Path.Combine(config, "settings.json"));
+        Assert.IsFalse(
+            settings.Current.LinuxAppImageInstallPromptDismissed,
+            "uninstall removes the home-folder copy, so the next AppImage open must offer Install locally");
+        Assert.AreEqual(8866, settings.Current.BindPort);
     }
 
     [TestMethod]
@@ -158,8 +186,10 @@ public class LinuxUninstallTests
 #pragma warning restore CA1416
 
         Assert.IsFalse(Directory.Exists(config), "Purge must delete the sandboxed config directory.");
-        // Recursive delete removes session-cache itself; its TitaniumInspector parent may remain empty.
         Assert.IsFalse(Directory.Exists(cache), "Purge must delete the sandboxed session cache.");
+        Assert.IsFalse(
+            Directory.Exists(Path.GetDirectoryName(cache)!),
+            "Purge must delete the empty TitaniumInspector cache folder.");
     }
 
     [TestMethod]
@@ -175,6 +205,53 @@ public class LinuxUninstallTests
         Assert.IsTrue(
             lines.Any(l => l.Contains("sandboxed home", StringComparison.OrdinalIgnoreCase)),
             "A test home must not clear the developer's real proxy: " + string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_RemovesTheBrowserCaPolicyUnderTheHome()
+    {
+        // Bug class: decrypt writes a Chromium managed CA policy file, and uninstall left it behind
+        // because only the NSS entry was cleared. A deleted install whose CA is still trusted by
+        // every Chromium browser is exactly the interception uninstall must revoke.
+        var managed = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(managed);
+        var policy = Path.Combine(managed, "titanium-inspector-ca.json");
+        File.WriteAllText(policy, """{"CACertificates":["MIIB"]}""");
+
+        var lines = new List<string>();
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+
+        Assert.IsFalse(File.Exists(policy),
+            "Uninstall must delete the browser CA policy the install wrote: " + string.Join(" | ", lines));
+    }
+
+    [TestMethod]
+    public void Run_LeavesARealBrowserPolicyAloneWhenTheHomeIsSandboxed()
+    {
+        // The sandbox must bound the policy delete: a scratch home may not reach the developer's
+        // real browser directories.
+        var realManaged = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".config", "google-chrome", "policies", "managed", "titanium-inspector-ca.json");
+        var existed = File.Exists(realManaged);
+        Assert.IsFalse(
+            existed && new FileInfo(realManaged).Length == 0,
+            "precondition: the real policy file, if present, belongs to a real install");
+
+        var sandboxManaged = Path.Combine(_home, ".config", "google-chrome", "policies", "managed");
+        Directory.CreateDirectory(sandboxManaged);
+        File.WriteAllText(Path.Combine(sandboxManaged, "titanium-inspector-ca.json"), "{}");
+
+#pragma warning disable CA1416
+        _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, _ => { });
+#pragma warning restore CA1416
+
+        Assert.IsFalse(File.Exists(Path.Combine(sandboxManaged, "titanium-inspector-ca.json")),
+            "the sandboxed policy file must be removed");
+        Assert.AreEqual(existed, File.Exists(realManaged),
+            "a sandboxed uninstall must not touch the real browser policy");
     }
 
     [TestMethod]
@@ -301,11 +378,16 @@ public class LinuxUninstallTests
     public void ConfigAndCacheDirectories_UseTheProcessWidePaths_WhenNotSandboxed()
     {
         // A production run (no HomeOverride) must not derive the paths from the override; it uses
-        // the process-wide resolvers. HomeForTests redirects those, so nothing real is touched.
+        // the process-wide resolvers. Every one of those has to be redirected, or this test performs
+        // a real uninstall: the original form redirected only InspectorPaths and
+        // SessionBodyDiskCache, so LinuxUninstall still removed the developer's real launchers and
+        // had update-desktop-database rewrite the real ~/.local/share/applications/mimeinfo.cache.
         var previousHome = InspectorPaths.HomeForTests;
         var previousCacheHome = SessionBodyDiskCache.HomeForTests;
+        var previousCoverageHome = CoverageOs.HomeForTests;
         InspectorPaths.HomeForTests = _home;
         SessionBodyDiskCache.HomeForTests = _home;
+        CoverageOs.HomeForTests = _home;
         var lines = new List<string>();
         try
         {
@@ -317,6 +399,7 @@ public class LinuxUninstallTests
         {
             InspectorPaths.HomeForTests = previousHome;
             SessionBodyDiskCache.HomeForTests = previousCacheHome;
+            CoverageOs.HomeForTests = previousCoverageHome;
         }
 
         // The sandbox never reports a "Removed" line for a directory it did not have; what matters
@@ -451,5 +534,130 @@ public class LinuxUninstallTests
         Assert.IsFalse(
             lines.Any(l => l.Contains("Removed the root CA", StringComparison.Ordinal)),
             "nothing was removed, so it must not claim success");
+    }
+
+    [TestMethod]
+    public void IconPathsToRemove_FindsEverySizeOnDiskNotJustTheKnownList()
+    {
+        // Install copies whatever sizes the AppImage ships, so uninstall must walk the theme:
+        // a hardcoded size list would leave a future size behind in the menu icon theme.
+        var iconRoot = Path.Combine(_root, "icons", "hicolor");
+        foreach (var size in new[] { "24x24", "96x96", "1024x1024" })
+        {
+            var dir = Path.Combine(iconRoot, size, "apps");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, LinuxAppRelocation.IconId + ".png"), [1]);
+        }
+
+        var found = LinuxUninstall.IconPathsToRemove(iconRoot).ToList();
+
+        foreach (var size in new[] { "24x24", "96x96", "1024x1024" })
+        {
+            Assert.IsTrue(
+                found.Any(p => p.Contains(size, StringComparison.Ordinal) && File.Exists(p)),
+                $"uninstall must remove the {size} icon");
+        }
+    }
+
+    [TestMethod]
+    public void IconPathsToRemove_KeepsKnownSizesAsFallbackWhenThemeDirIsGone()
+    {
+        var iconRoot = Path.Combine(_root, "missing-theme");
+        var found = LinuxUninstall.IconPathsToRemove(iconRoot).ToList();
+
+        // Still yields the known paths so a pruned theme directory cannot leave icons behind.
+        Assert.IsTrue(found.Count >= 6, "expected the fallback size list, got " + found.Count);
+        Assert.IsTrue(found.All(p => p.StartsWith(iconRoot, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public void Run_RemovesLauncherIconFromEverySizeDirectory()
+    {
+        var iconRoot = Path.Combine(_home, ".local", "share", "icons", "hicolor");
+        var sizes = new[] { "48x48", "256x256", "999x999" };
+        foreach (var size in sizes)
+        {
+            var dir = Path.Combine(iconRoot, size, "apps");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, LinuxAppRelocation.IconId + ".png"), [1]);
+        }
+
+        var apps = Path.Combine(_home, ".local", "share", "applications");
+        Directory.CreateDirectory(apps);
+        File.WriteAllText(Path.Combine(apps, "titanium-inspector.desktop"), "[Desktop Entry]\n");
+
+        var lines = new List<string>();
+        LinuxUninstall.IconRootOverrideForTests = iconRoot;
+        try
+        {
+#pragma warning disable CA1416
+            _ = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+        }
+        finally
+        {
+            LinuxUninstall.IconRootOverrideForTests = null;
+        }
+
+        foreach (var size in sizes)
+        {
+            var icon = Path.Combine(iconRoot, size, "apps", LinuxAppRelocation.IconId + ".png");
+            Assert.IsFalse(File.Exists(icon), $"icon survived uninstall: {icon}");
+        }
+
+        Assert.IsFalse(
+            File.Exists(Path.Combine(apps, "titanium-inspector.desktop")),
+            "the app-menu shortcut must be gone after uninstall");
+    }
+
+    [TestMethod]
+    public void Run_WhenSettingsFileIsReadOnly_LogsThatThePromptCouldNotBeRearmed()
+    {
+        var config = Path.Combine(_home, ".config", "TitaniumInspector");
+        Directory.CreateDirectory(config);
+        var path = Path.Combine(config, "settings.json");
+        var settings = new SettingsService(path);
+        settings.Current.LinuxAppImageInstallPromptDismissed = true;
+        settings.Save();
+        MakeReadOnly(path);
+        try
+        {
+            var lines = new List<string>();
+#pragma warning disable CA1416
+            var code = LinuxUninstall.Run(new LinuxUninstallOptions { HomeOverride = _home }, lines.Add);
+#pragma warning restore CA1416
+            Assert.AreEqual(0, code);
+            Assert.IsTrue(lines.Exists(line =>
+                line.Contains("Could not re-arm the AppImage install prompt", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            ClearReadOnly(path);
+        }
+    }
+
+    private static void MakeReadOnly(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+            return;
+        }
+
+        File.SetUnixFileMode(path, UnixFileMode.UserRead);
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+            return;
+        }
+
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 }

@@ -9,6 +9,68 @@ if [[ -z "${file}" || ! -f "${file}" ]]; then
   exit 1
 fi
 
+# True when new is strictly newer than old. dpkg is the Debian comparison; Fedora
+# has no dpkg, and calling it under set -e used to abort the whole double-click.
+version_gt() {
+  local new="$1" old="$2" top
+  if [[ -z "${old}" ]]; then
+    return 0
+  fi
+  if [[ "${new}" == "${old}" ]]; then
+    return 1
+  fi
+  if command -v dpkg >/dev/null 2>&1; then
+    dpkg --compare-versions "${new}" gt "${old}"
+    return
+  fi
+  top="$(printf '%s\n%s\n' "${old}" "${new}" | sort -V | tail -n 1)"
+  [[ "${top}" == "${new}" ]]
+}
+
+# A question dialog. zenity is the usual tool; Fedora's Xfce image does not ship it,
+# so fall through to yad and then a GTK window before giving up silently.
+ask_user() {
+  local kind="$1" title="$2" text="$3"
+  if command -v zenity >/dev/null 2>&1; then
+    if [[ "${kind}" == "info" ]]; then
+      zenity --info --title="${title}" --text="${text}"
+    else
+      zenity --question --title="${title}" --text="${text}" --ok-label="Continue" --cancel-label="Cancel"
+    fi
+    return
+  fi
+  if command -v yad >/dev/null 2>&1; then
+    if [[ "${kind}" == "info" ]]; then
+      yad --title="${title}" --text="${text}" --button=OK:0
+    else
+      yad --title="${title}" --text="${text}" --button=Cancel:1 --button=Continue:0
+    fi
+    return
+  fi
+  if python3 -c 'import gi' >/dev/null 2>&1; then
+    python3 - "${kind}" "${title}" "${text}" <<'PY'
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+kind, title, text = sys.argv[1], sys.argv[2], sys.argv[3]
+if kind == "info":
+    dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text=title)
+else:
+    dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=title)
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Continue", Gtk.ResponseType.OK)
+dialog.format_secondary_text(text)
+response = dialog.run()
+dialog.destroy()
+raise SystemExit(0 if response == Gtk.ResponseType.OK else 1)
+PY
+    return
+  fi
+  printf '%s\n%s\n' "${title}" "${text}" >&2
+  return 1
+}
+
 forward_to_app_center() {
   # Guard against xdg-open re-entering this script when it is the MIME default
   # for .deb/.rpm and neither Snap Store nor GNOME Software is installed.
@@ -54,25 +116,28 @@ fi
 if [[ -z "${oldver}" ]]; then
   title="Install ${pkg}"
   text="Install ${pkg} ${newver}?"
-elif dpkg --compare-versions "${newver}" gt "${oldver}"; then
+elif version_gt "${newver}" "${oldver}"; then
   title="Update ${pkg}"
   text="Update ${pkg} from ${oldver} to ${newver}?"
 else
   # Same or older file. Match the Mac disk image: keep the installed copy.
-  zenity --info --title="${pkg} is already installed" \
-    --text="${pkg} ${oldver} is already installed. This file is ${newver}, so the installed copy was left in place."
+  ask_user info "${pkg} is already installed" \
+    "${pkg} ${oldver} is already installed. This file is ${newver}, so the installed copy was left in place." || true
   exit 0
 fi
 
-if ! zenity --question --title="${title}" --text="${text}" --ok-label="Continue" --cancel-label="Cancel"; then
+if ! ask_user question "${title}" "${text}"; then
   exit 0
 fi
 
 install_pkg() {
+  # postinst also starts Inspector on a fresh install, and again after an
+  # upgrade that stopped a running session. This script starts one window
+  # below, so the package script must not start a second one.
   if [[ "${file}" == *.rpm ]]; then
-    "$@" rpm -Uvh "${file}"
+    "$@" env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 rpm -Uvh "${file}"
   else
-    "$@" dpkg -i "${file}"
+    "$@" env TITANIUM_SKIP_POSTINSTALL_LAUNCH=1 dpkg -i "${file}"
   fi
 }
 

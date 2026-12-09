@@ -99,6 +99,38 @@ function Write-RetryReport([object[]]$entries) {
     }
 }
 
+function Get-WholeBatchReport {
+    # A whole-batch retry is still a retry. Returning nothing here used to write an empty
+    # flaky-retried.json, so Assert-FlakeLedger saw "no flakes" and the job went green even though
+    # attempt 1 had failed. The batch is reported as one entry so the ledger gate sees it: attempt2
+    # is Passed only when the rerun really was clean, which is the definition of a masked flake.
+    # (failed=0 with a non-zero exit means the host crashed, which no test retry can attribute.)
+    param(
+        [int] $Exit1,
+        [int] $ExitBatch,
+        [int] $FailedCount,
+        [int] $Cap
+    )
+
+    if ($Exit1 -eq 0 -and $ExitBatch -eq 0) {
+        return @()
+    }
+
+    $detail = if ($FailedCount -gt 0) {
+        "$FailedCount failing test(s) exceeded the per-test cap of $Cap"
+    }
+    else {
+        'attempt 1 produced no TRX or crashed before reporting tests'
+    }
+
+    return @([pscustomobject]@{
+            test     = '<whole-batch-retry>'
+            attempt1 = 'Failed'
+            attempt2 = if ($ExitBatch -eq 0) { 'Passed' } else { 'Failed' }
+            detail   = $detail
+        })
+}
+
 function Invoke-SelfTest {
     $root = Join-Path $PSScriptRoot 'testdata/trx'
     $single = @(Get-FailedTestsFromTrx (Join-Path $root 'single-failure.trx'))
@@ -120,6 +152,36 @@ function Invoke-SelfTest {
     if ($missing.Length -ne 0) {
         throw "self-test: missing trx should yield empty list"
     }
+
+    # Whole-batch fallback. A batch that fails and then passes must be REPORTED, because
+    # Assert-FlakeLedger reads flaky-retried.json to decide whether CI is green.
+    # 1. batch failed, rerun clean -> one <whole-batch-retry> entry that passed on retry.
+    $passed = @(Get-WholeBatchReport -Exit1 1 -ExitBatch 0 -FailedCount 12 -Cap 5)
+    if ($passed.Length -ne 1) { throw "self-test: whole-batch clean rerun should report one entry, got $($passed.Length)" }
+    if ($passed[0].test -ne '<whole-batch-retry>') { throw "self-test: whole-batch entry name was $($passed[0].test)" }
+    if ($passed[0].attempt1 -ne 'Failed' -or $passed[0].attempt2 -ne 'Passed') {
+        throw "self-test: whole-batch outcome was $($passed[0].attempt1) -> $($passed[0].attempt2), expected Failed -> Passed"
+    }
+    if ("$($passed[0].detail)" -notmatch 'exceeded the per-test cap of 5') {
+        throw "self-test: whole-batch detail lost the cap: $($passed[0].detail)"
+    }
+
+    # 2. batch failed, rerun also failed -> still reported, as Failed (an ordinary failure).
+    $failedBoth = @(Get-WholeBatchReport -Exit1 1 -ExitBatch 1 -FailedCount 12 -Cap 5)
+    if ($failedBoth.Length -ne 1 -or $failedBoth[0].attempt2 -ne 'Failed') {
+        throw "self-test: whole-batch failed rerun should report one Failed entry"
+    }
+
+    # 3. Host crashed before writing a TRX (failed=0, non-zero exit) -> reported, not swallowed.
+    $crash = @(Get-WholeBatchReport -Exit1 1 -ExitBatch 0 -FailedCount 0 -Cap 5)
+    if ($crash.Length -ne 1 -or "$($crash[0].detail)" -notmatch 'no TRX or crashed') {
+        throw "self-test: crashed attempt 1 should report the crash detail"
+    }
+
+    # 4. Both runs clean -> nothing to report (no retry was masked).
+    $none = @(Get-WholeBatchReport -Exit1 0 -ExitBatch 0 -FailedCount 0 -Cap 5)
+    if ($none.Length -ne 0) { throw "self-test: two clean runs should report nothing, got $($none.Length)" }
+
     Write-Host 'Invoke-DotnetTestRetry self-test ok'
     exit 0
 }
@@ -144,7 +206,7 @@ if ($exit1 -eq 0) {
     exit 0
 }
 
-$failed = @(Get-FailedTestsFromTrx $attempt1)
+    $failed = @(Get-FailedTestsFromTrx $attempt1)
 if ($failed.Length -eq 0 -or $failed.Length -gt $MaxRetriedTests) {
     Write-Host ("Per-test retry skipped (failed={0}, cap={1}); whole-batch retry once." -f $failed.Length, $MaxRetriedTests)
     Start-Sleep -Seconds 5
@@ -156,7 +218,8 @@ if ($failed.Length -eq 0 -or $failed.Length -gt $MaxRetriedTests) {
     )
     & dotnet test @batchArgs
     $exitBatch = $LASTEXITCODE
-    Write-RetryReport @()
+
+    Write-RetryReport (Get-WholeBatchReport -Exit1 $exit1 -ExitBatch $exitBatch -FailedCount $failed.Length -Cap $MaxRetriedTests)
     exit $exitBatch
 }
 

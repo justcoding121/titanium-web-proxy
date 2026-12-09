@@ -219,6 +219,13 @@ public sealed class SessionStore : IDisposable
             return;
         }
 
+        // Inspector's own verification traffic is captured for the decrypt check but is not user
+        // traffic, so it never reaches the grid. Fiddler hides its background checks the same way.
+        if (snapshot.IsInternalProbe)
+        {
+            return;
+        }
+
         var isNew = false;
         List<SessionSnapshot>? removed = null;
         lock (_gate)
@@ -923,6 +930,7 @@ public sealed class SessionStore : IDisposable
             IsGrpc = snap.IsGrpc,
             IsTranscoded = snap.IsTranscoded,
             IsTunnel = snap.IsTunnel,
+            IsInternalProbe = snap.IsInternalProbe,
             OpaqueReason = snap.OpaqueReason,
             ClientMethod = snap.ClientMethod,
             ClientPathAndQuery = snap.ClientPathAndQuery,

@@ -5,8 +5,7 @@ using Titanium.Cli.Config;
 namespace Titanium.Cli.Tests;
 
 /// <summary>
-/// Plus must live outside the CLI install directory: an AppImage mount is read-only and a
-/// deb/rpm install belongs to the package manager.
+/// Plus must live outside the CLI install directory: a deb/rpm install belongs to the package manager.
 /// </summary>
 [TestClass]
 public class PlusPathsTests
@@ -33,6 +32,7 @@ public class PlusPathsTests
         PlusPaths.XdgDataHomeForTests = null;
         PlusPaths.IsRootForTests = null;
         PlusPaths.IsLinuxForTests = null;
+        PlusLoader.ResetDirectoryTrustForTests();
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
@@ -313,6 +313,28 @@ public class PlusPathsTests
 #pragma warning restore CA1416
 
         // The folder is 0755; only the DLL is unsafe, and that is enough to refuse it.
+        Assert.IsTrue(PlusLoader.IsWritableByOtherUsers(plugin));
+    }
+
+    [TestMethod]
+    public void IsWritableByOtherUsers_TrueWhenAnotherDllIsGroupWritable()
+    {
+        RequireLinuxModes();
+
+        var plugin = PlusPaths.Directory();
+        MakeSafePluginDirectory(plugin);
+        var plus = Path.Combine(plugin, "Titanium.Plus.dll");
+        var other = Path.Combine(plugin, "Neighbor.dll");
+        File.WriteAllText(plus, "plus");
+        File.WriteAllText(other, "other");
+        MakePrivateFile(plus);
+#pragma warning disable CA1416 // RequireLinuxModes returned above.
+        File.SetUnixFileMode(
+            other,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite
+            | UnixFileMode.GroupRead | UnixFileMode.GroupWrite);
+#pragma warning restore CA1416
+
         Assert.IsTrue(PlusLoader.IsWritableByOtherUsers(plugin));
     }
 }

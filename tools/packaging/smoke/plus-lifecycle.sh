@@ -70,7 +70,7 @@ PY
     sleep 0.2
   done
   TITANIUM_UPDATE_FEED="http://127.0.0.1:$port/release-manifest.json" \
-    "$bin" update --plus --channel beta
+    "$bin" update --plus --accept-license --channel beta
   local rc=$?
   kill "$httpd" 2>/dev/null || true
   rm -rf "$feed"

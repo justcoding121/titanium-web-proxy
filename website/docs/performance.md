@@ -2,7 +2,7 @@
 
 Titanium targets low-overhead reverse proxying and HTTPS interception: connection pooling, HTTP/2 multiplexing, and buffer reuse.
 
-**RPS** is requests per second. gRPC bars are **RPC/s** (unary calls). Read **within** a chart (same OS), not Windows vs Linux as one number. Missing bars mean that peer cannot run that wire on that OS.
+**RPS** is requests per second. gRPC bars are **RPC/s** (unary calls). Read **within** a chart (same OS), not Windows vs Linux as one number. Missing bars mean that peer cannot run that wire on that OS or that wire is currently unmeasured on that runner.
 
 ## Practical reverse RPS (tiny requests)
 
@@ -17,6 +17,8 @@ Common reverse wires with **tiny keep-alive GET (~56 B)**, plus WebSocket and un
 ![Practical reverse RPS on Linux (tiny requests)](../../wiki/images/rps-practical-linux.png)
 
 ### macOS
+
+TCP TLS 1.3 wires are temporarily not measured on `macos-15` (.NET 11) pending [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774); HTTP/3 bars remain measured.
 
 ![Practical reverse RPS on macOS (tiny requests)](../../wiki/images/rps-practical-macos.png)
 
@@ -55,4 +57,4 @@ with your RPS load probe after enabling if relay throughput matters for your wor
 
 ---
 
-*How we measure:* GitHub Actions runners — Windows / Linux at ~4 vCPU / 16 GiB, macOS (Apple silicon) at `macos-15` (3-core / 7 GB). Products are compared within an OS, not across OSes. Titanium versus peer proxies on the same client, origin, warmup, duration, and concurrency (sustain at 64). One published point: **45,499** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out. Absolute RPS varies slightly with runner noise. Named tables: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
+*How we measure:* GitHub Actions runners — Windows / Linux at ~4 vCPU / 16 GiB, macOS (Apple silicon) at `macos-15` (3-core / 7 GB). Products are compared within an OS, not across OSes. Titanium versus peer proxies on the same client, origin, warmup, duration, and concurrency (sustain at 64). One published point: **50,027** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out. Absolute RPS varies slightly with runner noise. Named tables: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
