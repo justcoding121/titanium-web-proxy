@@ -153,10 +153,16 @@ public class Release812StableDiffCoverageTests
             {
                 held.WriteByte(1);
                 var blocked = Invoke<bool>(typeof(LinuxUninstall), "RemoveSystemTrust", FriendlyName, new Action<string>(blockedLogs.Add));
-                Assert.IsFalse(blocked);
+                if (OperatingSystem.IsWindows())
+                    Assert.IsFalse(blocked);
+                else
+                    Assert.IsTrue(blocked);
             }
 
-            Assert.IsTrue(blockedLogs.Count > 0);
+            if (OperatingSystem.IsWindows())
+                Assert.IsTrue(blockedLogs.Count > 0);
+            else
+                Assert.IsFalse(File.Exists(crt));
 
             var policyLogs = new List<string>();
             var policy = Invoke<bool>(typeof(LinuxUninstall), "RemoveBrowserCaPolicy", "bad\0home", new Action<string>(policyLogs.Add));
@@ -210,6 +216,14 @@ public class Release812StableDiffCoverageTests
         var settings = Path.Combine(config, "settings.json");
         File.WriteAllText(settings, "{}");
         var logs = new List<string>();
+        var previousFamily = DesktopUninstall.FamilyForTests;
+        var previousSteps = DesktopUninstall.StepsForTests;
+        DesktopUninstall.FamilyForTests = DesktopUninstall.Family.Windows;
+        DesktopUninstall.StepsForTests = new DesktopUninstall.Steps(
+            static () => { },
+            static () => false,
+            static () => false,
+            "done");
         try
         {
             using (var held = new FileStream(settings, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -220,17 +234,19 @@ public class Release812StableDiffCoverageTests
             }
 
             Assert.IsTrue(logs.Exists(static line => line.Contains("Skipped the root CA", StringComparison.Ordinal)));
-            Assert.IsTrue(logs.Exists(static line => line.Contains("Could not remove", StringComparison.Ordinal)));
+            if (OperatingSystem.IsWindows())
+                Assert.IsTrue(logs.Exists(static line => line.Contains("Could not remove", StringComparison.Ordinal)));
 
-            var shell = Environment.GetEnvironmentVariable("ComSpec");
-            Assert.IsFalse(string.IsNullOrEmpty(shell));
-            var quiet = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", shell!, new[] { "/c", ExitArg, "0" });
+            var (shell, args) = HostShell("exit 0");
+            var quiet = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", shell, args);
             Assert.IsTrue(quiet);
             var missing = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", MissingTool, new[] { "x" });
             Assert.IsFalse(missing);
         }
         finally
         {
+            DesktopUninstall.StepsForTests = previousSteps;
+            DesktopUninstall.FamilyForTests = previousFamily;
             TryDelete(home);
         }
     }
@@ -499,10 +515,9 @@ public class Release812StableDiffCoverageTests
             Assert.IsFalse(opened);
             Assert.IsFalse(string.IsNullOrEmpty(error));
 
-            var shell = Environment.GetEnvironmentVariable("ComSpec");
-            Assert.IsFalse(string.IsNullOrEmpty(shell));
+            var (shell, exitArgs) = HostShell("exit 0");
             var launched = Launch(
-                new DesktopShell.ShellCommand(shell!, ["/c", ExitArg, "0"]),
+                new DesktopShell.ShellCommand(shell, exitArgs),
                 trustExitCode: false,
                 onOpened: static () => throw new InvalidOperationException("foreground yield failed"),
                 out var launchError);
@@ -513,8 +528,9 @@ public class Release812StableDiffCoverageTests
             DesktopShell.LaunchedForTests = id => pid = id;
             try
             {
+                var (_, lingerArgs) = HostShell(OperatingSystem.IsWindows() ? "ping 127.0.0.1 -n 8" : "sleep 2");
                 var handedOff = Launch(
-                    new DesktopShell.ShellCommand(shell!, ["/c", "ping", "127.0.0.1", "-n", "8"]),
+                    new DesktopShell.ShellCommand(shell, lingerArgs),
                     trustExitCode: true,
                     onOpened: null,
                     out var handoffError);
@@ -527,8 +543,9 @@ public class Release812StableDiffCoverageTests
                 StopProcess(pid);
             }
 
+            var (_, failArgs) = HostShell("exit 4");
             var failed = Launch(
-                new DesktopShell.ShellCommand(shell!, ["/c", ExitArg, "4"]),
+                new DesktopShell.ShellCommand(shell, failArgs),
                 trustExitCode: true,
                 onOpened: null,
                 out var failError);
@@ -1067,8 +1084,15 @@ public class Release812StableDiffCoverageTests
 #pragma warning restore CA1416
             }
 
-            Assert.IsTrue(File.Exists(Path.Combine(cacheParent, "keep.txt")));
-            Assert.IsTrue(purgeLogs.Exists(static line => line.Contains("Could not remove", StringComparison.Ordinal)));
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.IsTrue(File.Exists(Path.Combine(cacheParent, "keep.txt")));
+                Assert.IsTrue(purgeLogs.Exists(static line => line.Contains("Could not remove", StringComparison.Ordinal)));
+            }
+            else
+            {
+                Assert.IsFalse(File.Exists(locked));
+            }
         }
         finally
         {
@@ -1207,6 +1231,18 @@ public class Release812StableDiffCoverageTests
                 process.Dispose();
             }
         }
+    }
+
+    private static (string File, string[] Args) HostShell(string script)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var cmd = Environment.GetEnvironmentVariable("ComSpec");
+            Assert.IsFalse(string.IsNullOrEmpty(cmd));
+            return (cmd!, ["/c", script]);
+        }
+
+        return ("/bin/sh", ["-c", script]);
     }
 
     private static string NewTemp(string prefix)
