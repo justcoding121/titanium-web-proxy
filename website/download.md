@@ -258,40 +258,45 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
         <a href="/docs/install#which-linux-package">Linux install guide</a>.
       </p>
     </div>
-    <div class="download-row" :class="rowClass('linux-x64')">
-      <strong>Linux (64-bit) AppImage</strong>
-      <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-x64']" :href="ch.data.inspector.appimage['linux-x64'].url">{{ ch.data.inspector.appimage['linux-x64'].name }}</a>
-      <a v-else-if="ch.data.inspector['linux-x64']" :href="ch.data.inspector['linux-x64'].url">{{ ch.data.inspector['linux-x64'].name }} (zip)</a>
-      <span v-else class="vp-muted">Not published yet</span>
-      <span class="vp-muted">chmod +x, then run</span>
-      <span v-if="isMatch('linux-x64')" class="badge-pre" :class="badgeClass('linux-x64')">{{ badgeText('linux-x64') }}</span>
-    </div>
-    <div class="download-row">
+    <div class="download-row" :class="rowClass('linux-x64-deb')">
       <strong>Linux (64-bit) .deb</strong>
       <a v-if="ch.data.inspector.deb && ch.data.inspector.deb['linux-x64']" :href="ch.data.inspector.deb['linux-x64'].url">{{ ch.data.inspector.deb['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Debian, Ubuntu, Mint</span>
+      <span v-if="isMatch('linux-x64-deb')" class="badge-pre" :class="badgeClass('linux-x64-deb')">{{ badgeText('linux-x64-deb') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .rpm</strong>
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-x64']" :href="ch.data.inspector.rpm['linux-x64'].url">{{ ch.data.inspector.rpm['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-    </div>
-    <div class="download-row" :class="rowClass('linux-arm')">
-      <strong>Linux (ARM) AppImage</strong>
-      <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-arm64']" :href="ch.data.inspector.appimage['linux-arm64'].url">{{ ch.data.inspector.appimage['linux-arm64'].name }}</a>
-      <a v-else-if="ch.data.inspector['linux-arm64']" :href="ch.data.inspector['linux-arm64'].url">{{ ch.data.inspector['linux-arm64'].name }} (zip)</a>
-      <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="isMatch('linux-arm')" class="badge-pre" :class="badgeClass('linux-arm')">{{ badgeText('linux-arm') }}</span>
+      <span class="vp-muted">Fedora, RHEL, openSUSE</span>
     </div>
     <div class="download-row">
+      <strong>Linux (64-bit) AppImage</strong>
+      <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-x64']" :href="ch.data.inspector.appimage['linux-x64'].url">{{ ch.data.inspector.appimage['linux-x64'].name }}</a>
+      <a v-else-if="ch.data.inspector['linux-x64']" :href="ch.data.inspector['linux-x64'].url">{{ ch.data.inspector['linux-x64'].name }} (zip)</a>
+      <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">chmod +x, then run</span>
+    </div>
+    <div class="download-row" :class="rowClass('linux-arm-deb')">
       <strong>Linux (ARM) .deb</strong>
       <a v-if="ch.data.inspector.deb && ch.data.inspector.deb['linux-arm64']" :href="ch.data.inspector.deb['linux-arm64'].url">{{ ch.data.inspector.deb['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Debian, Ubuntu, Mint</span>
+      <span v-if="isMatch('linux-arm-deb')" class="badge-pre" :class="badgeClass('linux-arm-deb')">{{ badgeText('linux-arm-deb') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .rpm</strong>
       <a v-if="ch.data.inspector.rpm && ch.data.inspector.rpm['linux-arm64']" :href="ch.data.inspector.rpm['linux-arm64'].url">{{ ch.data.inspector.rpm['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">Fedora, RHEL, openSUSE</span>
+    </div>
+    <div class="download-row">
+      <strong>Linux (ARM) AppImage</strong>
+      <a v-if="ch.data.inspector.appimage && ch.data.inspector.appimage['linux-arm64']" :href="ch.data.inspector.appimage['linux-arm64'].url">{{ ch.data.inspector.appimage['linux-arm64'].name }}</a>
+      <a v-else-if="ch.data.inspector['linux-arm64']" :href="ch.data.inspector['linux-arm64'].url">{{ ch.data.inspector['linux-arm64'].name }} (zip)</a>
+      <span v-else class="vp-muted">Not published yet</span>
+      <span class="vp-muted">chmod +x, then run</span>
     </div>
     <div class="download-row">
       <strong>Alpine (64-bit)</strong>
@@ -329,12 +334,12 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-else class="vp-muted">Not published yet</span>
       <span v-if="isMatch('mac-intel')" class="badge-pre" :class="badgeClass('mac-intel')">{{ badgeText('mac-intel') }}</span>
     </div>
-    <div class="download-row" :class="rowClass('linux-x64')">
+    <div class="download-row" :class="rowClass('linux-x64-deb')">
       <strong>Linux (64-bit) .deb</strong>
       <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-x64']" :href="ch.data.cli.deb['linux-x64'].url">{{ ch.data.cli.deb['linux-x64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">Debian, Ubuntu, Mint</span>
-      <span v-if="isMatch('linux-x64')" class="badge-pre" :class="badgeClass('linux-x64')">{{ badgeText('linux-x64') }}</span>
+      <span v-if="isMatch('linux-x64-deb')" class="badge-pre" :class="badgeClass('linux-x64-deb')">{{ badgeText('linux-x64-deb') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (64-bit) .rpm</strong>
@@ -348,11 +353,11 @@ Pick **Stable** for production or **Beta** for the newest builds. Then choose In
       <span v-else class="vp-muted">Not published yet</span>
       <span class="vp-muted">portable binary + twp alias</span>
     </div>
-    <div class="download-row" :class="rowClass('linux-arm')">
+    <div class="download-row" :class="rowClass('linux-arm-deb')">
       <strong>Linux (ARM) .deb</strong>
       <a v-if="ch.data.cli.deb && ch.data.cli.deb['linux-arm64']" :href="ch.data.cli.deb['linux-arm64'].url">{{ ch.data.cli.deb['linux-arm64'].name }}</a>
       <span v-else class="vp-muted">Not published yet</span>
-      <span v-if="isMatch('linux-arm')" class="badge-pre" :class="badgeClass('linux-arm')">{{ badgeText('linux-arm') }}</span>
+      <span v-if="isMatch('linux-arm-deb')" class="badge-pre" :class="badgeClass('linux-arm-deb')">{{ badgeText('linux-arm-deb') }}</span>
     </div>
     <div class="download-row">
       <strong>Linux (ARM) .rpm</strong>

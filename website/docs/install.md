@@ -4,7 +4,7 @@ Prefer the [Download](/download) page for buttons. This page is a short install 
 
 ## Inspector (desktop debugger)
 
-1. Open [Download](/download) and pick **Inspector** for your OS (Windows MSI, macOS DMG, Linux AppImage / deb / rpm, or a portable zip).
+1. Open [Download](/download) and pick **Inspector** for your OS (Windows MSI, macOS DMG, Linux `.deb` / `.rpm` / AppImage, or a portable zip).
 2. Install or extract, then launch **Titanium Inspector**.
    - **macOS DMG:** open the disk image, drag **Titanium Inspector** into **Applications**, eject the DMG, then open the app from Applications. If you open the app from the DMG instead, Inspector offers to move itself into Applications.
 3. Follow [Inspector](/docs/inspector) to capture and decrypt traffic.
@@ -126,7 +126,7 @@ No install kind requires a typed command to update: deb and rpm raise a graphica
 
 - **Windows:** Signed releases show Authenticode publisher **Jehonathan Thomas**. SmartScreen reputation builds over time.
 - **macOS:** Prefer a notarized **DMG** for Inspector when published.
-- **Linux:** Prefer AppImage / `.deb` / `.rpm`. Verify releases with `SHA256SUMS` and `SHA256SUMS.asc`:
+- **Linux:** Prefer `.deb` / `.rpm` (they install from a double-click; an AppImage needs `chmod +x` first). Verify releases with `SHA256SUMS` and `SHA256SUMS.asc`:
 
 ```shell
 curl -fsSL https://titaniumproxy.com/titanium-releases.asc | gpg --import
