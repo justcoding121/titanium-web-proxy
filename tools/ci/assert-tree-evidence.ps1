@@ -324,10 +324,28 @@ if ($RunsJson) {
 elseif ($Live) {
     if (-not $env:GH_TOKEN) { throw 'GH_TOKEN is required for a live tree-evidence check' }
     $repo = $env:GITHUB_REPOSITORY
-    $json = & gh run list --repo $repo --workflow $Workflow --status success --limit 50 --json databaseId,headSha,url,conclusion,event,createdAt,displayTitle
+    # Do NOT ask the API for `status=success`. Its server-side filter is unreliable: on this
+    # repository it returned 30 runs while the unfiltered list returned 95, and it omitted the
+    # newest successful run entirely. A gate that trusts that filter reports "no successful
+    # <workflow> tested tree" for a tree that a green run did test, which blocks a stable tag
+    # cut. Fetch unfiltered, newest first, and filter conclusion locally.
+    $json = & gh api "repos/$repo/actions/workflows/$Workflow/runs?per_page=100"
     if ($LASTEXITCODE -ne 0) { throw "could not list $Workflow runs" }
-    $runs = $json | ConvertFrom-Json
-    foreach ($run in @($runs)) {
+    $payload = $json | ConvertFrom-Json
+    $runs = @($payload.workflow_runs | Where-Object { $_ })
+    $runs = @($runs | Where-Object { [string]$_.conclusion -eq 'success' })
+    foreach ($run in $runs) {
+        # The REST API names these `id` and `head_sha`; the rest of this script (and the
+        # gh-run-list shape used by the RunsJson path) uses databaseId/headSha/createdAt.
+        if (-not $run.databaseId -and $run.id) {
+            $run | Add-Member -NotePropertyName databaseId -NotePropertyValue $run.id -Force
+        }
+        if (-not $run.headSha -and $run.head_sha) {
+            $run | Add-Member -NotePropertyName headSha -NotePropertyValue $run.head_sha -Force
+        }
+        if (-not $run.url -and $run.html_url) {
+            $run | Add-Member -NotePropertyName url -NotePropertyValue $run.html_url -Force
+        }
         # Normalize created_at from gh's createdAt
         if (-not $run.created_at -and $run.createdAt) {
             $run | Add-Member -NotePropertyName created_at -NotePropertyValue $run.createdAt -Force
