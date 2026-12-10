@@ -32,6 +32,20 @@ internal sealed class Http2StreamStatePool
         return new Http2StreamState(streamId);
     }
 
+    public Http2StreamState RentSessionless(int streamId)
+    {
+        if (pool.TryTake(out var state))
+        {
+            Interlocked.Decrement(ref retained);
+            state.ResetForSessionless(streamId);
+            return state;
+        }
+
+        var created = new Http2StreamState(streamId);
+        created.ResetForSessionless(streamId);
+        return created;
+    }
+
     public Http2StreamState RentSession(int streamId, SessionEventArgs sessionArgs)
     {
         if (pool.TryTake(out var state))

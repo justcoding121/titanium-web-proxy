@@ -447,8 +447,7 @@ internal sealed class Http2ConnectionState
     /// <summary>Registers a session-less H2→H1 stream and both send windows.</summary>
     public Http2StreamState RegisterSessionless(int streamId)
     {
-        var state = StreamStatePool.RentCompressed(streamId);
-        state.ResetForSessionless(streamId);
+        var state = StreamStatePool.RentSessionless(streamId);
         if (!Streams.TryAdd(streamId, state))
         {
             StreamStatePool.Return(state);

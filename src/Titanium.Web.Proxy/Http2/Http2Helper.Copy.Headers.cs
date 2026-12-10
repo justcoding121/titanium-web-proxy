@@ -1624,7 +1624,7 @@ namespace Titanium.Web.Proxy.Http2
             Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequest,
             bool enableRfc8441,
             int streamId,
-            byte[] block,
+            ReadOnlySpan<byte> block,
             bool endStream,
             Http2StreamState? existing)
         {

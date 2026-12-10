@@ -161,6 +161,9 @@ internal sealed class Http2StreamState
     /// <summary>Session-less H2→H1 reverse stream. No <see cref="SessionEventArgs"/> is attached.</summary>
     internal bool IsSessionlessH2H1 { get; set; }
 
+    /// <summary>Set synchronously when RST_STREAM wins the stream, before the token is cancelled.</summary>
+    internal bool IsReset;
+
     /// <summary>Pooled inbound body for a small POST/PUT on the session-less path. The round trip returns it.</summary>
     internal H2H1InboundBody? SessionlessBody { get; set; }
 
@@ -263,8 +266,7 @@ internal sealed class Http2StreamState
         if (reset)
             return;
 
-        try { Cancellation.Dispose(); }
-        catch { /* ignore */ }
+        // A cancelled source may still be inside CancelAsync. Abandon it; disposing here races that call.
         Cancellation = new CancellationTokenSource();
     }
 
@@ -294,6 +296,7 @@ internal sealed class Http2StreamState
         RequestDataCompressedRelay = false;
         ResponseDataCompressedRelay = false;
         IsSessionlessH2H1 = false;
+        IsReset = false;
         SessionlessBody = null;
     }
 }

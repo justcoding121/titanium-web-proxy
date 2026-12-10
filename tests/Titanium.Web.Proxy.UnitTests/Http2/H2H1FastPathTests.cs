@@ -341,6 +341,39 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public void InlineParse_WritesIntoTheCallerBuffer_AndResetReusesTheRequest()
+    {
+        var message = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        var dest = new byte[128];
+        var head = H2H1HpackResponseReader.TryParseInline(message, default, dest, 9, dest.Length - 18);
+        Assert.AreEqual(H2H1HpackResponseReader.InlineKind.Ok, head.Kind);
+        Assert.AreEqual(200, head.StatusCode);
+        Assert.AreEqual(2, head.ContentLength);
+        Assert.IsTrue(head.HpackLength > 0);
+        Assert.IsTrue(head.Consumed < message.Length);
+
+        var tiny = H2H1HpackResponseReader.TryParseInline(message, default, dest, 0, 1);
+        Assert.AreEqual(H2H1HpackResponseReader.InlineKind.Overflow, tiny.Kind);
+
+        var partial = H2H1HpackResponseReader.TryParseInline(message.AsSpan(0, 8), default, dest, 0, dest.Length);
+        Assert.AreEqual(H2H1HpackResponseReader.InlineKind.NeedMore, partial.Kind);
+
+        var decoded = new H2H1DecodedRequest();
+        decoded.AddHeader(":method".GetByteString(), "GET".GetByteString(), false);
+        decoded.AddHeader(":path".GetByteString(), "/a".GetByteString(), false);
+        decoded.AddHeader(":authority".GetByteString(), "h".GetByteString(), false);
+        Assert.AreEqual("GET", decoded.Method);
+        Assert.AreEqual("/a", decoded.Path);
+        Assert.AreEqual("h", decoded.Authority);
+        decoded.Reset();
+        Assert.IsFalse(decoded.HasMethod);
+        Assert.AreEqual(0, decoded.PathLength);
+        decoded.AddHeader(":method".GetByteString(), "HEAD".GetByteString(), false);
+        Assert.AreEqual("HEAD", decoded.Method);
+        Assert.AreEqual(string.Empty, decoded.Path);
+    }
+
+    [TestMethod]
     public void Eligibility_RejectsInterceptionPoliciesAndMiddleware()
     {
         var endPoint = ForwardEndPoint(9);
@@ -434,6 +467,21 @@ public class H2H1FastPathTests
         var first = harness.State.RegisterSessionless(31);
         var again = harness.State.RegisterSessionless(31);
         Assert.AreSame(first, again);
+    }
+
+    [TestMethod]
+    public async Task ResponseWaitsUntilTheConnectionPrefaceIsRelayed()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nGET");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port, settingsRelayed: false);
+        var task = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(task);
+        await Task.Delay(80);
+        Assert.IsFalse(task!.IsCompleted, "a response must not be written before the connection preface");
+        harness.State.ServerSettingsRelayed.TrySetResult(true);
+        await task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static bool Eligible(ReverseProxyOptions options)
@@ -597,7 +645,7 @@ public class H2H1FastPathTests
             _writer = writer;
         }
 
-        public static FastHarness Start(int port)
+        public static FastHarness Start(int port, bool settingsRelayed = true)
         {
             var proxy = new ProxyServer();
             var endPoint = ForwardEndPoint(port);
@@ -607,6 +655,8 @@ public class H2H1FastPathTests
             var clientStream = new HttpClientStream(proxy, connection, Stream.Null, proxy.BufferPool, cts.Token);
             var context = H2H1SessionlessFastPath.CreateContext(proxy, endPoint, clientStream, "127.0.0.1", port, null, null);
             var state = new Http2ConnectionState(1, cts);
+            if (settingsRelayed)
+                state.ServerSettingsRelayed.TrySetResult(true);
             state.SessionlessH2H1 = context;
             var writer = new Http2FrameWriter(Stream.Null);
             state.ClientFrameWriter = writer;
