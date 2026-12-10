@@ -1,0 +1,31 @@
+{
+  "run_conclusion": "failure",
+  "jobs": [
+    {
+      "id": 501,
+      "name": "ui-portable (macos-latest)",
+      "conclusion": "cancelled",
+      "steps": []
+    },
+    {
+      "id": 502,
+      "name": "merge-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require the code jobs, or a docs-only skip", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 503,
+      "name": "unit (ubuntu-latest)",
+      "conclusion": "success",
+      "steps": [
+        { "name": "Test", "conclusion": "success" }
+      ]
+    }
+  ],
+  "annotations": {
+    "501": [{ "message": "The job was not acquired by Runner of type hosted" }],
+    "502": []
+  }
+}

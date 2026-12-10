@@ -15,12 +15,19 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# Skipped when deciding whether a run is infra-only. They fail because some
+# other job failed. Reusable workflows report "<caller> / <job>" (nested calls
+# add segments); is_aggregator also matches the segment after the last " / ".
+# managed-stack-gate and publish-gate only check `needs` results, so a
+# capacity cancel of a leg shows up as a failure of the gate after it ran.
 AGGREGATORS = {
     "merge-gate",
     "release-dry-run",
     "release-gate",
     "test-gate",
     "call",
+    "managed-stack-gate",
+    "publish-gate",
 }
 
 # Annotation substrings that always mark infra (except "The operation was canceled").
@@ -102,6 +109,13 @@ def annotation_texts(annotations: list[dict[str, Any]]) -> list[str]:
     return texts
 
 
+def is_aggregator(name: str) -> bool:
+    """True when `name` is an aggregator, including reusable "<caller> / <job>" names."""
+    if name in AGGREGATORS:
+        return True
+    return name.rsplit(" / ", 1)[-1] in AGGREGATORS
+
+
 def is_infra_job(job: dict[str, Any], annotations: list[dict[str, Any]]) -> bool:
     conclusion = job.get("conclusion")
     completed = completed_step_count(job)
@@ -138,7 +152,7 @@ def classify(
     failed: list[dict[str, Any]] = []
     for job in jobs:
         name = job.get("name") or ""
-        if name in AGGREGATORS:
+        if is_aggregator(name):
             continue
         if job.get("conclusion") in ("failure", "cancelled"):
             failed.append(job)
@@ -228,13 +242,51 @@ def decision_summary(decision: dict[str, Any]) -> str:
 
 
 def self_test(fixtures_dir: Path) -> None:
-    cases = {
+    # bool: expected rerun. dict: rerun plus names that must (or must not) appear.
+    cases: dict[str, bool | dict[str, Any]] = {
         "infra-only.json": True,
         "mixed.json": False,
         "real-failure.json": False,
         "user-cancelled.json": False,
+        # (a) a real macOS suite failure stays real even when the gate also fails.
+        "macos-suite-real-failure.json": {
+            "rerun": False,
+            "real_contains": ["managed-stack / suites (macos-15)"],
+            "real_excludes": ["managed-stack / managed-stack-gate"],
+        },
+        # (b) capacity cancel alone, no product failure, is infra-only.
+        "capacity-cancel-infra-only.json": {
+            "rerun": True,
+            "infra_contains": ["ui-portable (macos-latest)"],
+            "real_excludes": ["merge-gate"],
+        },
+        # (c) develop run 48611078089: capacity cancels plus the reusable gate cascade.
+        "aggregator-cascade-managed-stack-gate.json": {
+            "rerun": True,
+            "infra_contains": [
+                "ui-portable (macos-latest)",
+                "managed-stack / suites (macos-15)",
+            ],
+            "real_excludes": [
+                "managed-stack / managed-stack-gate",
+                "merge-gate",
+            ],
+            "failed_excludes": ["managed-stack / managed-stack-gate"],
+        },
+        # (d) a genuine product failure blocks the rerun even beside an infra cascade.
+        "genuine-product-failure-blocks-rerun.json": {
+            "rerun": False,
+            "real_contains": ["unit (ubuntu-latest)"],
+            "real_excludes": ["managed-stack / managed-stack-gate"],
+        },
     }
-    for name, expect_rerun in cases.items():
+    for name, expect in cases.items():
+        if isinstance(expect, bool):
+            expect_rerun = expect
+            checks: dict[str, Any] = {}
+        else:
+            expect_rerun = bool(expect["rerun"])
+            checks = expect
         data = load_json(fixtures_dir / name)
         result = classify(
             normalize_jobs(data),
@@ -246,7 +298,37 @@ def self_test(fixtures_dir: Path) -> None:
                 f"{name}: expected rerun={expect_rerun} got {result['rerun']} "
                 f"({result['reason']})"
             )
+        for label in checks.get("real_contains") or []:
+            if label not in result["real"]:
+                raise SystemExit(f"{name}: expected real to contain {label!r}: {result}")
+        for label in checks.get("real_excludes") or []:
+            if label in result["real"]:
+                raise SystemExit(f"{name}: expected real to omit {label!r}: {result}")
+        for label in checks.get("infra_contains") or []:
+            if label not in result["infra"]:
+                raise SystemExit(f"{name}: expected infra to contain {label!r}: {result}")
+        for label in checks.get("failed_excludes") or []:
+            if label in result["failed"]:
+                raise SystemExit(f"{name}: expected failed to omit {label!r}: {result}")
         print(f"ok {name}: {result['reason']}")
+
+    for name, expected in (
+        ("merge-gate", True),
+        ("managed-stack-gate", True),
+        ("managed-stack / managed-stack-gate", True),
+        ("call / release-gate", True),
+        ("call / publish-gate", True),
+        ("test / test-gate", True),
+        ("call / test / test-gate", True),
+        ("managed-stack / suites (macos-15)", False),
+        ("unit (ubuntu-latest)", False),
+        ("ui-portable (macos-latest)", False),
+    ):
+        if is_aggregator(name) != expected:
+            raise SystemExit(
+                f"is_aggregator({name!r}): expected {expected} got {is_aggregator(name)}"
+            )
+        print(f"ok is_aggregator {name}: {expected}")
 
     # Also exercise --jobs-json / --annotations-json shape via directory fixtures
     # when present (jobs.json + annotations.json + meta.json).
@@ -313,7 +395,7 @@ def live(repo: str, run_id: str, do_rerun: bool) -> int:
     annotations_by_job: dict[str, list[dict[str, Any]]] = {}
     for job in jobs:
         name = job.get("name") or ""
-        if name in AGGREGATORS:
+        if is_aggregator(name):
             continue
         if job.get("conclusion") not in ("failure", "cancelled"):
             continue
