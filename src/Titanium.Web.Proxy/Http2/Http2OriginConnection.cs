@@ -556,12 +556,11 @@ internal sealed class Http2OriginConnection : IDisposable
                                HttpVersion = HttpHeader.Version11
                            };
 
-            // A small gRPC body is complete before the status trailers behind it have arrived, and a buffered
-            // exchange unregisters the stream on return, which would drop them. Wait for END_STREAM first.
+            // A small body can fill before the trailers behind it arrive, and a buffered exchange
+            // unregisters the stream on return, which would drop them. Wait for END_STREAM first.
             // Larger and unknown-length bodies are streamed and read their trailers late instead.
             if (!pending.IsInboundComplete && !pending.IsTunnel && request.Method != "HEAD"
-                && response.ContentLength is >= 0 and <= PendingStream.InlineBodyThresholdBytes
-                && Grpc.GrpcWebAdapter.IsNativeGrpc(response.ContentType))
+                && response.ContentLength is >= 0 and <= PendingStream.InlineBodyThresholdBytes)
             {
                 await ((IOriginTrailerSource)pending).WhenInboundCompleteAsync(cancellationToken)
                     .ConfigureAwait(false);

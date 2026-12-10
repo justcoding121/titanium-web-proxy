@@ -54,6 +54,8 @@ public class H1H2SessionlessFastPathTests
         var get = await ExchangeAsync(proxy.Port, "GET /g HTTP/1.1\r\nHost: localhost\r\n\r\n");
         var head = await ExchangeAsync(proxy.Port, "HEAD /h HTTP/1.1\r\nHost: localhost\r\n\r\n");
         var post = await ExchangeAsync(proxy.Port, "POST /p HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody");
+        var absolute = await ExchangeAsync(proxy.Port, "GET http://localhost/abs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        Assert.AreEqual(200, absolute.Status);
         Assert.AreEqual(200, get.Status);
         Assert.AreEqual("ok-GET", Encoding.ASCII.GetString(get.Body));
         Assert.AreEqual(200, head.Status);
@@ -202,9 +204,7 @@ public class H1H2SessionlessFastPathTests
                 await connection.WriteHeaderBlockAsync(streamId, hint, endStream: false);
             }
 
-            var finalHeaders = path == "/trail"
-                ? connection.EncodeHeaders([(":status", "200")], Array.Empty<(string, string)>())
-                : connection.EncodeHeaders([(":status", "200")], [("content-length", "2")]);
+            var finalHeaders = connection.EncodeHeaders([(":status", "200")], [("content-length", "2")]);
             await connection.WriteHeaderBlockAsync(streamId, finalHeaders, endStream: false);
             await connection.WriteFrameAsync(Http2FrameType.Data, streamId, 0, "hi"u8.ToArray());
             if (path == "/trail")
@@ -399,6 +399,11 @@ public class H1H2SessionlessFastPathTests
                             {
                                 Kind = TransformKinds.RequestHeaderSet,
                                 Parameters = new Dictionary<string, string> { ["name"] = "X-Mark", ["value"] = "flat" },
+                            },
+                            new TransformConfig
+                            {
+                                Kind = TransformKinds.RequestHeaderRemove,
+                                Parameters = new Dictionary<string, string> { ["name"] = "X-Drop" },
                             },
                             new TransformConfig
                             {
