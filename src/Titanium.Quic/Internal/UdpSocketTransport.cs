@@ -475,6 +475,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // does not serialize the endpoint, and a full buffer comes back as a bool instead of a thrown SocketException.
     private ValueTask<int> SendWindowsNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
+        ThrowIfClosed();
         if (QuicPathCounters.Enabled)
         {
             QuicPathCounters.Send(1);
@@ -492,11 +493,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
 
         Socket socket = _socket;
-        if (Volatile.Read(ref _closed) != 0)
-        {
-            return new ValueTask<int>(0);
-        }
-
         try
         {
             int sent = socket.SendTo(datagram.Span, SocketFlags.None, destination);
@@ -601,17 +597,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // transfer's sends complete at once on loopback, and an async wrapper around them would box one per datagram.
     private ValueTask<int> SendPortableAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
+        ThrowIfClosed();
         if (QuicPathCounters.Enabled)
         {
             QuicPathCounters.Send(1);
         }
 
         Socket socket = _socket;
-        if (Volatile.Read(ref _closed) != 0)
-        {
-            return new ValueTask<int>(0);
-        }
-
         ValueTask<int> pending;
         try
         {
@@ -668,6 +660,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
+        if (datagrams.Length > 0)
+        {
+            ThrowIfClosed();
+        }
+
         if (_windowsSend && datagrams.Length > 1)
         {
             return SendBatchWindows(datagrams, destination, cancellationToken);
@@ -1446,6 +1443,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         Volatile.Write(ref _closed, 1);
         _socket.Dispose();
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ThrowIfClosed() =>
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
 
     private bool CloseRaced(Exception exception) =>
         Volatile.Read(ref _closed) != 0 && exception is ObjectDisposedException or NullReferenceException;
