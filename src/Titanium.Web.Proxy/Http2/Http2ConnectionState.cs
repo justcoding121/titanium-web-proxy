@@ -99,6 +99,9 @@ internal sealed class Http2ConnectionState
 
     public Http2FrameWriter? ServerFrameWriter { get; set; }
 
+    /// <summary>Set for an H2→H1 reverse bridge that may serve eligible streams without a session.</summary>
+    internal H2H1BridgeContext? SessionlessH2H1 { get; set; }
+
     /// <summary>
     ///     Optional multi-origin pool for gate-off same-protocol H2↔H2. When set, compressed-relay
     ///     streams are distributed across origin legs with stream-id remapping.
@@ -430,6 +433,22 @@ internal sealed class Http2ConnectionState
     public Http2StreamState RegisterCompressedRelayStream(int streamId)
     {
         var state = StreamStatePool.RentCompressed(streamId);
+        if (!Streams.TryAdd(streamId, state))
+        {
+            StreamStatePool.Return(state);
+            return Streams[streamId];
+        }
+
+        ClientSendFlow.RegisterStream(streamId);
+        ServerSendFlow.RegisterStream(streamId);
+        return state;
+    }
+
+    /// <summary>Registers a session-less H2→H1 stream and both send windows.</summary>
+    public Http2StreamState RegisterSessionless(int streamId)
+    {
+        var state = StreamStatePool.RentCompressed(streamId);
+        state.ResetForSessionless(streamId);
         if (!Streams.TryAdd(streamId, state))
         {
             StreamStatePool.Return(state);

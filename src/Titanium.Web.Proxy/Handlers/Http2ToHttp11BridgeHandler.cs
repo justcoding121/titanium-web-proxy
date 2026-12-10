@@ -86,6 +86,8 @@ public partial class ProxyServer
         var originStream = new NullOriginStream(cancellationToken,
             maxDecodedHeaderListBytes: MaxDecodedHeaderListBytes);
 
+        var sessionless = H2H1SessionlessFastPath.CreateContext(this, endPoint, clientStream, remoteHostName,
+            remotePort, connectHost, connectPort);
         await Http2Helper.SendHttp2(clientStream, originStream,
             () => new SessionEventArgs(this, endPoint, clientStream, connectRequest, cancellationTokenSource)
             {
@@ -108,7 +110,8 @@ public partial class ProxyServer
             httpInterceptionEnabled: NeedsHttpInterception(endPoint),
             shouldInterceptHttp: ShouldInterceptHttp,
             advertisesConnectProtocol: AdvertisesExtendedConnect(endPoint),
-            advertiseWebTransport: AdvertisesWebTransport(endPoint));
+            advertiseWebTransport: AdvertisesWebTransport(endPoint),
+            sessionlessH2H1: sessionless);
     }
 
     /// <summary>

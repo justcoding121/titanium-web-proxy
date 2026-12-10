@@ -1267,6 +1267,66 @@ namespace Titanium.Web.Proxy.Http2
                     }
                     else
                     {
+                    var sessionlessOwned = false;
+                    if (args == null && endHeaders && isClient && existingStreamState == null
+                        && output is NullOriginStream
+                        && connectionState.SessionlessH2H1 is { Eligible: true })
+                    {
+                        if (priority && offset + 5 + padLength > length)
+                        {
+                            ReportException(logger, new ProxyHttpException(
+                                "HTTP/2 protocol error: HEADERS PRIORITY flag set but payload is too short.",
+                                null, null));
+                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
+                                connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input));
+                            return;
+                        }
+
+                        var sessionlessOffset = offset;
+                        if (priority)
+                            sessionlessOffset += 5;
+                        if (padded && sessionlessOffset + padLength > length)
+                        {
+                            ReportException(logger, new ProxyHttpException(
+                                "HTTP/2 protocol error: HEADERS padding length is the payload length or longer.",
+                                null, null));
+                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
+                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            return;
+                        }
+
+                        if (pendingHeaderBlock != null)
+                        {
+                            ReportException(logger, new ProxyHttpException(
+                                "HTTP/2 protocol error: HEADERS frame received while a previous header block on this connection was still open.",
+                                null, null));
+                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
+                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            return;
+                        }
+
+                        var sessionlessLength = length - sessionlessOffset - padLength;
+                        var sessionlessFragment = new byte[sessionlessLength];
+                        Buffer.BlockCopy(buffer, sessionlessOffset, sessionlessFragment, 0, sessionlessLength);
+                        var sessionlessTask = TryStartSessionlessH2H1(
+                            connectionState, input, output, isClient, cancellationToken, hpack, remoteSettings,
+                            maxDecodedHeaderListBytes, logger, syntheticStreams, sessionFactory,
+                            onBeforeRequestResponse, enableRfc8441, streamId, sessionlessFragment, endStreamFlag,
+                            existingStreamState);
+                        if (sessionlessTask != null)
+                        {
+                            offset = sessionlessOffset;
+                            if (!sessionlessTask.IsCompleted)
+                                pendingSynthetics.Track(sessionlessTask);
+                            sendPacket = false;
+                            if (endStreamFlag)
+                                endStream = true;
+                            sessionlessOwned = true;
+                        }
+                    }
+
+                    if (!sessionlessOwned)
+                    {
                     if (args == null)
                     {
                         args = sessionFactory();
@@ -1373,6 +1433,7 @@ namespace Titanium.Web.Proxy.Http2
                     }
 
                     sendPacket = false;
+                    }
                     }
                 }
                 else if (type == Http2FrameType.Continuation)
@@ -1567,6 +1628,26 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 endStream = true;
                                 tunnelState.InboundTunnelChannel.Writer.TryComplete();
+                            }
+                        }
+                        else if (connectionState.Streams.TryGetValue(streamId, out var sessionlessState)
+                                 && sessionlessState.SessionlessBody != null)
+                        {
+                            GetHttp2PaddedDataRange(buffer, length, (flags & Http2FrameFlag.Padded) != 0,
+                                out int bodyOff, out int bodyLen);
+                            var payload = bodyLen > 0 ? buffer.AsSpan(bodyOff, bodyLen) : ReadOnlySpan<byte>.Empty;
+                            bool dataEndStreamBody = (flags & Http2FrameFlag.EndStream) != 0;
+                            if (!sessionlessState.SessionlessBody.TryAppend(payload, dataEndStreamBody))
+                            {
+                                sessionlessState.SessionlessBody.Cancel();
+                                ReportException(logger, new ProxyHttpException(
+                                    "HTTP/2 session-less request body did not match content-length.", null, null));
+                                QueueRstStreamFrame(connectionState, input, streamId, Http2ErrorCode.ProtocolError);
+                            }
+                            else if (dataEndStreamBody)
+                            {
+                                endStream = true;
+                                sessionlessState.RequestClosed = true;
                             }
                         }
                         else if (connectionState.Streams.TryGetValue(streamId, out var synthState)
@@ -2714,6 +2795,13 @@ namespace Titanium.Web.Proxy.Http2
                         resetStream.InboundTunnelChannel?.Writer.TryComplete();
                         CompleteAndDrainRequestBodyChannel(resetStream);
                         await resetStream.Cancellation.CancelAsync();
+                        if (resetStream.IsSessionlessH2H1)
+                        {
+                            connectionState.ClientSendFlow.RemoveStream(streamId);
+                            connectionState.ServerSendFlow.RemoveStream(streamId);
+                        }
+                        else
+                        {
                         if (!resetStream.IsCompressedRelay)
                             resetStream.Cancellation.Dispose();
                         connectionState.ClientSendFlow.RemoveStream(streamId);
@@ -2759,6 +2847,8 @@ namespace Titanium.Web.Proxy.Http2
                             bodyTcs.TrySetResult(true);
                         }
                         }
+
+                        } // session-less resets return their state from the round-trip task
 
                         // Rapid Reset (CVE-2023-44487) abuse budget: this branch only runs for a stream
                         // that was still tracked (i.e. never reached a normal end-stream) at the moment
@@ -2842,10 +2932,11 @@ namespace Titanium.Web.Proxy.Http2
 
                 if (endStream && rr == null)
                 {
-                    var compressedEndStream = existingStreamState?.IsCompressedRelay == true
+                    var allowedEndStream = existingStreamState?.IsCompressedRelay == true
+                        || existingStreamState?.IsSessionlessH2H1 == true
                         || (connectionState.Streams.TryGetValue(streamId, out var endStreamState)
-                            && endStreamState.IsCompressedRelay);
-                    if (!compressedEndStream)
+                            && (endStreamState.IsCompressedRelay || endStreamState.IsSessionlessH2H1));
+                    if (!allowedEndStream)
                         throw new InvalidOperationException(
                             "An HTTP/2 end-stream frame has no request or response.");
                 }

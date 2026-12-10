@@ -1,0 +1,713 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics.Metrics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Abstractions;
+using Titanium.Web.Proxy.Abstractions.Middleware;
+using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Extensions;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
+using Decoder = Titanium.Web.Proxy.Http2.Hpack.Decoder;
+using Encoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+public class H2H1FastPathTests
+{
+    [TestMethod]
+    public async Task Reader_IndexesStatus200_AndLowercasesLiteralHeaders()
+    {
+        var read = await ReadAsync(
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/Plain\r\nX-Mixed: AbC\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(read.Ok, read.Error);
+        Assert.AreEqual(200, read.StatusCode);
+        Assert.AreEqual(0x88, read.Hpack![0]);
+        var headers = Decode(read);
+        Assert.AreEqual("200", Value(headers, ":status"));
+        Assert.AreEqual("Text/Plain", Value(headers, "content-type"));
+        Assert.AreEqual("AbC", Value(headers, "x-mixed"));
+        Assert.IsFalse(ContainsName(headers, "Content-Type"));
+        H2H1HpackResponseReader.ReturnHpack(read);
+    }
+
+    [TestMethod]
+    public async Task Reader_StripsForbiddenHeaders_AndKeepsTrailerTe()
+    {
+        var read = await ReadAsync(
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\nKeep-Alive: timeout=5\r\n" +
+            "Proxy-Connection: keep-alive\r\nUpgrade: websocket\r\nTE: trailers\r\n\r\n");
+        Assert.IsTrue(read.Ok, read.Error);
+        Assert.IsTrue(read.ConnectionClose);
+        Assert.AreEqual("trailers", Value(Decode(read), "te"));
+        var headers = Decode(read);
+        Assert.IsFalse(ContainsName(headers, "connection"));
+        Assert.IsFalse(ContainsName(headers, "keep-alive"));
+        Assert.IsFalse(ContainsName(headers, "proxy-connection"));
+        Assert.IsFalse(ContainsName(headers, "upgrade"));
+        H2H1HpackResponseReader.ReturnHpack(read);
+    }
+
+    [TestMethod]
+    public async Task Reader_TeTrailers_IsEncoded_InvalidTe_IsRejected()
+    {
+        var ok = await ReadAsync("HTTP/1.1 200 OK\r\nTE: trailers\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(ok.Ok, ok.Error);
+        Assert.AreEqual("trailers", Value(Decode(ok), "te"));
+        H2H1HpackResponseReader.ReturnHpack(ok);
+
+        var bad = await ReadAsync("HTTP/1.1 200 OK\r\nTE: gzip\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsFalse(bad.Ok);
+        Assert.IsTrue(bad.FramingError);
+    }
+
+    [TestMethod]
+    public async Task Reader_ConnectionClose_IsRecordedAndStripped()
+    {
+        var read = await ReadAsync(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nKeep-Alive: timeout=1\r\n" +
+            "Proxy-Connection: keep-alive\r\nUpgrade: h2c\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(read.Ok, read.Error);
+        Assert.IsTrue(read.ConnectionClose);
+        var headers = Decode(read);
+        Assert.IsFalse(ContainsName(headers, "connection"));
+        Assert.IsFalse(ContainsName(headers, "keep-alive"));
+        Assert.IsFalse(ContainsName(headers, "proxy-connection"));
+        Assert.IsFalse(ContainsName(headers, "upgrade"));
+        H2H1HpackResponseReader.ReturnHpack(read);
+    }
+
+    [TestMethod]
+    public async Task Reader_RejectsBareLf_ObsFold_AndConflictingContentLength()
+    {
+        var bare = await ReadAsync("HTTP/1.1 200 OK\nContent-Length: 0\n\n");
+        Assert.IsTrue(bare.FramingError);
+        Assert.IsTrue(bare.Error!.Contains("bare LF", StringComparison.Ordinal));
+
+        var fold = await ReadAsync("HTTP/1.1 200 OK\r\nX-Fold: one\r\n two\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(fold.FramingError);
+
+        var clash = await ReadAsync("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n");
+        Assert.IsTrue(clash.FramingError);
+
+        var same = await ReadAsync("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n");
+        Assert.IsTrue(same.FramingError);
+
+        var mixed = await ReadAsync("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
+        Assert.IsTrue(mixed.FramingError);
+    }
+
+    [TestMethod]
+    public async Task Reader_SplitPacket_ReassemblesStatusAndHeaders()
+    {
+        var read = await ReadAsync("HTTP/1.1 201 Created\r\nLocation: /a\r\nContent-Length: 0\r\n\r\n", slice: 3);
+        Assert.IsTrue(read.Ok, read.Error);
+        Assert.AreEqual(201, read.StatusCode);
+        Assert.AreEqual("/a", Value(Decode(read), "location"));
+        H2H1HpackResponseReader.ReturnHpack(read);
+    }
+
+    [TestMethod]
+    public async Task Reader_Interim_Chunked_AndHeadlessStatuses()
+    {
+        var interim = await ReadAsync("HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n");
+        Assert.IsTrue(interim.Ok, interim.Error);
+        Assert.IsTrue(interim.IsInterim);
+        Assert.AreEqual(103, interim.StatusCode);
+        H2H1HpackResponseReader.ReturnHpack(interim);
+
+        var chunked = await ReadAsync("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        Assert.IsTrue(chunked.Ok, chunked.Error);
+        Assert.IsTrue(chunked.IsChunked);
+        Assert.AreEqual(-1, chunked.ContentLength);
+        var decoded = Decode(chunked);
+        Assert.IsFalse(ContainsName(decoded, "transfer-encoding"));
+        H2H1HpackResponseReader.ReturnHpack(chunked);
+
+        var noBody = await ReadAsync("HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n");
+        Assert.IsTrue(noBody.Ok, noBody.Error);
+        Assert.AreEqual(304, noBody.StatusCode);
+        Assert.AreEqual(-1, noBody.ContentLength);
+        H2H1HpackResponseReader.ReturnHpack(noBody);
+    }
+
+    [TestMethod]
+    public async Task Reader_CapturesCoalescedBody_AndAppliesResponsePatch()
+    {
+        var patch = default(HeaderWirePatch);
+        Assert.IsTrue(patch.TrySet("X-Mark", "yes"));
+        Assert.IsTrue(patch.TryRemove("X-Drop"));
+        var bytes = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Drop: no\r\n\r\nbody");
+        await using var stream = new HttpStream(new ProxyServer(), new MemoryStream(bytes),
+            new DefaultBufferPool(), CancellationToken.None);
+        var read = await H2H1HpackResponseReader.ReadHeadersAsync(stream, patch, CancellationToken.None);
+        Assert.IsTrue(read.Ok, read.Error);
+        var headers = Decode(read);
+        Assert.AreEqual("yes", Value(headers, "x-mark"));
+        Assert.IsFalse(ContainsName(headers, "x-drop"));
+        var body = await H2H1HpackResponseReader.CaptureKnownBodyAsync(stream, 4, CancellationToken.None);
+        Assert.IsTrue(body.Complete);
+        Assert.AreEqual("body", Encoding.ASCII.GetString(body.Buffer!, 0, body.Length));
+        H2H1HpackResponseReader.ReturnHpack(read);
+        H2H1HpackResponseReader.ReturnBody(body);
+    }
+
+    [TestMethod]
+    public void StaleRetry_IsIdempotentMethodsOnly()
+    {
+        Assert.IsTrue(H2H1SessionlessFastPath.AllowsStaleRetry("GET"));
+        Assert.IsTrue(H2H1SessionlessFastPath.AllowsStaleRetry("HEAD"));
+        Assert.IsTrue(H2H1SessionlessFastPath.AllowsStaleRetry("DELETE"));
+        Assert.IsTrue(H2H1SessionlessFastPath.AllowsStaleRetry("OPTIONS"));
+        Assert.IsFalse(H2H1SessionlessFastPath.AllowsStaleRetry("POST"));
+        Assert.IsFalse(H2H1SessionlessFastPath.AllowsStaleRetry("PUT"));
+    }
+
+    [TestMethod]
+    public void Eligibility_RequiresTransparentForward_AndNoSessionPolicy()
+    {
+        var server = new ProxyServer();
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 9,
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H2H1SessionlessFastPath.ConnectionEligible(server, endPoint));
+
+        server.BeforeRequest += (_, _) => Task.CompletedTask;
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(server, endPoint));
+
+        var plain = new ProxyServer();
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(plain, new ExplicitProxyEndPoint(IPAddress.Loopback, 0, true)));
+    }
+
+    [TestMethod]
+    public async Task Reader_RejectsMalformedFraming_AndEncodesEdits()
+    {
+        Assert.IsTrue((await ReadAsync("\r\n\r\n")).FramingError);
+        Assert.IsTrue((await ReadAsync("HTTP/2.0 200 OK\r\n\r\n")).Error!.Contains("HTTP/1.0", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 ABC OK\r\n\r\n")).Error!.Contains("three digits", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 200OK\r\n\r\n")).Error!.Contains("reason separator", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 099 OK\r\n\r\n")).Error!.Contains("below 100", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 200 OK\r\nNoColon\r\n\r\n")).Error!.Contains("no name", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n")).Error!.Contains("not a token", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")).Error!.Contains("not chunked", StringComparison.Ordinal));
+        Assert.IsTrue((await ReadAsync("HTTP/1.1 200 OK\r\nTE: TRAILERZ\r\n\r\n")).FramingError);
+
+        var kept = await ReadAsync(
+            "HTTP/1.1 206 Partial Content\r\nConnection: keep-alive, CLOSE\r\nTE: trailers, trailers\r\n" +
+            "Age: 3\r\nCache-Control: no-cache\r\nContent-Encoding: gzip\r\nDate: now\r\nETag: \"e\"\r\n" +
+            "Expires: soon\r\nLast-Modified: then\r\nLink: </a>\r\nServer: twp\r\nSet-Cookie: a=b\r\n" +
+            "Vary: accept\r\nX-Pad: " + new string('v', 300) + " \r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(kept.Ok, kept.Error);
+        Assert.IsTrue(kept.ConnectionClose);
+        Assert.AreEqual(206, kept.StatusCode);
+        Assert.AreEqual("trailers", Value(Decode(kept), "te"));
+        Assert.IsTrue(Value(Decode(kept), "x-pad").EndsWith('v'));
+        H2H1HpackResponseReader.ReturnHpack(kept);
+
+        var patch = default(HeaderWirePatch);
+        Assert.IsTrue(patch.TrySet("X-Old", "new"));
+        Assert.IsTrue(patch.TrySet("X-Empty", ""));
+        Assert.IsTrue(patch.TryAppend("X-Add", "more"));
+        var edited = await ReadAsync(
+            "HTTP/1.1 200 OK\r\nX-Empty: z\r\nX-Old: old\r\nX-Add: base\r\nContent-Length: 0\r\n\r\n", patch);
+        Assert.IsTrue(edited.Ok, edited.Error);
+        var headers = Decode(edited);
+        Assert.AreEqual("new", Value(headers, "x-old"));
+        Assert.IsFalse(ContainsName(headers, "x-empty"));
+        Assert.IsTrue(headers.Exists(static h => h.Name == "x-add" && h.Value == "base"));
+        Assert.IsTrue(headers.Exists(static h => h.Name == "x-add" && h.Value == "more"));
+        H2H1HpackResponseReader.ReturnHpack(edited);
+
+        var window = new string('H', 9000);
+        var overflow = await ReadAsync(window);
+        Assert.IsTrue(overflow.FramingError);
+        Assert.IsTrue(overflow.Error!.Contains("did not fit", StringComparison.Ordinal));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await using var stream = new HttpStream(new ProxyServer(), new MemoryStream("HTTP/1.1 200"u8.ToArray()),
+            new DefaultBufferPool(), CancellationToken.None);
+        var stopped = await H2H1HpackResponseReader.ReadHeadersAsync(stream, default, cancelled.Token);
+        Assert.IsTrue(stopped.Cancelled);
+
+        var empty = await H2H1HpackResponseReader.CaptureKnownBodyAsync(stream, 0, CancellationToken.None);
+        Assert.IsTrue(empty.Complete);
+        Assert.AreEqual(0, empty.Length);
+        var rejected = await H2H1HpackResponseReader.CaptureKnownBodyAsync(stream, -1, CancellationToken.None);
+        Assert.IsFalse(rejected.Complete);
+        var tooBig = await H2H1HpackResponseReader.CaptureKnownBodyAsync(stream, 65537, CancellationToken.None);
+        Assert.IsFalse(tooBig.Complete);
+
+        await using var shortBody = new HttpStream(new ProxyServer(), new MemoryStream("ab"u8.ToArray()),
+            new DefaultBufferPool(), CancellationToken.None);
+        var cut = await H2H1HpackResponseReader.CaptureKnownBodyAsync(shortBody, 8, CancellationToken.None);
+        Assert.IsFalse(cut.Complete);
+    }
+
+    [TestMethod]
+    public void DecodedRequest_RejectsProtocolErrors_AndGrowsTheLineBuffer()
+    {
+        var upper = new H2H1DecodedRequest();
+        upper.AddHeader("X-A".GetByteString(), "b".GetByteString(), false);
+        Assert.AreEqual("HTTP/2 header name is empty or not lowercase.", upper.RstReason);
+
+        var empty = new H2H1DecodedRequest();
+        empty.AddHeader("".GetByteString(), "b".GetByteString(), false);
+        Assert.IsFalse(empty.IsFast(true));
+
+        var order = new H2H1DecodedRequest();
+        order.AddHeader("x-a".GetByteString(), "b".GetByteString(), false);
+        order.AddHeader(":path".GetByteString(), "/".GetByteString(), false);
+        Assert.IsTrue(order.RstReason!.Contains("pseudo-header", StringComparison.Ordinal));
+
+        var forbidden = new H2H1DecodedRequest();
+        forbidden.AddHeader(":method".GetByteString(), "GET".GetByteString(), false);
+        forbidden.AddHeader("connection".GetByteString(), "close".GetByteString(), false);
+        Assert.IsTrue(forbidden.RstReason!.Contains("forbidden", StringComparison.Ordinal));
+
+        var te = new H2H1DecodedRequest();
+        te.AddHeader(":method".GetByteString(), "GET".GetByteString(), false);
+        te.AddHeader("te".GetByteString(), "gzip".GetByteString(), false);
+        Assert.IsTrue(te.RstReason!.Contains("trailers", StringComparison.Ordinal));
+
+        var length = new H2H1DecodedRequest();
+        length.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
+        length.AddHeader("content-length".GetByteString(), "nope".GetByteString(), false);
+        Assert.IsTrue(length.RstReason!.Contains("content-length", StringComparison.Ordinal));
+        length.AddHeader("content-length".GetByteString(), "1".GetByteString(), false);
+        Assert.IsTrue(length.RstReason!.Contains("content-length", StringComparison.Ordinal));
+
+        var host = new H2H1DecodedRequest();
+        host.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
+        host.AddHeader("host".GetByteString(), "example.test".GetByteString(), false);
+        Assert.IsTrue(host.SawHost);
+        Assert.IsTrue(host.IsFast(true));
+        Assert.IsFalse(host.IsFast(false));
+
+        var patch = new H2H1DecodedRequest();
+        patch.AddHeader(":method".GetByteString(), "PATCH".GetByteString(), false);
+        Assert.IsFalse(patch.IsFast(true));
+
+        var tunnel = new H2H1DecodedRequest();
+        tunnel.AddHeader(":method".GetByteString(), "CONNECT".GetByteString(), false);
+        tunnel.AddHeader(":protocol".GetByteString(), "websocket".GetByteString(), false);
+        Assert.AreEqual("websocket", tunnel.Protocol);
+        Assert.IsFalse(tunnel.IsFast(true));
+
+        var unknown = new H2H1DecodedRequest();
+        unknown.AddHeader(":foo".GetByteString(), "bar".GetByteString(), false);
+        Assert.IsTrue(unknown.RstReason!.Contains("not recognized", StringComparison.Ordinal));
+
+        var grown = new H2H1DecodedRequest();
+        grown.AddHeader(":method".GetByteString(), "PUT".GetByteString(), false);
+        var wide = new string('a', 200);
+        grown.AddHeader("x-one".GetByteString(), wide.GetByteString(), false);
+        grown.AddHeader("x-two".GetByteString(), wide.GetByteString(), false);
+        Assert.IsTrue(grown.LineLength > 256);
+        Assert.IsFalse(grown.IsFast(false));
+        grown.CopyHeaders(new HeaderCollection());
+
+        var body = new H2H1InboundBody(4);
+        Assert.IsTrue(body.TryAppend("ab"u8, false));
+        Assert.IsFalse(body.TryAppend("toolong"u8, true));
+        Assert.IsTrue(body.TryAppend("cd"u8, true));
+        var exact = new H2H1InboundBody(2);
+        Assert.IsFalse(exact.TryAppend("a"u8, true));
+        exact.Cancel();
+        exact.Return();
+        body.Return();
+    }
+
+    [TestMethod]
+    public void Eligibility_RejectsInterceptionPoliciesAndMiddleware()
+    {
+        var endPoint = ForwardEndPoint(9);
+        var continueServer = new ProxyServer { Enable100ContinueBehaviour = true };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(continueServer, endPoint));
+        var auth = new ProxyServer { EnableWinAuth = true };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(auth, endPoint));
+        var custom = new ProxyServer { GetCustomUpStreamProxyFunc = _ => Task.FromResult<IExternalProxy?>(null) };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(custom, endPoint));
+        var compressed = new ProxyServer { ResponseCompression = new ResponseCompressionConfig { Enabled = true } };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(compressed, endPoint));
+        var inflate = new ProxyServer { RequestDecompression = new RequestDecompressionConfig { Enabled = true } };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(inflate, endPoint));
+        var contributor = new ProxyServer { ResponseHeaderContributor = _ => { } };
+        Assert.IsFalse(H2H1SessionlessFastPath.ConnectionEligible(contributor, endPoint));
+
+        Assert.IsFalse(Eligible(new ReverseProxyOptions
+        {
+            GlobalMiddleware = new IProxyMiddleware[] { new NopMiddleware() },
+        }));
+        Assert.IsFalse(Eligible(new ReverseProxyOptions
+        {
+            Middleware = new IProxyMiddleware[] { new NopMiddleware() },
+        }));
+        Assert.IsFalse(Eligible(new ReverseProxyOptions
+        {
+            Middleware = new IProxyMiddleware[] { new SessionMiddleware() },
+        }));
+        Assert.IsFalse(Eligible(PolicyOptions("extAuth")));
+        Assert.IsFalse(Eligible(PolicyOptions("connectionLimit")));
+    }
+
+    [TestMethod]
+    public async Task TryStart_RejectsBadBlocks_AndFallsBackWithoutASessionOnTheHotPath()
+    {
+        using var meter = EnableMetrics();
+        Assert.IsTrue(ProxyMetrics.RequestMetricsEnabled);
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 101 Switching Protocols\r\nConnection: close\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nab");
+        origin.Start();
+
+        await using var harness = FastHarness.Start(origin.Port);
+        Assert.IsNull(harness.Try(GetBlock(), 1, true, isClient: false));
+
+        var tiny = new Decoder(1, 4096);
+        var tooLarge = harness.Try(GetBlock(), 1, true, tiny);
+        Assert.IsNotNull(tooLarge);
+        await tooLarge!;
+
+        await Assert.ThrowsExceptionAsync<IOException>(() => harness.Try(new byte[] { 0x80 }, 1, true)!);
+
+        var noMethod = harness.Try(Encode((":path", "/")), 1, true);
+        Assert.IsNotNull(noMethod);
+        await noMethod!;
+
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => harness.Try(GetBlock(), 2, true)!);
+
+        harness.State.ServerGoingAway = true;
+        harness.State.ServerLastStreamId = 0;
+        var refused = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(refused);
+        await refused!;
+        harness.State.ServerGoingAway = false;
+
+        var forbidden = harness.Try(Encode((":method", "GET"), (":path", "/"), (":scheme", "https"), ("connection", "close")), 3, true);
+        Assert.IsNotNull(forbidden);
+        await forbidden!;
+
+        var posted = harness.Try(Encode((":method", "POST"), (":path", "/"), (":scheme", "https"), ("content-length", "4")), 5, true);
+        Assert.IsNotNull(posted);
+        await posted!;
+
+        harness.State.Http2RelayValidation = PolicyMode.Observe;
+        var observed = harness.Try(Encode((":method", "PATCH"), (":path", "/z"), (":scheme", "https"), ("x-a", "b")), 7, true);
+        Assert.IsNotNull(observed);
+        await observed!;
+        harness.State.Http2RelayValidation = PolicyMode.Enforce;
+
+        var tunnel = harness.Try(Encode((":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":path", "/")), 9, true);
+        Assert.IsNotNull(tunnel);
+        await tunnel!;
+
+        await harness.Try(GetBlock(), 11, true)!;
+        await harness.Try(GetBlock(), 13, true)!;
+        await harness.Try(GetBlock(), 15, true)!;
+        await harness.Try(GetBlock(), 17, true)!;
+
+        var first = harness.State.RegisterSessionless(31);
+        var again = harness.State.RegisterSessionless(31);
+        Assert.AreSame(first, again);
+    }
+
+    private static bool Eligible(ReverseProxyOptions options)
+    {
+        var server = new ProxyServer { ReverseProxy = options };
+        return H2H1SessionlessFastPath.ConnectionEligible(server, ForwardEndPoint(9));
+    }
+
+    private static ReverseProxyOptions PolicyOptions(string kind) => new()
+    {
+        Policies = new[] { new RoutePolicyConfig { Name = "p", Kind = kind, Limit = 1 } },
+        Routes = new[]
+        {
+            new RouteConfig
+            {
+                Id = "r",
+                ClusterId = "c",
+                Match = new RouteMatch { Path = "/" },
+                Policies = new[] { "p" },
+            },
+        },
+    };
+
+    private static TransparentProxyEndPoint ForwardEndPoint(int port) => new(IPAddress.Loopback, 0, true)
+    {
+        ForwardHost = "127.0.0.1",
+        ForwardPort = port,
+        ForwardCleartext = true,
+    };
+
+    private static byte[] GetBlock() => Encode((":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "localhost"));
+
+    private static byte[] Encode(params (string Name, string Value)[] headers)
+    {
+        var encoder = new Encoder(4096);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        foreach (var header in headers)
+        {
+            encoder.EncodeHeader(writer, Encoding.ASCII.GetBytes(header.Name), Encoding.ASCII.GetBytes(header.Value),
+                false, HpackUtil.IndexType.None, true);
+        }
+
+        writer.Flush();
+        return stream.ToArray();
+    }
+
+    private static MeterListener EnableMetrics()
+    {
+        var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == ProxyMetrics.MeterName)
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) => { });
+        listener.Start();
+        return listener;
+    }
+
+    private static Task<H2H1HpackResponseReader.HeaderRead> ReadAsync(string message, int slice = int.MaxValue) =>
+        ReadAsync(message, default, slice);
+
+    private static async Task<H2H1HpackResponseReader.HeaderRead> ReadAsync(string message, HeaderWirePatch patch, int slice = int.MaxValue)
+    {
+        var bytes = Encoding.ASCII.GetBytes(message);
+        await using var stream = new HttpStream(new ProxyServer(), new SliceStream(bytes, slice),
+            new DefaultBufferPool(), CancellationToken.None);
+        return await H2H1HpackResponseReader.ReadHeadersAsync(stream, patch, CancellationToken.None);
+    }
+
+    private static List<(string Name, string Value)> Decode(H2H1HpackResponseReader.HeaderRead read)
+    {
+        var decoder = new Decoder(64 * 1024, 4096);
+        var listener = new Listener();
+        decoder.Decode(read.Hpack.AsSpan(0, read.HpackLength), listener);
+        Assert.IsFalse(decoder.EndHeaderBlock());
+        return listener.Headers;
+    }
+
+    private static string Value(List<(string Name, string Value)> headers, string name)
+    {
+        foreach (var header in headers)
+        {
+            if (header.Name == name)
+                return header.Value;
+        }
+
+        Assert.Fail("Missing header " + name);
+        return string.Empty;
+    }
+
+    private static bool ContainsName(List<(string Name, string Value)> headers, string name)
+    {
+        foreach (var header in headers)
+        {
+            if (string.Equals(header.Name, name, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    private sealed class Listener : IHeaderListener
+    {
+        public List<(string Name, string Value)> Headers { get; } = new();
+
+        public void AddHeader(ByteString name, ByteString value, bool sensitive) =>
+            Headers.Add((Encoding.ASCII.GetString(name.Span), Encoding.ASCII.GetString(value.Span)));
+
+        public void AddHeader(HttpHeader header, bool sensitive) =>
+            Headers.Add((header.Name, header.Value));
+    }
+
+    private sealed class SliceStream : Stream
+    {
+        private readonly byte[] _data;
+        private readonly int _slice;
+        private int _pos;
+
+        public SliceStream(byte[] data, int slice)
+        {
+            _data = data;
+            _slice = slice;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _data.Length;
+        public override long Position { get => _pos; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_pos >= _data.Length)
+                return 0;
+            var n = Math.Min(count, Math.Min(_slice, _data.Length - _pos));
+            Buffer.BlockCopy(_data, _pos, buffer, offset, n);
+            _pos += n;
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class FastHarness : IAsyncDisposable
+    {
+        private readonly ProxyServer _proxy;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Http2FrameWriter _writer;
+        public Http2ConnectionState State { get; }
+
+        private FastHarness(ProxyServer proxy, Http2ConnectionState state, Http2FrameWriter writer)
+        {
+            _proxy = proxy;
+            State = state;
+            _writer = writer;
+        }
+
+        public static FastHarness Start(int port)
+        {
+            var proxy = new ProxyServer();
+            var endPoint = ForwardEndPoint(port);
+            var connection = new QuicClientConnection(
+                proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+            var cts = new CancellationTokenSource();
+            var clientStream = new HttpClientStream(proxy, connection, Stream.Null, proxy.BufferPool, cts.Token);
+            var context = H2H1SessionlessFastPath.CreateContext(proxy, endPoint, clientStream, "127.0.0.1", port, null, null);
+            var state = new Http2ConnectionState(1, cts);
+            state.SessionlessH2H1 = context;
+            var writer = new Http2FrameWriter(Stream.Null);
+            state.ClientFrameWriter = writer;
+            return new FastHarness(proxy, state, writer);
+        }
+
+        public Task? Try(byte[] block, int streamId, bool endStream, Decoder? decoder = null, bool isClient = true)
+        {
+            decoder ??= new Decoder(64 * 1024, 4096);
+            return H2H1SessionlessFastPath.TryStart(
+                State, Stream.Null, new NullOriginStream(_cts.Token), isClient, _cts.Token, decoder, NullLogger.Instance,
+                new ConcurrentDictionary<int, byte>(),
+                () => new SessionEventArgs(_proxy, State.SessionlessH2H1!.EndPoint, State.SessionlessH2H1.ClientStream, null, _cts),
+                (_, _) => Task.CompletedTask,
+                false, streamId, block, endStream, null);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _writer.DisposeAsync();
+            _cts.Dispose();
+            _proxy.Dispose();
+        }
+    }
+
+    private sealed class ScriptedOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly ConcurrentQueue<byte[]> _responses = new();
+        private CancellationTokenSource? _cts;
+        private Task? _loop;
+        public int Port { get; private set; }
+
+        public void Enqueue(string response) => _responses.Enqueue(Encoding.ASCII.GetBytes(response));
+
+        public void Start()
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _cts = new CancellationTokenSource();
+            _loop = AcceptAsync(_cts.Token);
+        }
+
+        private async Task AcceptAsync(CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(token);
+                }
+                catch (Exception) when (token.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                using (client)
+                using (var stream = client.GetStream())
+                {
+                    var buffer = new byte[4096];
+                    var got = 0;
+                    while (true)
+                    {
+                        var n = await stream.ReadAsync(buffer.AsMemory(got), token);
+                        if (n == 0)
+                            break;
+                        got += n;
+                        if (Encoding.ASCII.GetString(buffer, 0, got).Contains("\r\n\r\n", StringComparison.Ordinal))
+                            break;
+                    }
+
+                    if (_responses.TryDequeue(out var response))
+                        await stream.WriteAsync(response, token);
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts?.Cancel();
+            _listener.Stop();
+            if (_loop != null)
+            {
+                try { await _loop; }
+                catch (OperationCanceledException) { }
+            }
+
+            _cts?.Dispose();
+        }
+    }
+
+    private sealed class NopMiddleware : IProxyMiddleware
+    {
+        public ValueTask InvokeAsync(ProxyMiddlewareContext context, ProxyMiddlewareDelegate next, CancellationToken cancellationToken) =>
+            ValueTask.CompletedTask;
+    }
+
+    private sealed class SessionMiddleware : IProxyMiddleware, IRequiresSessionPathMiddleware
+    {
+        public ValueTask InvokeAsync(ProxyMiddlewareContext context, ProxyMiddlewareDelegate next, CancellationToken cancellationToken) =>
+            ValueTask.CompletedTask;
+    }
+}

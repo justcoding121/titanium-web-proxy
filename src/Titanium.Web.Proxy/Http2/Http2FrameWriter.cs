@@ -90,6 +90,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    ///     Copies two already-framed spans into one rented buffer and enqueues that buffer once,
+    ///     so HEADERS and DATA cannot race each other onto the socket.
+    /// </summary>
+    public void EnqueueCopiedPair(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
+    {
+        var length = first.Length + second.Length;
+        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+        first.CopyTo(rented);
+        second.CopyTo(rented.AsSpan(first.Length));
+        EnqueueRented(rented, length);
+    }
+
     private void ObserveWatermarkCrossing(int depth)
     {
         // Sparse: only the first crossing of each tier per writer lifetime.
