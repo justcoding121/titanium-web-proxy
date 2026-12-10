@@ -25,6 +25,24 @@ namespace Titanium.Web.Proxy;
 
 public partial class ProxyServer
 {
+    private readonly record struct TlsTerminateHop
+    {
+        internal readonly string Route;
+        internal readonly string Result;
+        internal readonly long BytesIn;
+        internal readonly long BytesOut;
+        internal readonly StreamFilterChain? Filters;
+
+        internal TlsTerminateHop(string route, string result, long bytesIn, long bytesOut, StreamFilterChain? filters)
+        {
+            Route = route;
+            Result = result;
+            BytesIn = bytesIn;
+            BytesOut = bytesOut;
+            Filters = filters;
+        }
+    }
+
     private async Task HandleTlsTerminateClientAsync(
         Socket client,
         TransparentBaseProxyEndPoint endPoint,
@@ -56,102 +74,20 @@ public partial class ProxyServer
                     return;
                 }
 
-                var serverName = managed.TargetHostName;
-                string? clusterId = null;
-                if (endPoint.PassthroughTable?.Match(serverName) is { } matched)
-                {
-                    clusterId = matched.ClusterId;
-                    route = matched.ServerName;
-                }
-                else if (!string.IsNullOrEmpty(endPoint.PassthroughDefaultClusterId))
-                {
-                    clusterId = endPoint.PassthroughDefaultClusterId;
-                    route = "default";
-                }
-
-                if (endPoint.StreamFilters is { } streamFilters)
-                {
-                    filters = StreamFilterChain.Create(streamFilters, client, serverName, clusterId);
-                    var accepted = await filters.OnNewConnectionAsync(cancellationToken).ConfigureAwait(false);
-                    if (accepted.Action == ScriptAction.Deny)
-                    {
-                        route = "filter";
-                        result = "denied";
-                        return;
-                    }
-
-                    if (accepted.ClusterId is { } chosenCluster)
-                    {
-                        clusterId = chosenCluster;
-                        route = "script";
-                    }
-                }
-
-                if (clusterId is null)
-                {
-                    route = "none";
-                    result = "no_route";
-                    return;
-                }
-
-                var relayOptions = CreatePassthroughOptions(client, endPoint);
-                relayOptions.Filters = filters;
-                relayOptions.HalfCloseGrace = TimeSpan.FromSeconds(5);
-                (bytesIn, bytesOut, result) = await RelayTlsTerminateToClusterAsync(
-                    client, managed, clusterId, relayOptions, cancellationToken).ConfigureAwait(false);
+                TlsTerminateHop hop = await RelayRoutedTlsAsync(client, managed, endPoint, managed.TargetHostName, cancellationToken).ConfigureAwait(false);
+                CopyHop(in hop, ref route, ref result, ref bytesIn, ref bytesOut, ref filters);
             }
             else
             {
-            await using var clientTls = new SslStream(networkStream, leaveInnerStreamOpen: false);
-            if (!await TryAuthenticateInboundTlsAsync(clientTls, endPoint, cancellationToken).ConfigureAwait(false))
-            {
-                result = "handshake_failed";
-                return;
-            }
-
-            var serverName = clientTls.TargetHostName;
-            string? clusterId = null;
-            if (endPoint.PassthroughTable?.Match(serverName) is { } matched)
-            {
-                clusterId = matched.ClusterId;
-                route = matched.ServerName;
-            }
-            else if (!string.IsNullOrEmpty(endPoint.PassthroughDefaultClusterId))
-            {
-                clusterId = endPoint.PassthroughDefaultClusterId;
-                route = "default";
-            }
-
-            if (endPoint.StreamFilters is { } streamFilters)
-            {
-                filters = StreamFilterChain.Create(streamFilters, client, serverName, clusterId);
-                var accepted = await filters.OnNewConnectionAsync(cancellationToken).ConfigureAwait(false);
-                if (accepted.Action == ScriptAction.Deny)
+                await using var clientTls = new SslStream(networkStream, leaveInnerStreamOpen: false);
+                if (!await TryAuthenticateInboundTlsAsync(clientTls, endPoint, cancellationToken).ConfigureAwait(false))
                 {
-                    route = "filter";
-                    result = "denied";
+                    result = "handshake_failed";
                     return;
                 }
 
-                if (accepted.ClusterId is { } chosenCluster)
-                {
-                    clusterId = chosenCluster;
-                    route = "script";
-                }
-            }
-
-            if (clusterId is null)
-            {
-                route = "none";
-                result = "no_route";
-                return;
-            }
-
-            var relayOptions = CreatePassthroughOptions(client, endPoint);
-            relayOptions.Filters = filters;
-            relayOptions.HalfCloseGrace = TimeSpan.FromSeconds(5);
-            (bytesIn, bytesOut, result) = await RelayTlsTerminateToClusterAsync(
-                client, clientTls, clusterId, relayOptions, cancellationToken).ConfigureAwait(false);
+                TlsTerminateHop hop = await RelayRoutedTlsAsync(client, clientTls, endPoint, clientTls.TargetHostName, cancellationToken).ConfigureAwait(false);
+                CopyHop(in hop, ref route, ref result, ref bytesIn, ref bytesOut, ref filters);
             }
         }
         catch (OperationCanceledException)
@@ -179,6 +115,78 @@ public partial class ProxyServer
             ReleaseClientConnection(endPoint);
             ProxyMetrics.RecordPassthrough(route, result, bytesIn, bytesOut);
         }
+    }
+
+    private static void CopyHop(
+        in TlsTerminateHop hop,
+        ref string route,
+        ref string result,
+        ref long bytesIn,
+        ref long bytesOut,
+        ref StreamFilterChain? filters)
+    {
+        route = hop.Route;
+        bytesIn = hop.BytesIn;
+        bytesOut = hop.BytesOut;
+        filters = hop.Filters;
+        if (!string.Equals(hop.Result, result, StringComparison.Ordinal))
+        {
+            result = hop.Result;
+        }
+    }
+
+    private async Task<TlsTerminateHop> RelayRoutedTlsAsync(
+        Socket client,
+        Stream plaintext,
+        TransparentBaseProxyEndPoint endPoint,
+        string serverName,
+        CancellationToken cancellationToken)
+    {
+        string route;
+        string? clusterId = null;
+        StreamFilterChain? filters = null;
+        if (endPoint.PassthroughTable?.Match(serverName) is { } matched)
+        {
+            clusterId = matched.ClusterId;
+            route = matched.ServerName;
+        }
+        else if (!string.IsNullOrEmpty(endPoint.PassthroughDefaultClusterId))
+        {
+            clusterId = endPoint.PassthroughDefaultClusterId;
+            route = "default";
+        }
+        else
+        {
+            route = "tls-terminate";
+        }
+
+        if (endPoint.StreamFilters is { } streamFilters)
+        {
+            filters = StreamFilterChain.Create(streamFilters, client, serverName, clusterId);
+            var accepted = await filters.OnNewConnectionAsync(cancellationToken).ConfigureAwait(false);
+            if (accepted.Action == ScriptAction.Deny)
+            {
+                return new TlsTerminateHop("filter", "denied", 0, 0, filters);
+            }
+
+            if (accepted.ClusterId is { } chosenCluster)
+            {
+                clusterId = chosenCluster;
+                route = "script";
+            }
+        }
+
+        if (clusterId is null)
+        {
+            return new TlsTerminateHop("none", "no_route", 0, 0, filters);
+        }
+
+        var relayOptions = CreatePassthroughOptions(client, endPoint);
+        relayOptions.Filters = filters;
+        relayOptions.HalfCloseGrace = TimeSpan.FromSeconds(5);
+        (long bytesIn, long bytesOut, string result) = await RelayTlsTerminateToClusterAsync(
+            client, plaintext, clusterId, relayOptions, cancellationToken).ConfigureAwait(false);
+        return new TlsTerminateHop(route, result, bytesIn, bytesOut, filters);
     }
 
     private static bool TryEnterTlsHandshake(TransparentBaseProxyEndPoint endPoint, out SemaphoreSlim gate)

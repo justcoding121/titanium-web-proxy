@@ -1380,72 +1380,90 @@ internal sealed class QuicFlow
 
     private bool TryAllocate(bool unidirectional, bool local, out ulong id)
     {
-        ulong next;
-        ulong limit;
-        if (unidirectional)
-        {
-            next = local ? _nextLocalUni : _nextRemoteUni;
-            limit = local ? _peerMaxUni : _localMaxUni;
-        }
-        else
-        {
-            next = local ? _nextLocalBidi : _nextRemoteBidi;
-            limit = local ? _peerMaxBidi : _localMaxBidi;
-        }
+        ReadStreamCursor(unidirectional, local, out ulong next, out ulong limit);
         if (next >= limit)
         {
             id = 0;
             return false;
         }
 
-        int low;
-        if (unidirectional)
-        {
-            if (local)
-            {
-                low = _client ? 2 : 3;
-            }
-            else
-            {
-                low = _client ? 3 : 2;
-            }
-        }
-        else if (local)
-        {
-            low = _client ? 0 : 1;
-        }
-        else
-        {
-            low = _client ? 1 : 0;
-        }
-        id = (next << 2) | (uint)low;
+        id = (next << 2) | (uint)StreamIdLowBits(unidirectional, local);
         Open(id);
-        if (unidirectional)
-        {
-            if (local)
-            {
-                _nextLocalUni = next + 1;
-            }
-            else
-            {
-                _nextRemoteUni = next + 1;
-            }
-        }
-        else if (local)
-        {
-            _nextLocalBidi = next + 1;
-        }
-        else
-        {
-            _nextRemoteBidi = next + 1;
-        }
-
+        CommitStreamCursor(unidirectional, local, next);
         return true;
     }
 
-    // initial_max_streams_* limits streams this endpoint has not opened yet. A stream already
-    // in the map was opened by us or by the peer, and an HTTP/3 client advertises zero inbound
-    // bidirectional streams while still accepting the response on the request stream it opened.
+    private void ReadStreamCursor(bool unidirectional, bool local, out ulong next, out ulong limit)
+    {
+        if (unidirectional && local)
+        {
+            next = _nextLocalUni;
+            limit = _peerMaxUni;
+            return;
+        }
+
+        if (unidirectional)
+        {
+            next = _nextRemoteUni;
+            limit = _localMaxUni;
+            return;
+        }
+
+        if (local)
+        {
+            next = _nextLocalBidi;
+            limit = _peerMaxBidi;
+            return;
+        }
+
+        next = _nextRemoteBidi;
+        limit = _localMaxBidi;
+    }
+
+    private int StreamIdLowBits(bool unidirectional, bool local)
+    {
+        if (unidirectional && local)
+        {
+            return _client ? 2 : 3;
+        }
+
+        if (unidirectional)
+        {
+            return _client ? 3 : 2;
+        }
+
+        if (local)
+        {
+            return _client ? 0 : 1;
+        }
+
+        return _client ? 1 : 0;
+    }
+
+    private void CommitStreamCursor(bool unidirectional, bool local, ulong next)
+    {
+        ulong updated = next + 1;
+        if (unidirectional && local)
+        {
+            _nextLocalUni = updated;
+            return;
+        }
+
+        if (unidirectional)
+        {
+            _nextRemoteUni = updated;
+            return;
+        }
+
+        if (local)
+        {
+            _nextLocalBidi = updated;
+            return;
+        }
+
+        _nextRemoteBidi = updated;
+    }
+
     private bool CanSend(ulong streamId)
     {
         if (_streams.ContainsKey(streamId))

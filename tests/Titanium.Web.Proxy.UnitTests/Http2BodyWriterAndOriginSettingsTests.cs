@@ -428,11 +428,11 @@ public class Http2BodyWriterAndOriginSettingsTests
 
     private static void WriteHuffmanString(BinaryWriter writer, byte[] data)
     {
-        var huffLen = HuffmanEncoder.Instance.GetEncodedLength(new ByteString(data));
+        var huffLen = HuffmanEncoder.GetEncodedLength(new ByteString(data));
         // length prefix with H bit set; for short lengths (<127) one byte: 0x80 | len
         Assert.IsTrue(huffLen < 127);
         writer.Write((byte)(0x80 | huffLen));
-        HuffmanEncoder.Instance.Encode(writer, new ByteString(data));
+        HuffmanEncoder.Encode(writer, new ByteString(data));
     }
 
     private static ByteString Bs(string s) => new(Encoding.ASCII.GetBytes(s));

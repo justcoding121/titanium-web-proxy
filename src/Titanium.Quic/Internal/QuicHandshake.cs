@@ -746,152 +746,192 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         while (_hasPath && !datagram.IsEmpty && !IsClosed && _engine is not null)
         {
-            if (_client && datagram[0] == 0xF0)
-            {
-                AcceptRetry(datagram);
-                return;
-            }
-
-            if (!TryLocate(datagram, out PacketLocation located))
-            {
-                if (_ids.MatchesReset(datagram))
-                {
-                    DrainReset();
-                }
-
-                return;
-            }
-
-            QuicPacketKind kind = located.Kind;
-            int packetLength = located.PacketLength;
-            int packetNumberOffset = located.PacketNumberOffset;
-            int sourceOffset = located.SourceOffset;
-            int sourceLength = located.SourceLength;
-            int tokenOffset = located.TokenOffset;
-            int tokenLength = located.TokenLength;
-
-            // The packet is opened straight from the caller's datagram: only its header is copied, and the plaintext goes to a buffer this core owns.
-            byte[] plain = OpenPlain(packetLength);
-            bool opened = false;
-            int plainLength = 0;
-            if (!TryOpen(kind, datagram[..packetLength], packetNumberOffset, plain, out ulong packetNumber, out plainLength))
-                {
-                    if (_openError != 0)
-                    {
-                        MarkClosed(_openError, send: true);
-                        return;
-                    }
-
-                    if (packetLength < datagram.Length)
-                    {
-                        datagram = datagram[packetLength..];
-                        continue;
-                    }
-
-                    if (_ids.MatchesReset(datagram))
-                    {
-                        DrainReset();
-                    }
-
-                    return;
-                }
-
-                opened = true;
-                if (kind == QuicPacketKind.Initial && _peerSourceId is null)
-                {
-                    _peerSourceId = datagram.Slice(sourceOffset, sourceLength).ToArray();
-                    _ids.AddPeer(_peerSourceId);
-                }
-
-                if (kind == QuicPacketKind.Initial && _retryArmed && tokenLength == 0)
-                {
-                    SendRetry();
-                    return;
-                }
-
-                if (kind == QuicPacketKind.Initial && _expectedRetryToken is not null)
-                {
-                    ReadOnlySpan<byte> token = datagram.Slice(tokenOffset, tokenLength);
-                    if (token.Length != _expectedRetryToken.Length || !CryptographicOperations.FixedTimeEquals(token, _expectedRetryToken))
-                    {
-                        return;
-                    }
-
-                    ReceivedInitialToken = token.ToArray();
-                    _expectedRetryToken = null;
-                }
-
-                if (kind == QuicPacketKind.Initial && !_sawInitialPath)
-                {
-                    _initialPath = _path;
-                    _sawInitialPath = true;
-                }
-
-                if (kind == QuicPacketKind.Handshake || (kind == QuicPacketKind.OneRtt && _sawInitialPath && _path.Equals(_initialPath)))
-                {
-                    MarkAddressValidated(_path);
-                }
-
-                // Acknowledging 1-RTT before the handshake finishes lets the peer drop handshake
-                // keys and stop resending the packet that would complete this handshake.
-                if (kind == QuicPacketKind.ZeroRtt)
-                {
-                    TakePayload(kind, plain.AsSpan(0, plainLength));
-                    if (!IsClosed)
-                    {
-                        NotePeerPacket();
-                    }
-
-                    if (!opened || packetLength >= datagram.Length)
-                    {
-                        return;
-                    }
-
-                    datagram = datagram[packetLength..];
-                    continue;
-                }
-
-                bool hold = kind == QuicPacketKind.OneRtt && !HandshakeComplete;
-                if (hold && _heldApplication.Count >= HeldApplicationLimit)
-                {
-                    if (!IsClosed)
-                    {
-                        NotePeerPacket();
-                    }
-                }
-                else
-                {
-                    ulong? previousLargest = Acks(kind).Largest;
-                    bool inOrder = previousLargest is null ? packetNumber == 0 : packetNumber == previousLargest.Value + 1;
-                    bool newLargest = previousLargest is null || packetNumber > previousLargest.Value;
-                    Acks(kind).Accept(packetNumber);
-                    if (hold)
-                    {
-                        var saved = new byte[plainLength];
-                        plain.AsSpan(0, plainLength).CopyTo(saved);
-                        _heldApplication.Add(new HeldApplication(packetNumber, saved));
-                    }
-                    else
-                    {
-                        bool eliciting = TakePayload(kind, plain.AsSpan(0, plainLength));
-                        if (eliciting && !IsClosed)
-                        {
-                            AcknowledgeEliciting(kind, inOrder, newLargest);
-                        }
-                    }
-
-                    if (!IsClosed)
-                    {
-                        NotePeerPacket();
-                    }
-                }
-
-            if (!opened || packetLength >= datagram.Length)
+            int consumed = AcceptLocated(datagram);
+            if (consumed < 0)
             {
                 return;
             }
 
-            datagram = datagram[packetLength..];
+            datagram = datagram[consumed..];
+        }
+    }
+
+    private int AcceptLocated(ReadOnlySpan<byte> datagram)
+    {
+        if (_client && datagram[0] == 0xF0)
+        {
+            AcceptRetry(datagram);
+            return -1;
+        }
+
+        if (!TryLocate(datagram, out PacketLocation located))
+        {
+            if (_ids.MatchesReset(datagram))
+            {
+                DrainReset();
+            }
+
+            return -1;
+        }
+
+        return OpenAndTake(datagram, located);
+    }
+
+    private int OpenAndTake(ReadOnlySpan<byte> datagram, PacketLocation located)
+    {
+        QuicPacketKind kind = located.Kind;
+        int packetLength = located.PacketLength;
+        byte[] plain = OpenPlain(packetLength);
+        if (!TryOpen(kind, datagram[..packetLength], located.PacketNumberOffset, plain, out ulong packetNumber, out int plainLength))
+        {
+            return RejectUnopened(datagram, packetLength);
+        }
+
+        if (StopForInitialToken(datagram, kind, located))
+        {
+            return -1;
+        }
+
+        if (kind == QuicPacketKind.Handshake || (kind == QuicPacketKind.OneRtt && _sawInitialPath && _path.Equals(_initialPath)))
+        {
+            MarkAddressValidated(_path);
+        }
+
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return TakeZeroRtt(datagram, packetLength, plain, plainLength);
+        }
+
+        TakeOrHold(kind, packetNumber, plain, plainLength);
+        if (packetLength >= datagram.Length)
+        {
+            return -1;
+        }
+
+        return packetLength;
+    }
+
+    private int RejectUnopened(ReadOnlySpan<byte> datagram, int packetLength)
+    {
+        if (_openError != 0)
+        {
+            MarkClosed(_openError, send: true);
+            return -1;
+        }
+
+        if (packetLength < datagram.Length)
+        {
+            return packetLength;
+        }
+
+        if (_ids.MatchesReset(datagram))
+        {
+            DrainReset();
+        }
+
+        return -1;
+    }
+
+    private bool StopForInitialToken(ReadOnlySpan<byte> datagram, QuicPacketKind kind, PacketLocation located)
+    {
+        if (kind == QuicPacketKind.Initial && _peerSourceId is null)
+        {
+            _peerSourceId = datagram.Slice(located.SourceOffset, located.SourceLength).ToArray();
+            _ids.AddPeer(_peerSourceId);
+        }
+
+        if (kind == QuicPacketKind.Initial && _retryArmed && located.TokenLength == 0)
+        {
+            SendRetry();
+            return true;
+        }
+
+        if (!AcceptInitialToken(datagram, kind, located))
+        {
+            return true;
+        }
+
+        if (kind == QuicPacketKind.Initial && !_sawInitialPath)
+        {
+            _initialPath = _path;
+            _sawInitialPath = true;
+        }
+
+        return false;
+    }
+
+    private bool AcceptInitialToken(ReadOnlySpan<byte> datagram, QuicPacketKind kind, PacketLocation located)
+    {
+        if (kind != QuicPacketKind.Initial || _expectedRetryToken is null)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> token = datagram.Slice(located.TokenOffset, located.TokenLength);
+        if (token.Length != _expectedRetryToken.Length || !CryptographicOperations.FixedTimeEquals(token, _expectedRetryToken))
+        {
+            return false;
+        }
+
+        ReceivedInitialToken = token.ToArray();
+        _expectedRetryToken = null;
+        return true;
+    }
+
+    private int TakeZeroRtt(ReadOnlySpan<byte> datagram, int packetLength, byte[] plain, int plainLength)
+    {
+        TakePayload(QuicPacketKind.ZeroRtt, plain.AsSpan(0, plainLength));
+        if (!IsClosed)
+        {
+            NotePeerPacket();
+        }
+
+        if (packetLength >= datagram.Length)
+        {
+            return -1;
+        }
+
+        return packetLength;
+    }
+
+    private void TakeOrHold(QuicPacketKind kind, ulong packetNumber, byte[] plain, int plainLength)
+    {
+        bool hold = kind == QuicPacketKind.OneRtt && !HandshakeComplete;
+        if (hold && _heldApplication.Count >= HeldApplicationLimit)
+        {
+            if (!IsClosed)
+            {
+                NotePeerPacket();
+            }
+
+            return;
+        }
+
+        AcceptPacketPayload(kind, packetNumber, plain, plainLength, hold);
+        if (!IsClosed)
+        {
+            NotePeerPacket();
+        }
+    }
+
+    private void AcceptPacketPayload(QuicPacketKind kind, ulong packetNumber, byte[] plain, int plainLength, bool hold)
+    {
+        ulong? previousLargest = Acks(kind).Largest;
+        bool inOrder = previousLargest is null ? packetNumber == 0 : packetNumber == previousLargest.Value + 1;
+        bool newLargest = previousLargest is null || packetNumber > previousLargest.Value;
+        Acks(kind).Accept(packetNumber);
+        if (hold)
+        {
+            var saved = new byte[plainLength];
+            plain.AsSpan(0, plainLength).CopyTo(saved);
+            _heldApplication.Add(new HeldApplication(packetNumber, saved));
+            return;
+        }
+
+        bool eliciting = TakePayload(kind, plain.AsSpan(0, plainLength));
+        if (eliciting && !IsClosed)
+        {
+            AcknowledgeEliciting(kind, inOrder, newLargest);
         }
     }
 
@@ -1146,196 +1186,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 eliciting = true;
             }
 
-            if (frame.Kind == QuicFrameKind.Ack)
-            {
-                TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
-                if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
-                {
-                    MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
-                    return false;
-                }
-
-                if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
-                {
-                    _keys.ObserveAcknowledgement(_now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.CurrentProbeTimeout());
-                }
-
-                ObservePathMtu();
-                foreach (QuicRetransmit item in _loss.Pending)
-                {
-                    Retransmit(item.Kind, item.Payload, item.Length);
-                }
-
-                _loss.Pending.Clear();
-                StageReady();
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.ConnectionClose)
-            {
-                // An application close is how a finished transfer ends. Keepalives after it
-                // are undecryptable on the next connection that reuses an empty connection id.
-                NotePeerClose(frame);
-                MarkClosed(frame.ErrorCode, send: false);
-                return false;
-            }
-
-            if (frame.Kind == QuicFrameKind.Stream)
-            {
-                if (kind == QuicPacketKind.ZeroRtt)
-                {
-                    _zeroRttBytes += frame.Data.Length;
-                    if (_engine is not null && (ulong)_zeroRttBytes > _engine.AcceptedMaxEarlyData)
-                    {
-                        MarkClosed(CryptoError(10), send: true);
-                        return false;
-                    }
-                }
-
-                if (!_flow.AcceptStream(frame.StreamId, frame.Offset, frame.Data, out ulong error, frame.Fin))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                ReceivedStreamByte ??= _flow.FirstDelivered;
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.ResetStream)
-            {
-                if (!_flow.NoteReset(frame.StreamId, frame.Limit, frame.ErrorCode, out ulong error))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.StopSending)
-            {
-                long appError = frame.ErrorCode > long.MaxValue ? 0 : (long)frame.ErrorCode;
-                if (!_flow.NoteStopSending(frame.StreamId, appError, out ulong error))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                // RFC 9000 section 3.5: STOP_SENDING asks us to abandon the send side. MsQuic does not
-                // finish QuicStream.DisposeAsync until that RESET_STREAM arrives (RemoteCloseAcked), so a
-                // peer that aborts its read after a successful response waits forever if we only ACK.
-                if (_flow.TryAbandonSend(frame.StreamId, out ulong finalSize))
-                {
-                    ResetStream(frame.StreamId, appError, finalSize);
-                }
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.MaxData)
-            {
-                _flow.RaiseSend(frame.Limit, null, null);
-                StageReady();
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.MaxStreamData)
-            {
-                if (!_flow.RaiseSend(null, frame.StreamId, frame.Limit))
-                {
-                    MarkClosed(QuicFlow.StreamStateError, send: true);
-                    return false;
-                }
-
-                StageReady();
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.MaxStreams)
-            {
-                if (!_flow.RaisePeerStreams(frame.Unidirectional, frame.Limit, out ulong error))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.NewConnectionId)
-            {
-                var retire = new List<ulong>();
-                if (!_ids.TryAddPeer(frame.Sequence, frame.RetirePriorTo, frame.Data, frame.Token, retire, out ulong error))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                foreach (ulong sequence in retire)
-                {
-                    StageRetire(sequence);
-                }
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.RetireConnectionId)
-            {
-                if (!_ids.TryRetire(frame.Sequence, out ulong error))
-                {
-                    MarkClosed(error, send: true);
-                    return false;
-                }
-
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.NewToken)
-            {
-                if (!_client)
-                {
-                    MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
-                    return false;
-                }
-
-                IssuedNewToken = frame.Data.ToArray();
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.HandshakeDone)
-            {
-                if (!_client)
-                {
-                    MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
-                    return false;
-                }
-
-                _loss.HandshakeConfirmed = true;
-                _loss.DiscardHandshake();
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.PathChallenge)
-            {
-                StagePathResponse(frame.Data);
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.PathResponse && MatchesChallenge(frame.Data))
-            {
-                MarkAddressValidated(_path);
-                continue;
-            }
-
-            if (frame.Kind == QuicFrameKind.Datagram)
-            {
-                MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
-                return false;
-            }
-
-            if (frame.Kind == QuicFrameKind.Crypto && !TakeCrypto(kind, frame.Offset, frame.Data))
+            if (!ApplyFrame(kind, in frame, ranges))
             {
                 return false;
             }
@@ -1351,27 +1202,222 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return eliciting;
     }
 
-    private bool TakeCrypto(QuicPacketKind kind, ulong offset, ReadOnlySpan<byte> data)
+    private bool ApplyFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
     {
-        if (kind == QuicPacketKind.OneRtt)
+        switch (frame.Kind)
         {
-            if (!_zeroRtt || _engine is null || offset != (ulong)_appCryptoReceived)
+            case QuicFrameKind.Ack:
+                return ApplyAckFrame(kind, in frame, ranges);
+            case QuicFrameKind.ConnectionClose:
+                NotePeerClose(frame);
+                MarkClosed(frame.ErrorCode, send: false);
+                return false;
+            case QuicFrameKind.Stream:
+                return ApplyStreamFrame(kind, in frame);
+            case QuicFrameKind.ResetStream:
+                return ApplyResetFrame(in frame);
+            case QuicFrameKind.StopSending:
+                return ApplyStopSendingFrame(in frame);
+            case QuicFrameKind.MaxData:
+                _flow.RaiseSend(frame.Limit, null, null);
+                StageReady();
+                return true;
+            case QuicFrameKind.MaxStreamData:
+                return ApplyMaxStreamDataFrame(in frame);
+            case QuicFrameKind.MaxStreams:
+                return ApplyMaxStreamsFrame(in frame);
+            case QuicFrameKind.NewConnectionId:
+                return ApplyNewConnectionIdFrame(in frame);
+            case QuicFrameKind.RetireConnectionId:
+                return ApplyRetireConnectionIdFrame(in frame);
+            case QuicFrameKind.NewToken:
+                return ApplyNewTokenFrame(in frame);
+            case QuicFrameKind.HandshakeDone:
+                return ApplyHandshakeDoneFrame();
+            case QuicFrameKind.PathChallenge:
+                StagePathResponse(frame.Data);
+                return true;
+            case QuicFrameKind.PathResponse:
+                return ApplyPathResponseFrame(in frame);
+            case QuicFrameKind.Datagram:
+                MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+                return false;
+            case QuicFrameKind.Crypto:
+                return TakeCrypto(kind, frame.Offset, frame.Data);
+            default:
+                return true;
+        }
+    }
+
+    private bool ApplyAckFrame(QuicPacketKind kind, in QuicFrame frame, Span<QuicAckRange> ranges)
+    {
+        TimeSpan delay = TimeSpan.FromTicks((long)frame.AckDelay * 80);
+        if (!_loss.OnAck(kind, frame.LargestAcknowledged, delay, ranges, frame.AckRangeCount, _now, IsPathValidated(_path)))
+        {
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+            return false;
+        }
+
+        if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
+        {
+            _keys.ObserveAcknowledgement(_now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.CurrentProbeTimeout());
+        }
+
+        ObservePathMtu();
+        foreach (QuicRetransmit item in _loss.Pending)
+        {
+            Retransmit(item.Kind, item.Payload, item.Length);
+        }
+
+        _loss.Pending.Clear();
+        StageReady();
+        return true;
+    }
+
+    private bool ApplyStreamFrame(QuicPacketKind kind, in QuicFrame frame)
+    {
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            _zeroRttBytes += frame.Data.Length;
+            if (_engine is not null && (ulong)_zeroRttBytes > _engine.AcceptedMaxEarlyData)
             {
                 MarkClosed(CryptoError(10), send: true);
                 return false;
             }
+        }
 
-            _appCryptoReceived += data.Length;
-            var application = new TlsOutput();
-            _engine.AdvanceDatagram(data, application);
-            if (_engine.State == TlsEngineState.Closed)
-            {
-                MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
-                return false;
-            }
+        if (!_flow.AcceptStream(frame.StreamId, frame.Offset, frame.Data, out ulong error, frame.Fin))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
 
-            Emit(application);
-            return true;
+        ReceivedStreamByte ??= _flow.FirstDelivered;
+        return true;
+    }
+
+    private bool ApplyResetFrame(in QuicFrame frame)
+    {
+        if (!_flow.NoteReset(frame.StreamId, frame.Limit, frame.ErrorCode, out ulong error))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ApplyStopSendingFrame(in QuicFrame frame)
+    {
+        long appError = frame.ErrorCode > long.MaxValue ? 0 : (long)frame.ErrorCode;
+        if (!_flow.NoteStopSending(frame.StreamId, appError, out ulong error))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
+
+        // RFC 9000 section 3.5: STOP_SENDING asks us to abandon the send side. MsQuic does not
+        // finish QuicStream.DisposeAsync until that RESET_STREAM arrives (RemoteCloseAcked), so a
+        // peer that aborts its read after a successful response waits forever if we only ACK.
+        if (_flow.TryAbandonSend(frame.StreamId, out ulong finalSize))
+        {
+            ResetStream(frame.StreamId, appError, finalSize);
+        }
+
+        return true;
+    }
+
+    private bool ApplyMaxStreamDataFrame(in QuicFrame frame)
+    {
+        if (!_flow.RaiseSend(null, frame.StreamId, frame.Limit))
+        {
+            MarkClosed(QuicFlow.StreamStateError, send: true);
+            return false;
+        }
+
+        StageReady();
+        return true;
+    }
+
+    private bool ApplyMaxStreamsFrame(in QuicFrame frame)
+    {
+        if (!_flow.RaisePeerStreams(frame.Unidirectional, frame.Limit, out ulong error))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ApplyNewConnectionIdFrame(in QuicFrame frame)
+    {
+        var retire = new List<ulong>();
+        if (!_ids.TryAddPeer(frame.Sequence, frame.RetirePriorTo, frame.Data, frame.Token, retire, out ulong error))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
+
+        foreach (ulong sequence in retire)
+        {
+            StageRetire(sequence);
+        }
+
+        return true;
+    }
+
+    private bool ApplyRetireConnectionIdFrame(in QuicFrame frame)
+    {
+        if (!_ids.TryRetire(frame.Sequence, out ulong error))
+        {
+            MarkClosed(error, send: true);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool ApplyNewTokenFrame(in QuicFrame frame)
+    {
+        if (!_client)
+        {
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+            return false;
+        }
+
+        IssuedNewToken = frame.Data.ToArray();
+        return true;
+    }
+
+    private bool ApplyHandshakeDoneFrame()
+    {
+        if (!_client)
+        {
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+            return false;
+        }
+
+        _loss.HandshakeConfirmed = true;
+        _loss.DiscardHandshake();
+        return true;
+    }
+
+    private bool ApplyPathResponseFrame(in QuicFrame frame)
+    {
+        if (MatchesChallenge(frame.Data))
+        {
+            MarkAddressValidated(_path);
+        }
+
+        return true;
+    }
+
+    private bool TakeCrypto(QuicPacketKind kind, ulong offset, ReadOnlySpan<byte> data)
+    {
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return TakeOneRttCrypto(offset, data);
         }
 
         if (kind is not (QuicPacketKind.Initial or QuicPacketKind.Handshake) || _engine is null)
@@ -1379,9 +1425,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return true;
         }
 
-        if (offset > (ulong)HandshakeFraming.DefaultMaxMessageBytes
-            || (ulong)data.Length > (ulong)HandshakeFraming.DefaultMaxMessageBytes
-            || offset + (ulong)data.Length > (ulong)HandshakeFraming.DefaultMaxMessageBytes)
+        if (CryptoExceedsLimit(offset, data.Length))
         {
             MarkClosed(QuicFlow.CryptoBufferExceeded, send: true);
             return false;
@@ -1398,8 +1442,41 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return true;
         }
 
+        return AdvanceHandshakeCrypto(ready);
+    }
+
+    private bool TakeOneRttCrypto(ulong offset, ReadOnlySpan<byte> data)
+    {
+        if (!_zeroRtt || _engine is null || offset != (ulong)_appCryptoReceived)
+        {
+            MarkClosed(CryptoError(10), send: true);
+            return false;
+        }
+
+        _appCryptoReceived += data.Length;
+        var application = new TlsOutput();
+        _engine.AdvanceDatagram(data, application);
+        if (_engine.State == TlsEngineState.Closed)
+        {
+            MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
+            return false;
+        }
+
+        Emit(application);
+        return true;
+    }
+
+    private static bool CryptoExceedsLimit(ulong offset, int length)
+    {
+        return offset > (ulong)HandshakeFraming.DefaultMaxMessageBytes
+            || (ulong)length > (ulong)HandshakeFraming.DefaultMaxMessageBytes
+            || offset + (ulong)length > (ulong)HandshakeFraming.DefaultMaxMessageBytes;
+    }
+
+    private bool AdvanceHandshakeCrypto(ReadOnlySpan<byte> ready)
+    {
         var output = new TlsOutput();
-        _engine.AdvanceDatagram(ready, output);
+        _engine!.AdvanceDatagram(ready, output);
         if (_engine.State == TlsEngineState.Closed)
         {
             MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
@@ -1410,39 +1487,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
         bool certificate = _engine.State == TlsEngineState.WaitCertificateDecision;
         if (hello || certificate)
         {
-            if (!AcceptParameters())
+            CryptoResume resume = ResumeHelloOrCertificate(hello, output);
+            if (resume == CryptoResume.Failed)
             {
                 return false;
             }
 
-            if (hello && _certificate is null)
+            if (resume == CryptoResume.Done)
             {
-                PendingHello = true;
                 return true;
-            }
-
-            if (hello)
-            {
-                _engine.Resume(_ => new TlsServerSelection
-                {
-                    Certificate = _certificate!,
-                    Tickets = _zeroRtt ? _tickets : null,
-                }, output);
-            }
-            else
-            {
-                // In-process cores pass no callback and accept the peer certificate, which is what the
-                // handshake tests rely on. ConnectAsync always installs one, including the SslStream
-                // default that rejects any policy error when the caller did not supply a callback.
-                bool accepted = !_client || _validateServerCertificate is null || AcceptServerCertificate();
-                _engine.Resume(accepted, output);
-                _engine.ReleaseServerCheck();
-            }
-
-            if (_engine.State == TlsEngineState.Closed)
-            {
-                MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
-                return false;
             }
         }
         else if (!AcceptParameters())
@@ -1459,11 +1512,55 @@ internal sealed partial class QuicConnectionCore : IDisposable
         return !IsClosed;
     }
 
-    /// <summary>
-    /// Installs the callback <see cref="System.Net.Quic.QuicClientConnectionOptions.ClientAuthenticationOptions"/>
-    /// would have used. Without one, <see cref="ManagedQuicConnection.ConnectAsync"/> rejects any
-    /// <see cref="SslPolicyErrors"/>.
-    /// </summary>
+    private enum CryptoResume
+    {
+        Failed = 0,
+        Done = 1,
+        Continue = 2,
+    }
+
+    private CryptoResume ResumeHelloOrCertificate(bool hello, TlsOutput output)
+    {
+        if (!AcceptParameters())
+        {
+            return CryptoResume.Failed;
+        }
+
+        if (hello && _certificate is null)
+        {
+            PendingHello = true;
+            return CryptoResume.Done;
+        }
+
+        if (hello)
+        {
+            _engine!.Resume(
+                _ => new TlsServerSelection
+                {
+                    Certificate = _certificate!,
+                    Tickets = _zeroRtt ? _tickets : null,
+                },
+                output);
+        }
+        else
+        {
+            // In-process cores pass no callback and accept the peer certificate, which is what the
+            // handshake tests rely on. ConnectAsync always installs one, including the SslStream
+            // default that rejects any policy error when the caller did not supply a callback.
+            bool accepted = !_client || _validateServerCertificate is null || AcceptServerCertificate();
+            _engine!.Resume(accepted, output);
+            _engine.ReleaseServerCheck();
+        }
+
+        if (_engine!.State == TlsEngineState.Closed)
+        {
+            MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
+            return CryptoResume.Failed;
+        }
+
+        return CryptoResume.Continue;
+    }
+
     internal void UseServerCertificateValidation(RemoteCertificateValidationCallback callback) =>
         _validateServerCertificate = callback;
 
@@ -1715,192 +1812,282 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, SealExtras extras)
     {
-        bool probe = extras.Probe;
-        PathInfo? path = extras.Path;
-        bool pmtu = extras.Pmtu;
-        bool countCongestion = extras.CountCongestion;
-        bool riding = extras.Riding;
-        // An in-order acknowledgement waits for the delay or for a packet to ride in. Every 1-RTT packet is that ride,
-        // including a finish or a keepalive, so the peer is not held for MaxAckDelay while a packet is already going out.
-        // A path-MTU probe stays the size it was built at. A payload that already starts with an ACK is left alone.
-        // A ride that would pass the confirmed path maximum is left for a later packet. The send path does not
-        // transmit a larger datagram, and the bytes of a full packet have already left the send buffer.
-        if (!riding
-            && kind == QuicPacketKind.OneRtt
-            && !pmtu
-            && _applicationUnacked > 0
-            && (payload.Length == 0 || (payload[0] != 0x02 && payload[0] != 0x03)))
+        if (TryRideApplicationAck(kind, protector, payload, minimumDatagram, extras, out int ridden))
         {
-            Span<byte> ack = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
-            int ackLength = WriteApplicationAck(ack);
-            if (ackLength > 0 && AcknowledgementFits(ackLength, payload.Length, minimumDatagram))
-            {
-                int total = ackLength + payload.Length;
-                byte[] rented = ArrayPool<byte>.Shared.Rent(total);
-                try
-                {
-                    ack[..ackLength].CopyTo(rented);
-                    payload.CopyTo(rented.AsSpan(ackLength));
-                    int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(probe, path, false, countCongestion, true));
-                    if (ridden > 0)
-                    {
-                        AcknowledgementSent(QuicPacketKind.OneRtt);
-                        return ridden;
-                    }
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(rented.AsSpan(0, total));
-                    ArrayPool<byte>.Shared.Return(rented);
-                }
-
-                if (IsClosed)
-                {
-                    return 0;
-                }
-            }
+            return ridden;
         }
 
-        bool shared = false;
-        int flightAt = 0;
-        byte[]? packet;
-        if (CanSealDirect(kind, payload.Length, minimumDatagram, probe, path, pmtu, countCongestion)
-            && TryReserveFlight(payload.Length, out byte[] flight, out flightAt))
-        {
-            packet = flight;
-            shared = true;
-        }
-        else
-        {
-            packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payload.Length) + 128 + _initialToken.Length);
-        }
-
+        SealBuffer buffer = ReserveSealBuffer(kind, payload.Length, minimumDatagram, extras);
         try
         {
-            ulong number = kind switch
-            {
-                QuicPacketKind.Handshake => _pnHandshake,
-                QuicPacketKind.OneRtt => _pnApplication,
-                QuicPacketKind.ZeroRtt => _pnZeroRtt,
-                _ => _pnInitial,
-            };
-            bool keyPhase = false;
-            if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
-            {
-                if (!IsClosed)
-                {
-                    if (!_keys.PrepareSend(number, _now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.HandshakeConfirmed, _loss.CurrentProbeTimeout(), out ulong limitError))
-                    {
-                        _aeadLimitClosed = true;
-                        if (shared)
-                        {
-                            RewindFlight(flightAt);
-                        }
-
-                        MarkClosed(limitError, send: false);
-                        return 0;
-                    }
-                }
-                else if (!_keys.CanSealOneMore())
-                {
-                    if (shared)
-                    {
-                        RewindFlight(flightAt);
-                    }
-
-                    return 0;
-                }
-
-                protector = _keys.Send;
-                _applicationSend = protector;
-                keyPhase = _keys.SendPhase;
-            }
-
-            Span<byte> sealDest = shared ? packet.AsSpan(flightAt) : packet;
-            int written = kind == QuicPacketKind.OneRtt
-                ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector, keyPhase)
-                : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(DestinationId(), _localId, _initialToken), number, payload, protector, minimumDatagram);
-            if (written == 0)
-            {
-                if (shared)
-                {
-                    RewindFlight(flightAt);
-                }
-
-                return 0;
-            }
-
-            if (shared)
-            {
-                CommitFlight(flightAt, written);
-            }
-
-            // Application packets keep their retransmission copy in a pooled buffer. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
-            byte[] copy = QuicPayloadCopies.Copy(payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
-            var staged = new QuicConnectionCore.SealedPacket
-            {
-                Kind = kind,
-                Number = number,
-                Payload = copy,
-                PayloadLength = payload.Length,
-                PayloadPooled = copyPooled,
-                Probe = probe,
-                Pmtu = pmtu,
-                Exempt = !countCongestion,
-                Offset = flightAt,
-                Shared = shared,
-            };
-            if (!TryStageSealed(path ?? _path, packet, written, in staged))
-            {
-                QuicPayloadCopies.Release(copy, payload.Length, copyPooled);
-                if (shared)
-                {
-                    RewindFlight(flightAt);
-                }
-
-                return 0;
-            }
-
-            // The staged packet owns the sealed buffer from here.
-            packet = null;
-            if (_client && kind == QuicPacketKind.Initial && _initialFlight is null)
-            {
-                _initialFlight = copy;
-            }
-
-            if (kind == QuicPacketKind.ZeroRtt)
-            {
-                _pnZeroRtt++;
-            }
-            else if (kind == QuicPacketKind.Handshake)
-            {
-                _pnHandshake++;
-            }
-            else if (kind == QuicPacketKind.OneRtt)
-            {
-                if (_keys is { Ready: true })
-                {
-                    _keys.NoteSealed(number);
-                }
-
-                _pnApplication++;
-            }
-            else
-            {
-                _pnInitial++;
-            }
-
-            return written;
+            return SealReserved(kind, protector, payload, minimumDatagram, extras, ref buffer);
         }
         finally
         {
             // The sealed packet is ciphertext. The plaintext stays with the caller. A staged packet keeps its buffer.
             // The flight buffer is the connection's, shared by every direct packet, and is not returned here.
-            if (!shared && packet is not null)
+            if (!buffer.Shared && buffer.Packet is not null)
             {
-                ArrayPool<byte>.Shared.Return(packet);
+                ArrayPool<byte>.Shared.Return(buffer.Packet);
             }
         }
+    }
+
+    private readonly record struct SealBuffer
+    {
+        internal readonly byte[]? Packet;
+        internal readonly bool Shared;
+        internal readonly int FlightAt;
+
+        internal SealBuffer(byte[]? packet, bool shared, int flightAt)
+        {
+            Packet = packet;
+            Shared = shared;
+            FlightAt = flightAt;
+        }
+    }
+
+    private bool TryRideApplicationAck(
+        QuicPacketKind kind,
+        QuicPacketProtector protector,
+        ReadOnlySpan<byte> payload,
+        int minimumDatagram,
+        SealExtras extras,
+        out int written)
+    {
+        written = 0;
+        if (extras.Riding || kind != QuicPacketKind.OneRtt || extras.Pmtu || _applicationUnacked <= 0)
+        {
+            return false;
+        }
+
+        if (payload.Length != 0 && (payload[0] == 0x02 || payload[0] == 0x03))
+        {
+            return false;
+        }
+
+        // An in-order acknowledgement waits for the delay or for a packet to ride in. Every 1-RTT packet is that ride,
+        // including a finish or a keepalive, so the peer is not held for MaxAckDelay while a packet is already going out.
+        // A path-MTU probe stays the size it was built at. A payload that already starts with an ACK is left alone.
+        // A ride that would pass the confirmed path maximum is left for a later packet. The send path does not
+        // transmit a larger datagram, and the bytes of a full packet have already left the send buffer.
+        Span<byte> ack = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
+        int ackLength = WriteApplicationAck(ack);
+        if (ackLength <= 0 || !AcknowledgementFits(ackLength, payload.Length, minimumDatagram))
+        {
+            return false;
+        }
+
+        int total = ackLength + payload.Length;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            ack[..ackLength].CopyTo(rented);
+            payload.CopyTo(rented.AsSpan(ackLength));
+            int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(extras.Probe, extras.Path, false, extras.CountCongestion, true));
+            if (ridden > 0)
+            {
+                AcknowledgementSent(QuicPacketKind.OneRtt);
+                written = ridden;
+                return true;
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(rented.AsSpan(0, total));
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        if (IsClosed)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private SealBuffer ReserveSealBuffer(QuicPacketKind kind, int payloadLength, int minimumDatagram, SealExtras extras)
+    {
+        if (CanSealDirect(kind, payloadLength, minimumDatagram, extras.Probe, extras.Path, extras.Pmtu, extras.CountCongestion)
+            && TryReserveFlight(payloadLength, out byte[] flight, out int flightAt))
+        {
+            return new SealBuffer(flight, true, flightAt);
+        }
+
+        byte[] packet = ArrayPool<byte>.Shared.Rent(Math.Max(minimumDatagram, payloadLength) + 128 + _initialToken.Length);
+        return new SealBuffer(packet, false, 0);
+    }
+
+    private int SealReserved(
+        QuicPacketKind kind,
+        QuicPacketProtector protector,
+        ReadOnlySpan<byte> payload,
+        int minimumDatagram,
+        SealExtras extras,
+        ref SealBuffer buffer)
+    {
+        ulong number = NextPacketNumber(kind);
+        if (!TryPrepareOneRttSend(kind, ref protector, buffer, out bool keyPhase))
+        {
+            return 0;
+        }
+
+        byte[] packet = buffer.Packet!;
+        Span<byte> sealDest = buffer.Shared ? packet.AsSpan(buffer.FlightAt) : packet;
+        int written = kind == QuicPacketKind.OneRtt
+            ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector, keyPhase)
+            : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(DestinationId(), _localId, _initialToken), number, payload, protector, minimumDatagram);
+        if (written == 0)
+        {
+            if (buffer.Shared)
+            {
+                RewindFlight(buffer.FlightAt);
+            }
+
+            return 0;
+        }
+
+        if (buffer.Shared)
+        {
+            CommitFlight(buffer.FlightAt, written);
+        }
+
+        if (!StageSealedCopy(kind, number, payload, extras, ref buffer, written))
+        {
+            return 0;
+        }
+
+        AdvancePacketNumber(kind, number);
+        return written;
+    }
+
+    private ulong NextPacketNumber(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.Handshake)
+        {
+            return _pnHandshake;
+        }
+
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return _pnApplication;
+        }
+
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            return _pnZeroRtt;
+        }
+
+        return _pnInitial;
+    }
+
+    private bool TryPrepareOneRttSend(QuicPacketKind kind, ref QuicPacketProtector protector, SealBuffer buffer, out bool keyPhase)
+    {
+        keyPhase = false;
+        if (kind != QuicPacketKind.OneRtt || _keys is not { Ready: true })
+        {
+            return true;
+        }
+
+        QuicKeyUpdate keys = _keys!;
+
+        if (!IsClosed)
+        {
+            if (!keys.PrepareSend(NextPacketNumber(kind), _now, _loss.LargestAcked(QuicPacketKind.OneRtt), _loss.HandshakeConfirmed, _loss.CurrentProbeTimeout(), out ulong limitError))
+            {
+                _aeadLimitClosed = true;
+                RewindShared(buffer);
+                MarkClosed(limitError, send: false);
+                return false;
+            }
+        }
+        else if (!keys.CanSealOneMore())
+        {
+            RewindShared(buffer);
+            return false;
+        }
+
+        protector = keys.Send;
+        _applicationSend = protector;
+        keyPhase = keys.SendPhase;
+        return true;
+    }
+
+    private void RewindShared(SealBuffer buffer)
+    {
+        if (buffer.Shared)
+        {
+            RewindFlight(buffer.FlightAt);
+        }
+    }
+
+    private bool StageSealedCopy(
+        QuicPacketKind kind,
+        ulong number,
+        ReadOnlySpan<byte> payload,
+        SealExtras extras,
+        ref SealBuffer buffer,
+        int written)
+    {
+        // Application packets keep their retransmission copy in a pooled buffer. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
+        byte[] copy = QuicPayloadCopies.Copy(payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
+        var staged = new QuicConnectionCore.SealedPacket
+        {
+            Kind = kind,
+            Number = number,
+            Payload = copy,
+            PayloadLength = payload.Length,
+            PayloadPooled = copyPooled,
+            Probe = extras.Probe,
+            Pmtu = extras.Pmtu,
+            Exempt = !extras.CountCongestion,
+            Offset = buffer.FlightAt,
+            Shared = buffer.Shared,
+        };
+        byte[] packet = buffer.Packet!;
+        if (!TryStageSealed(extras.Path ?? _path, packet, written, in staged))
+        {
+            QuicPayloadCopies.Release(copy, payload.Length, copyPooled);
+            RewindShared(buffer);
+            return false;
+        }
+
+        // The staged packet owns the sealed buffer from here.
+        buffer = new SealBuffer(null, buffer.Shared, buffer.FlightAt);
+        if (_client && kind == QuicPacketKind.Initial && _initialFlight is null)
+        {
+            _initialFlight = copy;
+        }
+
+        return true;
+    }
+
+    private void AdvancePacketNumber(QuicPacketKind kind, ulong number)
+    {
+        if (kind == QuicPacketKind.ZeroRtt)
+        {
+            _pnZeroRtt++;
+            return;
+        }
+
+        if (kind == QuicPacketKind.Handshake)
+        {
+            _pnHandshake++;
+            return;
+        }
+
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            if (_keys is { Ready: true })
+            {
+                _keys.NoteSealed(number);
+            }
+
+            _pnApplication++;
+            return;
+        }
+
+        _pnInitial++;
     }
 
     internal bool SendKeyPhase => _keys is not null && _keys.SendPhase;
@@ -2703,8 +2890,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // streams' STREAM frames, the pending acknowledgement and any queued control frames travel in one packet. Before this
         // the loop sealed one packet per STREAM frame, which is where the three or four tiny datagrams per HTTP/3 exchange came
         // from at concurrency 64 on one origin connection.
-        int maxDatagram = _mtu.Ceiling;
-        int frameRoom = maxDatagram - ShortPacketOverhead(DestinationId().Length);
+        int frameRoom = _mtu.Ceiling - ShortPacketOverhead(DestinationId().Length);
         if (frameRoom <= StreamFrameHeaderMaximum)
         {
             return;
@@ -2726,176 +2912,234 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
-
-        // The next packet overwrites this buffer, so the plaintext is cleared once, over the longest frame, when the buffer goes back.
-        int dirty = 0;
-
-        // Bytes written into the packet being filled, how many of the queued control bytes were copied into it, and how many bytes
-        // the congestion window will still take this pass.
-        int packetAt = 0;
-        int controlAt = 0;
-        long headroom = _loss.StagingRoom() - held - WindowSlack;
-
+        StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held);
         try
         {
-            for (int i = 0; i < ready.Count; i++)
+            if (PackReady(ready, ref cursor))
             {
-                Outgoing outgoing = ready[i];
-                long at = outgoing.Offset;
-                long end = outgoing.Offset + outgoing.Length;
-                while (at < end)
-                {
-                    if (packetAt == 0)
-                    {
-                        // A fresh packet: the pending acknowledgement, then as many queued control frames as fit. The control
-                        // bytes leave the queue only when this packet is sealed. A packet that ends up carrying nothing but an
-                        // acknowledgement is exempt from the window, as it always was; a packet that carries stream bytes is
-                        // bounded by the window below.
-                        if (headroom <= 0)
-                        {
-                            ReturnUnsent(ready, i, at);
-                            return;
-                        }
-
-                        if (ackLength > 0)
-                        {
-                            pendingAck[..ackLength].CopyTo(frame);
-                            packetAt = ackLength;
-                        }
-
-                        controlAt = _controlLength;
-                        if (controlAt > frameRoom - packetAt)
-                        {
-                            controlAt = frameRoom - packetAt;
-                        }
-
-                        if (controlAt > 0)
-                        {
-                            _controlFrames.AsSpan(0, controlAt).CopyTo(frame.AsSpan(packetAt));
-                            packetAt += controlAt;
-                        }
-                    }
-
-                    // Frame straight out of the stream's pooled block, so no intermediate array holds
-                    // the payload. A frame never spans two blocks because the writer needs one span.
-                    int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
-                    long room = frameRoom - packetAt - header;
-                    if (headroom - room < 0)
-                    {
-                        // The congestion window has less room left than this packet's remaining frame space. Stop the frame at the
-                        // window, exactly as the per-packet window check used to.
-                        room += headroom - room;
-                    }
-
-                    if (room <= 0)
-                    {
-                        // The packet cannot take a whole frame header any more. Seal it (the frames it holds belong to streams whose
-                        // hand-out cursors have already moved) and start the next one with this frame.
-                        if (packetAt > dirty)
-                        {
-                            dirty = packetAt;
-                        }
-
-                        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, packetAt), 0) == 0)
-                        {
-                            // The connection is closing (a key limit or a closed core). The frames the packet already holds
-                            // have left the flow's hand-out cursor, and nothing more can be sent on this connection.
-                            return;
-                        }
-
-                        held += packetAt;
-                        packetAt = 0;
-                        if (ackLength > 0)
-                        {
-                            AcknowledgementSent(QuicPacketKind.OneRtt);
-                            ackLength = 0;
-                        }
-
-                        ConsumeControl(controlAt);
-                        controlAt = 0;
-                        headroom = _loss.StagingRoom() - held - WindowSlack;
-                        continue;
-                    }
-
-                    int chunk = (int)Math.Min(Math.Min(room, end - at), outgoing.UntilBlockEnd(at));
-                    bool lastByte = at + chunk == end && LastOutgoing(ready, i) && _flow.FinishPending(outgoing.StreamId);
-                    var stream = new QuicFrame
-                    {
-                        Kind = QuicFrameKind.Stream,
-                        StreamId = outgoing.StreamId,
-                        Offset = (ulong)at,
-                        HasLength = true,
-                        Fin = lastByte,
-                        Data = outgoing.Slice(at, chunk),
-                    };
-                    int count = QuicFrameWriter.Write(in stream, default, frame.AsSpan(packetAt, frameRoom - packetAt));
-                    if (count == 0)
-                    {
-                        // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
-                        // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
-                        // for the next pass.
-                        if (packetAt > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, packetAt), 0) > 0)
-                        {
-                            if (ackLength > 0)
-                            {
-                                AcknowledgementSent(QuicPacketKind.OneRtt);
-                            }
-
-                            ConsumeControl(controlAt);
-                        }
-
-                        ReturnUnsent(ready, i, at);
-                        return;
-                    }
-
-                    packetAt += count;
-                    if (lastByte)
-                    {
-                        _flow.ClearFinish(outgoing.StreamId);
-                        _flow.NoteLocalSendClosed(outgoing.StreamId);
-                        // Queued, not sealed: the byte-window updates and the stream-count update ride the packets this call
-                        // is still filling, or the one it stages for them at the end.
-                        EmitPendingMaxStreams();
-                    }
-
-                    at += chunk;
-                }
+                // A retirement discovered while packing queued its MAX_STREAMS after the last packet was filled. One packet carries
+                // the rest, and only when there is one: a stream that finishes on the client leg retires locally and never raises
+                // the advertised limit.
+                FlushControlFrames();
             }
-
-            if (packetAt > 0)
-            {
-                if (packetAt > dirty)
-                {
-                    dirty = packetAt;
-                }
-
-                if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, packetAt), 0) > 0)
-                {
-                    if (ackLength > 0)
-                    {
-                        AcknowledgementSent(QuicPacketKind.OneRtt);
-                    }
-
-                    ConsumeControl(controlAt);
-                }
-            }
-
-            // A retirement discovered while packing queued its MAX_STREAMS after the last packet was filled. One packet carries
-            // the rest, and only when there is one: a stream that finishes on the client leg retires locally and never raises
-            // the advertised limit.
-            FlushControlFrames();
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(frame.AsSpan(0, dirty));
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, cursor.Dirty));
             ArrayPool<byte>.Shared.Return(frame);
         }
     }
 
-    /// <summary>
-    /// Seals the packets a drain still owes after it has filled its data packets: a queued acknowledgement that no data packet
-    /// carried, then any control frames that did not fit. Two packets at most, and none on the steady path.
-    /// </summary>
+    private ref struct StageCursor
+    {
+        internal readonly byte[] Frame;
+        internal readonly int FrameRoom;
+        internal readonly Span<byte> PendingAck;
+        internal int AckLength;
+        internal int Dirty;
+        internal int PacketAt;
+        internal int ControlAt;
+        internal long Headroom;
+        internal long Held;
+
+        internal StageCursor(byte[] frame, int frameRoom, Span<byte> pendingAck, int ackLength, long held)
+        {
+            Frame = frame;
+            FrameRoom = frameRoom;
+            PendingAck = pendingAck;
+            AckLength = ackLength;
+            Dirty = 0;
+            PacketAt = 0;
+            ControlAt = 0;
+            Held = held;
+            Headroom = 0;
+        }
+    }
+
+    private bool PackReady(IReadOnlyList<Outgoing> ready, ref StageCursor cursor)
+    {
+        cursor.Headroom = _loss.StagingRoom() - cursor.Held - WindowSlack;
+        for (int i = 0; i < ready.Count; i++)
+        {
+            Outgoing outgoing = ready[i];
+            long at = outgoing.Offset;
+            long end = outgoing.Offset + outgoing.Length;
+            while (at < end)
+            {
+                if (!PackChunk(ready, i, outgoing, ref at, end, ref cursor))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return FinishStagedPacket(ref cursor);
+    }
+
+    private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
+    {
+        if (cursor.PacketAt == 0 && !BeginFreshPacket(ready, index, at, ref cursor))
+        {
+            return false;
+        }
+
+        int header = StreamFrameHeaderSize(outgoing.StreamId, (ulong)at);
+        long room = cursor.FrameRoom - cursor.PacketAt - header;
+        if (cursor.Headroom - room < 0)
+        {
+            room += cursor.Headroom - room;
+        }
+
+        if (room <= 0)
+        {
+            return SealAndRestart(ref cursor);
+        }
+
+        int chunk = (int)Math.Min(Math.Min(room, end - at), outgoing.UntilBlockEnd(at));
+        bool lastByte = at + chunk == end && LastOutgoing(ready, index) && _flow.FinishPending(outgoing.StreamId);
+        if (!TryWriteStreamChunk(outgoing, at, chunk, lastByte, ref cursor))
+        {
+            ReturnUnsent(ready, index, at);
+            return false;
+        }
+
+        if (lastByte)
+        {
+            _flow.ClearFinish(outgoing.StreamId);
+            _flow.NoteLocalSendClosed(outgoing.StreamId);
+            // Queued, not sealed: the byte-window updates and the stream-count update ride the packets this call
+            // is still filling, or the one it stages for them at the end.
+            EmitPendingMaxStreams();
+        }
+
+        at += chunk;
+        return true;
+    }
+
+    private bool BeginFreshPacket(IReadOnlyList<Outgoing> ready, int index, long at, ref StageCursor cursor)
+    {
+        // A fresh packet: the pending acknowledgement, then as many queued control frames as fit. The control
+        // bytes leave the queue only when this packet is sealed. A packet that ends up carrying nothing but an
+        // acknowledgement is exempt from the window, as it always was; a packet that carries stream bytes is
+        // bounded by the window below.
+        if (cursor.Headroom <= 0)
+        {
+            ReturnUnsent(ready, index, at);
+            return false;
+        }
+
+        if (cursor.AckLength > 0)
+        {
+            cursor.PendingAck[..cursor.AckLength].CopyTo(cursor.Frame);
+            cursor.PacketAt = cursor.AckLength;
+        }
+
+        cursor.ControlAt = _controlLength;
+        if (cursor.ControlAt > cursor.FrameRoom - cursor.PacketAt)
+        {
+            cursor.ControlAt = cursor.FrameRoom - cursor.PacketAt;
+        }
+
+        if (cursor.ControlAt > 0)
+        {
+            _controlFrames.AsSpan(0, cursor.ControlAt).CopyTo(cursor.Frame.AsSpan(cursor.PacketAt));
+            cursor.PacketAt += cursor.ControlAt;
+        }
+
+        return true;
+    }
+
+    private bool SealAndRestart(ref StageCursor cursor)
+    {
+        // The packet cannot take a whole frame header any more. Seal it (the frames it holds belong to streams whose
+        // hand-out cursors have already moved) and start the next one with this frame.
+        if (cursor.PacketAt > cursor.Dirty)
+        {
+            cursor.Dirty = cursor.PacketAt;
+        }
+
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) == 0)
+        {
+            // The connection is closing (a key limit or a closed core). The frames the packet already holds
+            // have left the flow's hand-out cursor, and nothing more can be sent on this connection.
+            return false;
+        }
+
+        cursor.Held += cursor.PacketAt;
+        cursor.PacketAt = 0;
+        if (cursor.AckLength > 0)
+        {
+            AcknowledgementSent(QuicPacketKind.OneRtt);
+            cursor.AckLength = 0;
+        }
+
+        ConsumeControl(cursor.ControlAt);
+        cursor.ControlAt = 0;
+        cursor.Headroom = _loss.StagingRoom() - cursor.Held - WindowSlack;
+        return true;
+    }
+
+    private bool TryWriteStreamChunk(Outgoing outgoing, long at, int chunk, bool lastByte, ref StageCursor cursor)
+    {
+        // Frame straight out of the stream's pooled block, so no intermediate array holds
+        // the payload. A frame never spans two blocks because the writer needs one span.
+        var stream = new QuicFrame
+        {
+            Kind = QuicFrameKind.Stream,
+            StreamId = outgoing.StreamId,
+            Offset = (ulong)at,
+            HasLength = true,
+            Fin = lastByte,
+            Data = outgoing.Slice(at, chunk),
+        };
+        int count = QuicFrameWriter.Write(in stream, default, cursor.Frame.AsSpan(cursor.PacketAt, cursor.FrameRoom - cursor.PacketAt));
+        if (count == 0)
+        {
+            // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
+            // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
+            // for the next pass.
+            if (cursor.PacketAt > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) > 0)
+            {
+                if (cursor.AckLength > 0)
+                {
+                    AcknowledgementSent(QuicPacketKind.OneRtt);
+                }
+
+                ConsumeControl(cursor.ControlAt);
+            }
+
+            return false;
+        }
+
+        cursor.PacketAt += count;
+        return true;
+    }
+
+    private bool FinishStagedPacket(ref StageCursor cursor)
+    {
+        if (cursor.PacketAt <= 0)
+        {
+            return true;
+        }
+
+        if (cursor.PacketAt > cursor.Dirty)
+        {
+            cursor.Dirty = cursor.PacketAt;
+        }
+
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend!, cursor.Frame.AsSpan(0, cursor.PacketAt), 0) > 0)
+        {
+            if (cursor.AckLength > 0)
+            {
+                AcknowledgementSent(QuicPacketKind.OneRtt);
+            }
+
+            ConsumeControl(cursor.ControlAt);
+        }
+
+        return true;
+    }
+
     private void FlushPending()
     {
         FlushApplicationAck();
