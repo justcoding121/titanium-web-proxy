@@ -212,9 +212,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            // Dispose already cancelled the accept loop.
         }
         catch (ObjectDisposedException)
         {
+            // The transport is closed before the loop finishes.
         }
 
         Tracked[] tracked;
@@ -299,17 +301,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     race = waitFor;
                 }
 
-                if (race is TimeSpan delay && !ready)
+                // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
+                // already queued, and the acknowledgement in it is what opens the congestion window.
+                if (race is TimeSpan delay && !ready
+                    && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
+                    && !receiveRace.Ready
+                    && !_transport.DatagramPending)
                 {
-                    // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
-                    // already queued, and the acknowledgement in it is what opens the congestion window.
-                    if (!await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
-                        && !receiveRace.Ready
-                        && !_transport.DatagramPending)
-                    {
-                        await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
-                        continue;
-                    }
+                    await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
+                    continue;
                 }
 
                 try
@@ -398,8 +398,6 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                                 taken += queued;
                                 continue;
                             }
-
-                            backlog = false;
                         }
 
                         await CompleteBatchAsync(touched).ConfigureAwait(false);
@@ -443,12 +441,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            // The accept loop ends when the listener is cancelled.
         }
         catch (ObjectDisposedException)
         {
+            // Dispose closes the socket under this loop.
         }
         catch (SocketException)
         {
+            // A socket error after cancel is the close itself.
         }
         finally
         {
@@ -764,14 +765,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
 
             ReturnBatch(queue, batch, taken);
-            if (taken < DrainBatch)
+            if (taken < DrainBatch && queue.Stop())
             {
-                if (queue.Stop())
-                {
-                    FinishBulk(queue, force: true);
-                    DeliverPending(queue);
-                    return;
-                }
+                FinishBulk(queue, force: true);
+                DeliverPending(queue);
+                return;
             }
         }
     }
@@ -821,6 +819,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            // A failed acknowledgement release must not tear down the listener.
         }
     }
 
@@ -1080,9 +1079,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
         catch (SocketException)
         {
+            // A version-negotiation reply is best-effort.
         }
         catch (ObjectDisposedException)
         {
+            // The listener is closing. The reply is dropped.
         }
 
         return null;

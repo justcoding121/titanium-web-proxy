@@ -130,7 +130,19 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
     internal static int WriteSockAddr(Span<byte> destination, IPEndPoint endpoint)
     {
         bool v6 = endpoint.AddressFamily == AddressFamily.InterNetworkV6;
-        int length = v6 ? SockAddrLengthV6 : endpoint.AddressFamily == AddressFamily.InterNetwork ? SockAddrLengthV4 : 0;
+        int length;
+        if (v6)
+        {
+            length = SockAddrLengthV6;
+        }
+        else if (endpoint.AddressFamily == AddressFamily.InterNetwork)
+        {
+            length = SockAddrLengthV4;
+        }
+        else
+        {
+            length = 0;
+        }
         if (length == 0 || destination.Length < length)
         {
             return 0;

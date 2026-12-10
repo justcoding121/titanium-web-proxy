@@ -13,13 +13,13 @@ internal sealed class TemplateFingerprintProfile : TlsFingerprintProfile
         _entropy = entropy ?? new SystemEntropy();
     }
 
-    public override string Name => _template.Name;
+    public string Name => _template.Name;
 
-    public override string Version => _template.Version;
+    public string Version => _template.Version;
 
-    public override TlsFingerprintFidelity Fidelity => _template.Fidelity;
+    public TlsFingerprintFidelity Fidelity => _template.Fidelity;
 
-    public override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
+    public void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
     {
         ClientHelloBuilder.Write(_template, context, _entropy, destination);
     }

@@ -274,7 +274,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
-    private void PkeDecrypt(ReadOnlySpan<byte> decryptionKey, ReadOnlySpan<byte> ciphertext, Span<byte> message)
+    private static void PkeDecrypt(ReadOnlySpan<byte> decryptionKey, ReadOnlySpan<byte> ciphertext, Span<byte> message)
     {
         Span<short> secret = stackalloc short[K * N];
         Span<short> u = stackalloc short[K * N];
@@ -462,7 +462,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
-    private bool ModulusCheck(ReadOnlySpan<byte> encapsulationKey)
+    private static bool ModulusCheck(ReadOnlySpan<byte> encapsulationKey)
     {
         Span<short> polynomial = stackalloc short[N];
         Span<byte> encoded = stackalloc byte[PolyBytes12];

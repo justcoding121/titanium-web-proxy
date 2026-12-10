@@ -69,7 +69,7 @@ internal static class Tls12ServerSessions
 
     private static readonly Queue<Tls12SessionId> Order = new();
 
-    private static readonly object Gate = new();
+    private static readonly System.Threading.Lock Gate = new();
 
     internal static bool TryCopy(
         ReadOnlySpan<byte> id,

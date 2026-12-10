@@ -5,7 +5,7 @@ namespace Titanium.Tls;
 /// <summary>Pinned secret bytes that are wiped on dispose.</summary>
 internal sealed class SecretBuffer : IDisposable
 {
-    private byte[] _bytes;
+    private readonly byte[] _bytes;
     private bool _disposed;
 
     private readonly int _length;

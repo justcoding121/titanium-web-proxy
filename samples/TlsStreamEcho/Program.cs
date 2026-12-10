@@ -21,7 +21,7 @@ public static class Program
         listener.Start();
         Task<TcpClient> accepted = listener.AcceptTcpClientAsync();
         using var clientTcp = new TcpClient();
-        await clientTcp.ConnectAsync((IPEndPoint)listener.LocalEndpoint!).ConfigureAwait(false);
+        await clientTcp.ConnectAsync((IPEndPoint)listener.LocalEndpoint).ConfigureAwait(false);
         using TcpClient serverTcp = await accepted.ConfigureAwait(false);
         await using var server = new TlsStream(serverTcp.GetStream(), Options());
         await using var client = new TlsStream(clientTcp.GetStream(), Options());

@@ -23,7 +23,7 @@ internal partial class TcpConnectionFactory
 
     private long _legacySequence;
 
-    private readonly object _legacyCipherTrim = new();
+    private readonly System.Threading.Lock _legacyCipherTrim = new();
 
     internal bool IsLegacyCipherHostCached(string host) => IsLegacyCipherHost(host);
 

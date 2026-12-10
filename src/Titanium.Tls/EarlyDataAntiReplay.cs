@@ -31,7 +31,7 @@ public sealed class EarlyDataAntiReplay
 
     private readonly Dictionary<TicketKey, long> _entries = new();
 
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
 
     /// <summary>
     /// Records <paramref name="ticketIdentity"/> until <paramref name="expiresUnixSeconds"/>.

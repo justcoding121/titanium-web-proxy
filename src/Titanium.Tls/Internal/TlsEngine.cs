@@ -355,7 +355,7 @@ internal sealed partial class TlsEngine : IDisposable
 
         if (_role == TlsRole.Client && State == TlsEngineState.Start)
         {
-            WriteClientHello(output, helloRetry: false);
+            WriteClientHello(output);
             if (State == TlsEngineState.Closed)
             {
                 return;
@@ -1001,7 +1001,7 @@ internal sealed partial class TlsEngine : IDisposable
 
         if (_role == TlsRole.Client && State == TlsEngineState.Start)
         {
-            WriteClientHello(output, helloRetry: false);
+            WriteClientHello(output);
             if (State == TlsEngineState.Closed)
             {
                 return;

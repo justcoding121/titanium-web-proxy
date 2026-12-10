@@ -20,7 +20,11 @@ internal static class LinuxEpollEngine
 {
     private const int ShardCount = 2;
 
-    private static readonly object StartGate = new();
+    private const string EpollStreamName = "LinuxEpollStream";
+
+    private const string WriteDataTo = "write data to";
+
+    private static readonly System.Threading.Lock StartGate = new();
 
     private static readonly Shard?[] Shards = new Shard?[ShardCount];
 
@@ -171,10 +175,10 @@ internal static class LinuxEpollEngine
         private readonly Shard _shard;
         private readonly SafeSocketHandle _handle;
         private readonly int _fd;
-        private readonly object _gate = new();
+        private readonly System.Threading.Lock _gate = new();
         private readonly ManualResetEventSlim _idle = new(initialState: true);
         private int _generation;
-        private int _slot;
+        private readonly int _slot;
         private int _disposed;
         private int _inFlight;
         private bool _eof;
@@ -228,8 +232,8 @@ internal static class LinuxEpollEngine
                 _writeWaiter = null;
             }
 
-            readOp?.Fail(new ObjectDisposedException("LinuxEpollStream"));
-            writeOp?.Fail(new ObjectDisposedException("LinuxEpollStream"));
+            readOp?.Fail(new ObjectDisposedException(EpollStreamName));
+            writeOp?.Fail(new ObjectDisposedException(EpollStreamName));
             WaitIdle();
             _shard.Remove(this);
             _handle.DangerousRelease();
@@ -463,7 +467,7 @@ internal static class LinuxEpollEngine
             epoch = _readEpoch;
             if (Volatile.Read(ref _disposed) != 0)
             {
-                error = new ObjectDisposedException("LinuxEpollStream");
+                error = new ObjectDisposedException(EpollStreamName);
                 return IoStep.Done;
             }
 
@@ -536,7 +540,7 @@ internal static class LinuxEpollEngine
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    return new ObjectDisposedException("LinuxEpollStream");
+                    return new ObjectDisposedException(EpollStreamName);
                 }
 
                 if (!_writable)
@@ -582,7 +586,7 @@ internal static class LinuxEpollEngine
                     return null;
                 }
 
-                return Io("write data to", err);
+                return Io(WriteDataTo, err);
             }
 
             return null;
@@ -596,7 +600,7 @@ internal static class LinuxEpollEngine
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    return new ObjectDisposedException("LinuxEpollStream");
+                    return new ObjectDisposedException(EpollStreamName);
                 }
 
                 if (!_writable)
@@ -642,7 +646,7 @@ internal static class LinuxEpollEngine
                     return null;
                 }
 
-                return Io("write data to", err);
+                return Io(WriteDataTo, err);
             }
 
             return null;
@@ -748,7 +752,7 @@ internal static class LinuxEpollEngine
         {
             if (timeoutMilliseconds == 0)
             {
-                throw TimeoutIo(read ? "read data from" : "write data to");
+                throw TimeoutIo(read ? "read data from" : WriteDataTo);
             }
 
             CancellationTokenSource? cancel = timeoutMilliseconds > 0
@@ -760,7 +764,7 @@ internal static class LinuxEpollEngine
             }
             catch (OperationCanceledException) when (cancel != null && cancel.IsCancellationRequested)
             {
-                throw TimeoutIo(read ? "read data from" : "write data to");
+                throw TimeoutIo(read ? "read data from" : WriteDataTo);
             }
             finally
             {
@@ -894,7 +898,7 @@ internal static class LinuxEpollEngine
 
         private static void ThrowDisposed()
         {
-            throw new ObjectDisposedException("LinuxEpollStream");
+            throw new ObjectDisposedException(EpollStreamName);
         }
 
         private static IOException Io(string direction, int errno)
@@ -925,7 +929,7 @@ internal static class LinuxEpollEngine
     {
         private static readonly ConcurrentStack<WaitOp> Pool = new();
 
-        private readonly object _gate = new();
+        private readonly System.Threading.Lock _gate = new();
 
         private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
 
@@ -1039,7 +1043,7 @@ internal static class LinuxEpollEngine
     {
         private readonly int _epoll;
         private readonly int _wake;
-        private readonly object _tableGate = new();
+        private readonly System.Threading.Lock _tableGate = new();
         private readonly Stack<int> _free = new();
         private Registration?[] _slots = [];
         private int[] _generations = [];

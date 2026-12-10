@@ -22,6 +22,8 @@ internal sealed class QuicQlog
 /// <summary>In-process network. It can drop, reorder, duplicate, delay, corrupt, black-hole, and enforce an MTU.</summary>
 internal sealed class QuicSimulator
 {
+    private const string PacketDropped = "packet_dropped";
+
     private readonly List<Item> _items = [];
 
     internal int Mtu { get; set; } = 65535;
@@ -48,14 +50,14 @@ internal sealed class QuicSimulator
     {
         if (datagram.IsEmpty || datagram.Length > Mtu)
         {
-            Qlog?.Write("packet_dropped");
+            Qlog?.Write(PacketDropped);
             return;
         }
 
         if (DropCount > 0)
         {
             DropCount--;
-            Qlog?.Write("packet_dropped");
+            Qlog?.Write(PacketDropped);
             return;
         }
 
@@ -64,14 +66,14 @@ internal sealed class QuicSimulator
             _lossCount++;
             if (_lossCount % LossEvery == 0)
             {
-                Qlog?.Write("packet_dropped");
+                Qlog?.Write(PacketDropped);
                 return;
             }
         }
 
         if (Blackhole)
         {
-            Qlog?.Write("packet_dropped");
+            Qlog?.Write(PacketDropped);
             return;
         }
 

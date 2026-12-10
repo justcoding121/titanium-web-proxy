@@ -16,7 +16,9 @@ namespace Titanium.Quic.UdpOffload;
 /// </summary>
 internal static class LinuxIoUringEngine
 {
-    private static readonly object StartGate = new();
+    private const string IoUringStreamName = "LinuxIoUringStream";
+
+    private static readonly System.Threading.Lock StartGate = new();
 
     private static Shard?[]? _shards;
 
@@ -213,9 +215,9 @@ internal static class LinuxIoUringEngine
 
         private readonly ConcurrentDictionary<int, Ticket> _live = new();
 
-        private readonly object _table = new();
+        private readonly System.Threading.Lock _table = new();
 
-        private readonly object _slabGate = new();
+        private readonly System.Threading.Lock _slabGate = new();
 
         private readonly ManualResetEventSlim _ready = new(false);
 
@@ -716,17 +718,17 @@ internal static class LinuxIoUringEngine
 
         private readonly SafeSocketHandle _handle;
 
-        private readonly object _gate = new();
+        private readonly System.Threading.Lock _gate = new();
 
-        private readonly object _sendGate = new();
+        private readonly System.Threading.Lock _sendGate = new();
 
         private readonly Held[] _held;
 
         private readonly List<Ticket> _writes = new();
 
-        private int _slot;
+        private readonly int _slot;
 
-        private int _descriptor;
+        private readonly int _descriptor;
 
         private int _generation = 1;
 
@@ -867,7 +869,7 @@ internal static class LinuxIoUringEngine
             {
                 if (_disposed != 0)
                 {
-                    return ValueTask.FromException<int>(new ObjectDisposedException("LinuxIoUringStream"));
+                    return ValueTask.FromException<int>(new ObjectDisposedException(IoUringStreamName));
                 }
 
                 if (_error != null && _count == 0)
@@ -937,7 +939,7 @@ internal static class LinuxIoUringEngine
                 {
                     if (closed)
                     {
-                        return ValueTask.FromException(new ObjectDisposedException("LinuxIoUringStream"));
+                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
                     }
 
                     return QueueWrite(buffer, cancellationToken);
@@ -981,7 +983,7 @@ internal static class LinuxIoUringEngine
                 {
                     if (closed)
                     {
-                        return ValueTask.FromException(new ObjectDisposedException("LinuxIoUringStream"));
+                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
                     }
 
                     return QueueWrite(buffer.ToArray(), cancellationToken);
@@ -1083,8 +1085,8 @@ internal static class LinuxIoUringEngine
             {
                 if (_disposed != 0)
                 {
-                    ticket.Abandon(new ObjectDisposedException("LinuxIoUringStream"));
-                    return ValueTask.FromException(new ObjectDisposedException("LinuxIoUringStream"));
+                    ticket.Abandon(new ObjectDisposedException(IoUringStreamName));
+                    return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
                 }
 
                 _writes.Add(ticket);
@@ -1171,7 +1173,7 @@ internal static class LinuxIoUringEngine
                 return;
             }
 
-            var disposed = new ObjectDisposedException("LinuxIoUringStream");
+            var disposed = new ObjectDisposedException(IoUringStreamName);
             foreach (Ticket ticket in pending)
             {
                 ticket.Abandon(disposed);

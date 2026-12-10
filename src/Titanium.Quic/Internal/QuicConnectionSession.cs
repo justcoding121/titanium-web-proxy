@@ -24,10 +24,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     // Stream list and id map only. Never held across the core or AEAD, and never acquired while _gate is waited on
     // from the opposite order: callers take _gate first when they need both.
-    private readonly object _streamsLock = new();
+    private readonly System.Threading.Lock _streamsLock = new();
 
     // Serializes handing received bytes to stream objects. Not the connection gate, and never held across AEAD.
-    private readonly object _dispatchLock = new();
+    private readonly System.Threading.Lock _dispatchLock = new();
 
     private readonly QuicConnectionCore _core;
 
@@ -951,7 +951,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     slot = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 }
 
-                waiter = slot!;
+                waiter = slot;
             }
         }
     }
@@ -1431,11 +1431,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
                 catch (Exception)
                 {
+                    // A completed flush already published its error. The actor must not throw on the pool.
                 }
             }
         }
         catch (Exception)
         {
+            // The actor returns to the pool. The session records the failure on its own path.
         }
     }
 
@@ -2522,12 +2524,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
             catch (OperationCanceledException)
             {
+                // Stop already cancelled the receive loop.
             }
             catch (ObjectDisposedException)
             {
+                // The transport is closed before the loop finishes.
             }
             catch (SocketException)
             {
+                // A socket error during shutdown is the close itself.
             }
         }
     }
@@ -2771,18 +2776,16 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     raceFor = armed;
                 }
 
-                if (raceFor is TimeSpan raceDelay && !ready)
+                // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
+                // already queued, and the acknowledgement in it is what opens the congestion window.
+                if (raceFor is TimeSpan raceDelay && !ready
+                    && !await race.WaitForReceiveAsync(carried, raceDelay, cancellationToken).ConfigureAwait(false)
+                    && !race.Ready
+                    && !_transport.DatagramPending)
                 {
-                    // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
-                    // already queued, and the acknowledgement in it is what opens the congestion window.
-                    if (!await race.WaitForReceiveAsync(carried, raceDelay, cancellationToken).ConfigureAwait(false)
-                        && !race.Ready
-                        && !_transport.DatagramPending)
-                    {
-                        Timeout(TimeProvider.System.GetUtcNow());
-                        await FlushAsync().ConfigureAwait(false);
-                        continue;
-                    }
+                    Timeout(TimeProvider.System.GetUtcNow());
+                    await FlushAsync().ConfigureAwait(false);
+                    continue;
                 }
 
                 try
@@ -2882,17 +2885,21 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
                 catch (SocketException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    // A transient socket error retries the next receive.
                 }
             }
         }
         catch (OperationCanceledException)
         {
+            // The receive loop ends when the connection is cancelled.
         }
         catch (ObjectDisposedException)
         {
+            // Dispose closes the socket under this loop.
         }
         catch (SocketException)
         {
+            // A socket error after cancel is the close itself.
         }
         finally
         {

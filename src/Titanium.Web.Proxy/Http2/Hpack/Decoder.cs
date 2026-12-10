@@ -545,7 +545,7 @@ internal class Decoder
         var buf = input.Slice(pos, length).ToArray();
         pos += length;
 
-        return new ByteString(huffmanEncoded ? HuffmanDecoder.Instance.Decode(buf) : buf);
+        return new ByteString(huffmanEncoded ? HuffmanDecoder.Decode(buf) : buf);
     }
 
     // Unsigned Little Endian Base 128 Variable-Length Integer Encoding

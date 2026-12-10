@@ -175,7 +175,13 @@ internal static class QuicTransportParametersCodec
             case 0x0b:
                 return TakeInteger(value, out parameters.MaxAckDelay) && parameters.MaxAckDelay < 1UL << 14;
             case 0x0c:
-                return value.IsEmpty && (parameters.DisableActiveMigration = true);
+                if (!value.IsEmpty)
+                {
+                    return false;
+                }
+
+                parameters.DisableActiveMigration = true;
+                return true;
             case 0x0d:
                 return TakePreferred(value, parameters);
             case 0x0e:
@@ -187,7 +193,13 @@ internal static class QuicTransportParametersCodec
             case 0x20:
                 return TakeInteger(value, out parameters.MaxDatagramFrameSize);
             case 0x2ab2:
-                return value.IsEmpty && (parameters.GreaseQuicBit = true);
+                if (!value.IsEmpty)
+                {
+                    return false;
+                }
+
+                parameters.GreaseQuicBit = true;
+                return true;
             default:
                 return true;
         }

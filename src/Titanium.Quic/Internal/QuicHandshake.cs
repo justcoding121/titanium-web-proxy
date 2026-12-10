@@ -770,8 +770,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             byte[] plain = OpenPlain(packetLength);
             bool opened = false;
             int plainLength = 0;
-            {
-                if (!TryOpen(kind, datagram[..packetLength], packetNumberOffset, plain, out ulong packetNumber, out plainLength))
+            if (!TryOpen(kind, datagram[..packetLength], packetNumberOffset, plain, out ulong packetNumber, out plainLength))
                 {
                     if (_openError != 0)
                     {
@@ -882,7 +881,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         NotePeerPacket();
                     }
                 }
-            }
 
             if (!opened || packetLength >= datagram.Length)
             {
@@ -1398,9 +1396,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 // In-process cores pass no callback and accept the peer certificate, which is what the
                 // handshake tests rely on. ConnectAsync always installs one, including the SslStream
                 // default that rejects any policy error when the caller did not supply a callback.
-                bool accepted = _client && _validateServerCertificate is not null
-                    ? AcceptServerCertificate()
-                    : true;
+                bool accepted = !_client || _validateServerCertificate is null || AcceptServerCertificate();
                 _engine.Resume(accepted, output);
                 _engine.ReleaseServerCheck();
             }
@@ -2044,7 +2040,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (kind == QuicPacketKind.ZeroRtt)
         {
-            return _zeroRtt ? (send ? _zeroSend : _zeroRecv) : null;
+            if (!_zeroRtt)
+            {
+                return null;
+            }
+
+            return send ? _zeroSend : _zeroRecv;
         }
 
         return send ? _initialSend : _initialRecv;
@@ -2742,17 +2743,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
                         // The frame did not fit in what is left of the packet. Seal what the packet already holds, because those
                         // frames belong to streams whose hand-out cursors have already moved, then give this stream's bytes back
                         // for the next pass.
-                        if (packetAt > 0)
+                        if (packetAt > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, packetAt), 0) > 0)
                         {
-                            if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, packetAt), 0) > 0)
+                            if (ackLength > 0)
                             {
-                                if (ackLength > 0)
-                                {
-                                    AcknowledgementSent(QuicPacketKind.OneRtt);
-                                }
-
-                                ConsumeControl(controlAt);
+                                AcknowledgementSent(QuicPacketKind.OneRtt);
                             }
+
+                            ConsumeControl(controlAt);
                         }
 
                         ReturnUnsent(ready, i, at);
@@ -2859,7 +2857,25 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // The writer leaves the offset out at zero, and a full frame always carries a two-byte length.
     private static int StreamFrameHeaderSize(ulong streamId, ulong offset) => 1 + VarIntSize(streamId) + (offset == 0 ? 0 : VarIntSize(offset)) + 2;
 
-    private static int VarIntSize(ulong value) => value < 64 ? 1 : value < 16384 ? 2 : value < 1073741824 ? 4 : 8;
+    private static int VarIntSize(ulong value)
+    {
+        if (value < 64)
+        {
+            return 1;
+        }
+
+        if (value < 16384)
+        {
+            return 2;
+        }
+
+        if (value < 1073741824)
+        {
+            return 4;
+        }
+
+        return 8;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool LastOutgoing(IReadOnlyList<Outgoing> ready, int index)
@@ -3006,7 +3022,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         long ticks = (_now - _applicationLargestAt).Ticks;
         long units = ticks / 80;
-        long cap = (long)(QuicLossRecovery.MaxAckDelay.Ticks / 80);
+        long cap = QuicLossRecovery.MaxAckDelay.Ticks / 80;
         return (ulong)(units > cap ? cap : units);
     }
 
@@ -3078,23 +3094,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
-        int written;
+        Span<QuicAckRange> ranges = _ackRanges;
+        int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
+        if (rangeCount == 0)
         {
-            Span<QuicAckRange> ranges = _ackRanges;
-            int rangeCount = Acks(kind).Fill(ranges, out ulong largest);
-            if (rangeCount == 0)
-            {
-                return;
-            }
-
-            var ack = new QuicFrame
-            {
-                Kind = QuicFrameKind.Ack,
-                LargestAcknowledged = largest,
-                AckRangeCount = rangeCount,
-            };
-            written = QuicFrameWriter.Write(in ack, ranges, frame);
+            return;
         }
+
+        var ack = new QuicFrame
+        {
+            Kind = QuicFrameKind.Ack,
+            LargestAcknowledged = largest,
+            AckRangeCount = rangeCount,
+        };
+        int written = QuicFrameWriter.Write(in ack, ranges, frame);
 
         if (written > 0)
         {

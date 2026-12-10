@@ -64,22 +64,6 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         return Send(lease.Value, datagrams, address, nameLength, segment, out datagramsSent, out bytes);
     }
 
-    internal static int Receive(Socket socket, Span<byte> buffer, Span<int> counts)
-    {
-        if (counts.Length == 0 || buffer.Length < counts.Length)
-        {
-            return 0;
-        }
-
-        using DescriptorLease lease = DescriptorLease.Open(socket);
-        if (!lease.Held)
-        {
-            return 0;
-        }
-
-        return Receive(lease.Value, buffer, counts);
-    }
-
     private static bool Send(int descriptor, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, SockAddr address, int nameLength, bool segment, out int datagramsSent, out int bytes)
     {
         datagramsSent = 0;
@@ -289,6 +273,22 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         set => _sendScratch = value;
     }
 
+    internal static int Receive(Socket socket, Span<byte> buffer, Span<int> counts)
+    {
+        if (counts.Length == 0 || buffer.Length < counts.Length)
+        {
+            return 0;
+        }
+
+        using DescriptorLease lease = DescriptorLease.Open(socket);
+        if (!lease.Held)
+        {
+            return 0;
+        }
+
+        return Receive(lease.Value, buffer, counts);
+    }
+
     private static int Receive(int descriptor, Span<byte> buffer, Span<int> counts)
     {
         int count = counts.Length;
@@ -332,6 +332,27 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
             return got;
         }
+    }
+
+    /// <summary>Stores up to <paramref name="limit"/> queued datagrams in <paramref name="batch"/> without waiting. Returns 0 when none are queued.</summary>
+    internal static int Receive(Socket socket, ReceiveBatch batch, int limit)
+    {
+        batch.Clear();
+        AddressFamily family = socket.AddressFamily;
+        if (family != AddressFamily.InterNetwork && family != AddressFamily.InterNetworkV6)
+        {
+            return 0;
+        }
+
+        using DescriptorLease lease = DescriptorLease.Open(socket);
+        if (!lease.Held)
+        {
+            return 0;
+        }
+
+        int got = batch.Fill(lease.Value, limit, (int)family);
+        batch.Set(got);
+        return got;
     }
 
     /// <summary>
@@ -528,27 +549,6 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
                 return got < 0 ? 0 : got;
             }
         }
-    }
-
-    /// <summary>Stores up to <paramref name="limit"/> queued datagrams in <paramref name="batch"/> without waiting. Returns 0 when none are queued.</summary>
-    internal static int Receive(Socket socket, ReceiveBatch batch, int limit)
-    {
-        batch.Clear();
-        AddressFamily family = socket.AddressFamily;
-        if (family != AddressFamily.InterNetwork && family != AddressFamily.InterNetworkV6)
-        {
-            return 0;
-        }
-
-        using DescriptorLease lease = DescriptorLease.Open(socket);
-        if (!lease.Held)
-        {
-            return 0;
-        }
-
-        int got = batch.Fill(lease.Value, limit, (int)family);
-        batch.Set(got);
-        return got;
     }
 
     /// <summary>

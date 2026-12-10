@@ -105,11 +105,19 @@ internal static class TlsCertificateVerifier
             }
 
             bool pssKey = string.Equals(certificate.PublicKey.Oid.Value, RsaPss, StringComparison.Ordinal);
-            HashAlgorithmName hash = scheme is 0x0804 or 0x0401
-                ? HashAlgorithmName.SHA256
-                : scheme is 0x0805 or 0x0501
-                    ? HashAlgorithmName.SHA384
-                    : HashAlgorithmName.SHA512;
+            HashAlgorithmName hash;
+            if (scheme is 0x0804 or 0x0401)
+            {
+                hash = HashAlgorithmName.SHA256;
+            }
+            else if (scheme is 0x0805 or 0x0501)
+            {
+                hash = HashAlgorithmName.SHA384;
+            }
+            else
+            {
+                hash = HashAlgorithmName.SHA512;
+            }
             if (scheme is 0x0804 or 0x0805 or 0x0806)
             {
                 if (pssKey)
