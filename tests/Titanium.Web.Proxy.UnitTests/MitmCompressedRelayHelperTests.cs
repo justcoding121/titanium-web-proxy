@@ -56,7 +56,7 @@ public class MitmCompressedRelayHelperTests
     }
 
     [TestMethod]
-    public void AppendFiveUniqueHeaders_Rejected()
+    public void AppendFiveUniqueHeaders_AllowsRelay()
     {
         var before = new HeaderCollection();
         before.AddHeader("accept", "*/*");
@@ -65,6 +65,23 @@ public class MitmCompressedRelayHelperTests
         var after = new HeaderCollection();
         after.AddHeader("accept", "*/*");
         for (var i = 0; i < 5; i++)
+            after.AddHeader($"X-H{i}", "1");
+
+        Assert.IsTrue(MitmCompressedRelayHelper.AllowsCompressedRelay(
+            baseline, after, MitmCompressedRelayHelper.DefaultMaxAppendHeaders, out var added));
+        Assert.AreEqual(5, added.Count);
+    }
+
+    [TestMethod]
+    public void AppendPastPatchCap_Rejected()
+    {
+        var before = new HeaderCollection();
+        before.AddHeader("accept", "*/*");
+        var baseline = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(before);
+
+        var after = new HeaderCollection();
+        after.AddHeader("accept", "*/*");
+        for (var i = 0; i < MitmCompressedRelayHelper.DefaultMaxAppendHeaders + 1; i++)
             after.AddHeader($"X-H{i}", "1");
 
         Assert.IsFalse(MitmCompressedRelayHelper.AllowsCompressedRelay(
@@ -337,5 +354,42 @@ public class MitmCompressedRelayHelperTests
             after, MitmCompressedRelayHelper.DefaultMaxAppendHeaders, out var added));
         Assert.AreEqual(1, added.Count);
         Assert.AreEqual("c=3", added[0].Value);
+    }
+
+    [TestMethod]
+    public void AddedHeaderBuffer_RejectsOverflowAndABadIndex()
+    {
+        var buffer = new MitmCompressedRelayHelper.AddedHeaderBuffer();
+        Assert.ThrowsException<ArgumentOutOfRangeException>(() => _ = buffer[0]);
+
+        for (var i = 0; i < MitmCompressedRelayHelper.DefaultMaxAppendHeaders; i++)
+            buffer.Add("x-h" + i, "v");
+
+        Assert.ThrowsException<InvalidOperationException>(() => buffer.Add("x-overflow", "v"));
+    }
+
+    [TestMethod]
+    public void TryDiffBoundedEdits_RejectsMissingSnapshot_NonUnique_AndOverCap()
+    {
+        var headers = new HeaderCollection();
+        headers.AddHeader("accept", "text/plain");
+        var countOnly = MitmCompressedRelayHelper.HeaderRelayBaseline.CaptureMutationCount(headers);
+        Assert.IsFalse(countOnly.TryDiffBoundedEdits(headers, 4, out _, out _));
+
+        var dup = new HeaderCollection();
+        dup.AddHeader("accept", "*/*");
+        dup.AddHeader("accept", "text/html");
+        var nonUnique = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(dup);
+        Assert.IsFalse(nonUnique.TryDiffBoundedEdits(dup, 4, out _, out _));
+
+        var before = new HeaderCollection();
+        before.AddHeader("accept", "*/*");
+        before.AddHeader("x-a", "1");
+        var baseline = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(before);
+        var after = new HeaderCollection();
+        after.AddHeader("accept", "text/plain");
+        after.AddHeader("x-a", "2");
+        Assert.IsFalse(baseline.TryDiffBoundedEdits(after, 0, out _, out _));
+        Assert.IsFalse(baseline.TryDiffBoundedEdits(after, 1, out _, out _));
     }
 }

@@ -137,30 +137,18 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 // With one shared origin connection the writeLock serializes EnqueueRented then Release,
                 // so the drain often wakes after a single HEADERS. A brief spin lets the next producer
                 // enqueue so coalescing can batch the TLS write.
-                var spinner = new SpinWait();
-                while (!spinner.NextSpinWillYield)
-                {
-                    if (reader.TryPeek(out _))
-                        break;
-                    spinner.SpinOnce();
-                }
+                SpinForQueuedFrame(reader, extraYields: 0);
 
                 while (reader.TryRead(out var first))
                 {
                     Interlocked.Decrement(ref pendingFrames);
                     try
                     {
-                        // Second grace after taking first frame — next writeLock holder may enqueue.
-                        if (!reader.TryPeek(out _))
-                        {
-                            spinner = new SpinWait();
-                            while (!spinner.NextSpinWillYield)
-                            {
-                                if (reader.TryPeek(out _))
-                                    break;
-                                spinner.SpinOnce();
-                            }
-                        }
+                        // Unary gRPC is HEADERS + a small DATA + trailer HEADERS, often already in the
+                        // intake buffer. A pre-yield spin ends before the frame loop enqueues the next
+                        // one, so Managed TLS sealed a record and a socket write per frame. One extra
+                        // yield is enough for that cohort and is not used for WINDOW_UPDATE / PING.
+                        SpinForQueuedFrame(reader, ExtraCoalesceYields(first));
 
                         if (!reader.TryPeek(out _))
                         {
@@ -235,6 +223,42 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 if (leftover.Array != null)
                     ArrayPool<byte>.Shared.Return(leftover.Array);
             }
+        }
+    }
+
+    private const int SmallUnaryFrameBytes = 2048;
+
+    /// <summary>
+    ///     DATA (0) and HEADERS (1) under <see cref="SmallUnaryFrameBytes"/> wait through one yield so a
+    ///     sibling frame already in the intake buffer joins this write. Control frames do not.
+    /// </summary>
+    internal static int ExtraCoalesceYields(ArraySegment<byte> frame)
+    {
+        if (frame.Count is < 9 or > SmallUnaryFrameBytes || frame.Array == null)
+            return 0;
+        var type = frame.Array[frame.Offset + 3];
+        return type <= 1 ? 1 : 0;
+    }
+
+    private static void SpinForQueuedFrame(ChannelReader<ArraySegment<byte>> reader, int extraYields)
+    {
+        if (reader.TryPeek(out _))
+            return;
+
+        var passes = 1 + (extraYields > 0 ? 1 : 0);
+        for (var pass = 0; pass < passes; pass++)
+        {
+            var spinner = new SpinWait();
+            while (!spinner.NextSpinWillYield)
+            {
+                if (reader.TryPeek(out _))
+                    return;
+                spinner.SpinOnce();
+            }
+
+            if (pass + 1 >= passes || reader.TryPeek(out _))
+                break;
+            spinner.SpinOnce();
         }
     }
 

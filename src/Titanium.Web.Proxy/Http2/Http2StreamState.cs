@@ -88,6 +88,10 @@ internal sealed class Http2StreamState
         ResponseDataCompressedRelay = true;
         IsCompressedRelay = true;
         CapturedCompressedHeaders = null;
+        // Compressed HEADERS bypass QueueSendHeader, which is the only other writer of this flag.
+        // Trailer re-encode after a handler edit must still be admitted onto the writer FIFO.
+        if (SessionArgs?.HttpClient.Response is { } response)
+            response.Http2HeadersQueued = true;
     }
 
     /// <summary>

@@ -219,9 +219,16 @@ internal sealed class Http2ConnectionState
     /// <summary>
     ///     Snapshot of <see cref="PolicyFamily.Http2RelayValidation" /> for this connection.
     ///     <see cref="PolicyMode.Disabled"/> keeps H2↔H2 compressed relay (verbatim HPACK).
-    ///     Observe/Enforce decode header blocks on the no-interception path.
+    ///     <see cref="PolicyMode.Observe"/> keeps compressed relay and validates stream 1 plus every
+    ///     <see cref="Http2RelayValidationSampleStride"/>-th stream.
+    ///     <see cref="PolicyMode.Enforce"/> decodes every header block on the no-interception path.
     /// </summary>
     public PolicyMode Http2RelayValidation;
+
+    /// <summary>
+    ///     Observe-mode sample period. Stream 1 is always validated. The default checks every 64th stream.
+    /// </summary>
+    internal int Http2RelayValidationSampleStride = Http2RelayValidationSampling.DefaultStride;
 
     /// <summary>
     ///     Per-stream multipart observers for h2 multipart/form-data boundary-aware streaming.
