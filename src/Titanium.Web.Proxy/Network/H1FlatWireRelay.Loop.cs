@@ -95,11 +95,21 @@ internal static partial class H1FlatWireRelay
             !Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy))
             return false;
 
-        if (endPoint is TransparentBaseProxyEndPoint { ForwardHost.Length: > 0 } transparent)
+        if (endPoint is TransparentBaseProxyEndPoint transparent)
         {
-            return connectRequest == null &&
-                   (ForwardTargetIsStable(server, endPoint, transparent) ||
-                    Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy));
+            if (connectRequest != null)
+                return false;
+
+            // A reverse listener with no ForwardHost still relays when the route table can pick
+            // a destination per request. An empty host used to miss this pattern and fall through
+            // to the session path.
+            if (transparent.ForwardHost is { Length: > 0 })
+            {
+                return ForwardTargetIsStable(server, endPoint, transparent) ||
+                       Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy);
+            }
+
+            return Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy);
         }
 
         if (connectRequest != null)
@@ -233,6 +243,7 @@ internal static partial class H1FlatWireRelay
         public bool StripProxyHeaders;
         public bool Dynamic;
         public bool SelectEachRequest;
+        public bool ClusterSuppliesHost;
         public string? RouteId;
         public string? ClusterId;
     }
@@ -257,7 +268,7 @@ internal static partial class H1FlatWireRelay
     {
         lane = default;
         if (transparent.ForwardHost is not { Length: > 0 } host)
-            return false;
+            return TryBeginClusterSupplied(server, transparent, ref lane);
 
         var https = originIsHttps && !transparent.ForwardCleartext;
         var port = transparent.ForwardPort ?? (https ? 443 : 80);
@@ -304,6 +315,16 @@ internal static partial class H1FlatWireRelay
         return true;
     }
 
+    private static bool TryBeginClusterSupplied(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint transparent,
+        ref TransparentLane lane)
+    {
+        lane.ClusterSuppliesHost = true;
+        ApplyFlatCluster(server, transparent, ref lane);
+        return lane.SelectEachRequest || lane.Destination.Host is { Length: > 0 };
+    }
+
     private static void ApplyFlatCluster(ProxyServer server, TransparentBaseProxyEndPoint endPoint, ref TransparentLane lane)
     {
         if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out var route, out var cluster))
@@ -330,6 +351,9 @@ internal static partial class H1FlatWireRelay
         var https = dest.UseHttps && !endPoint.ForwardCleartext;
         var port = dest.Port == 0 ? (https ? 443 : 80) : dest.Port;
         var prior = lane.Destination;
+        var upstream = lane.ClusterSuppliesHost
+            ? (https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy)
+            : prior.Upstream;
         var destination = new FlatDestination
         {
             Host = dest.Address,
@@ -337,7 +361,7 @@ internal static partial class H1FlatWireRelay
             OriginHttps = https,
             ConnectHost = dest.Address,
             ConnectPort = port,
-            Upstream = prior.Upstream,
+            Upstream = upstream,
             RouteId = lane.RouteId,
             ClusterId = lane.ClusterId,
             DestinationId = dest.Id,
@@ -1733,7 +1757,10 @@ internal static partial class H1FlatWireRelay
             clientIp,
             destination.RouteId,
             destination.ClusterId,
-            destination.DestinationId));
+            destination.DestinationId,
+            error == nameof(Abstractions.Diagnostics.ForwarderError.None) ? null : error,
+            null,
+            null));
     }
 
     private static async ValueTask WritePatchedResponseAsync(
@@ -1808,6 +1835,9 @@ internal static partial class H1FlatWireRelay
             poolKey = null;
         }
 
+        var upstream = lane.ClusterSuppliesHost
+            ? (https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy)
+            : hop.Upstream;
         hop = new FlatDestination
         {
             Host = picked.Address,
@@ -1815,7 +1845,7 @@ internal static partial class H1FlatWireRelay
             OriginHttps = https,
             ConnectHost = picked.Address,
             ConnectPort = port,
-            Upstream = hop.Upstream,
+            Upstream = upstream,
             Rewrite = hop.Rewrite,
             RouteId = route.Id,
             ClusterId = cluster.Id,

@@ -17,7 +17,10 @@ public readonly record struct LiteAccessLogRecord(
     string? ClientIp,
     string? RouteId,
     string? ClusterId,
-    string? DestinationId);
+    string? DestinationId,
+    string? Error = null,
+    string? RequestId = null,
+    string? TraceId = null);
 
 /// <summary>
 ///     Non-blocking sink for <see cref="LiteAccessLogRecord"/>. Implementations must not do

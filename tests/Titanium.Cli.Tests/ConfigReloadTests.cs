@@ -387,7 +387,7 @@ public class ConfigReloadTests
         Assert.IsNotNull(proxy.LiteAccessLogSink);
         (writer as IDisposable)?.Dispose();
         Assert.IsFalse(proxy.EnableHttpInterception);
-        Assert.IsTrue(proxy.EnableRequestTimingCapture);
+        Assert.IsFalse(proxy.EnableRequestTimingCapture);
     }
 
     private string WriteRoutesConfig(string routeId, string matchPath, int originPort, string pathPrefix)

@@ -976,7 +976,7 @@ public partial class ProxyServer
     {
         if (metricsStart != 0)
             CompleteLiteMetrics(ref metricsStart, status, error, bytesOut);
-        RecordLiteAccess(request, status, accessStarted, bytesOut, clientIp);
+        RecordLiteAccess(request, status, accessStarted, bytesOut, clientIp, error);
     }
 
     private void CompleteLiteMetrics(ref long metricsStart, int status, Abstractions.Diagnostics.ForwarderError error, long bytesOut)
@@ -1010,7 +1010,13 @@ public partial class ProxyServer
         }
     }
 
-    private void RecordLiteAccess(Request? request, int status, long accessStarted, long bytesOut, string? clientIp)
+    private void RecordLiteAccess(
+        Request? request,
+        int status,
+        long accessStarted,
+        long bytesOut,
+        string? clientIp,
+        Abstractions.Diagnostics.ForwarderError error = Abstractions.Diagnostics.ForwarderError.None)
     {
         var sink = LiteAccessLogSink;
         if (sink == null || request == null)
@@ -1033,6 +1039,9 @@ public partial class ProxyServer
             clientIp,
             route?.Id,
             route?.ClusterId,
+            null,
+            error == Abstractions.Diagnostics.ForwarderError.None ? null : error.ToString(),
+            null,
             null));
     }
 

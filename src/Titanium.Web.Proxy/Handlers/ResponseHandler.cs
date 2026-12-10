@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -888,6 +889,7 @@ public partial class ProxyServer
 
         TryUpdateHttp3CapabilityFromResponse(args);
         args.Timing?.MarkComplete();
+        RecordSessionAccessLog(args);
         return MaybeCloseClientAfterSeamlessRetryAsync(args);
     }
 
@@ -907,6 +909,59 @@ public partial class ProxyServer
         // Marked after the user event (rather than before) so that TotalDuration/ResponseDeliveryDuration
         // include any time spent in an AfterResponse handler, matching what a caller actually experienced.
         args.Timing?.MarkComplete();
+        RecordSessionAccessLog(args);
+    }
+
+    internal void RecordSessionAccessLog(SessionEventArgs args)
+    {
+        var sink = LiteAccessLogSink;
+        if (sink == null)
+            return;
+
+        var req = args.HttpClient.Request;
+        var resp = args.HttpClient.Response;
+        var elapsed = args.LiteAccessStarted == 0
+            ? args.Timing?.TotalDuration.TotalMilliseconds ?? 0d
+            : (Stopwatch.GetTimestamp() - args.LiteAccessStarted) * 1000d / Stopwatch.Frequency;
+        long bytesIn = req.ContentLength > 0 ? req.ContentLength : 0;
+        long bytesOut = resp.ContentLength > 0 ? resp.ContentLength : 0;
+        sink.Record(new Network.LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            req.Method ?? string.Empty,
+            string.IsNullOrEmpty(req.RequestUriString) ? "/" : req.RequestUriString,
+            ProtocolLabel(req.HttpVersion),
+            resp?.StatusCode ?? 0,
+            elapsed,
+            bytesIn,
+            bytesOut,
+            ReadSessionClientIp(args),
+            args.MatchedRoute?.Id,
+            args.MatchedRoute?.ClusterId,
+            args.UpstreamDestinationId,
+            args.ForwarderError == Abstractions.Diagnostics.ForwarderError.None ? null : args.ForwarderError.ToString(),
+            args.ProxyRequestId,
+            args.ProxyTraceId));
+    }
+
+    private static string ProtocolLabel(Version version) => version.Major switch
+    {
+        3 => "HTTP/3",
+        2 => "HTTP/2",
+        1 when version.Minor == 0 => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    };
+
+    private static string? ReadSessionClientIp(SessionEventArgs args)
+    {
+        try
+        {
+            var address = args.ClientRemoteEndPoint.Address;
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString();
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or SocketException or InvalidOperationException)
+        {
+            return null;
+        }
     }
     internal bool ShouldCallBeforeResponseBodyWrite()
     {
