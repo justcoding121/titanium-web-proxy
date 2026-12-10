@@ -338,6 +338,11 @@ internal static class UdpOffloadBatch
             return true;
         }
 
+        return ProbeGroSegment(sender, receiver, target, batch);
+    }
+
+    private static bool ProbeGroSegment(Socket sender, Socket receiver, IPEndPoint target, LinuxUdp.ReceiveBatch batch)
+    {
         ReadOnlyMemory<byte>[] run = [new byte[] { 10, 11, 12, 13 }, new byte[] { 20, 21, 22, 23 }, new byte[] { 30, 31 }];
         if (!LinuxUdp.Send(sender, run, target, true, out int sent, out _) || sent != 3)
         {

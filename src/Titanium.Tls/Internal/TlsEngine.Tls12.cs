@@ -266,19 +266,9 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (TryExtension(hello.Extensions, ExtensionType.SupportedVersions, out ReadOnlySpan<byte> version))
+        if (!Tls12VersionExtensionOk(hello.Extensions, output))
         {
-            if (version.Length != 2)
-            {
-                Fail(output, (byte)HandshakeAlert.DecodeError);
-                return;
-            }
-
-            if (version[0] != 3 || version[1] != 3)
-            {
-                Fail(output, AlertIllegalParameter);
-                return;
-            }
+            return;
         }
 
         if (!ResponseExtensionsAreOffered(hello.Extensions, false, out byte extensionAlert))
@@ -300,34 +290,8 @@ internal sealed partial class TlsEngine
             throw new TlsUnsupportedCipherException(hello.CipherSuite);
         }
 
-        if (TryExtension(hello.Extensions, ExtensionType.ExtendedMasterSecret, out ReadOnlySpan<byte> emsBody))
+        if (!Tls12HelloExtensionsOk(hello.Extensions, output))
         {
-            if (!emsBody.IsEmpty)
-            {
-                Fail(output, AlertIllegalParameter);
-                return;
-            }
-
-            _tls12UseEms = true;
-        }
-
-        if (TryExtension(hello.Extensions, ExtensionType.RenegotiationInfo, out ReadOnlySpan<byte> renegotiation)
-            && (renegotiation.Length != 1 || renegotiation[0] != 0))
-        {
-            Fail(output, AlertIllegalParameter);
-            return;
-        }
-
-        if (TryExtension(hello.Extensions, ExtensionType.EcPointFormats, out ReadOnlySpan<byte> formats)
-            && (formats.Length < 2 || !formats[1..].Contains((byte)0)))
-        {
-            Fail(output, AlertIllegalParameter);
-            return;
-        }
-
-        if (!TryRememberSelectedProtocol(hello.Extensions, out byte protocolAlert))
-        {
-            Fail(output, protocolAlert);
             return;
         }
 
@@ -352,6 +316,64 @@ internal sealed partial class TlsEngine
         State = TlsEngineState.WaitTls12Certificate;
     }
 
+    private bool Tls12VersionExtensionOk(ReadOnlySpan<byte> extensions, TlsOutput output)
+    {
+        if (!TryExtension(extensions, ExtensionType.SupportedVersions, out ReadOnlySpan<byte> version))
+        {
+            return true;
+        }
+
+        if (version.Length != 2)
+        {
+            Fail(output, (byte)HandshakeAlert.DecodeError);
+            return false;
+        }
+
+        if (version[0] != 3 || version[1] != 3)
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool Tls12HelloExtensionsOk(ReadOnlySpan<byte> extensions, TlsOutput output)
+    {
+        if (TryExtension(extensions, ExtensionType.ExtendedMasterSecret, out ReadOnlySpan<byte> emsBody))
+        {
+            if (!emsBody.IsEmpty)
+            {
+                Fail(output, AlertIllegalParameter);
+                return false;
+            }
+
+            _tls12UseEms = true;
+        }
+
+        if (TryExtension(extensions, ExtensionType.RenegotiationInfo, out ReadOnlySpan<byte> renegotiation)
+            && (renegotiation.Length != 1 || renegotiation[0] != 0))
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        if (TryExtension(extensions, ExtensionType.EcPointFormats, out ReadOnlySpan<byte> formats)
+            && (formats.Length < 2 || !formats[1..].Contains((byte)0)))
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        if (!TryRememberSelectedProtocol(extensions, out byte protocolAlert))
+        {
+            Fail(output, protocolAlert);
+            return false;
+        }
+
+        return true;
+    }
+
     private void HandleTls12Client(HandshakeType type, int bodyLength, TlsOutput output)
     {
         if (type == HandshakeType.Certificate && State == TlsEngineState.WaitTls12Certificate)
@@ -360,34 +382,9 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (State == TlsEngineState.WaitTls12ServerKeyExchange)
+        if (HandleTls12KeyExchange(type, bodyLength, output) || HandleTls12HelloDone(type, bodyLength, output))
         {
-            if (type == HandshakeType.CertificateStatus)
-            {
-                OnTls12CertificateStatus(bodyLength, output);
-                return;
-            }
-
-            if (type == HandshakeType.ServerKeyExchange)
-            {
-                OnTls12ServerKeyExchange(bodyLength, output);
-                return;
-            }
-        }
-
-        if (State == TlsEngineState.WaitTls12ServerHelloDone)
-        {
-            if (type == HandshakeType.CertificateRequest)
-            {
-                OnTls12CertificateRequest(bodyLength, output);
-                return;
-            }
-
-            if (type == HandshakeType.ServerHelloDone)
-            {
-                OnTls12ServerHelloDone(bodyLength, output);
-                return;
-            }
+            return;
         }
 
         if (type == HandshakeType.NewSessionTicket && State == TlsEngineState.WaitTls12ServerChangeCipherSpec)
@@ -403,6 +400,50 @@ internal sealed partial class TlsEngine
         }
 
         Fail(output, AlertUnexpectedMessage);
+    }
+
+    private bool HandleTls12KeyExchange(HandshakeType type, int bodyLength, TlsOutput output)
+    {
+        if (State != TlsEngineState.WaitTls12ServerKeyExchange)
+        {
+            return false;
+        }
+
+        if (type == HandshakeType.CertificateStatus)
+        {
+            OnTls12CertificateStatus(bodyLength, output);
+            return true;
+        }
+
+        if (type == HandshakeType.ServerKeyExchange)
+        {
+            OnTls12ServerKeyExchange(bodyLength, output);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool HandleTls12HelloDone(HandshakeType type, int bodyLength, TlsOutput output)
+    {
+        if (State != TlsEngineState.WaitTls12ServerHelloDone)
+        {
+            return false;
+        }
+
+        if (type == HandshakeType.CertificateRequest)
+        {
+            OnTls12CertificateRequest(bodyLength, output);
+            return true;
+        }
+
+        if (type == HandshakeType.ServerHelloDone)
+        {
+            OnTls12ServerHelloDone(bodyLength, output);
+            return true;
+        }
+
+        return false;
     }
 
     private void OnTls12Certificate(int bodyLength, TlsOutput output)
@@ -655,46 +696,88 @@ internal sealed partial class TlsEngine
         }
 
         ECDsa? ecdsa = CertificateKeys.Ecdsa(leaf);
+        if (!TryChooseTls12Server(hello, leaf, ecdsa, output, out Tls12ServerChoice choice))
+        {
+            return;
+        }
+
+        _selectedCipher = choice.Cipher;
+        _hash = choice.Hash;
+        _aead = choice.Aead;
+        _keyLength = choice.KeyLength;
+        _tls12IvLength = choice.IvLength;
+        _tls12EcdsaSuite = choice.SuiteEcdsa;
+        _tls12Group = (ushort)choice.Group;
+        _negotiatedVersion = 0x0303;
+        _transcript?.Dispose();
+        _transcript = new TranscriptStore(choice.Hash);
+        _transcript.Append(_firstHello!);
+        _schedule?.Dispose();
+        _schedule = null;
+        EmitTls12ServerFlight(hello, leaf, choice, output);
+    }
+
+    private readonly struct Tls12ServerChoice
+    {
+        internal ushort Cipher { get; init; }
+
+        internal HashAlgorithmName Hash { get; init; }
+
+        internal TlsAeadSuite Aead { get; init; }
+
+        internal int KeyLength { get; init; }
+
+        internal int IvLength { get; init; }
+
+        internal bool SuiteEcdsa { get; init; }
+
+        internal NamedGroup Group { get; init; }
+    }
+
+    private bool TryChooseTls12Server(ClientHelloView hello, X509Certificate2 leaf, ECDsa? ecdsa, TlsOutput output, out Tls12ServerChoice choice)
+    {
+        choice = default;
         RSA? rsa = ecdsa is null ? CertificateKeys.Rsa(leaf) : null;
         if (ecdsa is null && (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize)))
         {
             Fail(output, AlertHandshakeFailure);
-            return;
+            return false;
         }
 
         if (!TrySelectTls12Cipher(hello.CipherSuites, ecdsa is not null, out ushort cipher))
         {
             Fail(output, AlertHandshakeFailure);
-            return;
+            return false;
         }
 
         if (!TrySelectTls12Group(hello, out NamedGroup group))
         {
             Fail(output, AlertHandshakeFailure);
-            return;
+            return false;
         }
 
         if (!Tls12KeySchedule.TryGetSuiteInfo(cipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength, out int ivLength, out bool suiteEcdsa)
             || suiteEcdsa != (ecdsa is not null))
         {
             Fail(output, AlertHandshakeFailure);
-            return;
+            return false;
         }
 
-        _selectedCipher = cipher;
-        _hash = hash;
-        _aead = aead;
-        _keyLength = keyLength;
-        _tls12IvLength = ivLength;
-        _tls12EcdsaSuite = suiteEcdsa;
-        _tls12Group = (ushort)group;
-        _negotiatedVersion = 0x0303;
-        _transcript?.Dispose();
-        _transcript = new TranscriptStore(hash);
-        _transcript.Append(_firstHello!);
-        _schedule?.Dispose();
-        _schedule = null;
+        choice = new Tls12ServerChoice
+        {
+            Cipher = cipher,
+            Hash = hash,
+            Aead = aead,
+            KeyLength = keyLength,
+            IvLength = ivLength,
+            SuiteEcdsa = suiteEcdsa,
+            Group = group,
+        };
+        return true;
+    }
 
+    private void EmitTls12ServerFlight(ClientHelloView hello, X509Certificate2 leaf, Tls12ServerChoice choice, TlsOutput output)
+    {
         if (!TrySelectAlpn(hello.Extensions, out byte alpnAlert))
         {
             Fail(output, alpnAlert);
@@ -726,13 +809,14 @@ internal sealed partial class TlsEngine
         {
             renegotiation = ContainsCipher(hello.CipherSuites, 0x00FF) ? RenegotiationEmpty : null;
         }
+
         bool pointFormats = TryExtension(hello.Extensions, ExtensionType.EcPointFormats, out _);
         var issuedSession = new byte[32];
         _entropy.Fill(issuedSession);
         _sessionId = issuedSession;
-        byte[] serverHello = BuildTls12ServerHello(random, _sessionId, cipher, ems, renegotiation, pointFormats, _selectedAlpn);
+        byte[] serverHello = BuildTls12ServerHello(random, _sessionId, choice.Cipher, ems, renegotiation, pointFormats, _selectedAlpn);
         byte[] certificate = EncodeCertificateV12(leaf.RawData);
-
+        NamedGroup group = choice.Group;
         IKeyExchangeGroup exchange = KeyExchangeGroups.Create(group);
         _tls12Ephemeral?.Dispose();
         _tls12Ephemeral = exchange.GenerateKeyShare(_entropy);
@@ -762,7 +846,7 @@ internal sealed partial class TlsEngine
         }
 
         ReadOnlySpan<byte> done = [14, 0, 0, 0];
-        _transcript.Append(serverHello);
+        _transcript!.Append(serverHello);
         _transcript.Append(certificate);
         _transcript.Append(keyExchange[..keyExchangeWritten]);
         _transcript.Append(done);
@@ -994,32 +1078,47 @@ internal sealed partial class TlsEngine
         ECDsa? ecdsa = CertificateKeys.Ecdsa(leaf);
         if (ecdsa is not null)
         {
-            string? oid = ecdsa.ExportParameters(false).Curve.Oid.Value;
-            scheme = oid switch
-            {
-                "1.2.840.10045.3.1.7" => 0x0403,
-                "1.3.132.0.34" => 0x0503,
-                "1.3.132.0.35" => 0x0603,
-                _ => (ushort)0,
-            };
-            if (scheme == 0 || !Contains(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
-            {
-                alert = AlertHandshakeFailure;
-                return false;
-            }
-
-            HashAlgorithmName hash = scheme switch
-            {
-                0x0403 => HashAlgorithmName.SHA256,
-                0x0503 => HashAlgorithmName.SHA384,
-                _ => HashAlgorithmName.SHA512,
-            };
-            signature = ecdsa.SignData(signedContent, hash, DSASignatureFormat.Rfc3279DerSequence);
-            alert = 0;
-            return true;
+            return TrySignTls12Ecdsa(ecdsa, offered, signedContent, out scheme, out signature, out alert);
         }
 
-        RSA? rsa = CertificateKeys.Rsa(leaf);
+        return TrySignTls12Rsa(CertificateKeys.Rsa(leaf), offered, signedContent, out scheme, out signature, out alert);
+    }
+
+    private bool TrySignTls12Ecdsa(ECDsa ecdsa, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    {
+        scheme = 0;
+        signature = [];
+        alert = AlertHandshakeFailure;
+        string? oid = ecdsa.ExportParameters(false).Curve.Oid.Value;
+        scheme = oid switch
+        {
+            "1.2.840.10045.3.1.7" => 0x0403,
+            "1.3.132.0.34" => 0x0503,
+            "1.3.132.0.35" => 0x0603,
+            _ => (ushort)0,
+        };
+        if (scheme == 0 || !Contains(offered, scheme) || !TlsAlgorithmSet.AllowsSignature(_algorithmPolicy, scheme))
+        {
+            alert = AlertHandshakeFailure;
+            return false;
+        }
+
+        HashAlgorithmName hash = scheme switch
+        {
+            0x0403 => HashAlgorithmName.SHA256,
+            0x0503 => HashAlgorithmName.SHA384,
+            _ => HashAlgorithmName.SHA512,
+        };
+        signature = ecdsa.SignData(signedContent, hash, DSASignatureFormat.Rfc3279DerSequence);
+        alert = 0;
+        return true;
+    }
+
+    private bool TrySignTls12Rsa(RSA? rsa, ReadOnlySpan<ushort> offered, ReadOnlySpan<byte> signedContent, out ushort scheme, out byte[] signature, out byte alert)
+    {
+        scheme = 0;
+        signature = [];
+        alert = AlertHandshakeFailure;
         if (rsa is null || rsa.KeySize < 2048 || !TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize))
         {
             alert = AlertHandshakeFailure;
@@ -1057,6 +1156,7 @@ internal sealed partial class TlsEngine
         {
             rsaHash = HashAlgorithmName.SHA512;
         }
+
         RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
         signature = rsa.SignData(signedContent, rsaHash, padding);
         alert = 0;
@@ -1196,137 +1296,18 @@ internal sealed partial class TlsEngine
                 return false;
             }
 
-            ushort cipher = copied.Cipher;
-            bool sessionEms = copied.ExtendedMasterSecret;
-            string? alpn = copied.Alpn;
-            string thumbprint = copied.Thumbprint;
-
-            if (!string.Equals(thumbprint, leaf.Thumbprint, StringComparison.Ordinal)
-                || !Tls12KeySchedule.TryGetSuiteInfo(cipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength, out int ivLength, out bool suiteEcdsa))
+            Tls12ResumeGate gate = ScreenTls12Resume(hello, leaf, in copied, savedClientVerify, output, out Tls12ResumePlan plan, out ReadOnlySpan<byte> renegotiation);
+            if (gate == Tls12ResumeGate.Failed)
             {
-                return false;
-            }
-
-            if (!ContainsCipher(hello.CipherSuites, cipher) || !TlsAlgorithmSet.AllowsCipher(_algorithmPolicy, cipher))
-            {
-                return false;
-            }
-
-            bool clientOffersEms = TryExtension(hello.Extensions, ExtensionType.ExtendedMasterSecret, out ReadOnlySpan<byte> emsBody)
-                && emsBody.IsEmpty;
-            // RFC 7627 section 5.3. Resuming a session that used the extended master secret without offering it
-            // again would recompute keys the peer cannot match. The other direction is not that failure:
-            // a session that did not use EMS, offered a ClientHello that does, continues as a full handshake.
-            if (sessionEms && !clientOffersEms)
-            {
-                Fail(output, AlertHandshakeFailure);
                 return true;
             }
 
-            if (!sessionEms && clientOffersEms)
+            if (gate != Tls12ResumeGate.Proceed)
             {
                 return false;
             }
 
-            if (!TryExtension(hello.Extensions, ExtensionType.RenegotiationInfo, out ReadOnlySpan<byte> renegotiation))
-            {
-                return false;
-            }
-
-            bool renegotiationMatches = (renegotiation.Length == 1 && renegotiation[0] == 0)
-                || (renegotiation.Length == 13
-                    && renegotiation[0] == 12
-                    && CryptographicOperations.FixedTimeEquals(renegotiation[1..], savedClientVerify));
-            if (!renegotiationMatches)
-            {
-                return false;
-            }
-
-            if (alpn is not null
-                && (!TryExtension(hello.Extensions, ExtensionType.ApplicationLayerProtocolNegotiation, out ReadOnlySpan<byte> alpnBody)
-                    || !TryReadAlpn(alpnBody, out string[] offered)
-                    || !OffersProtocol(offered, alpn)))
-            {
-                return false;
-            }
-
-            _selectedCipher = cipher;
-            _hash = hash;
-            _aead = aead;
-            _keyLength = keyLength;
-            _tls12IvLength = ivLength;
-            _tls12EcdsaSuite = suiteEcdsa;
-            _tls12UseEms = sessionEms;
-            _tls12Abbreviated = true;
-            _negotiatedVersion = 0x0303;
-            _selectedAlpn = alpn;
-            _transcript?.Dispose();
-            _transcript = new TranscriptStore(hash);
-            _transcript.Append(_firstHello!);
-            _schedule?.Dispose();
-            _schedule = null;
-
-            var random = new byte[32];
-            _entropy.Fill(random);
-            if (OffersTls13)
-            {
-                DowngradeTls12.CopyTo(random.AsSpan(24));
-            }
-
-            _serverRandom = random;
-            byte[] renegotiationBody;
-            if (renegotiation.Length == 13)
-            {
-                renegotiationBody = new byte[25];
-                renegotiationBody[0] = 24;
-                savedClientVerify.CopyTo(renegotiationBody.AsSpan(1));
-                savedServerVerify.CopyTo(renegotiationBody.AsSpan(13));
-            }
-            else
-            {
-                renegotiationBody = RenegotiationEmpty;
-            }
-            bool pointFormats = TryExtension(hello.Extensions, ExtensionType.EcPointFormats, out _);
-            byte[] serverHello = BuildTls12ServerHello(random, _sessionId, cipher, sessionEms, renegotiationBody, pointFormats, alpn);
-            _transcript.Append(serverHello);
-            _tls12KeySchedule?.Dispose();
-            _tls12KeySchedule = new Tls12KeySchedule(hash);
-            _tls12KeySchedule.ImportMasterSecret(master);
-            if (!CreateTls12Protectors(clientWriteInstalled: true, out _))
-            {
-                Fail(output, AlertInternalError);
-                return true;
-            }
-
-            EmitTls12Plaintext(output, serverHello);
-            output.AddBytes(ChangeCipherSpecRecord);
-            if (_pendingTls12Write is null)
-            {
-                Fail(output, AlertInternalError);
-                return true;
-            }
-
-            _write?.Dispose();
-            _write = _pendingTls12Write;
-            _pendingTls12Write = null;
-            _alertsEncrypted = true;
-            int hashLength = HashLength;
-            Span<byte> transcriptHash = stackalloc byte[48];
-            Span<byte> verify = stackalloc byte[12];
-            _transcript.CurrentHash(transcriptHash);
-            _tls12KeySchedule.ComputeFinishedVerifyData(false, transcriptHash[..hashLength], verify);
-            Span<byte> finished = stackalloc byte[16];
-            if (!HandshakeMessages.TryWriteFinishedV12(finished, verify, out int finishedWritten))
-            {
-                Fail(output, AlertInternalError);
-                return true;
-            }
-
-            _transcript.Append(finished[..finishedWritten]);
-            EmitTls12Ciphertext(output, finished[..finishedWritten]);
-            CryptographicOperations.ZeroMemory(verify);
-            State = TlsEngineState.WaitTls12ClientChangeCipherSpec;
-            return true;
+            return CompleteTls12Resume(hello, in plan, renegotiation, savedClientVerify, savedServerVerify, master, output);
         }
         finally
         {
@@ -1334,6 +1315,222 @@ internal sealed partial class TlsEngine
             CryptographicOperations.ZeroMemory(savedClientVerify);
             CryptographicOperations.ZeroMemory(savedServerVerify);
         }
+    }
+
+    private enum Tls12ResumeGate
+    {
+        Proceed,
+        FullHandshake,
+        Failed,
+    }
+
+    private readonly struct Tls12ResumePlan
+    {
+        internal ushort Cipher { get; init; }
+
+        internal HashAlgorithmName Hash { get; init; }
+
+        internal TlsAeadSuite Aead { get; init; }
+
+        internal int KeyLength { get; init; }
+
+        internal int IvLength { get; init; }
+
+        internal bool SuiteEcdsa { get; init; }
+
+        internal bool SessionEms { get; init; }
+
+        internal string? Alpn { get; init; }
+    }
+
+    private Tls12ResumeGate ScreenTls12Resume(
+        ClientHelloView hello,
+        X509Certificate2 leaf,
+        in Tls12ServerSessions.Tls12Copied copied,
+        ReadOnlySpan<byte> savedClientVerify,
+        TlsOutput output,
+        out Tls12ResumePlan plan,
+        out ReadOnlySpan<byte> renegotiation)
+    {
+        renegotiation = default;
+        Tls12ResumeGate gate = ScreenTls12ResumeCipher(hello, leaf, in copied, output, out plan);
+        if (gate != Tls12ResumeGate.Proceed)
+        {
+            return gate;
+        }
+
+        return ScreenTls12ResumeIdentity(hello, savedClientVerify, plan.Alpn, out renegotiation);
+    }
+
+    private Tls12ResumeGate ScreenTls12ResumeCipher(
+        ClientHelloView hello,
+        X509Certificate2 leaf,
+        in Tls12ServerSessions.Tls12Copied copied,
+        TlsOutput output,
+        out Tls12ResumePlan plan)
+    {
+        plan = default;
+        ushort cipher = copied.Cipher;
+        if (!string.Equals(copied.Thumbprint, leaf.Thumbprint, StringComparison.Ordinal)
+            || !Tls12KeySchedule.TryGetSuiteInfo(cipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength, out int ivLength, out bool suiteEcdsa))
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        if (!ContainsCipher(hello.CipherSuites, cipher) || !TlsAlgorithmSet.AllowsCipher(_algorithmPolicy, cipher))
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        bool clientOffersEms = TryExtension(hello.Extensions, ExtensionType.ExtendedMasterSecret, out ReadOnlySpan<byte> emsBody)
+            && emsBody.IsEmpty;
+        // RFC 7627 section 5.3. Resuming a session that used the extended master secret without offering it
+        // again would recompute keys the peer cannot match. The other direction is not that failure:
+        // a session that did not use EMS, offered a ClientHello that does, continues as a full handshake.
+        if (copied.ExtendedMasterSecret && !clientOffersEms)
+        {
+            Fail(output, AlertHandshakeFailure);
+            return Tls12ResumeGate.Failed;
+        }
+
+        if (!copied.ExtendedMasterSecret && clientOffersEms)
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        plan = new Tls12ResumePlan
+        {
+            Cipher = cipher,
+            Hash = hash,
+            Aead = aead,
+            KeyLength = keyLength,
+            IvLength = ivLength,
+            SuiteEcdsa = suiteEcdsa,
+            SessionEms = copied.ExtendedMasterSecret,
+            Alpn = copied.Alpn,
+        };
+        return Tls12ResumeGate.Proceed;
+    }
+
+    private static Tls12ResumeGate ScreenTls12ResumeIdentity(
+        ClientHelloView hello,
+        ReadOnlySpan<byte> savedClientVerify,
+        string? alpn,
+        out ReadOnlySpan<byte> renegotiation)
+    {
+        renegotiation = default;
+        if (!TryExtension(hello.Extensions, ExtensionType.RenegotiationInfo, out renegotiation))
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        bool renegotiationMatches = (renegotiation.Length == 1 && renegotiation[0] == 0)
+            || (renegotiation.Length == 13
+                && renegotiation[0] == 12
+                && CryptographicOperations.FixedTimeEquals(renegotiation[1..], savedClientVerify));
+        if (!renegotiationMatches)
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        if (alpn is not null
+            && (!TryExtension(hello.Extensions, ExtensionType.ApplicationLayerProtocolNegotiation, out ReadOnlySpan<byte> alpnBody)
+                || !TryReadAlpn(alpnBody, out string[] offered)
+                || !OffersProtocol(offered, alpn)))
+        {
+            return Tls12ResumeGate.FullHandshake;
+        }
+
+        return Tls12ResumeGate.Proceed;
+    }
+
+    private bool CompleteTls12Resume(
+        ClientHelloView hello,
+        in Tls12ResumePlan plan,
+        ReadOnlySpan<byte> renegotiation,
+        ReadOnlySpan<byte> savedClientVerify,
+        ReadOnlySpan<byte> savedServerVerify,
+        ReadOnlySpan<byte> master,
+        TlsOutput output)
+    {
+        _selectedCipher = plan.Cipher;
+        _hash = plan.Hash;
+        _aead = plan.Aead;
+        _keyLength = plan.KeyLength;
+        _tls12IvLength = plan.IvLength;
+        _tls12EcdsaSuite = plan.SuiteEcdsa;
+        _tls12UseEms = plan.SessionEms;
+        _tls12Abbreviated = true;
+        _negotiatedVersion = 0x0303;
+        _selectedAlpn = plan.Alpn;
+        _transcript?.Dispose();
+        _transcript = new TranscriptStore(plan.Hash);
+        _transcript.Append(_firstHello!);
+        _schedule?.Dispose();
+        _schedule = null;
+
+        var random = new byte[32];
+        _entropy.Fill(random);
+        if (OffersTls13)
+        {
+            DowngradeTls12.CopyTo(random.AsSpan(24));
+        }
+
+        _serverRandom = random;
+        byte[] renegotiationBody;
+        if (renegotiation.Length == 13)
+        {
+            renegotiationBody = new byte[25];
+            renegotiationBody[0] = 24;
+            savedClientVerify.CopyTo(renegotiationBody.AsSpan(1));
+            savedServerVerify.CopyTo(renegotiationBody.AsSpan(13));
+        }
+        else
+        {
+            renegotiationBody = RenegotiationEmpty;
+        }
+
+        bool pointFormats = TryExtension(hello.Extensions, ExtensionType.EcPointFormats, out _);
+        byte[] serverHello = BuildTls12ServerHello(random, _sessionId!, plan.Cipher, plan.SessionEms, renegotiationBody, pointFormats, plan.Alpn);
+        _transcript.Append(serverHello);
+        _tls12KeySchedule?.Dispose();
+        _tls12KeySchedule = new Tls12KeySchedule(plan.Hash);
+        _tls12KeySchedule.ImportMasterSecret(master);
+        if (!CreateTls12Protectors(clientWriteInstalled: true, out _))
+        {
+            Fail(output, AlertInternalError);
+            return true;
+        }
+
+        EmitTls12Plaintext(output, serverHello);
+        output.AddBytes(ChangeCipherSpecRecord);
+        if (_pendingTls12Write is null)
+        {
+            Fail(output, AlertInternalError);
+            return true;
+        }
+
+        _write?.Dispose();
+        _write = _pendingTls12Write;
+        _pendingTls12Write = null;
+        _alertsEncrypted = true;
+        int hashLength = HashLength;
+        Span<byte> transcriptHash = stackalloc byte[48];
+        Span<byte> verify = stackalloc byte[12];
+        _transcript.CurrentHash(transcriptHash);
+        _tls12KeySchedule.ComputeFinishedVerifyData(false, transcriptHash[..hashLength], verify);
+        Span<byte> finished = stackalloc byte[16];
+        if (!HandshakeMessages.TryWriteFinishedV12(finished, verify, out int finishedWritten))
+        {
+            Fail(output, AlertInternalError);
+            return true;
+        }
+
+        _transcript.Append(finished[..finishedWritten]);
+        EmitTls12Ciphertext(output, finished[..finishedWritten]);
+        CryptographicOperations.ZeroMemory(verify);
+        State = TlsEngineState.WaitTls12ClientChangeCipherSpec;
+        return true;
     }
 
     private void RememberTls12Session(ReadOnlySpan<byte> clientVerify, ReadOnlySpan<byte> serverVerify)

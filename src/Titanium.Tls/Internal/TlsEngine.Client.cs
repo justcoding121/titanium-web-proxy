@@ -130,10 +130,33 @@ internal sealed partial class TlsEngine
 
     private void WriteClientHello(TlsOutput output)
     {
+        if (!PrepareClientHello(output))
+        {
+            return;
+        }
+
+        if (FingerprintProfile is not null && !DatagramTransport)
+        {
+            WriteProfileHello(output);
+            return;
+        }
+
+        byte[]? hello = OffersTls12 ? BuildClientHelloOfferingTls12() : BuildClientHello();
+        hello = ResolveHello(hello, output);
+        if (hello is null)
+        {
+            return;
+        }
+
+        EmitClientHello(output, hello);
+    }
+
+    private bool PrepareClientHello(TlsOutput output)
+    {
         if (!OffersTls13 && !OffersTls12)
         {
             Fail(output, AlertProtocolVersion);
-            return;
+            return false;
         }
 
         if (_schedule!.Stage == KeyScheduleStage.None)
@@ -158,13 +181,11 @@ internal sealed partial class TlsEngine
         }
 
         EnsureShare();
-        if (FingerprintProfile is not null && !DatagramTransport)
-        {
-            WriteProfileHello(output);
-            return;
-        }
+        return true;
+    }
 
-        byte[]? hello = OffersTls12 ? BuildClientHelloOfferingTls12() : BuildClientHello();
+    private byte[]? ResolveHello(byte[]? hello, TlsOutput output)
+    {
         if (hello is null && _psk is not null)
         {
             CryptographicOperations.ZeroMemory(_psk);
@@ -177,7 +198,7 @@ internal sealed partial class TlsEngine
         if (hello is null)
         {
             Fail(output, AlertInternalError);
-            return;
+            return null;
         }
 
         if (_psk is not null && !OffersTls12)
@@ -190,6 +211,11 @@ internal sealed partial class TlsEngine
             _offeredCiphers = [CipherAes128GcmSha256];
         }
 
+        return hello;
+    }
+
+    private void EmitClientHello(TlsOutput output, byte[] hello)
+    {
         _transcript!.Append(hello);
         _offeringEarly = !OffersTls12 && OfferingEarlyData();
         if (_offeringEarly)
@@ -286,11 +312,8 @@ internal sealed partial class TlsEngine
     private void OnServerHello(int bodyLength, TlsOutput output)
     {
         byte[] message = Message(HandshakeType.ServerHello, bodyLength);
-        if (OffersTls12
-            && HandshakeMessages.TryReadServerHelloV12(message, out ServerHelloView legacyHello, out _)
-            && !SelectedTls13(legacyHello))
+        if (TryTakeTls12ServerHello(message, output))
         {
-            OnServerHelloTls12(legacyHello, message, output);
             return;
         }
 
@@ -300,22 +323,8 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (hello.LegacyVersion != 0x0303 || hello.CompressionMethod != 0)
+        if (!ServerHelloShapeOk(hello, output))
         {
-            Fail(output, AlertIllegalParameter);
-            return;
-        }
-
-        if (!ResponseExtensionsAreOffered(hello.Extensions, hello.IsHelloRetryRequest, out byte extensionAlert))
-        {
-            Fail(output, extensionAlert);
-            return;
-        }
-
-        ReadOnlySpan<byte> expectedSession = DatagramTransport ? ReadOnlySpan<byte>.Empty : _legacySessionId;
-        if (!hello.SessionId.SequenceEqual(expectedSession))
-        {
-            Fail(output, AlertIllegalParameter);
             return;
         }
 
@@ -325,6 +334,48 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        AcceptNegotiatedServerHello(hello, message, output);
+    }
+
+    private bool TryTakeTls12ServerHello(byte[] message, TlsOutput output)
+    {
+        if (OffersTls12
+            && HandshakeMessages.TryReadServerHelloV12(message, out ServerHelloView legacyHello, out _)
+            && !SelectedTls13(legacyHello))
+        {
+            OnServerHelloTls12(legacyHello, message, output);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool ServerHelloShapeOk(ServerHelloView hello, TlsOutput output)
+    {
+        if (hello.LegacyVersion != 0x0303 || hello.CompressionMethod != 0)
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        if (!ResponseExtensionsAreOffered(hello.Extensions, hello.IsHelloRetryRequest, out byte extensionAlert))
+        {
+            Fail(output, extensionAlert);
+            return false;
+        }
+
+        ReadOnlySpan<byte> expectedSession = DatagramTransport ? ReadOnlySpan<byte>.Empty : _legacySessionId;
+        if (!hello.SessionId.SequenceEqual(expectedSession))
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        return true;
+    }
+
+    private void AcceptNegotiatedServerHello(ServerHelloView hello, byte[] message, TlsOutput output)
+    {
         if (!TryServerVersion(hello, out byte versionAlert, out bool legacyServer))
         {
             if (legacyServer)
@@ -437,31 +488,15 @@ internal sealed partial class TlsEngine
         }
 
         // RFC 8446 section 4.1.4: the retry names the suite the server picked, and it must be one the hello offered.
-        if (!OfferedCipher(hello.CipherSuite)
-            || !Suite(hello.CipherSuite, out HashAlgorithmName retryHash, out _, out _)
-            || (_psk is not null && hello.CipherSuite != CipherAes128GcmSha256))
+        if (!HelloRetryCipherOk(hello, out HashAlgorithmName retryHash, output))
         {
-            Fail(output, AlertIllegalParameter);
             return;
         }
 
         bool hasGroup = TryHelloRetryGroup(hello.Extensions, out ushort group);
         bool hasCookie = TryExtension(hello.Extensions, ExtensionType.Cookie, out ReadOnlySpan<byte> cookie);
-        if (!hasGroup && !hasCookie)
+        if (!HelloRetryExtrasOk(hasGroup, hasCookie, group, output))
         {
-            Fail(output, AlertIllegalParameter);
-            return;
-        }
-
-        if (hasGroup && !ClientOfferedGroup(group))
-        {
-            Fail(output, AlertIllegalParameter);
-            return;
-        }
-
-        if (hasGroup && group == _shareGroup)
-        {
-            Fail(output, AlertIllegalParameter);
             return;
         }
 
@@ -493,6 +528,43 @@ internal sealed partial class TlsEngine
         }
 
         State = TlsEngineState.WaitServerHelloOrHrr;
+    }
+
+    private bool HelloRetryCipherOk(ServerHelloView hello, out HashAlgorithmName retryHash, TlsOutput output)
+    {
+        retryHash = default;
+        if (!OfferedCipher(hello.CipherSuite)
+            || !Suite(hello.CipherSuite, out retryHash, out _, out _)
+            || (_psk is not null && hello.CipherSuite != CipherAes128GcmSha256))
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool HelloRetryExtrasOk(bool hasGroup, bool hasCookie, ushort group, TlsOutput output)
+    {
+        if (!hasGroup && !hasCookie)
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        if (hasGroup && !ClientOfferedGroup(group))
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        if (hasGroup && group == _shareGroup)
+        {
+            Fail(output, AlertIllegalParameter);
+            return false;
+        }
+
+        return true;
     }
 
     private void OnCertificate(int bodyLength, TlsOutput output)
@@ -1103,6 +1175,11 @@ internal sealed partial class TlsEngine
             return false;
         }
 
+        return RememberOfferedTypes(handshake, pos, end);
+    }
+
+    private bool RememberOfferedTypes(ReadOnlySpan<byte> handshake, int pos, int end)
+    {
         _offeredCount = 0;
         while (pos < end)
         {

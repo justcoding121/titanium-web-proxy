@@ -106,80 +106,113 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         fixed (byte* raw = storage)
         {
             SockAddr name = address;
-            if (segment && count > 1 && BatchHasRun(items))
+            var send = new DatagramSend(descriptor, raw, &name, nameLength);
+            if (segment && count > 1 && BatchHasRun(items) && TrySendRuns(in send, items, count, out datagramsSent, out bytes))
             {
-                // Equal-sized datagrams leave as one segmented send, including one shorter piece at the end of a run.
-                // A batch whose sizes change in the middle is several of those runs, not one datagram per packet.
-                int index = 0;
-                int sentBytes = 0;
-                while (index < count)
+                return true;
+            }
+
+            return SendManyMessages(in send, items, count, out datagramsSent, out bytes);
+        }
+    }
+
+    private readonly unsafe struct DatagramSend
+    {
+        internal readonly int Descriptor;
+        internal readonly byte* Raw;
+        internal readonly SockAddr* Name;
+        internal readonly int NameLength;
+
+        internal DatagramSend(int descriptor, byte* raw, SockAddr* name, int nameLength)
+        {
+            Descriptor = descriptor;
+            Raw = raw;
+            Name = name;
+            NameLength = nameLength;
+        }
+    }
+
+    // Equal-sized datagrams leave as one segmented send, including one shorter piece at the end of a run.
+    // A batch whose sizes change in the middle is several of those runs, not one datagram per packet.
+    private static bool TrySendRuns(in DatagramSend send, ReadOnlySpan<ReadOnlyMemory<byte>> items, int count, out int datagramsSent, out int bytes)
+    {
+        datagramsSent = 0;
+        bytes = 0;
+        int index = 0;
+        int sentBytes = 0;
+        while (index < count)
+        {
+            int run = EqualRun(items, index);
+            if (run >= 2)
+            {
+                int chunk = 0;
+                for (int n = 0; n < run; n++)
                 {
-                    int run = EqualRun(items, index);
-                    if (run >= 2)
-                    {
-                        int chunk = 0;
-                        for (int n = 0; n < run; n++)
-                        {
-                            chunk += items[index + n].Length;
-                        }
-
-                        if (!SendSegment(descriptor, raw + sentBytes, chunk, items[index].Length, &name, nameLength))
-                        {
-                            break;
-                        }
-
-                        index += run;
-                        sentBytes += chunk;
-                        continue;
-                    }
-
-                    int one = items[index].Length;
-                    if (!SendOne(descriptor, raw + sentBytes, one, &name, nameLength))
-                    {
-                        break;
-                    }
-
-                    index++;
-                    sentBytes += one;
+                    chunk += items[index + n].Length;
                 }
 
-                if (index > 0)
+                if (!SendSegment(send.Descriptor, send.Raw + sentBytes, chunk, items[index].Length, send.Name, send.NameLength))
                 {
-                    datagramsSent = index;
-                    bytes = sentBytes;
-                    return true;
+                    break;
                 }
+
+                index += run;
+                sentBytes += chunk;
+                continue;
             }
 
-            MMsgHdr* header = stackalloc MMsgHdr[count];
-            IoVector* vector = stackalloc IoVector[count];
-            int cursor = 0;
-            for (int i = 0; i < count; i++)
+            int one = items[index].Length;
+            if (!SendOne(send.Descriptor, send.Raw + sentBytes, one, send.Name, send.NameLength))
             {
-                int length = items[i].Length;
-                vector[i] = new IoVector { Base = (IntPtr)(raw + cursor), Length = (nuint)length };
-                header[i] = default;
-                header[i].Header.Name = (IntPtr)(&name);
-                header[i].Header.NameLength = (uint)nameLength;
-                header[i].Header.Iov = (IntPtr)(vector + i);
-                header[i].Header.IovLength = 1;
-                cursor += length;
+                break;
             }
 
-            int sent = SendMany(descriptor, header, (uint)count, 0);
-            if (sent <= 0)
-            {
-                return false;
-            }
+            index++;
+            sentBytes += one;
+        }
 
-            for (int i = 0; i < sent; i++)
-            {
-                bytes += items[i].Length;
-            }
-
-            datagramsSent = sent;
+        if (index > 0)
+        {
+            datagramsSent = index;
+            bytes = sentBytes;
             return true;
         }
+
+        return false;
+    }
+
+    private static bool SendManyMessages(in DatagramSend send, ReadOnlySpan<ReadOnlyMemory<byte>> items, int count, out int datagramsSent, out int bytes)
+    {
+        datagramsSent = 0;
+        bytes = 0;
+        MMsgHdr* header = stackalloc MMsgHdr[count];
+        IoVector* vector = stackalloc IoVector[count];
+        int cursor = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int length = items[i].Length;
+            vector[i] = new IoVector { Base = (IntPtr)(send.Raw + cursor), Length = (nuint)length };
+            header[i] = default;
+            header[i].Header.Name = (IntPtr)send.Name;
+            header[i].Header.NameLength = (uint)send.NameLength;
+            header[i].Header.Iov = (IntPtr)(vector + i);
+            header[i].Header.IovLength = 1;
+            cursor += length;
+        }
+
+        int sent = SendMany(send.Descriptor, header, (uint)count, 0);
+        if (sent <= 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < sent; i++)
+        {
+            bytes += items[i].Length;
+        }
+
+        datagramsSent = sent;
+        return true;
     }
 
     private static bool BatchHasRun(ReadOnlySpan<ReadOnlyMemory<byte>> items)

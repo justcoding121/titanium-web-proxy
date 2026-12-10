@@ -330,43 +330,53 @@ internal sealed class TlsRecordProtector : IDisposable
 
         if (_aes != null)
         {
-            if (payloadLength < Tls12ExplicitNonceLength + TagLength)
-            {
-                return Fail(TlsRecordAlert.BadRecordMac);
-            }
-
-            int plaintextLength = payloadLength - Tls12ExplicitNonceLength - TagLength;
-            if (plaintextLength > MaxPlaintext)
-            {
-                return Fail(TlsRecordAlert.RecordOverflow);
-            }
-
-            Span<byte> nonce = stackalloc byte[12];
-            Span<byte> aad = stackalloc byte[13];
-            _iv.CopyTo(nonce);
-            record.Slice(HeaderLength, Tls12ExplicitNonceLength).CopyTo(nonce[4..]);
-            WriteTls12Aad(aad, outerType, plaintextLength);
-            Span<byte> body = record.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintextLength);
-            Span<byte> tag = record.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintextLength, TagLength);
-            try
-            {
-                _aes.Decrypt(nonce, body, tag, body, aad);
-            }
-            catch (AuthenticationTagMismatchException)
-            {
-                return Fail(TlsRecordAlert.BadRecordMac);
-            }
-
-            _sequence++;
-            return new RecordResult
-            {
-                Success = true,
-                ContentType = outerType,
-                ContentOffset = HeaderLength + Tls12ExplicitNonceLength,
-                ContentLength = plaintextLength,
-            };
+            return Unprotect12Aes(record, outerType, payloadLength);
         }
 
+        return Unprotect12ChaCha(record, outerType, payloadLength);
+    }
+
+    private RecordResult Unprotect12Aes(Span<byte> record, byte outerType, int payloadLength)
+    {
+        if (payloadLength < Tls12ExplicitNonceLength + TagLength)
+        {
+            return Fail(TlsRecordAlert.BadRecordMac);
+        }
+
+        int plaintextLength = payloadLength - Tls12ExplicitNonceLength - TagLength;
+        if (plaintextLength > MaxPlaintext)
+        {
+            return Fail(TlsRecordAlert.RecordOverflow);
+        }
+
+        Span<byte> nonce = stackalloc byte[12];
+        Span<byte> aad = stackalloc byte[13];
+        _iv.CopyTo(nonce);
+        record.Slice(HeaderLength, Tls12ExplicitNonceLength).CopyTo(nonce[4..]);
+        WriteTls12Aad(aad, outerType, plaintextLength);
+        Span<byte> body = record.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintextLength);
+        Span<byte> tag = record.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintextLength, TagLength);
+        try
+        {
+            _aes!.Decrypt(nonce, body, tag, body, aad);
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            return Fail(TlsRecordAlert.BadRecordMac);
+        }
+
+        _sequence++;
+        return new RecordResult
+        {
+            Success = true,
+            ContentType = outerType,
+            ContentOffset = HeaderLength + Tls12ExplicitNonceLength,
+            ContentLength = plaintextLength,
+        };
+    }
+
+    private RecordResult Unprotect12ChaCha(Span<byte> record, byte outerType, int payloadLength)
+    {
         if (payloadLength < TagLength)
         {
             return Fail(TlsRecordAlert.BadRecordMac);

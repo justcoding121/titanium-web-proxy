@@ -212,41 +212,7 @@ internal static unsafe class LinuxIoUringProbe // NOSONAR S6640 -- probe maps a 
             sends[6] = 7;
             sends[7] = 8;
             sends[8] = 9;
-            byte* first = ring.Prepare();
-            byte* second = ring.Prepare();
-            if (first == null || second == null)
-            {
-                return LinuxIoUringNative.Enomem;
-            }
-
-            LinuxIoUringNative.PrepareSend(first, serverFd, sends, 4, LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, 1, 1));
-            LinuxIoUringNative.PrepareSend(second, serverFd, sends + 4, 5, LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, 1, 2));
-            int submitted = ring.Submit(2, true);
-            if (submitted < 2)
-            {
-                return LinuxIoUringNative.Einval;
-            }
-
-            int sendsDone = 0;
-            int guard = 0;
-            while (sendsDone < 2 && guard++ < 8)
-            {
-                while (ring.TryRead(out ulong userData, out int sent, out _))
-                {
-                    LinuxIoUringNative.Unpack(userData, out int kind, out _, out _);
-                    if (kind == LinuxIoUringNative.KindSend && sent > 0)
-                    {
-                        sendsDone++;
-                    }
-                }
-
-                if (sendsDone < 2)
-                {
-                    _ = ring.Submit(1, true);
-                }
-            }
-
-            return sendsDone == 2 ? 0 : LinuxIoUringNative.Einval;
+            return FinishTcpSends(ring, serverFd, sends);
         }
         catch (SocketException ex)
         {
@@ -264,6 +230,50 @@ internal static unsafe class LinuxIoUringProbe // NOSONAR S6640 -- probe maps a 
             client?.Dispose();
             listener?.Dispose();
         }
+    }
+
+    private static int FinishTcpSends(IoUringRing ring, int serverFd, byte* sends)
+    {
+        byte* first = ring.Prepare();
+        byte* second = ring.Prepare();
+        if (first == null || second == null)
+        {
+            return LinuxIoUringNative.Enomem;
+        }
+
+        LinuxIoUringNative.PrepareSend(first, serverFd, sends, 4, LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, 1, 1));
+        LinuxIoUringNative.PrepareSend(second, serverFd, sends + 4, 5, LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, 1, 2));
+        int submitted = ring.Submit(2, true);
+        if (submitted < 2)
+        {
+            return LinuxIoUringNative.Einval;
+        }
+
+        return WaitTcpSends(ring);
+    }
+
+    private static int WaitTcpSends(IoUringRing ring)
+    {
+        int sendsDone = 0;
+        int guard = 0;
+        while (sendsDone < 2 && guard++ < 8)
+        {
+            while (ring.TryRead(out ulong userData, out int sent, out _))
+            {
+                LinuxIoUringNative.Unpack(userData, out int kind, out _, out _);
+                if (kind == LinuxIoUringNative.KindSend && sent > 0)
+                {
+                    sendsDone++;
+                }
+            }
+
+            if (sendsDone < 2)
+            {
+                _ = ring.Submit(1, true);
+            }
+        }
+
+        return sendsDone == 2 ? 0 : LinuxIoUringNative.Einval;
     }
 
     private static int RunUdp()

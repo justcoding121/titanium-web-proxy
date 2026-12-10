@@ -1368,29 +1368,15 @@ internal sealed partial class TlsEngine
                 return false;
             }
 
-            if (type is ExtensionType.KeyShare or ExtensionType.Cookie or ExtensionType.Padding)
+            KeptExtension kept = ClassifyKept(type, body, other, fromFirst);
+            if (kept == KeptExtension.Continue)
             {
                 continue;
             }
 
-            if (type == ExtensionType.EarlyData)
+            if (kept == KeptExtension.Reject)
             {
-                if (fromFirst || TryExtension(other, type, out _))
-                {
-                    continue;
-                }
-
                 return false;
-            }
-
-            if (type == ExtensionType.PreSharedKey)
-            {
-                if (!TryExtension(other, type, out ReadOnlySpan<byte> otherBody) || !SamePskIdentities(body, otherBody))
-                {
-                    return false;
-                }
-
-                continue;
             }
 
             if (!TryExtension(other, type, out ReadOnlySpan<byte> match) || !body.SequenceEqual(match))
@@ -1400,6 +1386,43 @@ internal sealed partial class TlsEngine
         }
 
         return true;
+    }
+
+    private enum KeptExtension
+    {
+        Continue,
+        Reject,
+        Compare,
+    }
+
+    private static KeptExtension ClassifyKept(ushort type, ReadOnlySpan<byte> body, ReadOnlySpan<byte> other, bool fromFirst)
+    {
+        if (type is ExtensionType.KeyShare or ExtensionType.Cookie or ExtensionType.Padding)
+        {
+            return KeptExtension.Continue;
+        }
+
+        if (type == ExtensionType.EarlyData)
+        {
+            if (fromFirst || TryExtension(other, type, out _))
+            {
+                return KeptExtension.Continue;
+            }
+
+            return KeptExtension.Reject;
+        }
+
+        if (type == ExtensionType.PreSharedKey)
+        {
+            if (!TryExtension(other, type, out ReadOnlySpan<byte> otherBody) || !SamePskIdentities(body, otherBody))
+            {
+                return KeptExtension.Reject;
+            }
+
+            return KeptExtension.Continue;
+        }
+
+        return KeptExtension.Compare;
     }
 
     private static bool SamePskIdentities(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)

@@ -69,8 +69,27 @@ internal static class ClientHelloBuilder
     private static GreaseDraw DrawGrease(ClientHelloTemplate template, IEntropySource entropy)
     {
         ushort cipher = Uses(template.Ciphers, static code => code.Grease) ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
-        ushort extFirst = 0;
-        ushort extLast = 0;
+        DrawExtensionGrease(template, entropy, out ushort extFirst, out ushort extLast);
+
+        bool groupGrease = Uses(template.Groups, static code => code.Grease) || UsesKeyShareGrease(template);
+        ushort group = groupGrease ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
+        ushort version = Uses(template.Versions, static code => code.Grease) ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
+        ushort signature = Uses(template.SignatureAlgorithms, static code => code.Grease) ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
+        return new GreaseDraw
+        {
+            Cipher = cipher,
+            ExtensionFirst = extFirst,
+            ExtensionLast = extLast,
+            Group = group,
+            Version = version,
+            Signature = signature,
+        };
+    }
+
+    private static void DrawExtensionGrease(ClientHelloTemplate template, IEntropySource entropy, out ushort extFirst, out ushort extLast)
+    {
+        extFirst = 0;
+        extLast = 0;
         int greaseExtensions = 0;
         ExtensionSpec[] extensions = template.Extensions;
         for (int i = 0; i < extensions.Length; i++)
@@ -99,20 +118,6 @@ internal static class ClientHelloBuilder
             }
             while (template.ExtensionGreaseValuesDiffer && extLast == extFirst);
         }
-
-        bool groupGrease = Uses(template.Groups, static code => code.Grease) || UsesKeyShareGrease(template);
-        ushort group = groupGrease ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
-        ushort version = Uses(template.Versions, static code => code.Grease) ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
-        ushort signature = Uses(template.SignatureAlgorithms, static code => code.Grease) ? EntropyDraw.GreaseValue(entropy) : (ushort)0;
-        return new GreaseDraw
-        {
-            Cipher = cipher,
-            ExtensionFirst = extFirst,
-            ExtensionLast = extLast,
-            Group = group,
-            Version = version,
-            Signature = signature,
-        };
     }
 
     private static ExtensionSpec[] Order(ClientHelloTemplate template, IEntropySource entropy)
@@ -125,29 +130,40 @@ internal static class ClientHelloBuilder
 
         if (template.Order == ExtensionOrderPolicy.PermuteExceptFixed)
         {
-            var moving = new List<ExtensionSpec>();
-            foreach (ExtensionSpec spec in specs)
-            {
-                if (!spec.Fixed)
-                {
-                    moving.Add(spec);
-                }
-            }
-
-            ExtensionSpec[] shuffled = moving.ToArray();
-            EntropyDraw.Shuffle(shuffled, entropy);
-            int next = 0;
-            for (int i = 0; i < specs.Length; i++)
-            {
-                if (!specs[i].Fixed)
-                {
-                    specs[i] = shuffled[next++];
-                }
-            }
-
-            return specs;
+            return OrderExceptFixed(specs, entropy);
         }
 
+        PermuteGroups(specs, entropy);
+        return specs;
+    }
+
+    private static ExtensionSpec[] OrderExceptFixed(ExtensionSpec[] specs, IEntropySource entropy)
+    {
+        var moving = new List<ExtensionSpec>();
+        foreach (ExtensionSpec spec in specs)
+        {
+            if (!spec.Fixed)
+            {
+                moving.Add(spec);
+            }
+        }
+
+        ExtensionSpec[] shuffled = moving.ToArray();
+        EntropyDraw.Shuffle(shuffled, entropy);
+        int next = 0;
+        for (int i = 0; i < specs.Length; i++)
+        {
+            if (!specs[i].Fixed)
+            {
+                specs[i] = shuffled[next++];
+            }
+        }
+
+        return specs;
+    }
+
+    private static void PermuteGroups(ExtensionSpec[] specs, IEntropySource entropy)
+    {
         var seen = new HashSet<int>();
         for (int i = 0; i < specs.Length; i++)
         {
@@ -180,8 +196,6 @@ internal static class ClientHelloBuilder
                 specs[indexes[n]] = members[n];
             }
         }
-
-        return specs;
     }
 
     private static List<RenderedExtension> Render(
@@ -335,73 +349,100 @@ internal static class ClientHelloBuilder
 
     private static byte[] KeyShares(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, GreaseDraw grease)
     {
-        var entries = new List<byte[]>();
-        int payload = 0;
-        if (context.AnswersHelloRetry && context.KeyShares is not null)
+        if (TryRetryKeyShares(context, out byte[]? retry) && retry is not null)
         {
-            foreach (KeyValuePair<ushort, byte[]> share in context.KeyShares)
-            {
-                var retryEntry = new byte[4 + share.Value.Length];
-                retryEntry[0] = (byte)(share.Key >> 8);
-                retryEntry[1] = (byte)share.Key;
-                retryEntry[2] = (byte)(share.Value.Length >> 8);
-                retryEntry[3] = (byte)share.Value.Length;
-                share.Value.CopyTo(retryEntry.AsSpan(4));
-                entries.Add(retryEntry);
-                payload += retryEntry.Length;
-            }
-
-            return JoinKeyShares(entries, payload);
+            return retry;
         }
 
+        var entries = new List<byte[]>();
+        int payload = 0;
         foreach (KeyShareSlot slot in template.KeyShares)
         {
-            if (slot.OmitWhenReduced && template.Fidelity == TlsFingerprintFidelity.ReducedNoPostQuantum)
-            {
-                continue;
-            }
-
-            if (template.Fidelity == TlsFingerprintFidelity.ReducedFipsPolicy &&
-                !slot.Grease &&
-                !TlsAlgorithmSet.AllowsGroup(TlsAlgorithmPolicy.FipsApprovedOnly, slot.Group))
-            {
-                continue;
-            }
-
-            byte[] key;
-            if (slot.Grease)
-            {
-                key = EntropyDraw.Bytes(entropy, slot.Length);
-            }
-            else
-            {
-                key = RequiredShare(context, slot);
-            }
-
-            ushort group;
-            if (!slot.Grease)
-            {
-                group = slot.Group;
-            }
-            else if (template.KeyShareGreaseMatchesGroup)
-            {
-                group = grease.Group;
-            }
-            else
-            {
-                group = grease.ExtensionFirst;
-            }
-            var entry = new byte[4 + key.Length];
-            entry[0] = (byte)(group >> 8);
-            entry[1] = (byte)group;
-            entry[2] = (byte)(key.Length >> 8);
-            entry[3] = (byte)key.Length;
-            key.CopyTo(entry.AsSpan(4));
-            entries.Add(entry);
-            payload += entry.Length;
+            AppendKeyShare(template, context, entropy, grease, slot, entries, ref payload);
         }
 
         return JoinKeyShares(entries, payload);
+    }
+
+    private static bool TryRetryKeyShares(ClientHelloContext context, out byte[]? shares)
+    {
+        shares = null;
+        if (!context.AnswersHelloRetry || context.KeyShares is null)
+        {
+            return false;
+        }
+
+        var entries = new List<byte[]>();
+        int payload = 0;
+        foreach (KeyValuePair<ushort, byte[]> share in context.KeyShares)
+        {
+            var retryEntry = new byte[4 + share.Value.Length];
+            retryEntry[0] = (byte)(share.Key >> 8);
+            retryEntry[1] = (byte)share.Key;
+            retryEntry[2] = (byte)(share.Value.Length >> 8);
+            retryEntry[3] = (byte)share.Value.Length;
+            share.Value.CopyTo(retryEntry.AsSpan(4));
+            entries.Add(retryEntry);
+            payload += retryEntry.Length;
+        }
+
+        shares = JoinKeyShares(entries, payload);
+        return true;
+    }
+
+    private static void AppendKeyShare(
+        ClientHelloTemplate template,
+        ClientHelloContext context,
+        IEntropySource entropy,
+        GreaseDraw grease,
+        KeyShareSlot slot,
+        List<byte[]> entries,
+        ref int payload)
+    {
+        if (slot.OmitWhenReduced && template.Fidelity == TlsFingerprintFidelity.ReducedNoPostQuantum)
+        {
+            return;
+        }
+
+        if (template.Fidelity == TlsFingerprintFidelity.ReducedFipsPolicy &&
+            !slot.Grease &&
+            !TlsAlgorithmSet.AllowsGroup(TlsAlgorithmPolicy.FipsApprovedOnly, slot.Group))
+        {
+            return;
+        }
+
+        byte[] key;
+        if (slot.Grease)
+        {
+            key = EntropyDraw.Bytes(entropy, slot.Length);
+        }
+        else
+        {
+            key = RequiredShare(context, slot);
+        }
+
+        ushort group;
+        if (!slot.Grease)
+        {
+            group = slot.Group;
+        }
+        else if (template.KeyShareGreaseMatchesGroup)
+        {
+            group = grease.Group;
+        }
+        else
+        {
+            group = grease.ExtensionFirst;
+        }
+
+        var entry = new byte[4 + key.Length];
+        entry[0] = (byte)(group >> 8);
+        entry[1] = (byte)group;
+        entry[2] = (byte)(key.Length >> 8);
+        entry[3] = (byte)key.Length;
+        key.CopyTo(entry.AsSpan(4));
+        entries.Add(entry);
+        payload += entry.Length;
     }
 
     private static byte[] JoinKeyShares(List<byte[]> entries, int payload)
@@ -520,6 +561,30 @@ internal static class ClientHelloBuilder
 
         int cipherCount = IncludedCount(template.Ciphers, template.Fidelity);
         var ciphers = new byte[cipherCount * 2];
+        WriteCipherBytes(template, grease, ciphers);
+
+        if (!writer.TryWriteVector16(ciphers) || !writer.TryWriteVector8([0]))
+        {
+            throw new InvalidOperationException(ShortBuffer);
+        }
+
+        if (!writer.TryReserveLength(2, out int extensionsAt))
+        {
+            throw new InvalidOperationException(ShortBuffer);
+        }
+
+        WriteRendered(ref writer, rendered);
+
+        if (!writer.TryPatchLength(extensionsAt, 2) || !writer.TryPatchLength(lengthAt, 3) || writer.Written != buffer.Length)
+        {
+            throw new InvalidOperationException("The ClientHello length does not match the bytes written.");
+        }
+
+        return buffer;
+    }
+
+    private static void WriteCipherBytes(ClientHelloTemplate template, GreaseDraw grease, byte[] ciphers)
+    {
         int cipherAt = 0;
         foreach (AdvertisedCode code in template.Ciphers)
         {
@@ -532,17 +597,10 @@ internal static class ClientHelloBuilder
             ciphers[cipherAt++] = (byte)(value >> 8);
             ciphers[cipherAt++] = (byte)value;
         }
+    }
 
-        if (!writer.TryWriteVector16(ciphers) || !writer.TryWriteVector8([0]))
-        {
-            throw new InvalidOperationException(ShortBuffer);
-        }
-
-        if (!writer.TryReserveLength(2, out int extensionsAt))
-        {
-            throw new InvalidOperationException(ShortBuffer);
-        }
-
+    private static void WriteRendered(ref TlsWriter writer, List<RenderedExtension> rendered)
+    {
         foreach (RenderedExtension extension in rendered)
         {
             if (!writer.TryWriteUInt16(extension.Type) || !writer.TryWriteVector16(extension.Payload))
@@ -550,13 +608,6 @@ internal static class ClientHelloBuilder
                 throw new InvalidOperationException(ShortBuffer);
             }
         }
-
-        if (!writer.TryPatchLength(extensionsAt, 2) || !writer.TryPatchLength(lengthAt, 3) || writer.Written != buffer.Length)
-        {
-            throw new InvalidOperationException("The ClientHello length does not match the bytes written.");
-        }
-
-        return buffer;
     }
 
     private static int HandshakeLength(ClientHelloTemplate template, List<RenderedExtension> rendered)
