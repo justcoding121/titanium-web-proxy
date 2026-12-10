@@ -892,7 +892,18 @@ internal sealed class TwpProxyHost : IDisposable
                 " (product default)");
         }
 
+        ApplyLinuxTransport(proxy);
+
         return proxy;
+    }
+
+    private static void ApplyLinuxTransport(ProxyServer proxy)
+    {
+        if (TitaniumCliHost.ResolveLinuxTransport() is not { } mode)
+            return;
+
+        proxy.LinuxTransport = mode;
+        Console.Error.WriteLine("rps: LinuxTransport=" + mode);
     }
 
     /// <summary>
