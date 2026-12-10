@@ -21,6 +21,9 @@ public class Release812StableDiffCoverageTests
     private const string SudoPath = "/usr/bin/sudo";
     private const string ExitArg = "exit";
 
+    // CA1861: a constant array argument allocated per call. Shared so the array is not rebuilt.
+    private static readonly string[] SingleArg = { "arg" };
+
     [TestMethod]
     public void DirectoryModes_StayInTheScratchFolder()
     {
@@ -62,7 +65,7 @@ public class Release812StableDiffCoverageTests
             return;
         }
 
-        var code = Invoke<int>("RunElevated", MissingTool, new[] { "arg" });
+        var code = Invoke<int>("RunElevated", MissingTool, SingleArg);
         Assert.AreEqual(1, code);
     }
 

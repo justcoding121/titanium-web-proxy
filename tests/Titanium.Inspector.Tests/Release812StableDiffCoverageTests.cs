@@ -240,7 +240,7 @@ public class Release812StableDiffCoverageTests
             var (shell, args) = HostShell("exit 0");
             var quiet = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", shell, args);
             Assert.IsTrue(quiet);
-            var missing = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", MissingTool, new[] { "x" });
+            var missing = Invoke<bool>(typeof(DesktopUninstall), "RunQuiet", MissingTool, SingleArg);
             Assert.IsFalse(missing);
         }
         finally
@@ -1139,6 +1139,9 @@ public class Release812StableDiffCoverageTests
         """;
 
     private const string MissingTool = "titanium-missing-quiet";
+
+    // CA1861: a constant array argument allocated per call. Shared so the array is not rebuilt.
+    private static readonly string[] SingleArg = { "x" };
 
     private static (UpdateApplyKind Kind, ManifestAsset? Asset)? ResolveLinux(UpdateApplyKind kind, string key)
     {
