@@ -69,6 +69,15 @@ public partial class ProxyServer
             {
                 if (clientStream.IsClosed) return;
 
+                var flatUpstream = upstreamHttpProtocol ?? connectArgs?.UpstreamHttpProtocol;
+                if (Network.H1FlatWireRelay.IsConnectionEligible(this, endPoint, connectRequest, flatUpstream))
+                {
+                    var flatResult = await Network.H1FlatWireRelay.RunAsync(
+                        this, endPoint, clientStream, connectRequest, isHttps, cancellationToken);
+                    if (flatResult == Network.H1FlatLoopResult.Closed)
+                        return;
+                }
+
                 allowMitmUnchangedRecycle = false;
 
                 // Bounds the request line and header read together as one continuous window - not
