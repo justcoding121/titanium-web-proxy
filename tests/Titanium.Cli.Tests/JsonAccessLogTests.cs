@@ -59,6 +59,49 @@ public class JsonAccessLogTests
     }
 
     [TestMethod]
+    public void LiteSink_WritesAJsonLineWithoutASession()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "twp-access-" + Guid.NewGuid().ToString("N") + ".ndjson");
+        try
+        {
+            using (var writer = new JsonAccessLogWriter(path, sampleRate: 1))
+            {
+                writer.Sink.Record(new Titanium.Web.Proxy.Network.LiteAccessLogRecord(
+                    DateTimeOffset.UtcNow, "GET", "/ping", "HTTP/1.1", 204, 1.5, 20, 40, "127.0.0.1", "all", "origin", "d1"));
+            }
+
+            var text = File.ReadAllText(path);
+            StringAssert.Contains(text, "\"method\":\"GET\"");
+            StringAssert.Contains(text, "/ping");
+            StringAssert.Contains(text, "\"status\":204");
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { /* ignore */ }
+        }
+    }
+
+    [TestMethod]
+    public void LiteSink_SampleRateZero_DropsTheRecord()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "twp-access-" + Guid.NewGuid().ToString("N") + ".ndjson");
+        try
+        {
+            using (var writer = new JsonAccessLogWriter(path, sampleRate: 0))
+            {
+                writer.Sink.Record(new Titanium.Web.Proxy.Network.LiteAccessLogRecord(
+                    DateTimeOffset.UtcNow, "GET", "/skip", "HTTP/1.1", 204, 1, 0, 0, null, null, null, null));
+            }
+
+            Assert.IsFalse(File.Exists(path) && File.ReadAllText(path).Contains("/skip", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { /* ignore */ }
+        }
+    }
+
+    [TestMethod]
     public void SampleRate_One_AppendsLine()
     {
         var path = Path.Combine(Path.GetTempPath(), "twp-access-" + Guid.NewGuid().ToString("N") + ".ndjson");
