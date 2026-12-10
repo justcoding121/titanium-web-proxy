@@ -1733,6 +1733,9 @@ public partial class ProxyServer : IDisposable
     /// </summary>
     public Network.ILiteAccessLogSink? LiteAccessLogSink { get; set; }
 
+    /// <summary>Session-less H2→H1 round trips completed on this server. Tests use it to tell the fast path from fallback.</summary>
+    internal long SessionlessH2H1Requests;
+
     private Abstractions.Routing.ResponseCompressionConfig? responseCompression;
 
     /// <summary>

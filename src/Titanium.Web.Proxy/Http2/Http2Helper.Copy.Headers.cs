@@ -1608,5 +1608,41 @@ namespace Titanium.Web.Proxy.Http2
             if (methodSpan.SequenceEqual("OPTIONS"u8)) return "OPTIONS";
             return method.GetString();
         }
+
+        private static Task? TryStartSessionlessH2H1(
+            Http2ConnectionState connectionState,
+            Stream input,
+            Stream output,
+            bool isClient,
+            CancellationToken cancellationToken,
+            CopyDirectionHpack hpack,
+            Http2Settings remoteSettings,
+            int maxDecodedHeaderListBytes,
+            Microsoft.Extensions.Logging.ILogger logger,
+            ConcurrentDictionary<int, byte> syntheticStreams,
+            Func<SessionEventArgs> sessionFactory,
+            Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequest,
+            bool enableRfc8441,
+            int streamId,
+            byte[] block,
+            bool endStream,
+            Http2StreamState? existing)
+        {
+            if (hpack.Decoder == null)
+            {
+                hpack.HeaderTableSize = remoteSettings.HeaderTableSize;
+                hpack.Decoder = new Decoder(maxDecodedHeaderListBytes, hpack.HeaderTableSize);
+            }
+            else if (hpack.HeaderTableSize != remoteSettings.HeaderTableSize)
+            {
+                hpack.HeaderTableSize = remoteSettings.HeaderTableSize;
+                hpack.Decoder.SetMaxHeaderTableSize(hpack.HeaderTableSize);
+            }
+
+            return H2H1SessionlessFastPath.TryStart(
+                connectionState, input, output, isClient, cancellationToken, hpack.Decoder, logger,
+                syntheticStreams, sessionFactory, onBeforeRequest, enableRfc8441, streamId, block, endStream,
+                existing);
+        }
     }
 }

@@ -158,6 +158,12 @@ internal sealed class Http2StreamState
     /// </summary>
     internal Channel<(byte[] Buffer, int Length)>? InboundRequestBodyChannel { get; set; }
 
+    /// <summary>Session-less H2→H1 reverse stream. No <see cref="SessionEventArgs"/> is attached.</summary>
+    internal bool IsSessionlessH2H1 { get; set; }
+
+    /// <summary>Pooled inbound body for a small POST/PUT on the session-less path. The round trip returns it.</summary>
+    internal H2H1InboundBody? SessionlessBody { get; set; }
+
     /// <summary>
     ///     1 once a single reader owns <see cref="InboundRequestBodyChannel"/>. The body pump and
     ///     reset/teardown drain both claim it; the loser must not <c>TryRead</c>.
@@ -174,6 +180,7 @@ internal sealed class Http2StreamState
     /// </summary>
     internal void CompleteAndDrainRequestBodyChannel()
     {
+        SessionlessBody?.Cancel();
         var channel = InboundRequestBodyChannel;
         if (channel == null)
             return;
@@ -208,6 +215,15 @@ internal sealed class Http2StreamState
         SessionArgs = null;
         IsCompressedRelay = true;
         ResetMutableFields();
+    }
+
+    internal void ResetForSessionless(int streamId)
+    {
+        StreamId = streamId;
+        SessionArgs = null;
+        IsCompressedRelay = false;
+        ResetMutableFields();
+        IsSessionlessH2H1 = true;
     }
 
     internal void ResetForSession(int streamId, SessionEventArgs sessionArgs)
@@ -277,5 +293,7 @@ internal sealed class Http2StreamState
         CapturedStatusCode = 0;
         RequestDataCompressedRelay = false;
         ResponseDataCompressedRelay = false;
+        IsSessionlessH2H1 = false;
+        SessionlessBody = null;
     }
 }
