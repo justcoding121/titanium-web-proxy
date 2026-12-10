@@ -1040,12 +1040,6 @@ internal static class LinuxEpollEngine
 
         private Thread? _thread;
 
-        /// <summary>
-        /// Root for the pinned <c>epoll_wait</c> event buffer. The reactor hands a raw pointer to libc,
-        /// which the GC cannot see, so the array must stay reachable for the reactor's whole life.
-        /// </summary>
-        private byte[]? _eventBuffer;
-
         private Shard(int epoll, int wake)
         {
             _epoll = epoll;
@@ -1258,11 +1252,10 @@ internal static class LinuxEpollEngine
         private unsafe void Loop() // NOSONAR S6640 -- epoll_wait writes into this shard's event array.
         {
             int stride = LinuxEpollNative.EventStride;
-            byte[] buffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
-            // The field is a heap root for the pinned array. epoll_wait holds only a raw pointer, which
-            // the GC cannot see, so the array must stay reachable for the whole reactor loop.
-            byte[] rooted = _eventBuffer = buffer;
-            fixed (byte* pointer = rooted)
+            // fixed pins this array for the whole wait loop, and the local keeps it GC-reachable. epoll_wait
+            // holds only a raw pointer, which the collector cannot see.
+            byte[] eventBuffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
+            fixed (byte* pointer = eventBuffer)
             while (Volatile.Read(ref _stop) == 0)
             {
                 int count = LinuxEpollNative.EpollWait(_epoll, pointer, LinuxEpollNative.WaitSlots, -1);
@@ -1291,7 +1284,7 @@ internal static class LinuxEpollEngine
                 }
             }
 
-            GC.KeepAlive(_eventBuffer);
+            GC.KeepAlive(eventBuffer);
         }
 
         private void Dispatch(ulong token, uint events)

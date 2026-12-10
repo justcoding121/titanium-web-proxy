@@ -53,8 +53,8 @@ public sealed class EarlyDataTests
             ? TlsEarlyData.TooEarlyStatusCode
             : 200;
         Assert.AreEqual(int.Parse("425"), tooEarly);
-        Assert.AreEqual(string.Concat("Early", "-", "Data"), TlsEarlyData.HeaderName);
-        Assert.AreEqual(string.Concat("1"), TlsEarlyData.HeaderValue);
+        Assert.AreEqual(TlsEarlyData.HeaderName, string.Concat("Early", "-", "Data"));
+        Assert.AreEqual(TlsEarlyData.HeaderValue, string.Concat("1"));
     }
 
     [TestMethod]

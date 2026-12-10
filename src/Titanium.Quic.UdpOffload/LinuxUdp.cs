@@ -507,6 +507,22 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         /// <summary>Writes the four address bytes of the source of datagram <paramref name="index"/> from the last <see cref="Take"/> and returns its port.</summary>
         internal int TakenRemoteAddress(int index, Span<byte> address) => RemoteAddress(_takenMessage[index], address);
 
+        /// <summary>
+        /// The socket address the kernel filled for message <paramref name="index"/>. <see cref="MsgHdr.Name"/> is the pointer
+        /// handed to <c>recvmmsg</c> and <see cref="MsgHdr.NameLength"/> is the length the kernel wrote back. Both refer to
+        /// the pinned <see cref="SockAddr"/> slot for that message.
+        /// </summary>
+        private unsafe ref SockAddr AddressOf(int index) // NOSONAR S6640 -- msg_name points at this batch's pinned sockaddr slot.
+        {
+            ref MsgHdr header = ref _headers[index].Header;
+            if (header.Name != IntPtr.Zero && header.NameLength >= 2)
+            {
+                return ref *(SockAddr*)header.Name;
+            }
+
+            return ref _names[index];
+        }
+
         internal unsafe int FillCoalesced(int descriptor, int limit, int family) // NOSONAR S6640 -- recvmmsg fills caller-sized message slots.
         {
             limit = Math.Min(limit, Capacity);
@@ -560,9 +576,9 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         /// bytes and IPv6 sixteen, matching the source family of the datagram.
         /// </summary>
         internal int RemoteAddress(int index, Span<byte> address)
-            => CopyAddress(ref _names[index], address);
+            => CopyAddress(ref AddressOf(index), address);
 
-        internal IPEndPoint Remote(int index) => EndpointOf(ref _names[index]);
+        internal IPEndPoint Remote(int index) => EndpointOf(ref AddressOf(index));
 
         internal unsafe int Fill(int descriptor, int limit, int family) // NOSONAR S6640 -- recvmmsg fills caller-sized message slots.
         {

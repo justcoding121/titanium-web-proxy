@@ -96,8 +96,6 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     private ValueTask<UdpReceived> _pending;
 
-    private ValueTaskAwaiter<UdpReceived> _awaiter;
-
     private CancellationToken _waitToken;
 
     private long _armedDeadlineTicks;
@@ -221,11 +219,13 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         int generation = Interlocked.Increment(ref _liveGeneration);
         Volatile.Write(ref hook.Generation, generation);
         _pending = receive;
-        _awaiter = _pending.GetAwaiter();
+        // The awaiter only has to live until the continuation is registered. The pending task and the hook keep
+        // the callback reachable after this method returns; the awaiter itself is not read again.
+        ValueTaskAwaiter<UdpReceived> awaiter = _pending.GetAwaiter();
         Volatile.Write(ref _watching, 1);
         // Always hook. A completed awaiter runs the callback before this returns, after its result was published.
         // Skipping the hook and reading IsCompleted lets the loop call GetResult while SetResult is still on the other thread.
-        _awaiter.UnsafeOnCompleted(hook.Run);
+        awaiter.UnsafeOnCompleted(hook.Run);
     }
 
     private ValueTask<bool> Park(TimeSpan delay, CancellationToken cancellationToken)

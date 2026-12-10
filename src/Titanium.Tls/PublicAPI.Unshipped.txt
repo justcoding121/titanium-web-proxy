@@ -1,12 +1,12 @@
 #nullable enable
-Titanium.Tls.TlsFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
-Titanium.Tls.TlsFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
-Titanium.Tls.TlsFingerprintProfile.Name.get -> string!
-Titanium.Tls.TlsFingerprintProfile.Version.get -> string!
-Titanium.Tls.ChromeFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
-Titanium.Tls.ChromeFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
-Titanium.Tls.ChromeFingerprintProfile.Name.get -> string!
-Titanium.Tls.ChromeFingerprintProfile.Version.get -> string!
+virtual Titanium.Tls.TlsFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
+virtual Titanium.Tls.TlsFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
+virtual Titanium.Tls.TlsFingerprintProfile.Name.get -> string!
+virtual Titanium.Tls.TlsFingerprintProfile.Version.get -> string!
+override Titanium.Tls.ChromeFingerprintProfile.BuildClientHello(Titanium.Tls.ClientHelloContext! context, System.Buffers.IBufferWriter<byte>! destination) -> void
+override Titanium.Tls.ChromeFingerprintProfile.Fidelity.get -> Titanium.Tls.TlsFingerprintFidelity
+override Titanium.Tls.ChromeFingerprintProfile.Name.get -> string!
+override Titanium.Tls.ChromeFingerprintProfile.Version.get -> string!
 static Titanium.Tls.TlsFingerprintProfiles.Chrome.get -> Titanium.Tls.ChromeFingerprintProfile!
 Titanium.Tls.ChromeFingerprintProfile
 Titanium.Tls.ChromeFingerprintProfile.ChromeFingerprintProfile() -> void
@@ -39,6 +39,7 @@ Titanium.Tls.TlsStreamOptions.AlgorithmPolicy.set -> void
 Titanium.Tls.TlsStreamOptions.AllowManagedStackUnderFips.get -> bool
 Titanium.Tls.TlsStreamOptions.AllowManagedStackUnderFips.set -> void
 Titanium.Tls.TlsFingerprintProfile
+Titanium.Tls.TlsFingerprintProfile.TlsFingerprintProfile() -> void
 Titanium.Tls.TlsFingerprintProfiles
 Titanium.Tls.TlsVersionNotSupportedException
 Titanium.Tls.TlsVersionNotSupportedException.TlsVersionNotSupportedException() -> void

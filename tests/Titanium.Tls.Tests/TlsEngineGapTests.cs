@@ -258,13 +258,13 @@ public sealed class TlsEngineGapTests
 
         internal ThrowingProfile(Exception error) => _error = error;
 
-        public string Name => "gap";
+        public override string Name => "gap";
 
-        public string Version => "1";
+        public override string Version => "1";
 
-        public TlsFingerprintFidelity Fidelity => TlsFingerprintFidelity.ReducedFipsPolicy;
+        public override TlsFingerprintFidelity Fidelity => TlsFingerprintFidelity.ReducedFipsPolicy;
 
-        public void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination) => throw _error;
+        public override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination) => throw _error;
     }
 
     private static void ExpectCancel(Action action)

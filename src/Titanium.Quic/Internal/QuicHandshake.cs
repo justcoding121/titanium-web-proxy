@@ -1552,7 +1552,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _engine.ReleaseServerCheck();
         }
 
-        if (_engine!.State == TlsEngineState.Closed)
+        if (_engine.State == TlsEngineState.Closed)
         {
             MarkClosed(CryptoError(_engine.LastLocalAlert), send: true);
             return CryptoResume.Failed;
@@ -1989,7 +1989,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return true;
         }
 
-        QuicKeyUpdate keys = _keys!;
+        QuicKeyUpdate keys = _keys;
 
         if (!IsClosed)
         {
