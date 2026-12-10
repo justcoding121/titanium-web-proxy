@@ -439,6 +439,22 @@ public sealed class TlsStream : Stream
         return BufferedRead.Continue;
     }
 
+    private readonly record struct SlowReadStep
+    {
+        internal readonly bool Yield;
+        internal readonly int Count;
+
+        private SlowReadStep(bool yield, int count)
+        {
+            Yield = yield;
+            Count = count;
+        }
+
+        internal static SlowReadStep Continue() => new(false, 0);
+
+        internal static SlowReadStep Return(int count) => new(true, count);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
@@ -451,89 +467,10 @@ public sealed class TlsStream : Stream
             ThrowIfBroken();
             while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
             {
-                if (NeedsMoreSocketBytes())
+                SlowReadStep step = await ReadOneAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (step.Yield)
                 {
-                    int read;
-                    try
-                    {
-                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        _broken = true;
-                        throw;
-                    }
-
-                    NoteSocketRead(read);
-                }
-
-                if (TryConsumeBuffered(buffer.Span, out int produced, out bool control))
-                {
-                    if (control)
-                    {
-                        if (_pull.Bytes.Length > 0)
-                        {
-                            await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                        }
-
-                        if (_engine.HasDeferredAlert)
-                        {
-                            await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                        }
-
-                        NoteReadEvents(_pull);
-                        if (_engine.KeyUpdateResponseNeeded)
-                        {
-                            await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-
-                    if (produced > 0)
-                    {
-                        return produced;
-                    }
-
-                    if (_engine.PlaintextAvailable > 0)
-                    {
-                        return _engine.ReadPlaintext(buffer.Span);
-                    }
-
-                    continue;
-                }
-
-                _pull.Clear();
-                _engine.Advance(Unconsumed(), out int consumed, _pull);
-                _inboundUsed += consumed;
-                if (_pull.Bytes.Length > 0)
-                {
-                    await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (_engine.HasDeferredAlert)
-                {
-                    await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                NoteReadEvents(_pull);
-                if (_engine.KeyUpdateResponseNeeded)
-                {
-                    await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
-                }
-
-                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
-                {
-                    int read;
-                    try
-                    {
-                        read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        _broken = true;
-                        throw;
-                    }
-
-                    NoteSocketRead(read);
+                    return step.Count;
                 }
             }
 
@@ -549,6 +486,89 @@ public sealed class TlsStream : Stream
             ReleaseInboundIfDrained();
             _readGate.Exit();
         }
+    }
+
+    private async ValueTask<SlowReadStep> ReadOneAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (NeedsMoreSocketBytes())
+        {
+            await ReadSocketAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (TryConsumeBuffered(buffer.Span, out int produced, out bool control))
+        {
+            return await FinishBufferedReadAsync(buffer, produced, control, cancellationToken).ConfigureAwait(false);
+        }
+
+        await AdvanceReadAsync(cancellationToken).ConfigureAwait(false);
+        return SlowReadStep.Continue();
+    }
+
+    private async ValueTask<SlowReadStep> FinishBufferedReadAsync(Memory<byte> buffer, int produced, bool control, CancellationToken cancellationToken)
+    {
+        if (control)
+        {
+            await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (produced > 0)
+        {
+            return SlowReadStep.Return(produced);
+        }
+
+        if (_engine!.PlaintextAvailable > 0)
+        {
+            return SlowReadStep.Return(_engine.ReadPlaintext(buffer.Span));
+        }
+
+        return SlowReadStep.Continue();
+    }
+
+    private async ValueTask FlushReadControlAsync(CancellationToken cancellationToken)
+    {
+        if (_pull.Bytes.Length > 0)
+        {
+            await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_engine!.HasDeferredAlert)
+        {
+            await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        NoteReadEvents(_pull);
+        if (_engine.KeyUpdateResponseNeeded)
+        {
+            await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask AdvanceReadAsync(CancellationToken cancellationToken)
+    {
+        _pull.Clear();
+        _engine!.Advance(Unconsumed(), out int consumed, _pull);
+        _inboundUsed += consumed;
+        await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
+        if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
+        {
+            await ReadSocketAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask ReadSocketAsync(CancellationToken cancellationToken)
+    {
+        int read;
+        try
+        {
+            read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _broken = true;
+            throw;
+        }
+
+        NoteSocketRead(read);
     }
 
     private ValueTask<int> BeginSocketRead(CancellationToken cancellationToken)
@@ -1181,86 +1201,93 @@ public sealed class TlsStream : Stream
             TlsEvent ev = output.Event(i);
             if (ev.Kind == TlsEventKind.ServerCertificateReceived)
             {
-                TlsOutput resumed = ResumeOutput();
-                try
-                {
-                    TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
-                    _engine.Resume(true, resumed);
-                }
-                catch (AuthenticationException)
-                {
-                    _engine!.Resume(false, resumed);
-                    if (resumed.Bytes.Length > 0)
-                    {
-                        write(resumed.Bytes);
-                    }
-
-                    WriteDeferredAlert();
-                    _engine.ReleaseServerCheck();
-                    throw;
-                }
-
-                _engine.ReleaseServerCheck();
-                if (resumed.Bytes.Length > 0)
-                {
-                    write(resumed.Bytes);
-                }
-
-                WriteDeferredAlert();
-                NoteCompleted(resumed);
+                ApplyServerCertificate(write);
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
             {
-                TlsOutput resumed = ResumeOutput();
-                try
-                {
-                    TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
-                    _engine.Resume(true, resumed);
-                }
-                catch (AuthenticationException)
-                {
-                    _engine!.Resume(false, resumed);
-                    if (resumed.Bytes.Length > 0)
-                    {
-                        write(resumed.Bytes);
-                    }
-
-                    WriteDeferredAlert();
-                    _engine.ReleaseClientCheck();
-                    throw;
-                }
-
-                _engine.ReleaseClientCheck();
-                if (resumed.Bytes.Length > 0)
-                {
-                    write(resumed.Bytes);
-                }
-
-                WriteDeferredAlert();
-                NoteCompleted(resumed);
+                ApplyClientCertificate(write);
             }
             else if (ev.Kind == TlsEventKind.ClientHelloReceived)
             {
-                if (_selectionCallback is not null)
-                {
-                    throw new InvalidOperationException("The selection callback requires AuthenticateAsServerAsync.");
-                }
-
-                TlsOutput resumed = ResumeOutput();
-                _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
-                if (resumed.Bytes.Length > 0)
-                {
-                    write(resumed.Bytes);
-                }
-
-                WriteDeferredAlert();
-                NoteCompleted(resumed);
+                ApplyClientHello(write);
             }
             else if (ev.Kind == TlsEventKind.PeerAlert)
             {
                 throw new TlsAlertException(ev.Alert, sent: false);
             }
+            else
+            {
+                _ = ev.Kind;
+            }
         }
+    }
+
+    private void ApplyServerCertificate(Action<ReadOnlySpan<byte>> write)
+    {
+        TlsOutput resumed = ResumeOutput();
+        try
+        {
+            TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
+            _engine.Resume(true, resumed);
+        }
+        catch (AuthenticationException)
+        {
+            _engine!.Resume(false, resumed);
+            WriteResumed(resumed, write);
+            WriteDeferredAlert();
+            _engine.ReleaseServerCheck();
+            throw;
+        }
+
+        _engine.ReleaseServerCheck();
+        WriteResumed(resumed, write);
+        WriteDeferredAlert();
+        NoteCompleted(resumed);
+    }
+
+    private void ApplyClientCertificate(Action<ReadOnlySpan<byte>> write)
+    {
+        TlsOutput resumed = ResumeOutput();
+        try
+        {
+            TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
+            _engine.Resume(true, resumed);
+        }
+        catch (AuthenticationException)
+        {
+            _engine!.Resume(false, resumed);
+            WriteResumed(resumed, write);
+            WriteDeferredAlert();
+            _engine.ReleaseClientCheck();
+            throw;
+        }
+
+        _engine.ReleaseClientCheck();
+        WriteResumed(resumed, write);
+        WriteDeferredAlert();
+        NoteCompleted(resumed);
+    }
+
+    private static void WriteResumed(TlsOutput resumed, Action<ReadOnlySpan<byte>> write)
+    {
+        if (resumed.Bytes.Length > 0)
+        {
+            write(resumed.Bytes);
+        }
+    }
+
+    private void ApplyClientHello(Action<ReadOnlySpan<byte>> write)
+    {
+        if (_selectionCallback is not null)
+        {
+            throw new InvalidOperationException("The selection callback requires AuthenticateAsServerAsync.");
+        }
+
+        TlsOutput resumed = ResumeOutput();
+        _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
+        WriteResumed(resumed, write);
+        WriteDeferredAlert();
+        NoteCompleted(resumed);
     }
 
     private async Task ApplyAsync(TlsOutput output, CancellationToken cancellationToken)
@@ -1270,89 +1297,93 @@ public sealed class TlsStream : Stream
             TlsEvent ev = output.Event(i);
             if (ev.Kind == TlsEventKind.ServerCertificateReceived)
             {
-                TlsOutput resumed = ResumeOutput();
-                try
-                {
-                    TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
-                    _engine.Resume(true, resumed);
-                }
-                catch (AuthenticationException)
-                {
-                    _engine!.Resume(false, resumed);
-                    if (resumed.Bytes.Length > 0)
-                    {
-                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                    _engine.ReleaseServerCheck();
-                    throw;
-                }
-
-                _engine.ReleaseServerCheck();
-                if (resumed.Bytes.Length > 0)
-                {
-                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                }
-
-                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                NoteCompleted(resumed);
+                await ApplyServerCertificateAsync(cancellationToken).ConfigureAwait(false);
             }
             else if (ev.Kind == TlsEventKind.ClientCertificateReceived)
             {
-                TlsOutput resumed = ResumeOutput();
-                try
-                {
-                    TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
-                    _engine.Resume(true, resumed);
-                }
-                catch (AuthenticationException)
-                {
-                    _engine!.Resume(false, resumed);
-                    if (resumed.Bytes.Length > 0)
-                    {
-                        await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                    _engine.ReleaseClientCheck();
-                    throw;
-                }
-
-                _engine.ReleaseClientCheck();
-                if (resumed.Bytes.Length > 0)
-                {
-                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                }
-
-                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                NoteCompleted(resumed);
+                await ApplyClientCertificateAsync(cancellationToken).ConfigureAwait(false);
             }
             else if (ev.Kind == TlsEventKind.ClientHelloReceived)
             {
-                if (_selectionCallback is not null)
-                {
-                    string name = _engine!.ClientHello?.ServerName ?? string.Empty;
-                    SslServerAuthenticationOptions chosen = await _selectionCallback(this, new SslClientHelloInfo(name, _engine.ClientOfferedProtocols), _selectionState, cancellationToken).ConfigureAwait(false);
-                    _serverOptions = chosen;
-                    _engine.RevocationMode = chosen.CertificateRevocationCheckMode;
-                }
-
-                TlsOutput resumed = ResumeOutput();
-                _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
-                if (resumed.Bytes.Length > 0)
-                {
-                    await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
-                }
-
-                await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-                NoteCompleted(resumed);
+                await ApplyClientHelloAsync(cancellationToken).ConfigureAwait(false);
             }
             else if (ev.Kind == TlsEventKind.PeerAlert)
             {
                 throw new TlsAlertException(ev.Alert, sent: false);
             }
+            else
+            {
+                _ = ev.Kind;
+            }
         }
+    }
+
+    private async Task ApplyServerCertificateAsync(CancellationToken cancellationToken)
+    {
+        TlsOutput resumed = ResumeOutput();
+        try
+        {
+            TlsCertificateDecision.ThrowIfRejected(_engine!.ServerCertificateErrors, _clientOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ServerChain);
+            _engine.Resume(true, resumed);
+        }
+        catch (AuthenticationException)
+        {
+            _engine!.Resume(false, resumed);
+            await WriteResumedAsync(resumed, cancellationToken).ConfigureAwait(false);
+            _engine.ReleaseServerCheck();
+            throw;
+        }
+
+        _engine.ReleaseServerCheck();
+        await WriteResumedAsync(resumed, cancellationToken).ConfigureAwait(false);
+        NoteCompleted(resumed);
+    }
+
+    private async Task ApplyClientCertificateAsync(CancellationToken cancellationToken)
+    {
+        TlsOutput resumed = ResumeOutput();
+        try
+        {
+            TlsCertificateDecision.ThrowIfRejected(_engine!.ClientCertificateErrors, _serverOptions?.RemoteCertificateValidationCallback, this, _engine.RemoteCertificate, _engine.ClientChain);
+            _engine.Resume(true, resumed);
+        }
+        catch (AuthenticationException)
+        {
+            _engine!.Resume(false, resumed);
+            await WriteResumedAsync(resumed, cancellationToken).ConfigureAwait(false);
+            _engine.ReleaseClientCheck();
+            throw;
+        }
+
+        _engine.ReleaseClientCheck();
+        await WriteResumedAsync(resumed, cancellationToken).ConfigureAwait(false);
+        NoteCompleted(resumed);
+    }
+
+    private async Task WriteResumedAsync(TlsOutput resumed, CancellationToken cancellationToken)
+    {
+        if (resumed.Bytes.Length > 0)
+        {
+            await _inner.WriteAsync(resumed.WrittenMemory, cancellationToken).ConfigureAwait(false);
+        }
+
+        await WriteDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ApplyClientHelloAsync(CancellationToken cancellationToken)
+    {
+        if (_selectionCallback is not null)
+        {
+            string name = _engine!.ClientHello?.ServerName ?? string.Empty;
+            SslServerAuthenticationOptions chosen = await _selectionCallback(this, new SslClientHelloInfo(name, _engine.ClientOfferedProtocols), _selectionState, cancellationToken).ConfigureAwait(false);
+            _serverOptions = chosen;
+            _engine.RevocationMode = chosen.CertificateRevocationCheckMode;
+        }
+
+        TlsOutput resumed = ResumeOutput();
+        _engine!.Resume(_ => BuildSelection(_serverOptions!), resumed);
+        await WriteResumedAsync(resumed, cancellationToken).ConfigureAwait(false);
+        NoteCompleted(resumed);
     }
 
     private void SealDeferredAlertSync()

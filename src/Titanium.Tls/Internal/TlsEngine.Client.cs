@@ -1219,11 +1219,35 @@ internal sealed partial class TlsEngine
         _offeredCount = 0;
         Span<byte> share = stackalloc byte[128];
         _share!.WritePublicKey(share[.._publicLength]);
+        int capacity = ClientHelloCapacity();
+        if (capacity > 16000)
+        {
+            return null;
+        }
+
+        var buffer = new byte[capacity];
+        TlsWriter writer = TlsWriter.Over(buffer);
+        if (!TryWriteClientHelloHeader(ref writer, out int lengthAt, out int extensionsLengthAt)
+            || !TryWriteClientHelloExtensions(ref writer, share[.._publicLength])
+            || !writer.TryPatchLength(extensionsLengthAt, 2)
+            || !writer.TryPatchLength(lengthAt, 3))
+        {
+            return null;
+        }
+
+        var hello = new byte[writer.Written];
+        buffer.AsSpan(0, writer.Written).CopyTo(hello);
+        return hello;
+    }
+
+    private int ClientHelloCapacity()
+    {
         int variable = _publicLength + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0) + (_ticketIdentity?.Length ?? 0);
         if (DatagramTransport)
         {
             variable += (LocalTransportParameters?.Length ?? 0) + 4;
         }
+
         if (ApplicationProtocols is { Length: > 0 } protocols)
         {
             foreach (string protocol in protocols)
@@ -1232,102 +1256,115 @@ internal sealed partial class TlsEngine
             }
         }
 
-        int capacity = 768 + variable;
-        if (capacity > 16000)
-        {
-            return null;
-        }
+        return 768 + variable;
+    }
 
-        var buffer = new byte[capacity];
-        TlsWriter writer = TlsWriter.Over(buffer);
-        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out int lengthAt))
+    private bool TryWriteClientHelloHeader(ref TlsWriter writer, out int lengthAt, out int extensionsLengthAt)
+    {
+        lengthAt = 0;
+        extensionsLengthAt = 0;
+        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out lengthAt))
         {
-            return null;
+            return false;
         }
 
         ReadOnlySpan<byte> sessionId = DatagramTransport ? ReadOnlySpan<byte>.Empty : _legacySessionId;
-        if (!writer.TryWriteUInt16(0x0303)
-            || !writer.TryWrite(_clientRandom)
-            || !writer.TryWriteVector8(sessionId)
-            || !writer.TryWriteVector16([0x13, 0x01])
-            || !writer.TryWriteVector8([0])
-            || !writer.TryReserveLength(2, out int extensionsLengthAt))
-        {
-            return null;
-        }
+        return writer.TryWriteUInt16(0x0303)
+            && writer.TryWrite(_clientRandom)
+            && writer.TryWriteVector8(sessionId)
+            && writer.TryWriteVector16([0x13, 0x01])
+            && writer.TryWriteVector8([0])
+            && writer.TryReserveLength(2, out extensionsLengthAt);
+    }
 
+    private bool TryWriteClientHelloExtensions(ref TlsWriter writer, scoped ReadOnlySpan<byte> share)
+    {
+        return TryWriteClientHelloGroups(ref writer)
+            && TryWriteClientHelloIdentity(ref writer, share)
+            && TryWriteClientHelloTransport(ref writer);
+    }
+
+    private bool TryWriteClientHelloGroups(ref TlsWriter writer)
+    {
         ReadOnlySpan<byte> groups = _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly
             ? [0x00, 0x04, 0x00, 0x17, 0x00, 0x18]
             : [0x00, 0x04, 0x00, 0x1D, 0x00, 0x17];
         ReadOnlySpan<byte> signatures = _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly
             ? [0x00, 0x0A, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06]
             : [0x00, 0x08, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05];
-        if (!WriteOffered(ref writer, ExtensionType.SupportedGroups, groups)
-            || !WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures)
-            || !WriteOffered(ref writer, ExtensionType.SupportedVersions, [0x02, 0x03, 0x04]))
-        {
-            return null;
-        }
+        return WriteOffered(ref writer, ExtensionType.SupportedGroups, groups)
+            && WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures)
+            && WriteOffered(ref writer, ExtensionType.SupportedVersions, [0x02, 0x03, 0x04]);
+    }
 
-        byte[] shareBytes = share[.._publicLength].ToArray();
-        if (!WriteKeyShare(ref writer, shareBytes))
+    private bool TryWriteClientHelloIdentity(ref TlsWriter writer, scoped ReadOnlySpan<byte> share)
+    {
+        if (!WriteKeyShare(ref writer, share.ToArray()))
         {
-            return null;
+            return false;
         }
 
         if (_cookie is not null && !WriteOffered(ref writer, ExtensionType.Cookie, _cookie))
         {
-            return null;
+            return false;
         }
 
         if (_serverName is not null && !WriteServerName(ref writer, _serverName))
         {
-            return null;
+            return false;
         }
 
         if (ApplicationProtocols is { Length: > 0 } offered && !WriteAlpn(ref writer, offered))
         {
-            return null;
+            return false;
         }
 
         if (OfferApplicationSettings && !WriteOffered(ref writer, ExtensionType.ApplicationSettings, []))
         {
-            return null;
+            return false;
         }
 
+        return true;
+    }
+
+    private bool TryWriteClientHelloTransport(ref TlsWriter writer)
+    {
         if (DatagramTransport
             && (LocalTransportParameters is null
                 || !WriteOffered(ref writer, ExtensionType.QuicTransportParameters, LocalTransportParameters)))
         {
-            return null;
+            return false;
         }
 
         if (OfferingEarlyData() && !WriteOffered(ref writer, ExtensionType.EarlyData, []))
         {
-            return null;
+            return false;
         }
 
-        if (OfferStatusRequest
-            && (!WriteOffered(ref writer, ExtensionType.StatusRequest, [1, 0, 0, 0, 0])
-                || !WriteOffered(ref writer, ExtensionType.SignedCertificateTimestamp, [])))
+        if (!TryWriteClientHelloStatus(ref writer))
         {
-            return null;
+            return false;
         }
 
         if (_psk is not null
             && (!WriteOffered(ref writer, ExtensionType.PskKeyExchangeModes, [0x01, 0x01]) || !WritePreSharedKey(ref writer)))
         {
-            return null;
+            return false;
         }
 
-        if (!writer.TryPatchLength(extensionsLengthAt, 2) || !writer.TryPatchLength(lengthAt, 3))
+        return true;
+    }
+
+    private bool TryWriteClientHelloStatus(ref TlsWriter writer)
+    {
+        if (OfferStatusRequest
+            && (!WriteOffered(ref writer, ExtensionType.StatusRequest, [1, 0, 0, 0, 0])
+                || !WriteOffered(ref writer, ExtensionType.SignedCertificateTimestamp, [])))
         {
-            return null;
+            return false;
         }
 
-        var hello = new byte[writer.Written];
-        buffer.AsSpan(0, writer.Written).CopyTo(hello);
-        return hello;
+        return true;
     }
 
     private bool WriteKeyShare(ref TlsWriter writer, ReadOnlySpan<byte> share)

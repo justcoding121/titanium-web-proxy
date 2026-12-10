@@ -244,6 +244,24 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         _stop.Dispose();
     }
 
+    private readonly record struct ListenerStep
+    {
+        internal readonly bool ContinueLoop;
+        internal readonly int Immediate;
+        internal readonly ValueTask<UdpReceived> Carried;
+        internal readonly bool HasCarried;
+
+        internal ListenerStep(bool continueLoop, int immediate, ValueTask<UdpReceived> carried, bool hasCarried)
+        {
+            ContinueLoop = continueLoop;
+            Immediate = immediate;
+            Carried = carried;
+            HasCarried = hasCarried;
+        }
+    }
+
+    private static void MarkReceiveConsumed(ref bool hasCarried) => hasCarried = false;
+
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
@@ -256,182 +274,30 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                DateTimeOffset now = TimeProvider.System.GetUtcNow();
-                TimeSpan waitFor = NextDelay(now);
-
-                // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
-                // read drops a datagram the socket already queued, and that datagram is often the
-                // acknowledgement that would open the congestion window.
                 if (!hasCarried)
                 {
+                    // The receive token is only the shutdown token. A timer must not cancel it: the cancelled
+                    // read drops a datagram the socket already queued, and that datagram is often the
+                    // acknowledgement that would open the congestion window.
                     carried = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
                     hasCarried = true;
                 }
 
-                TimeSpan? race = null;
-                bool ready = receiveRace.Watching ? receiveRace.Ready : carried.IsCompleted;
-                if (ready)
+                ListenerStep wait = await WaitListenerAsync(receiveRace, carried, immediate, cancellationToken).ConfigureAwait(false);
+                immediate = wait.Immediate;
+                if (wait.ContinueLoop)
                 {
-                    // The read already finished, so it is taken below and is not cancelled. A deadline that is already due still
-                    // runs: once receives complete on this thread, a busy socket would otherwise never reach OnTimeoutAsync.
-                    if (waitFor <= TimeSpan.Zero)
-                    {
-                        await OnTimeoutAsync(now).ConfigureAwait(false);
-                    }
-
-                    immediate = 0;
-                }
-                else if (waitFor <= TimeSpan.Zero)
-                {
-                    if (immediate < QuicConnectionSession.MaxImmediateTimeouts)
-                    {
-                        // Each session moves its next deadline past now, so the next pass reads a future one.
-                        // The receive stays posted, so a datagram that arrives during the timeout is taken next.
-                        immediate++;
-                        await OnTimeoutAsync(now).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    // A deadline that never advances would spin here. The receive stays posted.
-                    race = QuicConnectionSession.StuckTimerRetry;
-                }
-                else if (waitFor < TimeSpan.MaxValue)
-                {
-                    immediate = 0;
-                    race = waitFor;
-                }
-
-                // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
-                // already queued, and the acknowledgement in it is what opens the congestion window.
-                if (race is TimeSpan delay && !ready
-                    && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
-                    && !receiveRace.Ready
-                    && !_transport.DatagramPending)
-                {
-                    await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
                     continue;
                 }
 
                 try
                 {
-                    bool useWatch = receiveRace.Watching;
-                    ValueTask<UdpReceived> next = carried;
-                    carried = default;
-                    hasCarried = false;
-
-                    // A receive that finished before it was awaited found a datagram already queued, so more are probably queued behind it.
-                    // That is the only case worth a batch read. A loop that was idle takes its one datagram and waits again without the extra call.
-                    // Read the flag before waiting: a callback from the previous receive can wake this wait while the new one is still pending.
-                    bool backlog = useWatch ? receiveRace.Ready : next.IsCompleted;
-                    if (useWatch)
-                    {
-                        while (!receiveRace.Ready)
-                        {
-                            await receiveRace.WaitReceiveOnlyAsync(cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-
-                    UdpReceived received = useWatch
-                        ? receiveRace.Take()
-                        : await next.ConfigureAwait(false);
-                    immediate = 0;
-#if QUIC_TRACE
-                    QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
-#endif
-                    if (QuicPathCounters.Enabled)
-                    {
-                        QuicPathCounters.ListenerPass(1);
-                    }
-
-                    // The datagrams of one wake form a batch: each goes to its connection's core as it arrives, and each connection that took
-                    // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
-                    // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
-                    // timer check, and what the cores staged is sent before that receive is posted.
-                    touched.Clear();
-                    Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
-                    if (!backlog)
-                    {
-                        // Nothing was queued behind this datagram, so the batch is this one connection. Send before the next receive is posted.
-                        if (first is not null)
-                        {
-                            await CompleteAsync(first).ConfigureAwait(false);
-                        }
-                    }
-                    else
-                    {
-                        NoteTouched(touched, first);
-                    }
-
-                    int taken = 1;
-                    while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
-                    {
-                        if (backlog)
-                        {
-#if QUIC_TRACE
-                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
-#endif
-                            // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
-                            // datagrams on this socket, so a short handshake flight does not take that path.
-                            int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
-#if QUIC_TRACE
-                            QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
-#endif
-                            if (queued > 0)
-                            {
-                                if (QuicPathCounters.Enabled)
-                                {
-                                    QuicPathCounters.ListenerDrained(queued);
-                                }
-
-                                try
-                                {
-                                    for (int i = 0; i < queued; i++)
-                                    {
-                                        NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
-                                    }
-                                }
-                                finally
-                                {
-                                    _transport.ReleaseQueued();
-                                }
-
-                                taken += queued;
-                                continue;
-                            }
-                        }
-
-                        await CompleteBatchAsync(touched).ConfigureAwait(false);
-                        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
-                        if (!more.IsCompleted)
-                        {
-                            carried = more;
-                            hasCarried = true;
-                            break;
-                        }
-
-                        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
-                        {
-                            // Another datagram is already queued. Draining it on the shared poll thread holds every
-                            // client socket behind this burst. One hop moves the rest of the burst onto the pool.
-                            // An idle wake, with nothing else queued, does not take the hop.
-                            await Task.Yield();
-                        }
-
-                        backlog = true;
-                        UdpReceived again = await more.ConfigureAwait(false);
-                        if (QuicPathCounters.Enabled)
-                        {
-                            QuicPathCounters.ListenerDrained(1);
-                        }
-
-                        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
-                        taken++;
-                    }
-
-                    await CompleteBatchAsync(touched).ConfigureAwait(false);
-#if QUIC_TRACE
-                    QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
-#endif
+                    ValueTask<UdpReceived> pending = carried;
+                    MarkReceiveConsumed(ref hasCarried);
+                    ListenerStep pass = await ReceiveListenerPassAsync(buffer, receiveRace, pending, touched, cancellationToken).ConfigureAwait(false);
+                    immediate = pass.Immediate;
+                    carried = pass.Carried;
+                    hasCarried = pass.HasCarried;
                 }
                 catch (SocketException)
                 {
@@ -461,8 +327,215 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    // The datagram is read straight from the pooled receive buffer. The loop posts its next receive into that buffer only after this
-    // call has returned its synchronous part, and nothing below keeps the span: the cores copy what they retain.
+    private async Task<ListenerStep> WaitListenerAsync(
+        QuicReceiveRace receiveRace,
+        ValueTask<UdpReceived> carried,
+        int immediate,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = TimeProvider.System.GetUtcNow();
+        TimeSpan waitFor = NextDelay(now);
+        TimeSpan? race = null;
+        bool ready = receiveRace.Watching ? receiveRace.Ready : carried.IsCompleted;
+        if (ready)
+        {
+            // The read already finished, so it is taken below and is not cancelled. A deadline that is already due still
+            // runs: once receives complete on this thread, a busy socket would otherwise never reach OnTimeoutAsync.
+            if (waitFor <= TimeSpan.Zero)
+            {
+                await OnTimeoutAsync(now).ConfigureAwait(false);
+            }
+
+            immediate = 0;
+        }
+        else if (waitFor <= TimeSpan.Zero && immediate < QuicConnectionSession.MaxImmediateTimeouts)
+        {
+            // Each session moves its next deadline past now, so the next pass reads a future one.
+            // The receive stays posted, so a datagram that arrives during the timeout is taken next.
+            immediate++;
+            await OnTimeoutAsync(now).ConfigureAwait(false);
+            return new ListenerStep(true, immediate, carried, true);
+        }
+        else if (waitFor <= TimeSpan.Zero)
+        {
+            // A deadline that never advances would spin here. The receive stays posted.
+            race = QuicConnectionSession.StuckTimerRetry;
+        }
+        else if (waitFor < TimeSpan.MaxValue)
+        {
+            immediate = 0;
+            race = waitFor;
+        }
+        else
+        {
+            // No timer is armed. The posted receive is the only way out of this pass.
+            ready = false;
+        }
+
+        // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
+        // already queued, and the acknowledgement in it is what opens the congestion window.
+        if (race is TimeSpan delay
+            && !ready
+            && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
+            && !receiveRace.Ready
+            && !_transport.DatagramPending)
+        {
+            await OnTimeoutAsync(TimeProvider.System.GetUtcNow()).ConfigureAwait(false);
+            return new ListenerStep(true, immediate, carried, true);
+        }
+
+        return new ListenerStep(false, immediate, carried, true);
+    }
+
+    private async Task<ListenerStep> ReceiveListenerPassAsync(
+        byte[] buffer,
+        QuicReceiveRace receiveRace,
+        ValueTask<UdpReceived> pending,
+        List<Tracked> touched,
+        CancellationToken cancellationToken)
+    {
+        bool useWatch = receiveRace.Watching;
+        bool backlog = useWatch ? receiveRace.Ready : pending.IsCompleted;
+        if (useWatch)
+        {
+            while (!receiveRace.Ready)
+            {
+                await receiveRace.WaitReceiveOnlyAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        UdpReceived received = useWatch
+            ? receiveRace.Take()
+            : await pending.ConfigureAwait(false);
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
+#endif
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.ListenerPass(1);
+        }
+
+        // The datagrams of one wake form a batch: each goes to its connection's core as it arrives, and each connection that took
+        // one is sent, woken, and checked once when the batch ends. A batch ends when the queue looks empty or at MaxBatch datagrams.
+        // A receive that does not finish at once is kept and awaited at the top of the next pass, so no datagram waits behind a
+        // timer check, and what the cores staged is sent before that receive is posted.
+        touched.Clear();
+        Tracked? first = await AcceptReceivedAsync(buffer, received, cancellationToken).ConfigureAwait(false);
+        if (!backlog)
+        {
+            if (first is not null)
+            {
+                await CompleteAsync(first).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            NoteTouched(touched, first);
+        }
+
+        int taken = 1;
+        ValueTask<UdpReceived> carried = default;
+        bool hasCarried = false;
+        while (taken < MaxBatch && !cancellationToken.IsCancellationRequested)
+        {
+            ListenerStep step = await PumpListenerBatchAsync(buffer, touched, backlog, taken, cancellationToken).ConfigureAwait(false);
+            taken = step.Immediate;
+            backlog = true;
+            if (step.ContinueLoop)
+            {
+                continue;
+            }
+
+            carried = step.Carried;
+            hasCarried = step.HasCarried;
+            break;
+        }
+
+        await CompleteBatchAsync(touched).ConfigureAwait(false);
+
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.RecvPassEnd, LocalEndPoint.Port, taken);
+#endif
+        return new ListenerStep(false, 0, carried, hasCarried);
+    }
+
+    private async Task<ListenerStep> PumpListenerBatchAsync(
+        byte[] buffer,
+        List<Tracked> touched,
+        bool backlog,
+        int taken,
+        CancellationToken cancellationToken)
+    {
+        if (backlog)
+        {
+            int drained = await DrainQueuedListenerAsync(touched, taken, cancellationToken).ConfigureAwait(false);
+            if (drained > 0)
+            {
+                return new ListenerStep(true, taken + drained, default, false);
+            }
+        }
+
+        await CompleteBatchAsync(touched).ConfigureAwait(false);
+        ValueTask<UdpReceived> more = _transport.ReceiveAsync(buffer.AsMemory(0, 65536), cancellationToken);
+        if (!more.IsCompleted)
+        {
+            return new ListenerStep(false, taken, more, true);
+        }
+
+        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+        {
+            // Another datagram is already queued. Draining it on the shared poll thread holds every
+            // client socket behind this burst. One hop moves the rest of the burst onto the pool.
+            // An idle wake, with nothing else queued, does not take the hop.
+            await Task.Yield();
+        }
+
+        UdpReceived again = await more.ConfigureAwait(false);
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.ListenerDrained(1);
+        }
+
+        NoteTouched(touched, await AcceptReceivedAsync(buffer, again, cancellationToken).ConfigureAwait(false));
+        return new ListenerStep(true, taken + 1, default, false);
+    }
+
+    private async Task<int> DrainQueuedListenerAsync(List<Tracked> touched, int taken, CancellationToken cancellationToken)
+    {
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchBegin, LocalEndPoint.Port, 0);
+#endif
+        // Linux ReceiveQueued is a no-op until GRO's own history gate. Windows and macOS drain only after a run of
+        // datagrams on this socket, so a short handshake flight does not take that path.
+        int queued = ShouldDrainQueued() ? _transport.ReceiveQueued(MaxBatch - taken) : 0;
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.RecvBatchEnd, LocalEndPoint.Port, queued);
+#endif
+        if (queued <= 0)
+        {
+            return 0;
+        }
+
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.ListenerDrained(queued);
+        }
+
+        try
+        {
+            for (int i = 0; i < queued; i++)
+            {
+                NoteTouched(touched, await AcceptDatagramAsync(_transport.QueuedDatagram(i), _transport.QueuedRemote(i), cancellationToken).ConfigureAwait(false));
+            }
+        }
+        finally
+        {
+            _transport.ReleaseQueued();
+        }
+
+        return queued;
+    }
+
     private ValueTask<Tracked?> AcceptReceivedAsync(byte[] buffer, UdpReceived received, CancellationToken cancellationToken)
     {
         return AcceptDatagramAsync(buffer.AsSpan(0, received.Count), received.Remote, cancellationToken);
@@ -668,114 +741,165 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         int[] lengths = queue.Lengths;
         while (true)
         {
-            int taken = 0;
-            while (taken < DrainBatch)
-            {
-                ShortHeaderQueue.Queued datagram = queue.Take();
-                if (datagram.Buffer is null)
-                {
-                    break;
-                }
-
-                batch[taken] = datagram.Buffer;
-                lengths[taken] = datagram.Length;
-                taken++;
-            }
-
+            int taken = FillDrainBatch(queue, batch, lengths);
             if (taken == 0)
             {
-                // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
-                // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
-                if (queue.Stop())
+                if (StopEmptyDrain(queue))
                 {
-                    FinishBulk(queue, force: true);
-                    DeliverPending(queue);
                     return;
                 }
 
                 continue;
             }
 
-            bool held = false;
-            try
+            if (ProcessDrainBatch(queue, batch, lengths, taken))
             {
-                if (!queue.Session.IsDisposed)
-                {
-                    // One hold and one release for the batch, then one flush, as the listener did for the datagrams it read in
-                    // one pass. Small reads and ordinary notifies still run on every batch. Bulk reads stay parked across
-                    // batches until the queue is empty, a destination can be filled, or the datagram cap is reached.
-                    for (int i = 0; i < taken && !queue.Session.IsDisposed; i++)
-                    {
-                        PathInfo path = queue.Session.CurrentPath();
-                        queue.Session.Handle(batch[i].AsSpan(0, lengths[i]), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
-                        held = true;
-                    }
-
-                    if (!queue.Session.IsDisposed)
-                    {
-                        queue.Session.ReleaseAcknowledgement();
-                        held = false;
-                        queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
-                        if (queue.DeferredBulk.Count == 0)
-                        {
-                            queue.DatagramsSinceBulk = 0;
-                        }
-                        else
-                        {
-                            queue.DatagramsSinceBulk += taken;
-                            bool queueEmpty = queue.Count == 0;
-                            if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
-                            {
-                                WaitForQueuedDatagram(queue, BulkFollowOnTicks);
-                                queueEmpty = queue.Count == 0;
-                            }
-
-                            bool cap = queue.DatagramsSinceBulk >= BulkHandoffDatagrams;
-                            if (queue.Session.FinishDeferredBulk(queue.DeferredBulk, cap || queueEmpty, queue.PendingNotify, queue.PendingDirect))
-                            {
-                                queue.DatagramsSinceBulk = 0;
-                            }
-                        }
-
-                        ValueTask flush = queue.Session.FlushAsync();
-                        if (flush.IsCompletedSuccessfully)
-                        {
-                            flush.GetAwaiter().GetResult();
-                        }
-                        else
-                        {
-                            DrainAfterFlush(queue, batch, taken, flush);
-                            return;
-                        }
-
-                        DeliverPending(queue);
-                    }
-                }
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                // A connection that faults on its own thread must not take the drain down: the next datagram is still the
-                // listener's to route, and the connection's own close path reports the fault to its reader.
-                DeliverPending(queue);
-            }
-
-            if (held)
-            {
-                TryRelease(queue);
-            }
-
-            ReturnBatch(queue, batch, taken);
-            if (taken < DrainBatch && queue.Stop())
-            {
-                FinishBulk(queue, force: true);
-                DeliverPending(queue);
                 return;
             }
         }
     }
 
-    // The next datagram of a paced burst is often already in flight. A destination that is already full does not wait,
-    // and a small read never reaches this path.
+    private static int FillDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths)
+    {
+        int taken = 0;
+        while (taken < DrainBatch)
+        {
+            ShortHeaderQueue.Queued datagram = queue.Take();
+            if (datagram.Buffer is null)
+            {
+                break;
+            }
+
+            batch[taken] = datagram.Buffer;
+            lengths[taken] = datagram.Length;
+            taken++;
+        }
+
+        return taken;
+    }
+
+    private static bool StopEmptyDrain(ShortHeaderQueue queue)
+    {
+        // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
+        // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
+        if (!queue.Stop())
+        {
+            return false;
+        }
+
+        FinishBulk(queue, force: true);
+        DeliverPending(queue);
+        return true;
+    }
+
+    private static bool ProcessDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken)
+    {
+        bool held = false;
+        bool leave = false;
+        try
+        {
+            DeliverDrainBatch(queue, batch, lengths, taken, ref held, out leave);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A connection that faults on its own thread must not take the drain down: the next datagram is still the
+            // listener's to route, and the connection's own close path reports the fault to its reader.
+            DeliverPending(queue);
+        }
+
+        if (leave)
+        {
+            return true;
+        }
+
+        if (held)
+        {
+            TryRelease(queue);
+        }
+
+        ReturnBatch(queue, batch, taken);
+        if (taken < DrainBatch && queue.Stop())
+        {
+            FinishBulk(queue, force: true);
+            DeliverPending(queue);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
+    {
+        leave = false;
+        if (queue.Session.IsDisposed)
+        {
+            return;
+        }
+
+        // One hold and one release for the batch, then one flush, as the listener did for the datagrams it read in
+        // one pass. Small reads and ordinary notifies still run on every batch. Bulk reads stay parked across
+        // batches until the queue is empty, a destination can be filled, or the datagram cap is reached.
+        for (int i = 0; i < taken && !queue.Session.IsDisposed; i++)
+        {
+            PathInfo path = queue.Session.CurrentPath();
+            queue.Session.Handle(batch[i].AsSpan(0, lengths[i]), path, TimeProvider.System.GetUtcNow(), holdAcknowledgement: true);
+            held = true;
+        }
+
+        if (queue.Session.IsDisposed)
+        {
+            return;
+        }
+
+        queue.Session.ReleaseAcknowledgement();
+        held = false;
+        queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
+        NoteBulkProgress(queue, taken);
+        if (FlushDrain(queue, batch, taken))
+        {
+            leave = true;
+            return;
+        }
+
+        DeliverPending(queue);
+    }
+
+    private static void NoteBulkProgress(ShortHeaderQueue queue, int taken)
+    {
+        if (queue.DeferredBulk.Count == 0)
+        {
+            queue.DatagramsSinceBulk = 0;
+            return;
+        }
+
+        queue.DatagramsSinceBulk += taken;
+        bool queueEmpty = queue.Count == 0;
+        if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
+        {
+            WaitForQueuedDatagram(queue, BulkFollowOnTicks);
+            queueEmpty = queue.Count == 0;
+        }
+
+        bool cap = queue.DatagramsSinceBulk >= BulkHandoffDatagrams;
+        if (queue.Session.FinishDeferredBulk(queue.DeferredBulk, cap || queueEmpty, queue.PendingNotify, queue.PendingDirect))
+        {
+            queue.DatagramsSinceBulk = 0;
+        }
+    }
+
+    private static bool FlushDrain(ShortHeaderQueue queue, byte[][] batch, int taken)
+    {
+        ValueTask flush = queue.Session.FlushAsync();
+        if (flush.IsCompletedSuccessfully)
+        {
+            flush.GetAwaiter().GetResult();
+            return false;
+        }
+
+        DrainAfterFlush(queue, batch, taken, flush);
+        return true;
+    }
+
     private static void WaitForQueuedDatagram(ShortHeaderQueue queue, long budgetTicks)
     {
         long start = Stopwatch.GetTimestamp();

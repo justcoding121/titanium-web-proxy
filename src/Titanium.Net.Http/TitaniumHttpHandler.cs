@@ -494,70 +494,13 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
             if (left <= 0)
             {
-                response.Dispose();
-                if (owned is not null)
-                {
-                    owned.Content = null;
-                    owned.Dispose();
-                }
-
-                throw new HttpRequestException("The redirect limit was reached.");
+                ThrowRedirectLimit(response, owned);
             }
 
-            Uri nextUri = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
-            if (nextUri.Fragment.Length > 0)
-            {
-                UriBuilder builder = new(nextUri) { Fragment = string.Empty };
-                nextUri = builder.Uri;
-            }
-
-            HttpMethod method = RedirectMethod(current.Method, response.StatusCode);
-            bool keepBody = current.Content is not null
-                && method == current.Method
-                && response.StatusCode is HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
-            Version hopVersion = original.Version;
-            HttpVersionPolicy hopPolicy = original.VersionPolicy;
-            if (!string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal) && original.Version.Major == 3)
-            {
-                hopVersion = HttpVersion.Version11;
-                hopPolicy = HttpVersionPolicy.RequestVersionExact;
-            }
-
-            HttpRequestMessage next = new(method, nextUri)
-            {
-                Version = hopVersion,
-                VersionPolicy = hopPolicy,
-            };
-            foreach (KeyValuePair<string, IEnumerable<string>> header in current.Headers)
-            {
-                if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)
-                    || (UseCookies && header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase)))
-                {
-                    continue;
-                }
-
-                if (header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(current.RequestUri?.IdnHost, nextUri.IdnHost, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                next.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            }
-
-            if (keepBody)
-            {
-                next.Content = current.Content;
-            }
-
+            HttpRequestMessage next = CreateRedirectRequest(original, current, response, location);
             NoteAltSvc(original, response);
             response.Dispose();
-            if (owned is not null)
-            {
-                owned.Content = null;
-                owned.Dispose();
-            }
-
+            ReleaseOwnedRedirect(owned);
             owned = next;
             current = next;
             left--;
@@ -565,13 +508,88 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         }
 
         response.RequestMessage = original;
+        ReleaseOwnedRedirect(owned);
+        return response;
+    }
+
+    private static void ThrowRedirectLimit(HttpResponseMessage response, HttpRequestMessage? owned)
+    {
+        response.Dispose();
+        ReleaseOwnedRedirect(owned);
+        throw new HttpRequestException("The redirect limit was reached.");
+    }
+
+    private static void ReleaseOwnedRedirect(HttpRequestMessage? owned)
+    {
         if (owned is not null)
         {
             owned.Content = null;
             owned.Dispose();
         }
+    }
 
-        return response;
+    private HttpRequestMessage CreateRedirectRequest(HttpRequestMessage original, HttpRequestMessage current, HttpResponseMessage response, Uri location)
+    {
+        Uri nextUri = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
+        if (nextUri.Fragment.Length > 0)
+        {
+            UriBuilder builder = new(nextUri) { Fragment = string.Empty };
+            nextUri = builder.Uri;
+        }
+
+        HttpMethod method = RedirectMethod(current.Method, response.StatusCode);
+        bool keepBody = current.Content is not null
+            && method == current.Method
+            && response.StatusCode is HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+        Version hopVersion = original.Version;
+        HttpVersionPolicy hopPolicy = original.VersionPolicy;
+        if (!string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal) && original.Version.Major == 3)
+        {
+            hopVersion = HttpVersion.Version11;
+            hopPolicy = HttpVersionPolicy.RequestVersionExact;
+        }
+
+        HttpRequestMessage next = new(method, nextUri)
+        {
+            Version = hopVersion,
+            VersionPolicy = hopPolicy,
+        };
+        CopyRedirectHeaders(current, next, nextUri);
+        if (keepBody)
+        {
+            next.Content = current.Content;
+        }
+
+        return next;
+    }
+
+    private void CopyRedirectHeaders(HttpRequestMessage current, HttpRequestMessage next, Uri nextUri)
+    {
+        foreach (KeyValuePair<string, IEnumerable<string>> header in current.Headers)
+        {
+            if (SkipRedirectHeader(header.Key, current, nextUri))
+            {
+                continue;
+            }
+
+            next.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+    }
+
+    private bool SkipRedirectHeader(string key, HttpRequestMessage current, Uri nextUri)
+    {
+        if (key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (UseCookies && key.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(current.RequestUri?.IdnHost, nextUri.IdnHost, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<HttpResponseMessage> SendAdapterAsync(HttpRequestMessage request, CancellationToken cancellationToken)

@@ -143,12 +143,12 @@ public class QpackEncoderDecoderTests
         // RIC=0, DeltaBase=0, then literal with literal name (001xxxxx) with Huffman bits set on name+value.
         using var nameMs = new System.IO.MemoryStream();
         using (var w = new System.IO.BinaryWriter(nameMs, System.Text.Encoding.ASCII, leaveOpen: true))
-            Titanium.Web.Proxy.Http2.Hpack.HuffmanEncoder.Instance.Encode(w,
+            Titanium.Web.Proxy.Http2.Hpack.HuffmanEncoder.Encode(w,
                 new Titanium.Web.Proxy.Models.ByteString(System.Text.Encoding.ASCII.GetBytes("x-h")));
         var nameHuff = nameMs.ToArray();
         using var valueMs = new System.IO.MemoryStream();
         using (var w = new System.IO.BinaryWriter(valueMs, System.Text.Encoding.ASCII, leaveOpen: true))
-            Titanium.Web.Proxy.Http2.Hpack.HuffmanEncoder.Instance.Encode(w,
+            Titanium.Web.Proxy.Http2.Hpack.HuffmanEncoder.Encode(w,
                 new Titanium.Web.Proxy.Models.ByteString(System.Text.Encoding.ASCII.GetBytes("v1")));
         var valueHuff = valueMs.ToArray();
 

@@ -143,6 +143,29 @@ internal sealed partial class TlsEngine
             _share!.WritePublicKey(share[.._publicLength]);
         }
 
+        int capacity = Tls12HelloCapacity(tls13);
+        if (capacity > 16000)
+        {
+            return null;
+        }
+
+        var buffer = new byte[capacity];
+        TlsWriter writer = TlsWriter.Over(buffer);
+        if (!TryWriteTls12HelloHeader(ref writer, tls13, out int lengthAt, out int extensionsLengthAt)
+            || !TryWriteTls12HelloExtensions(ref writer, tls13, share[.._publicLength])
+            || !writer.TryPatchLength(extensionsLengthAt, 2)
+            || !writer.TryPatchLength(lengthAt, 3))
+        {
+            return null;
+        }
+
+        var hello = new byte[writer.Written];
+        buffer.AsSpan(0, writer.Written).CopyTo(hello);
+        return hello;
+    }
+
+    private int Tls12HelloCapacity(bool tls13)
+    {
         int variable = (tls13 ? _publicLength : 0) + (_cookie?.Length ?? 0) + (_serverName?.Length ?? 0);
         if (ApplicationProtocols is { Length: > 0 } protocols)
         {
@@ -152,93 +175,91 @@ internal sealed partial class TlsEngine
             }
         }
 
-        int capacity = 1024 + variable;
-        if (capacity > 16000)
-        {
-            return null;
-        }
+        return 1024 + variable;
+    }
 
-        var buffer = new byte[capacity];
-        TlsWriter writer = TlsWriter.Over(buffer);
-        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out int lengthAt))
+    private bool TryWriteTls12HelloHeader(ref TlsWriter writer, bool tls13, out int lengthAt, out int extensionsLengthAt)
+    {
+        lengthAt = 0;
+        extensionsLengthAt = 0;
+        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out lengthAt))
         {
-            return null;
+            return false;
         }
 
         ReadOnlySpan<byte> ciphers = tls13
             ? [0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0xCC, 0xA9, 0xCC, 0xA8]
             : [0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0xCC, 0xA9, 0xCC, 0xA8];
-        if (!writer.TryWriteUInt16(0x0303)
-            || !writer.TryWrite(_clientRandom)
-            || !writer.TryWriteVector8(_legacySessionId)
-            || !writer.TryWriteVector16(ciphers)
-            || !writer.TryWriteVector8([0])
-            || !writer.TryReserveLength(2, out int extensionsLengthAt))
+        return writer.TryWriteUInt16(0x0303)
+            && writer.TryWrite(_clientRandom)
+            && writer.TryWriteVector8(_legacySessionId)
+            && writer.TryWriteVector16(ciphers)
+            && writer.TryWriteVector8([0])
+            && writer.TryReserveLength(2, out extensionsLengthAt);
+    }
+
+    private bool TryWriteTls12HelloExtensions(ref TlsWriter writer, bool tls13, scoped ReadOnlySpan<byte> share)
+    {
+        if (!TryWriteTls12Groups(ref writer, tls13))
         {
-            return null;
+            return false;
         }
 
+        if (tls13 && !WriteOffered(ref writer, ExtensionType.SupportedVersions, [0x04, 0x03, 0x04, 0x03, 0x03]))
+        {
+            return false;
+        }
+
+        if (tls13 && !WriteKeyShare(ref writer, share.ToArray()))
+        {
+            return false;
+        }
+
+        return TryWriteTls12CommonExtensions(ref writer);
+    }
+
+    private bool TryWriteTls12Groups(ref TlsWriter writer, bool tls13)
+    {
         ReadOnlySpan<byte> groups = tls13
             ? [0x00, 0x04, 0x00, 0x1D, 0x00, 0x17]
             : [0x00, 0x06, 0x00, 0x1D, 0x00, 0x17, 0x00, 0x18];
         ReadOnlySpan<byte> signatures = tls13
             ? [0x00, 0x0E, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01]
             : [0x00, 0x12, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01];
-        if (!WriteOffered(ref writer, ExtensionType.SupportedGroups, groups)
-            || !WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures))
-        {
-            return null;
-        }
+        return WriteOffered(ref writer, ExtensionType.SupportedGroups, groups)
+            && WriteOffered(ref writer, ExtensionType.SignatureAlgorithms, signatures);
+    }
 
-        if (tls13 && !WriteOffered(ref writer, ExtensionType.SupportedVersions, [0x04, 0x03, 0x04, 0x03, 0x03]))
-        {
-            return null;
-        }
-
-        if (tls13)
-        {
-            byte[] shareBytes = share[.._publicLength].ToArray();
-            if (!WriteKeyShare(ref writer, shareBytes))
-            {
-                return null;
-            }
-        }
-
+    private bool TryWriteTls12CommonExtensions(ref TlsWriter writer)
+    {
         if (!WriteOffered(ref writer, ExtensionType.EcPointFormats, [0x01, 0x00])
             || (!SuppressExtendedMasterSecret && !WriteOffered(ref writer, ExtensionType.ExtendedMasterSecret, []))
             || !WriteOffered(ref writer, ExtensionType.RenegotiationInfo, [0x00]))
         {
-            return null;
+            return false;
         }
 
         if (_cookie is not null && !WriteOffered(ref writer, ExtensionType.Cookie, _cookie))
         {
-            return null;
+            return false;
         }
 
         if (_serverName is not null && !WriteServerName(ref writer, _serverName))
         {
-            return null;
+            return false;
         }
 
         if (ApplicationProtocols is { Length: > 0 } offered && !WriteAlpn(ref writer, offered))
         {
-            return null;
+            return false;
         }
 
         if (OfferStatusRequest && !WriteOffered(ref writer, ExtensionType.StatusRequest, [1, 0, 0, 0, 0]))
         {
-            return null;
+            return false;
         }
 
-        if (!writer.TryPatchLength(extensionsLengthAt, 2) || !writer.TryPatchLength(lengthAt, 3))
-        {
-            return null;
-        }
-
-        var hello = new byte[writer.Written];
-        buffer.AsSpan(0, writer.Written).CopyTo(hello);
-        return hello;
+        return true;
     }
 
     private static bool SelectedTls13(ServerHelloView hello)
