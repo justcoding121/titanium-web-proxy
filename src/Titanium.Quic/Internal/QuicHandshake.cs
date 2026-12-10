@@ -920,41 +920,42 @@ internal sealed partial class QuicConnectionCore : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TryLocate(ReadOnlySpan<byte> datagram, out PacketLocation located)
     {
-        located = default;
-        QuicPacketKind kind = default;
-        int packetLength = 0;
-        int packetNumberOffset = 0;
-        int sourceOffset = 0;
-        int sourceLength = 0;
-        int tokenOffset = 0;
-        int tokenLength = 0;
-        PacketLocation Capture() => new(kind, packetLength, packetNumberOffset, sourceOffset, sourceLength, tokenOffset, tokenLength);
-
         if ((datagram[0] & 0x40) == 0)
         {
+            located = default;
             return false;
         }
 
         if ((datagram[0] & 0x80) == 0)
         {
-            byte[]? owned = _ids.LongestOwnedPrefix(datagram[1..]);
-            if (owned is null)
-            {
-                return false;
-            }
-
-            kind = QuicPacketKind.OneRtt;
-            packetNumberOffset = 1 + owned.Length;
-            packetLength = datagram.Length;
-            if (packetLength <= packetNumberOffset)
-            {
-                return false;
-            }
-
-            located = Capture();
-            return true;
+            return TryLocateShort(datagram, out located);
         }
 
+        return TryLocateLong(datagram, out located);
+    }
+
+    private bool TryLocateShort(ReadOnlySpan<byte> datagram, out PacketLocation located)
+    {
+        located = default;
+        byte[]? owned = _ids.LongestOwnedPrefix(datagram[1..]);
+        if (owned is null)
+        {
+            return false;
+        }
+
+        int packetNumberOffset = 1 + owned.Length;
+        if (datagram.Length <= packetNumberOffset)
+        {
+            return false;
+        }
+
+        located = new PacketLocation(QuicPacketKind.OneRtt, datagram.Length, packetNumberOffset, 0, 0, 0, 0);
+        return true;
+    }
+
+    private bool TryLocateLong(ReadOnlySpan<byte> datagram, out PacketLocation located)
+    {
+        located = default;
         if (datagram.Length < 7)
         {
             return false;
@@ -982,15 +983,23 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        sourceLength = datagram[sourceIndex];
-        sourceOffset = sourceIndex + 1;
+        int sourceLength = datagram[sourceIndex];
+        int sourceOffset = sourceIndex + 1;
         if (sourceLength > QuicDatagramReader.MaxConnectionIdLength || datagram.Length < sourceOffset + sourceLength)
         {
             return false;
         }
 
+        return TryLocateLongBody(datagram, sourceOffset, sourceLength, out located);
+    }
+
+    private bool TryLocateLongBody(ReadOnlySpan<byte> datagram, int sourceOffset, int sourceLength, out PacketLocation located)
+    {
+        located = default;
         int at = sourceOffset + sourceLength;
-        kind = (QuicPacketKind)((datagram[0] >> 4) & 0x03);
+        QuicPacketKind kind = (QuicPacketKind)((datagram[0] >> 4) & 0x03);
+        int tokenOffset = 0;
+        int tokenLength = 0;
         if (kind == QuicPacketKind.Initial)
         {
             if (!QuicVarInt.TryDecode(datagram[at..], out ulong encodedToken, out int tokenUsed)
@@ -1022,14 +1031,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         at += lengthUsed;
-        packetNumberOffset = at;
-        packetLength = at + (int)bodyLength;
+        int packetNumberOffset = at;
+        int packetLength = at + (int)bodyLength;
         if (packetLength > datagram.Length)
         {
             return false;
         }
 
-        located = Capture();
+        located = new PacketLocation(kind, packetLength, packetNumberOffset, sourceOffset, sourceLength, tokenOffset, tokenLength);
         return true;
     }
 
@@ -1529,6 +1538,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private void Emit(TlsOutput output)
     {
         InstallSecrets();
+        StageEmitted(output);
+        SendOfferedEarlyData();
+        SendEarlyFallback();
+    }
+
+    private void StageEmitted(TlsOutput output)
+    {
         for (int i = 0; i < output.SegmentCount && !IsClosed; i++)
         {
             (int level, int offset, int length) = output.Segment(i);
@@ -1546,34 +1562,44 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 StageCrypto(QuicPacketKind.OneRtt, _applicationSend, ref _appCryptoSent, bytes, 0, false);
             }
         }
+    }
 
-        if (_client && _zeroRtt && _zeroSend is not null && !_zeroRttSent && _engine is not null && _engine.OfferedEarlyData && _engine.EarlyOctetsSent > 0)
+    private void SendOfferedEarlyData()
+    {
+        if (!_client || !_zeroRtt || _zeroSend is null || _zeroRttSent || _engine is null || !_engine.OfferedEarlyData || _engine.EarlyOctetsSent <= 0)
         {
-            var early = new byte[_engine.EarlyOctetsSent];
-            if (_engine.CopyEarlyApplicationData(early) == early.Length)
-            {
-                SendZeroRtt(early);
-                _zeroRttSent = true;
-            }
+            return;
         }
 
-        if (_client && _zeroRtt && HandshakeComplete && !_earlyFallbackDone && _earlyPayload is { Length: > 0 } && _engine is not null)
+        var early = new byte[_engine.EarlyOctetsSent];
+        if (_engine.CopyEarlyApplicationData(early) == early.Length)
         {
-            _earlyFallbackDone = true;
-            if (_engine.EarlyDataAccepted)
-            {
-                _flow.FastForwardSendForTest(0, _engine.EarlyOctetsSent, 1 << 20);
-                if (_engine.EarlyOctetsSent < _earlyPayload.Length)
-                {
-                    SendStream(0, _earlyPayload.AsSpan(_engine.EarlyOctetsSent));
-                }
-            }
-            else
-            {
-                // Rejected, or never offered because there was no ticket. Send the bytes once, after the handshake.
-                SendStream(0, _earlyPayload);
-            }
+            SendZeroRtt(early);
+            _zeroRttSent = true;
         }
+    }
+
+    private void SendEarlyFallback()
+    {
+        if (!_client || !_zeroRtt || !HandshakeComplete || _earlyFallbackDone || _earlyPayload is not { Length: > 0 } || _engine is null)
+        {
+            return;
+        }
+
+        _earlyFallbackDone = true;
+        if (_engine.EarlyDataAccepted)
+        {
+            _flow.FastForwardSendForTest(0, _engine.EarlyOctetsSent, 1 << 20);
+            if (_engine.EarlyOctetsSent < _earlyPayload.Length)
+            {
+                SendStream(0, _earlyPayload.AsSpan(_engine.EarlyOctetsSent));
+            }
+
+            return;
+        }
+
+        // Rejected, or never offered because there was no ticket. Send the bytes once, after the handshake.
+        SendStream(0, _earlyPayload);
     }
 
     private void SendZeroRtt(ReadOnlySpan<byte> data)
@@ -1915,22 +1941,45 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private void InstallSecrets()
     {
         Span<byte> secret = _secretScratch;
-        if (_handshakeSend is null && Copy(application: false, client: _client, secret))
+        InstallHandshakeSecret(secret, send: true);
+        InstallHandshakeSecret(secret, send: false);
+        InstallApplicationSecret(secret, send: true);
+        InstallApplicationSecret(secret, send: false);
+        InstallZeroRttSecret(secret);
+        CryptographicOperations.ZeroMemory(secret);
+    }
+
+    private void InstallHandshakeSecret(Span<byte> secret, bool send)
+    {
+        if (send)
         {
-            _handshakeSend = QuicPacketProtector.FromSecret(secret);
+            if (_handshakeSend is null && Copy(application: false, client: _client, secret))
+            {
+                _handshakeSend = QuicPacketProtector.FromSecret(secret);
+            }
+
+            return;
         }
 
         if (_handshakeRecv is null && Copy(application: false, client: !_client, secret))
         {
             _handshakeRecv = QuicPacketProtector.FromSecret(secret);
         }
+    }
 
-        if (_applicationSend is null && Copy(application: true, client: _client, secret))
+    private void InstallApplicationSecret(Span<byte> secret, bool send)
+    {
+        if (send)
         {
-            _keys ??= new QuicKeyUpdate();
-            ApplyTestLimits();
-            _keys.InstallSend(secret);
-            _applicationSend = _keys.Send;
+            if (_applicationSend is null && Copy(application: true, client: _client, secret))
+            {
+                _keys ??= new QuicKeyUpdate();
+                ApplyTestLimits();
+                _keys.InstallSend(secret);
+                _applicationSend = _keys.Send;
+            }
+
+            return;
         }
 
         if (_applicationRecv is null && Copy(application: true, client: !_client, secret))
@@ -1940,21 +1989,24 @@ internal sealed partial class QuicConnectionCore : IDisposable
             _keys.InstallRecv(secret);
             _applicationRecv = _keys.Recv;
         }
+    }
 
-        if (_zeroRtt && _engine is not null && _engine.TryCopyEarlyTrafficSecret(secret))
+    private void InstallZeroRttSecret(Span<byte> secret)
+    {
+        if (!_zeroRtt || _engine is null || !_engine.TryCopyEarlyTrafficSecret(secret))
         {
-            if (_client && _zeroSend is null)
-            {
-                _zeroSend = QuicPacketProtector.FromSecret(secret);
-            }
-
-            if (!_client && _zeroRecv is null && _engine.EarlyDataAccepted)
-            {
-                _zeroRecv = QuicPacketProtector.FromSecret(secret);
-            }
+            return;
         }
 
-        CryptographicOperations.ZeroMemory(secret);
+        if (_client && _zeroSend is null)
+        {
+            _zeroSend = QuicPacketProtector.FromSecret(secret);
+        }
+
+        if (!_client && _zeroRecv is null && _engine.EarlyDataAccepted)
+        {
+            _zeroRecv = QuicPacketProtector.FromSecret(secret);
+        }
     }
 
     private bool Copy(bool application, bool client, Span<byte> secret)

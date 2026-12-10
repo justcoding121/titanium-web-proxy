@@ -166,30 +166,42 @@ internal sealed class QuicConnectionTable
 
         if ((datagram[0] & 0x80) != 0)
         {
-            if (datagram.Length < 6)
-            {
-                return false;
-            }
+            return TryFindLong(datagram, out core);
+        }
 
-            int length = datagram[5];
-            if (length > QuicDatagramReader.MaxConnectionIdLength || datagram.Length < 6 + length)
-            {
-                return false;
-            }
+        return TryFindShort(datagram, out core);
+    }
 
-            var id = new QuicConnectionId(datagram.Slice(6, length));
-            for (int i = 0; i < _ids.Count; i++)
-            {
-                if (_ids[i].Equals(id))
-                {
-                    core = _cores[i];
-                    return true;
-                }
-            }
-
+    private bool TryFindLong(ReadOnlySpan<byte> datagram, out QuicConnectionCore? core)
+    {
+        core = null;
+        if (datagram.Length < 6)
+        {
             return false;
         }
 
+        int length = datagram[5];
+        if (length > QuicDatagramReader.MaxConnectionIdLength || datagram.Length < 6 + length)
+        {
+            return false;
+        }
+
+        var id = new QuicConnectionId(datagram.Slice(6, length));
+        for (int i = 0; i < _ids.Count; i++)
+        {
+            if (_ids[i].Equals(id))
+            {
+                core = _cores[i];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryFindShort(ReadOnlySpan<byte> datagram, out QuicConnectionCore? core)
+    {
+        core = null;
         int best = -1;
         for (int i = 0; i < _ids.Count; i++)
         {
@@ -664,26 +676,41 @@ internal sealed partial class QuicConnectionCore
             return 0;
         }
 
+        if (!WriteStaged(staged, allowAlias, copyDest, ref slice, ref aliased))
+        {
+            return 0;
+        }
+
+        RetireStaged(chosen);
+        NoteSent(staged, pathIndex, out path);
+        return staged.Length;
+    }
+
+    private static bool WriteStaged(Staged staged, bool allowAlias, Span<byte> copyDest, ref ReadOnlyMemory<byte> slice, ref bool aliased)
+    {
         if (allowAlias && staged.Shared)
         {
             slice = staged.Buffer.AsMemory(staged.Offset, staged.Length);
             aliased = true;
+            return true;
         }
-        else
+
+        if (copyDest.Length < staged.Length)
         {
-            if (copyDest.Length < staged.Length)
-            {
-                return 0;
-            }
-
-            staged.Buffer.AsSpan(staged.Offset, staged.Length).CopyTo(copyDest);
-            if (!staged.Shared)
-            {
-                ArrayPool<byte>.Shared.Return(staged.Buffer);
-            }
+            return false;
         }
 
-        RetireStaged(chosen);
+        staged.Buffer.AsSpan(staged.Offset, staged.Length).CopyTo(copyDest);
+        if (!staged.Shared)
+        {
+            ArrayPool<byte>.Shared.Return(staged.Buffer);
+        }
+
+        return true;
+    }
+
+    private void NoteSent(Staged staged, int pathIndex, out PathInfo path)
+    {
         PathState state = _paths[pathIndex];
         state.Sent += staged.Length;
         _paths[pathIndex] = state;
@@ -708,8 +735,6 @@ internal sealed partial class QuicConnectionCore
                 NoteAckElicitingSend();
             }
         }
-
-        return staged.Length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -785,44 +810,52 @@ internal sealed partial class QuicConnectionCore
 
         for (int i = _stagedHead; i < _staged.Count; i++)
         {
-            Staged staged = _staged[i];
-            bool counts = staged.Track && !staged.Probe && !staged.Exempt;
-            if (data != counts)
+            int decision = InspectStaged(_staged[i], destinationLength, data);
+            if (decision != 0)
             {
-                continue;
+                return decision < 0 ? -1 : i;
             }
+        }
 
-            if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
-            {
-                continue;
-            }
+        return -1;
+    }
 
-            if (!staged.Pmtu && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
-            {
-                continue;
-            }
+    private int InspectStaged(Staged staged, int destinationLength, bool data)
+    {
+        bool counts = staged.Track && !staged.Probe && !staged.Exempt;
+        if (data != counts)
+        {
+            return 0;
+        }
 
-            if (data)
-            {
-                if (!_loss.Allows(staged.Length, staged.Kind))
-                {
-                    // Data packets are emitted in FIFO order: once the head eligible data packet is blocked by
-                    // congestion control, no later data packet may overtake it.
-                    return -1;
-                }
+        if (destinationLength < staged.Length || !Fits(staged.Path, staged.Length, out _))
+        {
+            return 0;
+        }
 
-                return i;
-            }
+        if (!staged.Pmtu && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
+        {
+            return 0;
+        }
 
+        if (!data)
+        {
             // An ACK-only or probe packet never waits for the congestion window. Two peers
             // that both hold data behind a closed window open each other's window only
             // through ACKs, so an ACK queued behind that data would stall both directions.
             // The packet number was assigned when the packet was staged, so this packet can
             // reach the peer ahead of an older number. The peer's replay window accepts that.
-            return i;
+            return 1;
         }
 
-        return -1;
+        if (!_loss.Allows(staged.Length, staged.Kind))
+        {
+            // Data packets are emitted in FIFO order: once the head eligible data packet is blocked by
+            // congestion control, no later data packet may overtake it.
+            return -1;
+        }
+
+        return 1;
     }
 
     /// <summary>Bytes of staged, unsent packets that count against the congestion window.</summary>

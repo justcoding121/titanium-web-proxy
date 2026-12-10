@@ -235,16 +235,7 @@ internal ref struct QuicDatagramReader
         packet.SourceConnectionId = sourceId;
         if (version == 0)
         {
-            int versionsBytes = source.Length - offset;
-            if (versionsBytes < 4 || (versionsBytes & 3) != 0)
-            {
-                return false;
-            }
-
-            packet.Kind = QuicPacketKind.VersionNegotiation;
-            packet.SupportedVersions = source[offset..];
-            packet.TotalLength = source.Length;
-            return true;
+            return TryParseVersionNegotiation(source, offset, ref packet);
         }
 
         if (version != Version1)
@@ -255,35 +246,65 @@ internal ref struct QuicDatagramReader
         int type = (source[0] >> 4) & 0x03;
         if (type == 3)
         {
-            if (source.Length - offset < 16)
-            {
-                return false;
-            }
-
-            packet.Kind = QuicPacketKind.Retry;
-            packet.Token = source.Slice(offset, source.Length - offset - 16);
-            packet.IntegrityTag = source[^16..];
-            packet.TotalLength = source.Length;
-            return true;
+            return TryParseRetry(source, offset, ref packet);
         }
 
-        if (type == 0)
+        if (type == 0 && !TryReadInitialToken(source, ref offset, ref packet))
         {
-            if (!QuicVarInt.TryDecode(source[offset..], out ulong tokenLength, out int tokenLengthBytes) || tokenLength > int.MaxValue)
-            {
-                return false;
-            }
-
-            offset += tokenLengthBytes;
-            if (source.Length < offset + (int)tokenLength)
-            {
-                return false;
-            }
-
-            packet.Token = source.Slice(offset, (int)tokenLength);
-            offset += (int)tokenLength;
+            return false;
         }
 
+        return TryParseProtectedPayload(source, offset, type, ref packet);
+    }
+
+    private static bool TryParseVersionNegotiation(ReadOnlySpan<byte> source, int offset, ref QuicPacket packet)
+    {
+        int versionsBytes = source.Length - offset;
+        if (versionsBytes < 4 || (versionsBytes & 3) != 0)
+        {
+            return false;
+        }
+
+        packet.Kind = QuicPacketKind.VersionNegotiation;
+        packet.SupportedVersions = source[offset..];
+        packet.TotalLength = source.Length;
+        return true;
+    }
+
+    private static bool TryParseRetry(ReadOnlySpan<byte> source, int offset, ref QuicPacket packet)
+    {
+        if (source.Length - offset < 16)
+        {
+            return false;
+        }
+
+        packet.Kind = QuicPacketKind.Retry;
+        packet.Token = source.Slice(offset, source.Length - offset - 16);
+        packet.IntegrityTag = source[^16..];
+        packet.TotalLength = source.Length;
+        return true;
+    }
+
+    private static bool TryReadInitialToken(ReadOnlySpan<byte> source, ref int offset, ref QuicPacket packet)
+    {
+        if (!QuicVarInt.TryDecode(source[offset..], out ulong tokenLength, out int tokenLengthBytes) || tokenLength > int.MaxValue)
+        {
+            return false;
+        }
+
+        offset += tokenLengthBytes;
+        if (source.Length < offset + (int)tokenLength)
+        {
+            return false;
+        }
+
+        packet.Token = source.Slice(offset, (int)tokenLength);
+        offset += (int)tokenLength;
+        return true;
+    }
+
+    private static bool TryParseProtectedPayload(ReadOnlySpan<byte> source, int offset, int type, ref QuicPacket packet)
+    {
         if (!QuicVarInt.TryDecode(source[offset..], out ulong length, out int lengthBytes) || length > int.MaxValue)
         {
             return false;

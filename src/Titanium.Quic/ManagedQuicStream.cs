@@ -362,64 +362,79 @@ public sealed class ManagedQuicStream : Stream
         FailPending(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
-            // Publish the abort before taking the read gate. A handoff already inside the gate, or one that
-            // runs while StopSending waits, observes the flag and must not complete the parked read with
-            // bytes or a clean end. The flag stays set for every later read.
-            Volatile.Write(ref _readAborted, 1);
-            ReadOp? parked;
-            List<ReadOp>? parkedMore;
-            byte[]? slab;
-            lock (_readGate)
-            {
-                _generation++;
-                parked = _parked;
-                parkedMore = _parkedMore;
-                _parked = null;
-                _parkedMore = null;
-                slab = _readAhead;
-                _readAhead = null;
-                _readAheadStart = 0;
-                _readAheadEnd = 0;
-                Volatile.Write(ref _hasParkedSmall, 0);
-                Volatile.Write(ref _hasParkedBulk, 0);
-            }
-
-            if (slab is not null)
-            {
-                ArrayPool<byte>.Shared.Return(slab);
-            }
-
-            // Fail the reads that were still parked before STOP_SENDING is staged. The peer's RESET_STREAM
-            // can otherwise be handed off as bytes or a zero-length end while this call is still flushing.
-            QuicException abort = ReadAbortException();
-            parked?.FailFromDelivery(abort);
-            if (parkedMore is not null)
-            {
-                for (int i = 0; i < parkedMore.Count; i++)
-                {
-                    parkedMore[i].FailFromDelivery(abort);
-                }
-            }
-
-            _session.StopSending((ulong)Id, errorCode);
+            AbortRead(errorCode);
         }
 
         if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both)
         {
-            Volatile.Write(ref _writeAborted, 1);
-            // Abort and Dispose both run on this stream. One of them sends the terminal frame.
-            if (!_writesCompleted && Interlocked.Exchange(ref _sendClosed, 1) == 0)
-            {
-                _writesCompleted = true;
-                _session.Reset((ulong)Id, errorCode, _written);
-            }
-            else
-            {
-                _writesCompleted = true;
-            }
+            AbortWrite(errorCode);
         }
 
         _session.ScheduleFlush();
+    }
+
+    private void AbortRead(long errorCode)
+    {
+        // Publish the abort before taking the read gate. A handoff already inside the gate, or one that
+        // runs while StopSending waits, observes the flag and must not complete the parked read with
+        // bytes or a clean end. The flag stays set for every later read.
+        Volatile.Write(ref _readAborted, 1);
+        ReadOp? parked;
+        List<ReadOp>? parkedMore;
+        byte[]? slab;
+        lock (_readGate)
+        {
+            _generation++;
+            parked = _parked;
+            parkedMore = _parkedMore;
+            _parked = null;
+            _parkedMore = null;
+            slab = _readAhead;
+            _readAhead = null;
+            _readAheadStart = 0;
+            _readAheadEnd = 0;
+            Volatile.Write(ref _hasParkedSmall, 0);
+            Volatile.Write(ref _hasParkedBulk, 0);
+        }
+
+        if (slab is not null)
+        {
+            ArrayPool<byte>.Shared.Return(slab);
+        }
+
+        // Fail the reads that were still parked before STOP_SENDING is staged. The peer's RESET_STREAM
+        // can otherwise be handed off as bytes or a zero-length end while this call is still flushing.
+        QuicException abort = ReadAbortException();
+        parked?.FailFromDelivery(abort);
+        FailParkedReads(parkedMore, abort);
+        _session.StopSending((ulong)Id, errorCode);
+    }
+
+    private static void FailParkedReads(List<ReadOp>? parkedMore, QuicException abort)
+    {
+        if (parkedMore is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < parkedMore.Count; i++)
+        {
+            parkedMore[i].FailFromDelivery(abort);
+        }
+    }
+
+    private void AbortWrite(long errorCode)
+    {
+        Volatile.Write(ref _writeAborted, 1);
+        // Abort and Dispose both run on this stream. One of them sends the terminal frame.
+        if (!_writesCompleted && Interlocked.Exchange(ref _sendClosed, 1) == 0)
+        {
+            _writesCompleted = true;
+            _session.Reset((ulong)Id, errorCode, _written);
+            return;
+        }
+
+        _writesCompleted = true;
     }
 
     /// <inheritdoc />
@@ -839,71 +854,22 @@ public sealed class ManagedQuicStream : Stream
         completed = null;
         count = 0;
         extended = false;
-        ReadOp parked;
+        ReadOp? parked;
         long newOffset = 0;
-        bool readClosed;
+        BulkCopy outcome;
         lock (_readGate)
         {
-            if (!CanBulkHandoffLocked())
-            {
-                UpdateCanPrePullLocked();
-                return false;
-            }
+            outcome = CopyBulkLocked(out parked, ref count, ref newOffset);
+        }
 
-            parked = _parked!;
-            Span<byte> destination = parked.Destination.Span;
-            long offset = _offset;
-            ulong streamId = (ulong)Id;
-            count = _session.CopyDeliveredHeld(streamId, offset, destination);
-            readClosed = _session.IsStreamReadClosedHeld(streamId, count > 0 ? offset + count : offset);
-            bool connectionClosed = _session.IsClosedHeld;
-            if (count == 0 && !readClosed && !connectionClosed)
-            {
-                _drainedGeneration = _generation;
-                UpdateCanPrePullLocked();
-                return true;
-            }
+        if (outcome == BulkCopy.Reject)
+        {
+            return false;
+        }
 
-            if (count > 0)
-            {
-                newOffset = offset + count;
-                _offset = newOffset;
-            }
-
-            if (readClosed)
-            {
-                long at = count > 0 ? newOffset : offset;
-                if (_session.TryGetPeerResetHeld(streamId, at, out long resetError))
-                {
-                    _peerResetError = resetError;
-                    Volatile.Write(ref _peerReset, 1);
-                    if (count == 0)
-                    {
-                        parked.ArmPeerReset(new QuicException(QuicError.OperationAborted, resetError, PeerResetMessage));
-                    }
-                }
-                else
-                {
-                    Volatile.Write(ref _readAheadClosed, 1);
-                }
-            }
-
-            if (Volatile.Read(ref _readAborted) != 0)
-            {
-                // Abort won while this copy held the gate. The read reports the abort. Count stays so the
-                // window credit for bytes already taken from the ring is still extended below.
-                parked.ArmPeerReset(ReadAbortException());
-            }
-
-            _parked = null;
-            _generation++;
-            if (count < destination.Length)
-            {
-                // The ring gave less than the caller asked for, so the next ReadExactly iteration parks with no gate.
-                _drainedGeneration = _generation;
-            }
-
-            UpdateCanPrePullLocked();
+        if (outcome == BulkCopy.LeaveParked)
+        {
+            return true;
         }
 
         if (count > 0)
@@ -913,6 +879,83 @@ public sealed class ManagedQuicStream : Stream
 
         completed = parked;
         return true;
+    }
+
+    private enum BulkCopy : byte
+    {
+        Reject,
+        LeaveParked,
+        Copied,
+    }
+
+    private BulkCopy CopyBulkLocked(out ReadOp? parked, ref int count, ref long newOffset)
+    {
+        if (!CanBulkHandoffLocked())
+        {
+            UpdateCanPrePullLocked();
+            parked = null;
+            return BulkCopy.Reject;
+        }
+
+        parked = _parked!;
+        Span<byte> destination = parked.Destination.Span;
+        long offset = _offset;
+        ulong streamId = (ulong)Id;
+        count = _session.CopyDeliveredHeld(streamId, offset, destination);
+        bool readClosed = _session.IsStreamReadClosedHeld(streamId, count > 0 ? offset + count : offset);
+        bool connectionClosed = _session.IsClosedHeld;
+        if (count == 0 && !readClosed && !connectionClosed)
+        {
+            _drainedGeneration = _generation;
+            UpdateCanPrePullLocked();
+            return BulkCopy.LeaveParked;
+        }
+
+        if (count > 0)
+        {
+            newOffset = offset + count;
+            _offset = newOffset;
+        }
+
+        NoteBulkClose(parked, streamId, offset, newOffset, count, readClosed);
+        _parked = null;
+        _generation++;
+        if (count < destination.Length)
+        {
+            // The ring gave less than the caller asked for, so the next ReadExactly iteration parks with no gate.
+            _drainedGeneration = _generation;
+        }
+
+        UpdateCanPrePullLocked();
+        return BulkCopy.Copied;
+    }
+
+    private void NoteBulkClose(ReadOp parked, ulong streamId, long offset, long newOffset, int count, bool readClosed)
+    {
+        if (readClosed)
+        {
+            long at = count > 0 ? newOffset : offset;
+            if (_session.TryGetPeerResetHeld(streamId, at, out long resetError))
+            {
+                _peerResetError = resetError;
+                Volatile.Write(ref _peerReset, 1);
+                if (count == 0)
+                {
+                    parked.ArmPeerReset(new QuicException(QuicError.OperationAborted, resetError, PeerResetMessage));
+                }
+            }
+            else
+            {
+                Volatile.Write(ref _readAheadClosed, 1);
+            }
+        }
+
+        if (Volatile.Read(ref _readAborted) != 0)
+        {
+            // Abort won while this copy held the gate. The read reports the abort. Count stays so the
+            // window credit for bytes already taken from the ring is still extended below.
+            parked.ArmPeerReset(ReadAbortException());
+        }
     }
 
     /// <summary>The receive offset this stream has handed to the application, in bytes. Read with the connection gate held.</summary>
@@ -1478,63 +1521,18 @@ public sealed class ManagedQuicStream : Stream
                 ManagedQuicStream owner = _owner;
                 while (true)
                 {
-                    if (Token.IsCancellationRequested)
+                    StepGate gate = GateStep(owner, out result, out error, out StepResult done, out int generation);
+                    if (gate == StepGate.Done)
                     {
-                        error = new OperationCanceledException(Token);
-                        return StepResult.Done;
+                        return done;
                     }
 
-                    if (owner.IsReadAborted)
+                    if (gate == StepGate.Again)
                     {
-                        error = new QuicException(QuicError.OperationAborted, owner.AbortError, StreamAborted);
-                        return StepResult.Done;
+                        continue;
                     }
 
-                    if (_buffer.IsEmpty)
-                    {
-                        // Nothing was asked for, so nothing can be delivered and nothing may park: a stream that never sends
-                        // again would hold this read forever for zero bytes.
-                        return StepResult.Done;
-                    }
-
-                    // Bytes this stream already pulled are served here, with no connection gate at all. An HTTP/3 response
-                    // arrives in one or two packets, so every frame field and payload comes out of pre-pulled slabs instead of
-                    // taking the connection gate. When the slab is empty and the core ring was already drained at this
-                    // generation, the read parks directly without taking the connection gate.
-                    if (owner.TryServeFromReadAhead(
-                        _buffer.Span, owner._session.FastClosed, out int buffered, out _, out int generation, out bool willPark))
-                    {
-                        if (buffered > 0)
-                        {
-#if QUIC_TRACE
-                            QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, buffered);
-#endif
-                            result = buffered;
-                        }
-
-                        return StepResult.Done;
-                    }
-
-                    if (willPark)
-                    {
-                        StepResult parked = Wait(generation);
-                        if (parked == StepResult.LookAgain)
-                        {
-                            continue;
-                        }
-
-                        return parked;
-                    }
-
-                    StepResult pulled;
-                    try
-                    {
-                        pulled = Pull(generation, out result, out error);
-                    }
-                    finally
-                    {
-                        owner.EndPull();
-                    }
+                    StepResult pulled = PullUnderGate(owner, generation, out result, out error);
                     if (pulled != StepResult.LookAgain)
                     {
                         return pulled;
@@ -1545,6 +1543,82 @@ public sealed class ManagedQuicStream : Stream
             {
                 error = exception;
                 return StepResult.Done;
+            }
+        }
+
+        private enum StepGate : byte
+        {
+            Done,
+            Again,
+            Pull,
+        }
+
+        private StepGate GateStep(ManagedQuicStream owner, out int result, out Exception? error, out StepResult done, out int generation)
+        {
+            result = 0;
+            error = null;
+            done = StepResult.Done;
+            generation = 0;
+            if (Token.IsCancellationRequested)
+            {
+                error = new OperationCanceledException(Token);
+                return StepGate.Done;
+            }
+
+            if (owner.IsReadAborted)
+            {
+                error = new QuicException(QuicError.OperationAborted, owner.AbortError, StreamAborted);
+                return StepGate.Done;
+            }
+
+            if (_buffer.IsEmpty)
+            {
+                // Nothing was asked for, so nothing can be delivered and nothing may park: a stream that never sends
+                // again would hold this read forever for zero bytes.
+                return StepGate.Done;
+            }
+
+            // Bytes this stream already pulled are served here, with no connection gate at all. An HTTP/3 response
+            // arrives in one or two packets, so every frame field and payload comes out of pre-pulled slabs instead of
+            // taking the connection gate. When the slab is empty and the core ring was already drained at this
+            // generation, the read parks directly without taking the connection gate.
+            if (owner.TryServeFromReadAhead(
+                _buffer.Span, owner._session.FastClosed, out int buffered, out _, out generation, out bool willPark))
+            {
+                if (buffered > 0)
+                {
+#if QUIC_TRACE
+                    QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, buffered);
+#endif
+                    result = buffered;
+                }
+
+                return StepGate.Done;
+            }
+
+            if (!willPark)
+            {
+                return StepGate.Pull;
+            }
+
+            done = Wait(generation);
+            if (done == StepResult.LookAgain)
+            {
+                return StepGate.Again;
+            }
+
+            return StepGate.Done;
+        }
+
+        private StepResult PullUnderGate(ManagedQuicStream owner, int generation, out int result, out Exception? error)
+        {
+            try
+            {
+                return Pull(generation, out result, out error);
+            }
+            finally
+            {
+                owner.EndPull();
             }
         }
 
@@ -1560,33 +1634,45 @@ public sealed class ManagedQuicStream : Stream
             Span<byte> destination = _buffer.Span;
             if (destination.Length >= ReadAheadBytes)
             {
-                int count = owner._session.CopyDeliveredAndExtend(
-                    owner, destination,
-                    out bool extended, out bool readClosed, out bool connectionClosed);
-                if (count > 0)
-                {
-                    if (readClosed)
-                    {
-                        // The last bytes and the FIN travel in one packet, so the read that takes them already knows the
-                        // stream ended. The read after it returns zero without the gate.
-                        owner.MarkReadClosed();
-                    }
-
-                    if (extended)
-                    {
-                        owner._session.ScheduleFlush();
-                    }
-
-#if QUIC_TRACE
-                    QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, count);
-#endif
-                    result = count;
-                    return StepResult.Done;
-                }
-
-                return EndOrPark(generation, readClosed, connectionClosed, out error);
+                return PullWide(owner, destination, generation, out result, out error);
             }
 
+            return PullSlab(owner, destination, generation, out result, out error);
+        }
+
+        private StepResult PullWide(ManagedQuicStream owner, Span<byte> destination, int generation, out int result, out Exception? error)
+        {
+            int count = owner._session.CopyDeliveredAndExtend(
+                owner, destination,
+                out bool extended, out bool readClosed, out bool connectionClosed);
+            if (count > 0)
+            {
+                if (readClosed)
+                {
+                    // The last bytes and the FIN travel in one packet, so the read that takes them already knows the
+                    // stream ended. The read after it returns zero without the gate.
+                    owner.MarkReadClosed();
+                }
+
+                if (extended)
+                {
+                    owner._session.ScheduleFlush();
+                }
+
+#if QUIC_TRACE
+                QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, count);
+#endif
+                result = count;
+                error = null;
+                return StepResult.Done;
+            }
+
+            result = 0;
+            return EndOrPark(generation, readClosed, connectionClosed, out error);
+        }
+
+        private StepResult PullSlab(ManagedQuicStream owner, Span<byte> destination, int generation, out int result, out Exception? error)
+        {
             byte[] slab = ArrayPool<byte>.Shared.Rent(ReadAheadBytes);
             int pulled;
             try
@@ -1596,40 +1682,12 @@ public sealed class ManagedQuicStream : Stream
                     out bool extended, out bool readClosed, out bool connectionClosed);
                 if (pulled > 0)
                 {
-                    if (readClosed)
-                    {
-                        owner.MarkReadClosed();
-                    }
-
-                    if (extended)
-                    {
-                        owner._session.ScheduleFlush();
-                    }
-
-                    bool coreDrained = pulled < ReadAheadBytes;
-                    int take = Math.Min(pulled, destination.Length);
-                    slab.AsSpan(0, take).CopyTo(destination);
-                    if (pulled > take)
-                    {
-                        owner.StashReadAhead(slab, take, pulled, generation, coreDrained);
-                    }
-                    else
-                    {
-                        ArrayPool<byte>.Shared.Return(slab);
-                        if (coreDrained)
-                        {
-                            owner.NoteCoreDrainedAt(generation);
-                        }
-                    }
-
-                    result = take;
-#if QUIC_TRACE
-                    QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, take);
-#endif
-                    return StepResult.Done;
+                    error = null;
+                    return KeepSlab(slab, destination, generation, pulled, extended, readClosed, out result);
                 }
 
                 ArrayPool<byte>.Shared.Return(slab);
+                result = 0;
                 return EndOrPark(generation, readClosed, connectionClosed, out error);
             }
             catch
@@ -1638,6 +1696,42 @@ public sealed class ManagedQuicStream : Stream
                 ArrayPool<byte>.Shared.Return(slab);
                 throw;
             }
+        }
+
+        private StepResult KeepSlab(byte[] slab, Span<byte> destination, int generation, int pulled, bool extended, bool readClosed, out int result)
+        {
+            ManagedQuicStream owner = _owner;
+            if (readClosed)
+            {
+                owner.MarkReadClosed();
+            }
+
+            if (extended)
+            {
+                owner._session.ScheduleFlush();
+            }
+
+            bool coreDrained = pulled < ReadAheadBytes;
+            int take = Math.Min(pulled, destination.Length);
+            slab.AsSpan(0, take).CopyTo(destination);
+            if (pulled > take)
+            {
+                owner.StashReadAhead(slab, take, pulled, generation, coreDrained);
+            }
+            else
+            {
+                ArrayPool<byte>.Shared.Return(slab);
+                if (coreDrained)
+                {
+                    owner.NoteCoreDrainedAt(generation);
+                }
+            }
+
+            result = take;
+#if QUIC_TRACE
+            QuicTrace.Record(QuicTrace.TraceKind.ReadReturn, owner._session.LocalEndPoint.Port, take);
+#endif
+            return StepResult.Done;
         }
 
         // Nothing was delivered: report the end of the stream, or wait for the next Notify.

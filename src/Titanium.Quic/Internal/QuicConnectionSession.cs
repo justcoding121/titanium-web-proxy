@@ -1287,29 +1287,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int state = Volatile.Read(ref _actorState);
         while (true)
         {
-            if (state == ActorIdle)
+            if (TryClaimActor(state))
             {
-                if (Interlocked.CompareExchange(ref _actorState, ActorScheduled, ActorIdle) == ActorIdle)
-                {
-                    if (QuicPathCounters.Enabled)
-                    {
-                        QuicPathCounters.ActorSchedule();
-                    }
-
-                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
-                    return;
-                }
-            }
-            else if (state == ActorRunning)
-            {
-                if (Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning) == ActorRunning)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                // Scheduled, or already marked to run again. The in-flight turn observes the dirty streams.
                 return;
             }
 
@@ -1317,78 +1296,59 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    private bool TryClaimActor(int state)
+    {
+        if (state == ActorIdle)
+        {
+            if (Interlocked.CompareExchange(ref _actorState, ActorScheduled, ActorIdle) == ActorIdle)
+            {
+                if (QuicPathCounters.Enabled)
+                {
+                    QuicPathCounters.ActorSchedule();
+                }
+
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                return true;
+            }
+        }
+        else if (state == ActorRunning)
+        {
+            if (Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning) == ActorRunning)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            // Scheduled, or already marked to run again. The in-flight turn observes the dirty streams.
+            return true;
+        }
+
+        return false;
+    }
+
     private ValueTask StartFlushExclusive(bool wait)
     {
-        Task? joined = null;
-        ReadOnlyMemory<byte>[]? slices = null;
-        byte[]? buffer = null;
-        bool inline = false;
-        int count = 0;
-        bool more = false;
-        bool flightHeld = false;
+        ExclusiveFlush flush = default;
         WriteSignal[]? writeSignals = null;
         try
         {
             try
             {
-            lock (_gate)
-            {
-                try
+                lock (_gate)
                 {
-                if (_disposed)
-                {
-                    return default;
-                }
-
-                int state = Volatile.Read(ref _actorState);
-                if (state == ActorRunning)
-                {
-                    Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning);
-                    state = Volatile.Read(ref _actorState);
-                }
-
-                if (state == ActorIdle)
-                {
-                    if (!HasDirty && !_core.HasPendingTransmit())
+                    try
                     {
-                        return default;
+                        if (!TryStartExclusiveTurn(wait, ref flush))
+                        {
+                            return default;
+                        }
                     }
-
-                    if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorIdle) == ActorIdle)
+                    finally
                     {
-                        // One acquisition takes the turn and fills it. Dropping the gate here and taking it again in Pump was
-                        // the second gate this loop paid on every datagram, straight against the readers the wake just woke.
-                        inline = true;
-                        slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
-                        count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
-                    }
-                    else
-                    {
-                        state = Volatile.Read(ref _actorState);
+                        writeSignals = TakeWriteSignalsLocked();
                     }
                 }
-
-                if (!inline)
-                {
-                    if (state == ActorRunning)
-                    {
-                        Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning);
-                    }
-
-                    if (!wait)
-                    {
-                        return default;
-                    }
-
-                    _flushIdle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    joined = _flushIdle.Task;
-                }
-                }
-                finally
-                {
-                    writeSignals = TakeWriteSignalsLocked();
-                }
-            }
             }
             finally
             {
@@ -1397,21 +1357,90 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
         catch (Exception error)
         {
-            if (inline)
+            if (flush.Inline)
             {
-                ReturnDrainBuffers(buffer, slices!, 0);
-                FailFlush(flightHeld, error);
+                ReturnDrainBuffers(flush.Buffer, flush.Slices!, 0);
+                FailFlush(flush.FlightHeld, error);
             }
 
             throw;
         }
 
-        if (!inline)
+        if (!flush.Inline)
         {
-            return new ValueTask(joined!);
+            return new ValueTask(flush.Joined!);
         }
 
-        return FinishPump(slices!, buffer, count, more, flightHeld, wait);
+        return FinishPump(flush.Slices!, flush.Buffer, flush.Count, flush.More, flush.FlightHeld, wait);
+    }
+
+    private struct ExclusiveFlush
+    {
+        internal Task? Joined;
+        internal ReadOnlyMemory<byte>[]? Slices;
+        internal byte[]? Buffer;
+        internal bool Inline;
+        internal int Count;
+        internal bool More;
+        internal bool FlightHeld;
+    }
+
+    // The caller holds _gate.
+    private bool TryStartExclusiveTurn(bool wait, ref ExclusiveFlush flush)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        int state = Volatile.Read(ref _actorState);
+        if (state == ActorRunning)
+        {
+            Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning);
+            state = Volatile.Read(ref _actorState);
+        }
+
+        if (state == ActorIdle)
+        {
+            if (!HasDirty && !_core.HasPendingTransmit())
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorIdle) == ActorIdle)
+            {
+                // One acquisition takes the turn and fills it. Dropping the gate here and taking it again in Pump was
+                // the second gate this loop paid on every datagram, straight against the readers the wake just woke.
+                flush.Inline = true;
+                ReadOnlyMemory<byte>[] slices = ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(DrainSlices);
+                flush.Slices = slices;
+                flush.Count = DrainHeld(ref flush.Buffer, slices, out bool more, ref flush.FlightHeld);
+                flush.More = more;
+            }
+            else
+            {
+                state = Volatile.Read(ref _actorState);
+            }
+        }
+
+        if (flush.Inline)
+        {
+            return true;
+        }
+
+        if (state == ActorRunning)
+        {
+            Interlocked.CompareExchange(ref _actorState, ActorRunningMore, ActorRunning);
+        }
+
+        if (!wait)
+        {
+            return false;
+        }
+
+        _flushIdle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        flush.Joined = _flushIdle.Task;
+        return true;
     }
 
     void IThreadPoolWorkItem.Execute()
@@ -1476,52 +1505,58 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         CatchUpCoreBidi();
-
         for (int round = 0; round < 4 && HasDirty; round++)
         {
-            ManagedQuicStream? head = Interlocked.Exchange(ref _dirtyHead, null);
-            ManagedQuicStream? ordered = null;
-            while (head is not null)
-            {
-                ManagedQuicStream? next = head.ActorNext;
-                head.ActorNext = ordered;
-                ordered = head;
-                head = next;
-            }
-
-            for (ManagedQuicStream? stream = ordered; stream is not null;)
-            {
-                ManagedQuicStream? next = stream.ActorNext;
-                stream.ActorNext = null;
-                bool accepted;
-                try
-                {
-                    accepted = stream.AcceptPending(this);
-                }
-                catch (Exception error)
-                {
-                    stream.ClearQueued();
-                    stream.FailPendingDeferred(error);
-                    stream = next;
-                    continue;
-                }
-
-                if (!accepted)
-                {
-                    PushDirty(stream);
-                    stream = next;
-                    continue;
-                }
-
-                stream.ClearQueued();
-                if (stream.ProbeDirty())
-                {
-                    EnqueueDirty(stream);
-                }
-
-                stream = next;
-            }
+            AcceptDirtyBatch(Interlocked.Exchange(ref _dirtyHead, null));
         }
+    }
+
+    private void AcceptDirtyBatch(ManagedQuicStream? head)
+    {
+        ManagedQuicStream? ordered = null;
+        while (head is not null)
+        {
+            ManagedQuicStream? next = head.ActorNext;
+            head.ActorNext = ordered;
+            ordered = head;
+            head = next;
+        }
+
+        for (ManagedQuicStream? stream = ordered; stream is not null;)
+        {
+            stream = AcceptOneDirty(stream);
+        }
+    }
+
+    private ManagedQuicStream? AcceptOneDirty(ManagedQuicStream stream)
+    {
+        ManagedQuicStream? next = stream.ActorNext;
+        stream.ActorNext = null;
+        bool accepted;
+        try
+        {
+            accepted = stream.AcceptPending(this);
+        }
+        catch (Exception error)
+        {
+            stream.ClearQueued();
+            stream.FailPendingDeferred(error);
+            return next;
+        }
+
+        if (!accepted)
+        {
+            PushDirty(stream);
+            return next;
+        }
+
+        stream.ClearQueued();
+        if (stream.ProbeDirty())
+        {
+            EnqueueDirty(stream);
+        }
+
+        return next;
     }
 
     private void PushDirty(ManagedQuicStream stream)
@@ -1660,58 +1695,83 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ValueTask SendPump(ReadOnlyMemory<byte>[] slices, byte[]? buffer, int count, bool more, bool flightHeld, bool wait)
     {
-        int high = count;
+        var cursor = new SendCursor { Count = count, More = more, FlightHeld = flightHeld, High = count };
         while (true)
         {
-            if (!TryTransmit(slices, count, out ValueTask<int> send, out Exception? error))
+            if (!AdvanceSendPump(slices, ref buffer, ref cursor, wait, out ValueTask returned))
             {
-                if (error is SocketException socket && IsNoBuffer(socket))
-                {
-                    return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
-                }
-
-                ReturnDrainBuffers(buffer, slices, high);
-                FailFlush(flightHeld, error!);
-                throw error!;
-            }
-
-            if (!send.IsCompletedSuccessfully)
-            {
-                ValueTask pending = SendPumpSlow(send, slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
-                if (!wait)
-                {
-                    ObserveFlush(pending);
-                    return default;
-                }
-
-                return pending;
-            }
-
-            try
-            {
-                send.GetAwaiter().GetResult();
-            }
-            catch (SocketException socket) when (IsNoBuffer(socket))
-            {
-                return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
-            }
-            catch (Exception sendError)
-            {
-                ReturnDrainBuffers(buffer, slices, high);
-                FailFlush(flightHeld, sendError);
-                throw;
-            }
-
-#if QUIC_TRACE
-            QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, count);
-#endif
-            if (!TakeNext(ref buffer, slices, ref count, ref more, ref flightHeld, ref high))
-            {
-                ReturnDrainBuffers(buffer, slices, high);
-                return default;
+                return returned;
             }
         }
     }
+
+    private struct SendCursor
+    {
+        internal int Count;
+        internal bool More;
+        internal bool FlightHeld;
+        internal int High;
+    }
+
+    private bool AdvanceSendPump(ReadOnlyMemory<byte>[] slices, ref byte[]? buffer, ref SendCursor cursor, bool wait, out ValueTask returned)
+    {
+        returned = default;
+        if (!TryTransmit(slices, cursor.Count, out ValueTask<int> send, out Exception? error))
+        {
+            if (error is SocketException socket && IsNoBuffer(socket))
+            {
+                returned = SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, PumpOf(cursor));
+                return false;
+            }
+
+            ReturnDrainBuffers(buffer, slices, cursor.High);
+            FailFlush(cursor.FlightHeld, error!);
+            throw error!;
+        }
+
+        if (!send.IsCompletedSuccessfully)
+        {
+            ValueTask pending = SendPumpSlow(send, slices, buffer, PumpOf(cursor));
+            if (!wait)
+            {
+                ObserveFlush(pending);
+                return false;
+            }
+
+            returned = pending;
+            return false;
+        }
+
+        try
+        {
+            send.GetAwaiter().GetResult();
+        }
+        catch (SocketException socket) when (IsNoBuffer(socket))
+        {
+            returned = SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, PumpOf(cursor));
+            return false;
+        }
+        catch (Exception sendError)
+        {
+            ReturnDrainBuffers(buffer, slices, cursor.High);
+            FailFlush(cursor.FlightHeld, sendError);
+            throw;
+        }
+
+#if QUIC_TRACE
+        QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, cursor.Count);
+#endif
+        if (!TakeNext(ref buffer, slices, ref cursor.Count, ref cursor.More, ref cursor.FlightHeld, ref cursor.High))
+        {
+            ReturnDrainBuffers(buffer, slices, cursor.High);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static PumpCursor PumpOf(SendCursor cursor) =>
+        new() { Count = cursor.Count, More = cursor.More, FlightHeld = cursor.FlightHeld, High = cursor.High };
 
     private readonly struct PumpCursor
     {
@@ -1726,12 +1786,16 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private async ValueTask SendPumpSlow(ValueTask<int> send, ReadOnlyMemory<byte>[] slices, byte[]? buffer, PumpCursor cursor)
     {
-        int count = cursor.Count;
-        bool more = cursor.More;
-        bool flightHeld = cursor.FlightHeld;
-        int high = cursor.High;
-        int attempt = 0;
+        var pump = new SlowPump
+        {
+            Buffer = buffer,
+            Count = cursor.Count,
+            More = cursor.More,
+            FlightHeld = cursor.FlightHeld,
+            High = cursor.High,
+        };
         ValueTask<int> pending = send;
+        int attempt = 0;
         try
         {
             while (true)
@@ -1752,48 +1816,73 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(1 << attempt), _stop.Token).ConfigureAwait(false);
                     attempt++;
-                    if (!TryTransmit(slices, count, out pending, out Exception? error))
-                    {
-                        if (error is SocketException again && IsNoBuffer(again) && attempt < MaxNoBufferRetries)
-                        {
-                            pending = ValueTask.FromException<int>(again);
-                            continue;
-                        }
-
-                        throw error!;
-                    }
-
+                    pending = RetryAfterNoBuffer(slices, pump.Count, attempt);
                     continue;
                 }
 
                 attempt = 0;
 #if QUIC_TRACE
-                QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, count);
+                QuicTrace.Record(QuicTrace.TraceKind.SendEnd, LocalEndPoint.Port, pump.Count);
 #endif
-                if (!TakeNext(ref buffer, slices, ref count, ref more, ref flightHeld, ref high))
+                if (!ContinueSlowPump(slices, ref pump, attempt, out pending))
                 {
-                    ReturnDrainBuffers(buffer, slices, high);
                     return;
-                }
-
-                if (!TryTransmit(slices, count, out pending, out Exception? nextError))
-                {
-                    if (nextError is SocketException socket && IsNoBuffer(socket) && attempt < MaxNoBufferRetries)
-                    {
-                        pending = ValueTask.FromException<int>(socket);
-                        continue;
-                    }
-
-                    throw nextError!;
                 }
             }
         }
         catch (Exception error)
         {
-            ReturnDrainBuffers(buffer, slices, high);
-            FailFlush(flightHeld, error);
+            ReturnDrainBuffers(pump.Buffer, slices, pump.High);
+            FailFlush(pump.FlightHeld, error);
             throw;
         }
+    }
+
+    private struct SlowPump
+    {
+        internal byte[]? Buffer;
+        internal int Count;
+        internal bool More;
+        internal bool FlightHeld;
+        internal int High;
+    }
+
+    private ValueTask<int> RetryAfterNoBuffer(ReadOnlyMemory<byte>[] slices, int count, int attempt)
+    {
+        if (TryTransmit(slices, count, out ValueTask<int> pending, out Exception? error))
+        {
+            return pending;
+        }
+
+        if (error is SocketException again && IsNoBuffer(again) && attempt < MaxNoBufferRetries)
+        {
+            return ValueTask.FromException<int>(again);
+        }
+
+        throw error!;
+    }
+
+    private bool ContinueSlowPump(ReadOnlyMemory<byte>[] slices, ref SlowPump pump, int attempt, out ValueTask<int> pending)
+    {
+        if (!TakeNext(ref pump.Buffer, slices, ref pump.Count, ref pump.More, ref pump.FlightHeld, ref pump.High))
+        {
+            ReturnDrainBuffers(pump.Buffer, slices, pump.High);
+            pending = default;
+            return false;
+        }
+
+        if (TryTransmit(slices, pump.Count, out pending, out Exception? nextError))
+        {
+            return true;
+        }
+
+        if (nextError is SocketException socket && IsNoBuffer(socket) && attempt < MaxNoBufferRetries)
+        {
+            pending = ValueTask.FromException<int>(socket);
+            return true;
+        }
+
+        throw nextError!;
     }
 
     private bool TryTransmit(ReadOnlyMemory<byte>[] slices, int count, out ValueTask<int> send, out Exception? error)
@@ -1824,57 +1913,20 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool TakeNext(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, ref int count, ref bool more, ref bool flightHeld, ref int high)
     {
-        TaskCompletionSource<bool>? idle = null;
-        int produced = 0;
-        bool reschedule = false;
+        var cursor = new DrainCursor
+        {
+            Buffer = buffer,
+            Count = count,
+            More = more,
+            FlightHeld = flightHeld,
+            High = high,
+        };
         WriteSignal[]? writeSignals = null;
         lock (_gate)
         {
             try
             {
-            IngestDirtyLocked();
-            for (int pass = 0; pass < 8 && produced == 0; pass++)
-            {
-                int state = Volatile.Read(ref _actorState);
-                bool again = !_disposed && (pass == 0
-                    ? more || state == ActorRunningMore || _core.HasPendingTransmit() || HasDirty
-                    : state == ActorRunningMore || HasDirty || _core.HasPendingTransmit());
-                if (again)
-                {
-                    if (Volatile.Read(ref _actorState) == ActorRunningMore)
-                    {
-                        Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
-                    }
-
-                    produced = DrainHeld(ref buffer, slices, out more, ref flightHeld);
-                    count = produced;
-                    if (produced > high)
-                    {
-                        high = produced;
-                    }
-
-                    if (produced > 0)
-                    {
-                        break;
-                    }
-                }
-
-                idle = GoIdle(flightHeld, out bool stay);
-                flightHeld = false;
-                if (!stay || _disposed)
-                {
-                    break;
-                }
-            }
-
-            // GoIdle reclaimed the turn and every drain was empty. Leaving the state at Running with this pump
-            // returning would drop the wakeup the receive loop is waiting on.
-            if (produced == 0 && Volatile.Read(ref _actorState) == ActorRunning)
-            {
-                Interlocked.Exchange(ref _actorState, ActorScheduled);
-                reschedule = true;
-                idle = null;
-            }
+                DrainUntilIdle(slices, ref cursor);
             }
             finally
             {
@@ -1882,13 +1934,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
         }
 
+        buffer = cursor.Buffer;
+        count = cursor.Count;
+        more = cursor.More;
+        flightHeld = cursor.FlightHeld;
+        high = cursor.High;
         DispatchWriteSignals(writeSignals);
-        if (produced > 0)
+        if (cursor.Produced > 0)
         {
             return true;
         }
 
-        if (reschedule)
+        if (cursor.Reschedule)
         {
             if (QuicPathCounters.Enabled)
             {
@@ -1899,8 +1956,84 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             return false;
         }
 
-        idle?.TrySetResult(true);
+        cursor.Idle?.TrySetResult(true);
         return false;
+    }
+
+    private struct DrainCursor
+    {
+        internal byte[]? Buffer;
+        internal int Count;
+        internal bool More;
+        internal bool FlightHeld;
+        internal int High;
+        internal int Produced;
+        internal bool Reschedule;
+        internal TaskCompletionSource<bool>? Idle;
+    }
+
+    private void DrainUntilIdle(ReadOnlyMemory<byte>[] slices, ref DrainCursor cursor)
+    {
+        IngestDirtyLocked();
+        for (int pass = 0; pass < 8 && cursor.Produced == 0; pass++)
+        {
+            if (!ProduceOrIdle(slices, ref cursor, pass))
+            {
+                break;
+            }
+        }
+
+        // GoIdle reclaimed the turn and every drain was empty. Leaving the state at Running with this pump
+        // returning would drop the wakeup the receive loop is waiting on.
+        if (cursor.Produced == 0 && Volatile.Read(ref _actorState) == ActorRunning)
+        {
+            Interlocked.Exchange(ref _actorState, ActorScheduled);
+            cursor.Reschedule = true;
+            cursor.Idle = null;
+        }
+    }
+
+    private bool ProduceOrIdle(ReadOnlyMemory<byte>[] slices, ref DrainCursor cursor, int pass)
+    {
+        int state = Volatile.Read(ref _actorState);
+        if (ShouldDrain(pass, cursor.More, state))
+        {
+            if (Volatile.Read(ref _actorState) == ActorRunningMore)
+            {
+                Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
+            }
+
+            cursor.Produced = DrainHeld(ref cursor.Buffer, slices, out cursor.More, ref cursor.FlightHeld);
+            cursor.Count = cursor.Produced;
+            if (cursor.Produced > cursor.High)
+            {
+                cursor.High = cursor.Produced;
+            }
+
+            if (cursor.Produced > 0)
+            {
+                return false;
+            }
+        }
+
+        cursor.Idle = GoIdle(cursor.FlightHeld, out bool stay);
+        cursor.FlightHeld = false;
+        return stay && !_disposed;
+    }
+
+    private bool ShouldDrain(int pass, bool more, int state)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (pass == 0)
+        {
+            return more || state == ActorRunningMore || _core.HasPendingTransmit() || HasDirty;
+        }
+
+        return state == ActorRunningMore || HasDirty || _core.HasPendingTransmit();
     }
 
     private void FinishFlush(bool flightHeld)
@@ -2349,47 +2482,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             ran = true;
             if (_disposed || _core.IsClosed)
             {
-                Volatile.Write(ref _alive, 0);
-                for (int i = 0; i < deferred.Count; i++)
-                {
-                    ManagedQuicStream stream = deferred[i];
-                    stream.ClearBulkDeferred();
-                    if (!_disposed)
-                    {
-                        stream.MarkConnectionClosed(direct);
-                    }
-                }
-
-                deferred.Clear();
+                CloseDeferredLocked(deferred, direct);
             }
             else
             {
-                lock (_streamsLock)
-                {
-                    for (int i = 0; i < deferred.Count; i++)
-                    {
-                        ManagedQuicStream stream = deferred[i];
-                        stream.ClearBulkDeferred();
-                        if (!stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int handedCount, out bool grew))
-                        {
-                            notify.Add(stream);
-                            continue;
-                        }
-
-                        if (grew)
-                        {
-                            extended = true;
-                        }
-
-                        if (handed is not null)
-                        {
-                            done ??= new List<BulkDone>(deferred.Count);
-                            done.Add(new BulkDone(handed, handedCount));
-                        }
-                    }
-
-                    deferred.Clear();
-                }
+                HandoffDeferredLocked(deferred, notify, ref done, ref extended);
             }
         }
 
@@ -2403,6 +2500,52 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         return ran;
+    }
+
+    private void CloseDeferredLocked(List<ManagedQuicStream> deferred, List<ManagedQuicStream.ReadOp> direct)
+    {
+        Volatile.Write(ref _alive, 0);
+        for (int i = 0; i < deferred.Count; i++)
+        {
+            ManagedQuicStream stream = deferred[i];
+            stream.ClearBulkDeferred();
+            if (!_disposed)
+            {
+                stream.MarkConnectionClosed(direct);
+            }
+        }
+
+        deferred.Clear();
+    }
+
+    private void HandoffDeferredLocked(List<ManagedQuicStream> deferred, List<ManagedQuicStream> notify, ref List<BulkDone>? done, ref bool extended)
+    {
+        lock (_streamsLock)
+        {
+            for (int i = 0; i < deferred.Count; i++)
+            {
+                ManagedQuicStream stream = deferred[i];
+                stream.ClearBulkDeferred();
+                if (!stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int handedCount, out bool grew))
+                {
+                    notify.Add(stream);
+                    continue;
+                }
+
+                if (grew)
+                {
+                    extended = true;
+                }
+
+                if (handed is not null)
+                {
+                    done ??= new List<BulkDone>(deferred.Count);
+                    done.Add(new BulkDone(handed, handedCount));
+                }
+            }
+
+            deferred.Clear();
+        }
     }
 
     /// <summary>True when a deferred bulk read already has enough bytes to fill its destination.</summary>
@@ -2612,53 +2755,75 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int copyAt = 0;
         while (true)
         {
-            int budget = DrainBufferBytes - budgetUsed;
-            if (count == slices.Length || budget < DrainRoom)
+            DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
+            if (step == DrainStep.More)
             {
                 more = true;
                 break;
             }
 
-            if (!_core.PreviewTransmit(budget, out bool shared, out _))
+            if (step == DrainStep.Stop)
             {
                 break;
             }
-
-            Span<byte> copyDest = Span<byte>.Empty;
-            if (!shared)
-            {
-                buffer ??= ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
-                copyDest = buffer.AsSpan(copyAt);
-            }
-
-            int written = _core.DrainOne(budget, copyDest, out _, out ReadOnlyMemory<byte> slice, out bool aliased);
-            if (written <= 0)
-            {
-                break;
-            }
-
-            if (aliased)
-            {
-                slices[count] = slice;
-                if (!flightHeld)
-                {
-                    _core.HoldFlight();
-                    flightHeld = true;
-                }
-            }
-            else
-            {
-                slices[count] = buffer!.AsMemory(copyAt, written);
-                copyAt += written;
-            }
-
-            count++;
-            budgetUsed += written;
         }
 
         // A send in this drain can arm a loss deadline, and the receive loop reads the deadline without the gate.
         PublishNextTimeoutLocked();
         return count;
+    }
+
+    private enum DrainStep : byte
+    {
+        Stored,
+        More,
+        Stop,
+    }
+
+    private DrainStep AppendDrain(ref byte[]? buffer, ReadOnlyMemory<byte>[] slices, ref int count, ref int budgetUsed, ref int copyAt, ref bool flightHeld)
+    {
+        int budget = DrainBufferBytes - budgetUsed;
+        if (count == slices.Length || budget < DrainRoom)
+        {
+            return DrainStep.More;
+        }
+
+        if (!_core.PreviewTransmit(budget, out bool shared, out _))
+        {
+            return DrainStep.Stop;
+        }
+
+        Span<byte> copyDest = Span<byte>.Empty;
+        if (!shared)
+        {
+            buffer ??= ArrayPool<byte>.Shared.Rent(DrainBufferBytes);
+            copyDest = buffer.AsSpan(copyAt);
+        }
+
+        int written = _core.DrainOne(budget, copyDest, out _, out ReadOnlyMemory<byte> slice, out bool aliased);
+        if (written <= 0)
+        {
+            return DrainStep.Stop;
+        }
+
+        if (aliased)
+        {
+            slices[count] = slice;
+            if (!flightHeld)
+            {
+                _core.HoldFlight();
+                flightHeld = true;
+            }
+        }
+        else
+        {
+            slices[count] = buffer!.AsMemory(copyAt, written);
+            copyAt += written;
+        }
+
+        count++;
+        budgetUsed += written;
+        return DrainStep.Stored;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

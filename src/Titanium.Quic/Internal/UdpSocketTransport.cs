@@ -675,26 +675,36 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         if (OperatingSystem.IsLinux())
         {
-            // The batch call is its own syscall on its own address, so it does not need the shared semaphore either.
-            if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int linuxSent, out int linuxBytes))
-            {
-                if (QuicPathCounters.Enabled)
-                {
-                    QuicPathCounters.Send(linuxSent);
-                }
-
-                if (linuxSent >= datagrams.Length)
-                {
-                    return new ValueTask<int>(linuxBytes);
-                }
-
-                return SendPortableRangeAsync(datagrams, linuxSent, linuxBytes, destination, cancellationToken);
-            }
-
-            // A batch that the offload refused is still one send per datagram, on this connection's own end point.
-            return SendPortableRangeAsync(datagrams, 0, 0, destination, cancellationToken);
+            return SendBatchLinux(datagrams, destination, cancellationToken);
         }
 
+        return SendBatchOffload(datagrams, destination, cancellationToken);
+    }
+
+    private ValueTask<int> SendBatchLinux(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        // The batch call is its own syscall on its own address, so it does not need the shared semaphore either.
+        if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int linuxSent, out int linuxBytes))
+        {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.Send(linuxSent);
+            }
+
+            if (linuxSent >= datagrams.Length)
+            {
+                return new ValueTask<int>(linuxBytes);
+            }
+
+            return SendPortableRangeAsync(datagrams, linuxSent, linuxBytes, destination, cancellationToken);
+        }
+
+        // A batch that the offload refused is still one send per datagram, on this connection's own end point.
+        return SendPortableRangeAsync(datagrams, 0, 0, destination, cancellationToken);
+    }
+
+    private ValueTask<int> SendBatchOffload(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    {
         if (datagrams.Length > 1 && UdpOffloadBatch.TrySend(_socket, datagrams, destination, out int datagramsSent, out int offloadBytes))
         {
             if (QuicPathCounters.Enabled)
@@ -1889,69 +1899,122 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 _address = new SocketAddress(socket.AddressFamily);
             }
 
-            int interrupted = 0;
+            var layout = new FillLayout
+            {
+                AddressLength = addressLength,
+                V6 = v6,
+                ProbeFirst = probeFirst,
+            };
+            int stored = FillPortable(socket, limit, flags, ref layout);
+            reads = layout.Reads;
+            stops = layout.Stops;
+            return stored;
+        }
+
+        private struct FillLayout
+        {
+            internal int AddressLength;
+            internal bool V6;
+            internal bool ProbeFirst;
+            internal int Interrupted;
+            internal int Reads;
+            internal int Stops;
+        }
+
+        private int FillPortable(Socket socket, int limit, SocketFlags flags, ref FillLayout layout)
+        {
+            SocketAddress address = _address!;
             while (_count < limit)
             {
-                if (probeFirst)
+                if (layout.ProbeFirst && QueueEmpty(socket, ref layout.Stops))
                 {
-                    // Poll is the check on macOS: Available there flickers to zero while datagrams are still queued.
-                    bool empty;
-                    try
-                    {
-                        empty = OperatingSystem.IsMacOS()
-                            ? !socket.Poll(0, SelectMode.SelectRead)
-                            : socket.Available == 0;
-                    }
-                    catch (SocketException)
-                    {
-                        empty = false;
-                    }
-
-                    if (empty)
-                    {
-                        stops++;
-                        break;
-                    }
-                }
-
-                _address.Size = _address.Buffer.Length;
-                int read;
-                try
-                {
-                    read = socket.ReceiveFrom(_storage.AsSpan(_count * SliceBytes, SliceBytes), flags, _address);
-                }
-                catch (SocketException exception) when (exception.SocketErrorCode == SocketError.WouldBlock)
-                {
-                    stops++;
                     break;
                 }
-                catch (SocketException exception) when (exception.SocketErrorCode == SocketError.Interrupted)
-                {
-                    if (++interrupted > 4)
-                    {
-                        break;
-                    }
 
+                FillStep step = ReceiveOne(socket, flags, address, ref layout);
+                if (step == FillStep.Stop)
+                {
+                    break;
+                }
+
+                if (step == FillStep.Again)
+                {
                     continue;
                 }
-                catch (SocketException)
-                {
-                    // A read the socket will not do is the same as an empty queue. The caller keeps the datagram it already took,
-                    // which is what it did before this drain existed.
-                    stops++;
-                    break;
-                }
-
-                reads++;
-                ReadOnlySpan<byte> raw = _address.Buffer.Span;
-                _ports[_count] = (raw[2] << 8) | raw[3];
-                raw.Slice(v6 ? 8 : 4, addressLength).CopyTo(_addresses.AsSpan(_count * 16, addressLength));
-                _addressLengths[_count] = addressLength;
-                _lengths[_count] = read;
-                _count++;
             }
 
             return _count;
+        }
+
+        private static bool QueueEmpty(Socket socket, ref int stops)
+        {
+            // Poll is the check on macOS: Available there flickers to zero while datagrams are still queued.
+            bool empty;
+            try
+            {
+                empty = OperatingSystem.IsMacOS()
+                    ? !socket.Poll(0, SelectMode.SelectRead)
+                    : socket.Available == 0;
+            }
+            catch (SocketException)
+            {
+                empty = false;
+            }
+
+            if (!empty)
+            {
+                return false;
+            }
+
+            stops++;
+            return true;
+        }
+
+        private enum FillStep : byte
+        {
+            Stored,
+            Stop,
+            Again,
+        }
+
+        private FillStep ReceiveOne(Socket socket, SocketFlags flags, SocketAddress address, ref FillLayout layout)
+        {
+            address.Size = address.Buffer.Length;
+            int read;
+            try
+            {
+                read = socket.ReceiveFrom(_storage.AsSpan(_count * SliceBytes, SliceBytes), flags, address);
+            }
+            catch (SocketException exception) when (exception.SocketErrorCode == SocketError.WouldBlock)
+            {
+                layout.Stops++;
+                return FillStep.Stop;
+            }
+            catch (SocketException exception) when (exception.SocketErrorCode == SocketError.Interrupted)
+            {
+                if (++layout.Interrupted > 4)
+                {
+                    return FillStep.Stop;
+                }
+
+                return FillStep.Again;
+            }
+            catch (SocketException)
+            {
+                // A read the socket will not do is the same as an empty queue. The caller keeps the datagram it already took,
+                // which is what it did before this drain existed.
+                layout.Stops++;
+                return FillStep.Stop;
+            }
+
+            layout.Reads++;
+            ReadOnlySpan<byte> raw = address.Buffer.Span;
+            _ports[_count] = (raw[2] << 8) | raw[3];
+            raw.Slice(layout.V6 ? 8 : 4, layout.AddressLength).CopyTo(_addresses.AsSpan(_count * 16, layout.AddressLength));
+            _addressLengths[_count] = layout.AddressLength;
+            _lengths[_count] = read;
+            _count++;
+            return FillStep.Stored;
         }
 
         // The same drain as the managed loop, through recvfrom. An empty queue is a bool, so it does not throw, and the source is taken from the
