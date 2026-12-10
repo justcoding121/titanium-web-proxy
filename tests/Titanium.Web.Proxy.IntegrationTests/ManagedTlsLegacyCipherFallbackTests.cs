@@ -178,7 +178,7 @@ public sealed class ManagedTlsLegacyCipherFallbackTests
                     break;
                 }
 
-                _ = Task.Run(() => ServeAsync(client));
+                _ = Task.Run(() => ServeAsync(client), cancellationToken);
             }
         }
 

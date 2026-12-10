@@ -54,9 +54,9 @@ public sealed class Tls12CryptoAndRecordTests
     [TestMethod]
     public void PrfRejectsHashesOtherThanSha256AndSha384()
     {
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() =>
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
             Tls12Prf.Derive(HashAlgorithmName.SHA512, [1], "label"u8, [2], new byte[12]));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => new Tls12KeySchedule(HashAlgorithmName.SHA512));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Tls12KeySchedule(HashAlgorithmName.SHA512));
     }
 
     [TestMethod]
@@ -166,17 +166,17 @@ public sealed class Tls12CryptoAndRecordTests
     [TestMethod]
     public void CreateTls12RejectsMismatchedKeyAndIv()
     {
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[4]));
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[12]));
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes256Gcm, new byte[16], new byte[4]));
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.ChaCha20Poly1305, new byte[32], new byte[4]));
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.ChaCha20Poly1305, new byte[16], new byte[12]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[4]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[12]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes256Gcm, new byte[16], new byte[4]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.ChaCha20Poly1305, new byte[32], new byte[4]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.ChaCha20Poly1305, new byte[16], new byte[12]));
 
         using var tls12 = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[4]);
         Assert.IsTrue(tls12.IsTls12);
         Assert.IsFalse(tls12.KeyUpdateDue);
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => tls12.Protect(23, [1], new byte[64], padding: 1));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => tls12.Protect(20, [1], new byte[64]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => tls12.Protect(23, [1], new byte[64], padding: 1));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => tls12.Protect(20, [1], new byte[64]));
         using var tls13 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[12]);
         Assert.IsFalse(tls13.IsTls12);
     }
@@ -197,8 +197,16 @@ public sealed class Tls12CryptoAndRecordTests
         Assert.IsTrue(result.Success);
         Assert.AreEqual(TlsRecordProtector.HeaderLength, result.ContentOffset);
         Assert.IsTrue(record.AsSpan(result.ContentOffset, result.ContentLength).SequenceEqual(plain));
-        Assert.AreEqual(16413, TlsRecordProtector.Tls12MaxRecordLength);
-        Assert.AreEqual(8, TlsRecordProtector.Tls12ExplicitNonceLength);
+        Assert.AreEqual(plain.Length, result.ContentLength);
+        using var tls12 = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv.AsSpan(0, 4).ToArray());
+        byte[] tls12Record = new byte[80];
+        int tls12Written = tls12.Protect(23, plain, tls12Record);
+        using var tls12Read = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv.AsSpan(0, 4).ToArray());
+        RecordResult tls12Result = tls12Read.TryUnprotect(tls12Record.AsSpan(0, tls12Written));
+        Assert.IsTrue(tls12Result.Success);
+        Assert.AreEqual(TlsRecordProtector.HeaderLength + TlsRecordProtector.Tls12ExplicitNonceLength, tls12Result.ContentOffset);
+        Assert.AreEqual(plain.Length, tls12Result.ContentLength);
+        Assert.IsTrue(tls12Written <= TlsRecordProtector.Tls12MaxRecordLength);
     }
 
     [TestMethod]
@@ -224,8 +232,8 @@ public sealed class Tls12CryptoAndRecordTests
         int total = (keyLength + ivLength) * 2;
         byte[] expected = ReferencePrf(hash, extended, "key expansion"u8.ToArray(), Concat(server, client), total);
         using var schedule = new Tls12KeySchedule(hash);
-        Assert.ThrowsException<InvalidOperationException>(() => schedule.ExpandKeyBlock(server, client, new byte[keyLength], new byte[keyLength], new byte[ivLength], new byte[ivLength]));
-        Assert.ThrowsException<ArgumentException>(() => schedule.ComputeExtendedMasterSecret(premaster, new byte[hashLength - 1]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => schedule.ExpandKeyBlock(server, client, new byte[keyLength], new byte[keyLength], new byte[ivLength], new byte[ivLength]));
+        Assert.Throws<ArgumentException>(() => schedule.ComputeExtendedMasterSecret(premaster, new byte[hashLength - 1]));
         schedule.ComputeExtendedMasterSecret(premaster, session);
         byte[] clientKey = new byte[keyLength];
         byte[] serverKey = new byte[keyLength];
@@ -272,7 +280,7 @@ public sealed class Tls12CryptoAndRecordTests
         Assert.IsTrue(clientFinished.AsSpan().SequenceEqual(ReferencePrf(hash, master, "client finished"u8.ToArray(), transcript, 12)));
         Assert.IsTrue(serverFinished.AsSpan().SequenceEqual(ReferencePrf(hash, master, "server finished"u8.ToArray(), transcript, 12)));
         Assert.IsFalse(clientFinished.AsSpan().SequenceEqual(serverFinished));
-        Assert.ThrowsException<ArgumentException>(() => schedule.ComputeFinishedVerifyData(true, transcript, new byte[11]));
+        Assert.Throws<ArgumentException>(() => schedule.ComputeFinishedVerifyData(true, transcript, new byte[11]));
     }
 
     private static void RoundTrip(TlsAeadSuite suite, int keyLength, int ivLength, byte contentType, int length, int records)
@@ -377,7 +385,7 @@ public sealed class Tls12CryptoAndRecordTests
         using var write = TlsRecordProtector.CreateTls12(suite, Pattern(keyLength, 1), Pattern(ivLength, 2));
         using var read = TlsRecordProtector.CreateTls12(suite, Pattern(keyLength, 1), Pattern(ivLength, 2));
         byte[] huge = new byte[TlsRecordProtector.MaxPlaintext + 1];
-        TlsRecordException overflow = Assert.ThrowsException<TlsRecordException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
+        TlsRecordException overflow = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, overflow.Alert);
         Assert.AreEqual(0UL, write.Sequence);
 
@@ -411,7 +419,7 @@ public sealed class Tls12CryptoAndRecordTests
         RecordResult opened = read.TryUnprotect(record.AsSpan(0, written));
         Assert.IsTrue(opened.Success);
         Assert.AreEqual(ulong.MaxValue, read.Sequence);
-        TlsRecordException protect = Assert.ThrowsException<TlsRecordException>(() => write.Protect(23, plain, record));
+        TlsRecordException protect = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, plain, record));
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, protect.Alert);
         Assert.AreEqual(ulong.MaxValue, write.Sequence);
         RecordResult blocked = read.TryUnprotect(record.AsSpan(0, written));

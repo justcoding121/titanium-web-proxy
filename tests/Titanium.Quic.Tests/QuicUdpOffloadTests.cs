@@ -21,11 +21,11 @@ public sealed class QuicUdpOffloadTests
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         ReadOnlyMemory<byte>[] payloads = [new byte[] { 9, 8 }, new byte[] { 7 }, new byte[] { 6, 5, 4 }];
         var buffers = new byte[3][];
-        var pending = new ValueTask<UdpReceived>[3];
+        var pending = new Task<UdpReceived>[3];
         for (int i = 0; i < payloads.Length; i++)
         {
             buffers[i] = new byte[16];
-            pending[i] = right.ReceiveAsync(buffers[i], cancel.Token);
+            pending[i] = right.ReceiveAsync(buffers[i], cancel.Token).AsTask();
         }
 
         int sent = await left.SendBatchAsync(payloads, right.LocalEndpoint, cancel.Token);
@@ -49,7 +49,7 @@ public sealed class QuicUdpOffloadTests
         int[] sizes = [1200, 1200, 1200, 1200, 1200, 700];
         var payloads = new ReadOnlyMemory<byte>[sizes.Length];
         var buffers = new byte[sizes.Length][];
-        var pending = new ValueTask<UdpReceived>[sizes.Length];
+        var pending = new Task<UdpReceived>[sizes.Length];
         for (int i = 0; i < sizes.Length; i++)
         {
             var bytes = new byte[sizes[i]];
@@ -60,7 +60,7 @@ public sealed class QuicUdpOffloadTests
 
             payloads[i] = bytes;
             buffers[i] = new byte[2048];
-            pending[i] = right.ReceiveAsync(buffers[i], cancel.Token);
+            pending[i] = right.ReceiveAsync(buffers[i], cancel.Token).AsTask();
         }
 
         int sent = await left.SendBatchAsync(payloads, right.LocalEndpoint, cancel.Token);

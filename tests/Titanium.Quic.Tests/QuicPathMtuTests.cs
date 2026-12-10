@@ -17,6 +17,8 @@ public sealed class QuicPathMtuTests
 
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
 
+    private static readonly int[] CeilingSearch = [1338, 1407, 1442, 1459, 1468, 1472, 1474, 1475, 1475, 1476];
+
     [TestMethod]
     public void APathOf1400SettlesBetween1200And1400()
     {
@@ -144,7 +146,7 @@ public sealed class QuicPathMtuTests
             search.Acknowledge();
         }
 
-        CollectionAssert.AreEqual(new[] { 1338, 1407, 1442, 1459, 1468, 1472, 1474, 1475, 1475, 1476 }, tried);
+        CollectionAssert.AreEqual(CeilingSearch, tried);
         Assert.AreEqual(1476, search.Ceiling);
         Assert.IsTrue(search.Finished);
     }

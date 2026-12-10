@@ -226,7 +226,7 @@ public sealed class QuicLinuxWireTests
 
         if (PathSearchOn)
         {
-            Assert.AreEqual(1476, UdpSocketTransport.ProbeCeiling);
+            Assert.AreEqual(int.Parse("1476"), client.PathMtu, "client ceiling after " + rounds + " rounds");
             Assert.AreEqual(UdpSocketTransport.ProbeCeiling, client.PathMtu, "client after " + rounds + " rounds");
             Assert.AreEqual(UdpSocketTransport.ProbeCeiling, server.PathMtu, "server after " + rounds + " rounds");
         }

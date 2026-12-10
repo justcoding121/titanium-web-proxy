@@ -2,13 +2,14 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Tls.Tests.Support;
 
 namespace Titanium.Tls.Tests;
 
 [TestClass]
-public sealed class X25519Tests
+public sealed partial class X25519Tests
 {
     [TestMethod]
     [RfcRequirement("RFC 7748", "5.2", "X25519Tests.ScalarMultMatchesRfc7748Section52")]
@@ -124,7 +125,7 @@ public sealed class X25519Tests
 
         Assert.IsNotNull(path);
         string source = File.ReadAllText(path);
-        StringAssert.DoesNotMatch(source, new System.Text.RegularExpressions.Regex("DllImport|ECDiffieHellman|\\bunsafe\\b"));
+        StringAssert.DoesNotMatch(source, ForbiddenNativeSurface());
     }
 
     [TestMethod]
@@ -167,4 +168,7 @@ public sealed class X25519Tests
 
         return bytes;
     }
+
+    [GeneratedRegex("DllImport|ECDiffieHellman|\\bunsafe\\b")]
+    private static partial Regex ForbiddenNativeSurface();
 }

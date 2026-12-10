@@ -105,7 +105,7 @@ public sealed class TlsStreamTests
         (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null, new TlsStreamOptions { StrictCloseNotify = true });
         await using TlsStream client = pair.Client;
         await pair.Server.DisposeAsync();
-        IOException error = Assert.ThrowsException<IOException>(() => client.Read(new byte[4]));
+        IOException error = Assert.Throws<IOException>(() => client.Read(new byte[4]));
         Assert.AreEqual("The remote party closed the connection without a close_notify alert.", error.Message);
     }
 
@@ -116,7 +116,7 @@ public sealed class TlsStreamTests
         (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null);
         await pair.Server.DisposeAsync();
         await pair.Client.DisposeAsync();
-        Assert.ThrowsException<ObjectDisposedException>(() => pair.Client.Read(new byte[1]));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => pair.Client.Read(new byte[1]));
     }
 
     [TestMethod]
@@ -127,7 +127,7 @@ public sealed class TlsStreamTests
         await using TlsStream client = pair.Client;
         await using TlsStream server = pair.Server;
         await client.ShutdownAsync();
-        InvalidOperationException error = Assert.ThrowsException<InvalidOperationException>(() => client.Write(new byte[] { 1 }));
+        InvalidOperationException error = Assert.ThrowsExactly<InvalidOperationException>(() => client.Write(new byte[] { 1 }));
         Assert.AreEqual("Write operations are not allowed after the channel was shutdown.", error.Message);
         byte[] buffer = new byte[1];
         Assert.AreEqual(0, server.Read(buffer));
@@ -156,12 +156,12 @@ public sealed class TlsStreamTests
         await using TlsStream client = pair.Client;
         await using TlsStream server = pair.Server;
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () =>
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
         {
             int read = await client.ReadAsync(new byte[4], cancellation.Token);
             Assert.AreEqual(-1, read);
         });
-        await Assert.ThrowsExceptionAsync<IOException>(async () =>
+        await Assert.ThrowsAsync<IOException>(async () =>
         {
             int read = await client.ReadAsync(new byte[1]);
             Assert.AreEqual(-1, read);

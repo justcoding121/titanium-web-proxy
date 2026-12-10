@@ -82,7 +82,7 @@ public sealed class Tls12HandshakeAndInteropTests
         var output = new TlsOutput();
         client.Advance([], out _, output);
         byte[] record = ServerHelloRecord(0xC013, sentinel: null);
-        TlsUnsupportedCipherException error = Assert.ThrowsException<TlsUnsupportedCipherException>(() => client.Advance(record, out _, output));
+        TlsUnsupportedCipherException error = Assert.ThrowsExactly<TlsUnsupportedCipherException>(() => client.Advance(record, out _, output));
         Assert.AreEqual(0xC013, error.CipherSuite);
         Assert.AreEqual(TlsEngineState.Closed, client.State);
         Assert.AreEqual(47, client.LastLocalAlert);
@@ -117,14 +117,14 @@ public sealed class Tls12HandshakeAndInteropTests
     {
         using var inner = new MemoryStream();
         using var stream = new TlsStream(inner);
-        Assert.ThrowsException<TlsVersionNotSupportedException>(() => stream.AuthenticateAsClient(new SslClientAuthenticationOptions
+        Assert.ThrowsExactly<TlsVersionNotSupportedException>(() => stream.AuthenticateAsClient(new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",
             EnabledSslProtocols = (SslProtocols)768,
         }));
         using var second = new MemoryStream();
         using var again = new TlsStream(second);
-        Assert.ThrowsException<TlsVersionNotSupportedException>(() => again.AuthenticateAsClient(new SslClientAuthenticationOptions
+        Assert.ThrowsExactly<TlsVersionNotSupportedException>(() => again.AuthenticateAsClient(new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",
             EnabledSslProtocols = SslProtocols.Tls13 | (SslProtocols)192,

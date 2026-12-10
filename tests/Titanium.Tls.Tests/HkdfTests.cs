@@ -108,9 +108,9 @@ public sealed class HkdfTests
         byte[] secret = new byte[32];
         byte[] output = new byte[32];
         TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, secret, new byte[249], ReadOnlySpan<byte>.Empty, output);
-        Assert.ThrowsException<ArgumentException>(() =>
+        Assert.Throws<ArgumentException>(() =>
             TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, secret, new byte[250], ReadOnlySpan<byte>.Empty, output));
-        Assert.ThrowsException<ArgumentException>(() =>
+        Assert.Throws<ArgumentException>(() =>
             TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, secret, "x"u8, new byte[256], output));
     }
 

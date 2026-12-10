@@ -330,19 +330,19 @@ public class RunCommandExecuteCoreBehaviorTests
     [TestMethod]
     public void ResolveManagedStack_PrefersTheFlagThenTheEnvironment()
     {
-        Assert.AreEqual(true, RunCommand.ParseManagedStack(["run", "--managed-stack"]));
-        Assert.AreEqual(false, RunCommand.ParseManagedStack(["run", "--managed-stack=false"]));
-        Assert.AreEqual(true, RunCommand.ParseManagedStack(["run", "--managed-stack", "1"]));
+        Assert.IsTrue(RunCommand.ParseManagedStack(["run", "--managed-stack"]));
+        Assert.IsFalse(RunCommand.ParseManagedStack(["run", "--managed-stack=false"]));
+        Assert.IsTrue(RunCommand.ParseManagedStack(["run", "--managed-stack", "1"]));
         Assert.IsNull(RunCommand.ParseManagedStack(["run", "-c", "twp.yaml"]));
 
         var previous = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
         try
         {
             Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", "true");
-            Assert.AreEqual(false, RunCommand.ResolveManagedStack(false));
-            Assert.AreEqual(true, RunCommand.ResolveManagedStack(null));
+            Assert.IsFalse(RunCommand.ResolveManagedStack(false));
+            Assert.IsTrue(RunCommand.ResolveManagedStack(null));
             Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", "0");
-            Assert.AreEqual(false, RunCommand.ResolveManagedStack(null));
+            Assert.IsFalse(RunCommand.ResolveManagedStack(null));
         }
         finally
         {

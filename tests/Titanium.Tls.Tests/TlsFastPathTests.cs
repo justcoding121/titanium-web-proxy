@@ -162,8 +162,8 @@ public sealed class TlsFastPathTests
         TlsStream client = pair.Client;
         Task<int> reading = client.ReadAsync(new byte[8]).AsTask();
         await Task.Delay(50);
-        ValueTask disposing = client.DisposeAsync();
-        Task finished = await Task.WhenAny(Task.WhenAll(reading, disposing.AsTask()), Task.Delay(TimeSpan.FromSeconds(5)));
+        Task disposing = client.DisposeAsync().AsTask();
+        _ = await Task.WhenAny(Task.WhenAll(reading, disposing), Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.IsTrue(reading.IsCompleted, "dispose did not unblock the read");
         await disposing;
     }

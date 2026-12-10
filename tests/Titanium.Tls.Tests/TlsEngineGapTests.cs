@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -40,8 +41,8 @@ public sealed class TlsEngineGapTests
         platform.Sha3_512(input, platformWide);
         managed.Sha3_512(input, managedWide);
         CollectionAssert.AreEqual(platformWide, managedWide);
-        Assert.ThrowsException<ArgumentException>(() => managed.Sha3_256(input, new byte[16]));
-        Assert.ThrowsException<ArgumentException>(() => managed.Sha3_512(input, new byte[16]));
+        Assert.Throws<ArgumentException>(() => managed.Sha3_256(input, new byte[16]));
+        Assert.Throws<ArgumentException>(() => managed.Sha3_512(input, new byte[16]));
     }
 
     [TestMethod]
@@ -52,7 +53,7 @@ public sealed class TlsEngineGapTests
         int written = engine.ProtectAlert(2, 10, destination);
         Assert.AreEqual(7, written);
         CollectionAssert.AreEqual(new byte[] { 21, 3, 3, 0, 2, 2, 10 }, destination[..7]);
-        Assert.ThrowsException<InvalidOperationException>(() => engine.ProtectApplication([1], destination));
+        Assert.ThrowsExactly<InvalidOperationException>(() => engine.ProtectApplication([1], destination));
         Assert.IsFalse(engine.TryCopyEarlyTrafficSecret(destination));
         Assert.AreEqual(0, engine.CopyEarlyApplicationData(destination));
         engine.WriteKeyLog(new CountingSink());
@@ -69,7 +70,7 @@ public sealed class TlsEngineGapTests
         client.Resume(true, output);
         Assert.AreEqual(TlsEngineState.Connected, client.State);
 
-        Assert.ThrowsException<TlsRecordException>(() => client.ProtectApplication(new byte[TlsRecordProtector.MaxPlaintext + 1], new byte[32]));
+        Assert.ThrowsExactly<TlsRecordException>(() => client.ProtectApplication(new byte[TlsRecordProtector.MaxPlaintext + 1], new byte[32]));
         var sink = new CountingSink();
         client.WriteKeyLog(sink);
         Assert.IsTrue(sink.Lines >= 3);
@@ -96,14 +97,14 @@ public sealed class TlsEngineGapTests
             gate.Enter();
             gate.Exit();
         });
-        Thread.Sleep(50);
+        Assert.IsTrue(SpinWait.SpinUntil(() => GateState(gate) >= 2, TimeSpan.FromSeconds(2)));
         gate.Exit();
         Assert.IsTrue(worker.Wait(TimeSpan.FromSeconds(2)));
 
         gate.Enter();
         using var cancelWait = new CancellationTokenSource();
         Task waiting = Task.Run(() => gate.EnterAsync(cancelWait.Token).AsTask());
-        Thread.Sleep(50);
+        Assert.IsTrue(SpinWait.SpinUntil(() => GateState(gate) >= 2, TimeSpan.FromSeconds(2)));
         cancelWait.Cancel();
         ExpectCancel(() => waiting.GetAwaiter().GetResult());
         gate.Exit();
@@ -172,7 +173,7 @@ public sealed class TlsEngineGapTests
         Assert.AreEqual(TlsEngineState.Closed, client.State);
         client.Advance([22, 3, 3, 0, 1, 0], out int consumed, output);
         Assert.AreEqual(0, consumed);
-        Assert.ThrowsException<InvalidOperationException>(() => client.Resume(true, output));
+        Assert.ThrowsExactly<InvalidOperationException>(() => client.Resume(true, output));
 
         using var connected = new TlsEngine(TlsRole.Client, serverName: "localhost");
         connected.Advance([], out _, output);
@@ -297,4 +298,7 @@ public sealed class TlsEngineGapTests
             Lines++;
         }
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
+    private static extern ref int GateState(SingleFlightGate gate);
 }

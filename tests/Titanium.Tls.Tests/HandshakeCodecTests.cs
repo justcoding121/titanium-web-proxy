@@ -253,7 +253,7 @@ public sealed class HandshakeCodecTests
             Assert.IsTrue(view.TryWrite(copy, out int written));
             return written;
         });
-        Assert.IsFalse(HandshakeMessages.TryReadClientHello(BuildClientHello(includeExtensions: true)[..10], out _, out HandshakeAlert mismatch));
+        Assert.IsFalse(HandshakeMessages.TryReadClientHello(BuildClientHello(includeExtensions: true).AsSpan(0, 10), out _, out HandshakeAlert mismatch));
         Assert.AreEqual(HandshakeAlert.DecodeError, mismatch);
         HandshakeReassembler reassembler = new();
         byte[] hello = BuildClientHello(includeExtensions: false);

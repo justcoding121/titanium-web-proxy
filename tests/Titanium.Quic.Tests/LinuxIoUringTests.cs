@@ -25,11 +25,11 @@ public sealed class LinuxIoUringTests
         {
             if (!OperatingSystem.IsLinux() || !LinuxIoUringProbe.TryProbeUdp())
             {
-                Assert.IsInstanceOfType(opened, typeof(UdpSocketTransport));
+                Assert.IsInstanceOfType<UdpSocketTransport>(opened);
                 return;
             }
 
-            Assert.IsInstanceOfType(opened, typeof(IoUringUdpTransport));
+            Assert.IsInstanceOfType<IoUringUdpTransport>(opened);
         }
 
         using X509Certificate2 certificate = Certificate();
@@ -66,11 +66,11 @@ public sealed class LinuxIoUringTests
         using IUdpPacketTransport transport = UdpTransports.Open(new IPEndPoint(IPAddress.Loopback, 0), 0);
         if (!LinuxIoUringProbe.UdpReady)
         {
-            Assert.IsInstanceOfType(transport, typeof(UdpSocketTransport));
+            Assert.IsInstanceOfType<UdpSocketTransport>(transport);
             return;
         }
 
-        Assert.IsInstanceOfType(transport, typeof(IoUringUdpTransport));
+        Assert.IsInstanceOfType<IoUringUdpTransport>(transport);
     }
 
     [TestMethod]
@@ -113,7 +113,7 @@ public sealed class LinuxIoUringTests
 
     [TestMethod]
     [Timeout(15000)]
-    public void DisposeWhileTheReactorIsIdleReturnsWithoutTheEnterBound()
+    public async Task DisposeWhileTheReactorIsIdleReturnsWithoutTheEnterBound()
     {
         if (!OperatingSystem.IsLinux() || !LinuxIoUringProbe.TryProbeUdp())
         {
@@ -125,10 +125,10 @@ public sealed class LinuxIoUringTests
         for (int i = 0; i < 40; i++)
         {
             using IUdpPacketTransport transport = UdpTransports.Open(new IPEndPoint(i % 2 == 0 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0), 0, useIoUring: true);
-            Assert.IsInstanceOfType(transport, typeof(IoUringUdpTransport));
+            Assert.IsInstanceOfType<IoUringUdpTransport>(transport);
             if (i % 4 == 0)
             {
-                Thread.Sleep(15);
+                await Task.Delay(15);
             }
         }
 
@@ -140,7 +140,7 @@ public sealed class LinuxIoUringTests
                 Assert.IsNotNull(shard);
                 if (i % 3 == 0)
                 {
-                    Thread.Sleep(10);
+                    await Task.Delay(10);
                 }
 
                 shard.Dispose();

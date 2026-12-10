@@ -112,7 +112,7 @@ public sealed class CooperativeActorTests
 
         using var aborted = new CancellationTokenSource();
         aborted.Cancel();
-        await Assert.ThrowsExceptionAsync<OperationCanceledException>(
+        await Assert.ThrowsAsync<OperationCanceledException>(
             () => bulk.WriteAsync(new byte[64 * 1024], aborted.Token).AsTask());
         await hold.DisposeAsync();
         await bulk.DisposeAsync();
@@ -130,6 +130,7 @@ public sealed class CooperativeActorTests
         await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
         byte[] payload = [1, 2, 3, 4];
 
+        int completed = 0;
         for (int i = 0; i < 100; i++)
         {
             ManagedQuicStream left = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -140,7 +141,12 @@ public sealed class CooperativeActorTests
             Task dispose = right.DisposeAsync().AsTask();
             await Task.WhenAll(Settle(write), Settle(read), Settle(abort), Settle(dispose));
             await left.DisposeAsync();
+            completed++;
         }
+
+        Assert.AreEqual(100, completed);
+        Assert.IsTrue(client.HandshakeCompleted);
+        Assert.IsTrue(server.HandshakeCompleted);
     }
 
     private static async Task Settle(Task work)

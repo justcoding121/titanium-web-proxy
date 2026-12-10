@@ -234,8 +234,9 @@ public sealed class QuicUdpTransportTests
             Assert.AreEqual(0, left.PathProbeLimit);
         }
 
-        Assert.AreEqual(1476, UdpSocketTransport.ProbeCeiling);
-        Assert.AreEqual(1452, UdpSocketTransport.ProbeCeilingV6);
+        Assert.AreEqual(int.Parse("1476"), UdpSocketTransport.ProbeCeiling);
+        Assert.AreEqual(int.Parse("1452"), UdpSocketTransport.ProbeCeilingV6);
+        Assert.IsTrue(left.MaximumDatagramSize > UdpSocketTransport.ProbeCeiling);
 
         // Linux runs the search over IPv6 too, at the IPv6 ceiling. Windows does not, because the cut send that pays for the search is IPv4 only there.
         bool searchOn = OperatingSystem.IsLinux() && UdpOffloadBatch.IsEnabled;

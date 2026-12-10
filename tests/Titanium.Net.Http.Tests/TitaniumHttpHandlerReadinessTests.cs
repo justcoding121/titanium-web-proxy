@@ -261,7 +261,7 @@ public sealed class TitaniumHttpHandlerReadinessTests
         Assert.IsFalse(response.Content.Headers.Contains("Content-Encoding"));
         Assert.IsFalse(response.Content.Headers.Contains("Content-Length"));
         Assert.AreEqual("hello", await response.Content.ReadAsStringAsync(cancel.Token));
-        Assert.IsTrue(accept?.Contains(encoding, StringComparison.OrdinalIgnoreCase) == true, accept);
+        Assert.IsTrue(accept?.Contains(encoding, StringComparison.OrdinalIgnoreCase) ?? false, accept);
         Assert.AreEqual(3, response.Version.Major);
         await server.DisposeAsync();
     }

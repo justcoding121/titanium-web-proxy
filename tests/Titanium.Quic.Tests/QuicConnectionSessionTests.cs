@@ -16,6 +16,8 @@ namespace Titanium.Quic.Tests;
 [TestClass]
 public sealed class QuicConnectionSessionTests
 {
+    private static readonly string[] H3Name = ["h3"];
+
     [TestMethod]
     public void StaticHelpersKeepTheIdLengthAndTheServerParameter()
     {
@@ -41,7 +43,7 @@ public sealed class QuicConnectionSessionTests
         Assert.IsNull(QuicConnectionSession.ProtocolNames(null));
         Assert.IsNull(QuicConnectionSession.ProtocolNames(new List<SslApplicationProtocol>()));
         string[] names = QuicConnectionSession.ProtocolNames([new SslApplicationProtocol("h3")])!;
-        CollectionAssert.AreEqual(new[] { "h3" }, names);
+        CollectionAssert.AreEqual(H3Name, names);
 
         QuicConnectionSession.RejectFips(allow: true);
         QuicConnectionSession.RejectFips(allow: false);

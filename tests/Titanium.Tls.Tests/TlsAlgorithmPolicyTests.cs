@@ -50,7 +50,7 @@ public sealed class TlsAlgorithmPolicyTests
         {
             using var stream = new TlsStream(new MemoryStream());
             Assert.AreEqual(TlsFingerprintFidelity.ReducedFipsPolicy, stream.FingerprintFidelity);
-            NotSupportedException error = Assert.ThrowsException<NotSupportedException>(() =>
+            NotSupportedException error = Assert.ThrowsExactly<NotSupportedException>(() =>
                 stream.AuthenticateAsClient(new System.Net.Security.SslClientAuthenticationOptions()));
             StringAssert.Contains(error.Message, "TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1");
 

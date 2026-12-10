@@ -355,7 +355,7 @@ public sealed class ClientHandshakeTests
         byte[] wrongSession = new byte[32];
         wrongSession[0] = 9;
         AssertAlert(Feed(static (_, random) => ServerHello(new byte[32], random, 0x1301, includeVersion: true, includeShare: true), wrongSession), 47);
-        Assert.ThrowsException<TlsVersionNotSupportedException>(() => Feed(static (session, random) => ServerHello(session, random, 0x1301, includeVersion: false, includeShare: true)));
+        Assert.ThrowsExactly<TlsVersionNotSupportedException>(() => Feed(static (session, random) => ServerHello(session, random, 0x1301, includeVersion: false, includeShare: true)));
         byte[] sentinel = new byte[32];
         Downgrade().CopyTo(sentinel.AsSpan(24));
         AssertAlert(Feed(static (session, random) => ServerHello(session, random, 0x1301, includeVersion: false, includeShare: true), sentinel), 47);

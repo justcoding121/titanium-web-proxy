@@ -249,6 +249,8 @@ public sealed class ManagedQuicListenerEdgeTests
         Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(Client(listener.LocalEndPoint), cancel.Token);
         await using ManagedQuicConnection server = await accepted;
+        Assert.IsTrue(client.HandshakeCompleted);
+        Assert.IsTrue(server.HandshakeCompleted);
         await client.CloseAsync(0, cancel.Token);
         await server.CloseAsync(0, cancel.Token);
     }

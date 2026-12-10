@@ -95,8 +95,16 @@ public sealed class QuicPacketHeaderTests
     [TestMethod]
     public void HeaderEdgesKeepTheLengthAndTheBits()
     {
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QuicDatagramReader([0x40], -1));
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new QuicDatagramReader([0x40], 21));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+        {
+            QuicDatagramReader reader = new([0x40], -1);
+            Assert.IsFalse(reader.TryRead(out _));
+        });
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+        {
+            QuicDatagramReader reader = new([0x40], 21);
+            Assert.IsFalse(reader.TryRead(out _));
+        });
 
         byte[] cid = new byte[20];
         cid[0] = 0x11;

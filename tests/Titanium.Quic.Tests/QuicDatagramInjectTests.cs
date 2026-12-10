@@ -60,9 +60,9 @@ public sealed class QuicDatagramInjectTests
             }),
         });
 
-        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
             listener.HandleDatagramAsync(new byte[1200], new IPEndPoint(IPAddress.Loopback, 9)).AsTask());
-        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => listener.DriveAsync().AsTask());
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => listener.DriveAsync().AsTask());
     }
 
     private static X509Certificate2 Certificate()

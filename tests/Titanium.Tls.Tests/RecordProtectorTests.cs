@@ -65,13 +65,13 @@ public sealed class RecordProtectorTests
         byte type = read.Unprotect(opened, out int length);
         Assert.AreEqual(22, type);
         Assert.IsTrue(opened.AsSpan(5, length).SequenceEqual(plain));
-        TlsRecordException replay = Assert.ThrowsException<TlsRecordException>(() => read.Unprotect(opened, out _));
+        TlsRecordException replay = Assert.ThrowsExactly<TlsRecordException>(() => read.Unprotect(opened, out _));
         Assert.AreEqual(TlsRecordAlert.BadRecordMac, replay.Alert);
 
         byte[] tampered = record[..written];
         tampered[^1] ^= 1;
         using var read2 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
-        TlsRecordException badMac = Assert.ThrowsException<TlsRecordException>(() => read2.Unprotect(tampered, out _));
+        TlsRecordException badMac = Assert.ThrowsExactly<TlsRecordException>(() => read2.Unprotect(tampered, out _));
         Assert.AreEqual(TlsRecordAlert.BadRecordMac, badMac.Alert);
 
         byte[] atTheContentLimit = new byte[TlsRecordProtector.MaxPlaintext];
@@ -81,9 +81,9 @@ public sealed class RecordProtectorTests
         int largestWritten = write.Protect(23, largest, new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + TlsRecordProtector.TagLength]);
         Assert.AreEqual(TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + TlsRecordProtector.TagLength, largestWritten);
         byte[] huge = new byte[TlsRecordProtector.MaxPlaintext + 1];
-        TlsRecordException overflow = Assert.ThrowsException<TlsRecordException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
+        TlsRecordException overflow = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, overflow.Alert);
-        TlsRecordException paddedPastTheLimit = Assert.ThrowsException<TlsRecordException>(() => write.Protect(23, new byte[8], new byte[64], padding: int.MaxValue));
+        TlsRecordException paddedPastTheLimit = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, new byte[8], new byte[64], padding: int.MaxValue));
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, paddedPastTheLimit.Alert);
 
         int oversizeCipher = TlsRecordProtector.MaxPlaintext + 2 + TlsRecordProtector.TagLength;
@@ -99,7 +99,7 @@ public sealed class RecordProtectorTests
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, oversizeResult.Alert);
 
         byte[] shortRecord = [23, 3, 3, 0, 0];
-        TlsRecordException empty = Assert.ThrowsException<TlsRecordException>(() => read2.Unprotect(shortRecord, out _));
+        TlsRecordException empty = Assert.ThrowsExactly<TlsRecordException>(() => read2.Unprotect(shortRecord, out _));
         Assert.AreEqual(TlsRecordAlert.UnexpectedMessage, empty.Alert);
 
         Assert.IsFalse(TlsRecordProtector.TryReadInner(new byte[8], out _, out _));
@@ -136,7 +136,7 @@ public sealed class RecordProtectorTests
         Assert.AreEqual(23, type);
         Assert.AreEqual(3, length);
         Assert.AreEqual(ulong.MaxValue, read.Sequence);
-        TlsRecordException protect = Assert.ThrowsException<TlsRecordException>(() => write.Protect(23, [1], record));
+        TlsRecordException protect = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, [1], record));
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, protect.Alert);
         RecordResult blocked = read.TryUnprotect(opened);
         Assert.IsFalse(blocked.Success);

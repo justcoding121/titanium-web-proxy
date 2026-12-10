@@ -165,7 +165,7 @@ public sealed class FingerprintProfileTests
     {
         ClientHelloTemplate template = Sample();
         template.Ciphers[0] = new AdvertisedCode(0xC013, implemented: true);
-        Assert.ThrowsException<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext(), new ArrayBufferWriter<byte>()));
+        Assert.ThrowsExactly<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext(), new ArrayBufferWriter<byte>()));
     }
 
     [TestMethod]
@@ -179,7 +179,7 @@ public sealed class FingerprintProfileTests
         Assert.IsTrue(hello.Length > 5);
 
         template.SignatureAlgorithms = [new AdvertisedCode(0x0201, implemented: true)];
-        Assert.ThrowsException<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext { KeyShares = Shares(0x001D, 32) }, new ArrayBufferWriter<byte>()));
+        Assert.ThrowsExactly<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext { KeyShares = Shares(0x001D, 32) }, new ArrayBufferWriter<byte>()));
     }
 
     [TestMethod]
@@ -406,7 +406,7 @@ public sealed class CertificateCompressionTests
         Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed, plain.Length + 1, 131072, new byte[plain.Length + 1], out _, out HandshakeAlert mismatch));
         Assert.AreEqual(HandshakeAlert.DecodeError, mismatch);
         Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed, plain.Length, plain.Length - 1, output, out _, out _));
-        Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed[..^1], plain.Length, 131072, output, out _, out _));
+        Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed.AsSpan(0, compressed.Length - 1), plain.Length, 131072, output, out _, out _));
     }
 }
 

@@ -246,7 +246,7 @@ public sealed class QuicParityGuardTests
             {
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions { ServerCertificate = certificate },
             }),
-        });
+        }, cancellationToken);
         try
         {
             AssertEphemeral(listener.LocalEndPoint.Port);
@@ -292,7 +292,7 @@ public sealed class QuicParityGuardTests
                     ApplicationProtocols = new List<SslApplicationProtocol> { protocol },
                 },
             }),
-        });
+        }, cancellationToken);
         try
         {
             AssertEphemeral(listener.LocalEndPoint.Port);

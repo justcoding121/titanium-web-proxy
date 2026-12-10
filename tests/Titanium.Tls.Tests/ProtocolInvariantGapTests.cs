@@ -117,15 +117,15 @@ public sealed class ProtocolInvariantGapTests
     {
         using var engine = new TlsEngine(TlsRole.Client, serverName: "localhost");
         Assert.AreEqual(SslProtocols.None, engine.NegotiatedProtocol);
-        Assert.ThrowsException<InvalidOperationException>(() => engine.ExportKeyingMaterial("EXPORTER-test", [], new byte[32]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => engine.ExportKeyingMaterial("EXPORTER-test", [], new byte[32]));
 
         using var stream = new TlsStream(new System.IO.MemoryStream());
-        Assert.ThrowsException<NotSupportedException>(() => stream.Position = 1);
-        Assert.ThrowsException<NotSupportedException>(() => _ = stream.Position);
-        Assert.ThrowsException<NotSupportedException>(() => stream.Seek(0, System.IO.SeekOrigin.Begin));
-        Assert.ThrowsException<NotSupportedException>(() => stream.SetLength(1));
-        Assert.ThrowsException<NotSupportedException>(() => stream.NegotiateClientCertificateAsync().GetAwaiter().GetResult());
-        var denied = Assert.ThrowsException<InvalidOperationException>(() => stream.Read(new byte[1], 0, 1));
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.Position = 1);
+        Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Position);
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.Seek(0, System.IO.SeekOrigin.Begin));
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.SetLength(1));
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.NegotiateClientCertificateAsync().GetAwaiter().GetResult());
+        var denied = Assert.ThrowsExactly<InvalidOperationException>(() => stream.Read(new byte[1], 0, 1));
         StringAssert.Contains(denied.Message, "authenticated");
     }
 
@@ -256,20 +256,20 @@ public sealed class ProtocolInvariantGapTests
     [TestMethod]
     public void RecordBoundsRejectAShortIvAHugeCiphertextAndABadChangeCipherSpec()
     {
-        Assert.ThrowsException<ArgumentException>(() => new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[4]));
-        Assert.ThrowsException<ArgumentException>(() => new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[12]));
-        Assert.ThrowsException<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[4]));
+        Assert.Throws<ArgumentException>(() => new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[4]));
+        Assert.Throws<ArgumentException>(() => new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[12]));
+        Assert.Throws<ArgumentException>(() => TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[32], new byte[4]));
 
         using var aes = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[4]);
-        Assert.ThrowsException<ArgumentException>(() => aes.Protect(23, [1, 2, 3], new byte[4]));
+        Assert.Throws<ArgumentException>(() => aes.Protect(23, [1, 2, 3], new byte[4]));
         byte[] declared = [23, 3, 3, 0, 40];
         Assert.AreEqual(TlsRecordAlert.UnexpectedMessage, aes.TryUnprotect(declared).Alert);
 
         using var chacha = TlsRecordProtector.CreateTls12(TlsAeadSuite.ChaCha20Poly1305, new byte[32], new byte[12]);
-        Assert.ThrowsException<ArgumentException>(() => chacha.Protect(23, [1], new byte[4]));
+        Assert.Throws<ArgumentException>(() => chacha.Protect(23, [1], new byte[4]));
 
         using var tls13 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[12]);
-        Assert.ThrowsException<TlsRecordException>(() => tls13.Protect(23, [1], new byte[64], padding: -1));
+        Assert.ThrowsExactly<TlsRecordException>(() => tls13.Protect(23, [1], new byte[64], padding: -1));
         byte[] overflow = [23, 3, 3, 0x41, 0x01];
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, tls13.TryUnprotect(overflow).Alert);
         byte[] handshake = [22, 3, 3, 0, 1, 0];
@@ -288,31 +288,31 @@ public sealed class ProtocolInvariantGapTests
     public void KeyScheduleAndTranscriptRejectTheWrongLengths()
     {
         using var schedule = new TlsKeySchedule(HashAlgorithmName.SHA256);
-        Assert.ThrowsException<ArgumentException>(() => schedule.InitializeEarly(new byte[16]));
+        Assert.Throws<ArgumentException>(() => schedule.InitializeEarly(new byte[16]));
         schedule.InitializeEarly([]);
         schedule.AdvanceToHandshake([]);
-        Assert.ThrowsException<ArgumentException>(() => schedule.CopyStageSecret(KeyScheduleStage.Handshake, new byte[8]));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => schedule.CopyStageSecret((KeyScheduleStage)99, new byte[32]));
-        Assert.ThrowsException<ArgumentException>(() => TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, new byte[32], new byte[16], new byte[8]));
-        Assert.ThrowsException<ArgumentException>(() => TlsHkdf.HashLength(HashAlgorithmName.SHA512));
-        Assert.ThrowsException<ArgumentException>(() => TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, new byte[32], "key"u8, [], new byte[70000]));
-        Assert.ThrowsException<ArgumentException>(() => TlsHkdf.Hash(HashAlgorithmName.SHA256, [1], new byte[8]));
+        Assert.Throws<ArgumentException>(() => schedule.CopyStageSecret(KeyScheduleStage.Handshake, new byte[8]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => schedule.CopyStageSecret((KeyScheduleStage)99, new byte[32]));
+        Assert.Throws<ArgumentException>(() => TlsKeySchedule.DeriveTrafficKeys(HashAlgorithmName.SHA256, new byte[32], new byte[16], new byte[8]));
+        Assert.Throws<ArgumentException>(() => TlsHkdf.HashLength(HashAlgorithmName.SHA512));
+        Assert.Throws<ArgumentException>(() => TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, new byte[32], "key"u8, [], new byte[70000]));
+        Assert.Throws<ArgumentException>(() => TlsHkdf.Hash(HashAlgorithmName.SHA256, [1], new byte[8]));
 
         using var tls12 = new Tls12KeySchedule(HashAlgorithmName.SHA256);
-        Assert.ThrowsException<ArgumentException>(() => tls12.ImportMasterSecret(new byte[16]));
+        Assert.Throws<ArgumentException>(() => tls12.ImportMasterSecret(new byte[16]));
         tls12.ImportMasterSecret(new byte[48]);
-        Assert.ThrowsException<ArgumentException>(() => tls12.CopyMasterSecret(new byte[16]));
-        Assert.ThrowsException<ArgumentException>(() => tls12.ExpandKeyBlock(new byte[32], new byte[32], new byte[16], new byte[32], new byte[4], new byte[4]));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => tls12.ExpandKeyBlock(new byte[32], new byte[32], new byte[80], new byte[80], [], []));
-        Assert.ThrowsException<ArgumentException>(() => tls12.ComputeFinishedVerifyData(true, new byte[16], new byte[12]));
-        Assert.ThrowsException<ArgumentException>(() => tls12.ComputeExtendedMasterSecret(new byte[48], new byte[16]));
+        Assert.Throws<ArgumentException>(() => tls12.CopyMasterSecret(new byte[16]));
+        Assert.Throws<ArgumentException>(() => tls12.ExpandKeyBlock(new byte[32], new byte[32], new byte[16], new byte[32], new byte[4], new byte[4]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => tls12.ExpandKeyBlock(new byte[32], new byte[32], new byte[80], new byte[80], [], []));
+        Assert.Throws<ArgumentException>(() => tls12.ComputeFinishedVerifyData(true, new byte[16], new byte[12]));
+        Assert.Throws<ArgumentException>(() => tls12.ComputeExtendedMasterSecret(new byte[48], new byte[16]));
 
         using var transcript = new TranscriptStore(HashAlgorithmName.SHA256);
         transcript.Append([]);
-        Assert.ThrowsException<ArgumentException>(() => transcript.CurrentHash(new byte[8]));
-        Assert.ThrowsException<InvalidOperationException>(() => transcript.Append(new byte[TranscriptStore.MaxTranscriptBytes + 1]));
-        Assert.ThrowsException<InvalidOperationException>(() => transcript.HashWith(new byte[TranscriptStore.MaxTranscriptBytes + 1], new byte[32]));
-        Assert.ThrowsException<ArgumentException>(() => transcript.HashWith([1], new byte[8]));
+        Assert.Throws<ArgumentException>(() => transcript.CurrentHash(new byte[8]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => transcript.Append(new byte[TranscriptStore.MaxTranscriptBytes + 1]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => transcript.HashWith(new byte[TranscriptStore.MaxTranscriptBytes + 1], new byte[32]));
+        Assert.Throws<ArgumentException>(() => transcript.HashWith([1], new byte[8]));
     }
 
     [TestMethod]
@@ -331,7 +331,7 @@ public sealed class ProtocolInvariantGapTests
         using X509Certificate2 rsaCert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
         Assert.IsFalse(TlsCertificateVerifier.VerifyTls12(rsaCert, 0x0401, ecdsaSuite: false, content, new byte[8]));
 
-        var chainError = Assert.ThrowsException<AuthenticationException>(() =>
+        var chainError = Assert.ThrowsExactly<AuthenticationException>(() =>
             TlsCertificateDecision.ThrowIfRejected(SslPolicyErrors.RemoteCertificateChainErrors, null, null, null, null));
         StringAssert.Contains(chainError.Message, TlsCertificateDecision.RemoteCertificateInvalid);
 
@@ -368,7 +368,7 @@ public sealed class ProtocolInvariantGapTests
     [TestMethod]
     public void KeyExchangeRejectsAnUnknownGroupALowOrderShareAndABadNistPoint()
     {
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => KeyExchangeGroups.Create((NamedGroup)0xFFFF));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => KeyExchangeGroups.Create((NamedGroup)0xFFFF));
 
         var entropy = new SystemEntropy();
         var hybridGroup = new HybridKeyExchange(forceManaged: true);
@@ -397,7 +397,7 @@ public sealed class ProtocolInvariantGapTests
 
         var nist = new NistKeyExchange(NamedGroup.Secp256r1, ECCurveNamed.P256);
         Assert.IsFalse(nist.TryEncapsulate([], entropy, [], [], out _, out _));
-        Assert.ThrowsException<ArgumentException>(() => nist.Import(new byte[16], new byte[10]));
+        Assert.Throws<ArgumentException>(() => nist.Import(new byte[16], new byte[10]));
         using IPrivateKeyShare share = nist.GenerateKeyShare(entropy);
         byte[] peer = new byte[65];
         peer[0] = 0x02;
@@ -406,12 +406,12 @@ public sealed class ProtocolInvariantGapTests
         if (MLKem.IsSupported)
         {
             IMlKem768 platform = MlKem768.Create();
-            Assert.ThrowsException<NotSupportedException>(() => platform.GenerateKeyPair(
+            Assert.ThrowsExactly<NotSupportedException>(() => platform.GenerateKeyPair(
                 new byte[ManagedMlKem768.EncapsulationKeyLength],
                 new byte[ManagedMlKem768.DecapsulationKeyLength],
                 new byte[32],
                 new byte[32]));
-            Assert.ThrowsException<NotSupportedException>(() => platform.TryEncapsulate(
+            Assert.ThrowsExactly<NotSupportedException>(() => platform.TryEncapsulate(
                 new byte[ManagedMlKem768.EncapsulationKeyLength],
                 new byte[32],
                 new byte[ManagedMlKem768.CiphertextLength],
@@ -422,7 +422,7 @@ public sealed class ProtocolInvariantGapTests
                 new byte[32]));
         }
 
-        Assert.ThrowsException<ArgumentException>(() => ManagedMlKem768.Instance.GenerateKeyPair(new byte[4], new byte[4], new byte[32], new byte[32]));
+        Assert.Throws<ArgumentException>(() => ManagedMlKem768.Instance.GenerateKeyPair(new byte[4], new byte[4], new byte[32], new byte[32]));
         Assert.IsFalse(ManagedMlKem768.Instance.TryEncapsulate(new byte[4], new byte[32], new byte[4], new byte[4]));
         Assert.IsFalse(ManagedMlKem768.Instance.TryDecapsulate(new byte[4], new byte[4], new byte[4]));
     }
@@ -435,7 +435,7 @@ public sealed class ProtocolInvariantGapTests
         using var cancel = new CancellationTokenSource();
         ValueTask pending = gate.EnterAsync(cancel.Token);
         cancel.Cancel();
-        Assert.ThrowsException<OperationCanceledException>(() => pending.AsTask().GetAwaiter().GetResult());
+        Assert.Throws<OperationCanceledException>(() => pending.AsTask().GetAwaiter().GetResult());
         gate.Exit();
         gate.Enter();
         gate.Exit();
@@ -505,7 +505,7 @@ public sealed class ProtocolInvariantGapTests
 
         var writer = new PooledBufferWriter();
         writer.GetMemory(1);
-        Assert.ThrowsException<InvalidOperationException>(() => writer.Advance(writer.WrittenCount + 10_000));
+        Assert.ThrowsExactly<InvalidOperationException>(() => writer.Advance(writer.WrittenCount + 10_000));
         writer.Write([1, 2, 3, 4]);
         Assert.AreEqual(4, writer.WrittenCount);
         writer.Release();
@@ -598,7 +598,7 @@ public sealed class ProtocolInvariantGapTests
         Assert.IsTrue(tickets.TryUnprotect(second, opened, out written));
         Assert.AreEqual(plain.Length, written);
 
-        Assert.IsFalse(tickets.TryUnprotect(first[..10], opened, out _), "a ticket shorter than its tag is rejected");
+        Assert.IsFalse(tickets.TryUnprotect(first.AsSpan(0, 10), opened, out _), "a ticket shorter than its tag is rejected");
         byte[] badId = (byte[])second.Clone();
         badId[0] = 2;
         Assert.IsFalse(tickets.TryUnprotect(badId, opened, out _), "key id 2 was never issued");
