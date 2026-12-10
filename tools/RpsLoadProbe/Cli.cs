@@ -45,7 +45,8 @@ internal static class Cli
         var clientReadChunkBytes = 0;
         var clientReadSleepMs = 0;
         var stopOnSloFail = true;
-        var managedStack = false;
+        bool? managedStack = null;
+        var tls12 = string.Equals(Environment.GetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
         int? armTimeoutMin = null;
         (int Index, int Count)? armShard = null;
         string? armNameContains = null;
@@ -233,6 +234,12 @@ internal static class Cli
                 case "--managed-stack":
                     managedStack = true;
                     break;
+                case "--platform-stack":
+                    managedStack = false;
+                    break;
+                case "--tls12":
+                    tls12 = true;
+                    break;
                 case "--print-arms":
                     printArms = true;
                     if (command == null)
@@ -259,11 +266,21 @@ internal static class Cli
             }
         }
 
-        // The managed-stack arm reaches the proxy children through the environment: both the library
-        // host and the CLI host read the same variable, and ChildProcessStack forwards it.
-        if (managedStack)
+        // The stack choice reaches the proxy children through the environment: both the library
+        // host and the CLI host read the same variable, and child processes inherit it.
+        // Unset leaves the product default (managed stacks on).
+        if (managedStack is true)
         {
             Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "1");
+        }
+        else if (managedStack is false)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "0");
+        }
+
+        if (tls12)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, "1");
         }
 
         var workload = new WorkloadOptions
@@ -305,7 +322,7 @@ internal static class Cli
                     originHttpsExtraPorts, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "serve" => RunServe(modeText, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "ramp" => RunRamp(modeText, nginxPath, haproxyPath, envoyPath, resultsDir, concurrency, warmupSec, durationSec,
-                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, managedStack, cts.Token),
+                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, managedStack != false, cts.Token),
                 _ => Fail("Required: --serve | --serve-origin | --serve-proxy | --ramp")
             };
         }
@@ -1068,10 +1085,13 @@ internal static class Cli
               --websocket             Origin /ws echo; client uses ClientWebSocket
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary
               --stop-on-slo-fail / --no-stop-on-slo-fail   Default: stop an arm after the first SLO fail
-              --managed-stack         Turn on both UseManagedTlsStack and UseManagedQuicStack on the proxy under
-                                      test. Library arms set the two properties before Start; CLI arms add the
-                                      product's own --managed-stack flag to `titanium run`. Off by default, so
-                                      the same probe build reports the platform stack.
+              --managed-stack         Run on the managed TLS and QUIC stacks (the product default). Library arms set
+                                      both flags before Start; CLI arms pass --managed-stack to `titanium run`.
+              --platform-stack        Spotcheck the platform stacks (SslStream and MsQuic) with the same pool
+                                      caps. Library arms set both flags false before Start; CLI arms pass
+                                      --managed-stack=false. Charts stay on the managed default; publish this
+                                      arm as a Platform/Managed ratio.
+              --tls12                 Use TLS 1.2 for the proxy listener and the load generator (TWP_RPS_TLS12=1).
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
               --for-os macos          With --print-groups: omit rows that need macOS TCP TLS 1.3

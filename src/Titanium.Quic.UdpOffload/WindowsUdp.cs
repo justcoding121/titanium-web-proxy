@@ -13,7 +13,8 @@ namespace Titanium.Quic.UdpOffload;
 /// A non-blocking <c>recvfrom</c> and <c>sendto</c> sit beside that option. They report <c>WSAEWOULDBLOCK</c> as a bool, so the hot path does not allocate a
 /// <see cref="SocketException"/> for an empty queue or a full send buffer.
 /// </summary>
-internal static unsafe partial class WindowsUdp
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "recvfrom and sendto write into caller-sized spans. The pointers do not escape the call.")]
+internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and sendto use caller-sized spans.
 {
     /// <summary>IPPROTO_UDP.</summary>
     internal const int ProtocolUdp = 17;
@@ -175,7 +176,7 @@ internal static unsafe partial class WindowsUdp
         {
             handle = socket.SafeHandle;
             handle.DangerousAddRef(ref added);
-            IntPtr raw = handle.DangerousGetHandle();
+            IntPtr raw = socket.Handle;
             for (int attempt = 0; ; attempt++)
             {
                 int fromLength = rawAddress.Length;
@@ -234,7 +235,7 @@ internal static unsafe partial class WindowsUdp
         {
             handle = socket.SafeHandle;
             handle.DangerousAddRef(ref added);
-            IntPtr raw = handle.DangerousGetHandle();
+            IntPtr raw = socket.Handle;
             for (int attempt = 0; ; attempt++)
             {
                 int result;

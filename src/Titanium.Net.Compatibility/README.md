@@ -1,6 +1,6 @@
 # Titanium.Net.Compatibility
 
-Adapters that copy `QuicClientConnectionOptions` and `QuicListenerOptions` onto the managed QUIC option types. The proxy calls them when `UseManagedQuicStack` is on. The library default is off.
+Adapters that copy `QuicClientConnectionOptions` and `QuicListenerOptions` onto the managed QUIC option types. The proxy calls them when `UseManagedQuicStack` is on. The library default is on.
 
 A setting the managed client cannot apply is listed by `UnsupportedSettings` and is not copied.
 

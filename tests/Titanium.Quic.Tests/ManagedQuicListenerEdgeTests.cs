@@ -36,9 +36,8 @@ public sealed class ManagedQuicListenerEdgeTests
 
     [TestMethod]
     public async Task TheListeningSocketHasRoomForABurstOfHandshakes()
-    {        // One socket takes the first datagram of every connection. 64 clients that start together put about 64 padded 1200 byte Initials
-        // on it at once, and the Windows default of 64 KiB held about 48 of them. The rest were dropped by the operating system. The
-        // listener's receive buffer has to hold a burst larger than that, within what the host allows.
+    {
+        // The listener receive buffer has to hold a burst of first datagrams, within what the host allows.
         const int Wanted = 1 << 20;
         int allowed = Wanted;
         if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/rmem_max").Trim(), out long rmemMax))
@@ -55,9 +54,7 @@ public sealed class ManagedQuicListenerEdgeTests
     [TestMethod]
     public async Task AClientSocketHasRoomForTheBurstAServerSendsBack()
     {
-        // The client socket used to keep the operating system default, 208 KiB on Linux against the listener's 4 MiB. A client that
-        // answers a fast server takes a burst of datagrams per round trip, and /proc/net/snmp6 counted 9,109-17,258 Udp6RcvbufErrors
-        // per run at concurrency 64. The client socket now asks for the same size the listener does.
+        // The client socket asks for the same receive buffer as the listener. The host may clamp it.
         const int Wanted = 1 << 20;
         int allowed = Wanted;
         if (OperatingSystem.IsLinux() && long.TryParse(System.IO.File.ReadAllText("/proc/sys/net/core/rmem_max").Trim(), out long rmemMax))
@@ -315,7 +312,7 @@ public sealed class ManagedQuicListenerEdgeTests
     {
         RemoteEndPoint = remote,
         HandshakeTimeout = TimeSpan.FromSeconds(2),
-        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test" },
+        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
     };
 
     private static ValueTask<ManagedQuicListener> Listen(X509Certificate2 certificate, TimeSpan handshakeTimeout) =>

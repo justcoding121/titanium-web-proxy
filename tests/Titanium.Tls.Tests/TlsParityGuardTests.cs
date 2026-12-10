@@ -53,13 +53,13 @@ public sealed class TlsParityGuardTests
             Assert.Inconclusive("SslStream cannot enable TLS 1.3 on this runtime, so there is no platform arm to compare.");
         }
 
-        // The parity rule is "0 beyond platform", not an absolute zero: on Linux the BCL's own socket
-        // and stream plumbing allocates about 184 bytes per record on BOTH stacks (measured on
-        // linuxmini: 184.0 managed and 184.0 platform), so an absolute-zero assertion fails there
-        // while the managed stack is at parity. Measure the platform arm on the same machine.
-        // A hosted runner's two measurements disagree by a few bytes (ubuntu-26.04 reported 367
-        // managed against 362 platform), so when the platform arm itself allocates, allow that noise.
-        // A Windows arm that allocates nothing still has to stay at zero.
+        // Loopback TCP on a 2-vCPU runner completes one side synchronously and the other
+        // through SocketAsyncEngine (about 184 bytes a side, and only on the side that
+        // waited). That made a zero-allocation record look like 367 managed bytes against
+        // 135 platform bytes. An in-memory duplex completes on the calling thread on both
+        // sides, so the guard measures the record and not the socket scheduler. The perf
+        // job's runsettings also omit the coverage collector, which instruments only the
+        // managed assembly.
         long platform = await PerRecordAllocation(managed: false, Certificate());
         long managed = await PerRecordAllocation(managed: true, Certificate());
         long slack = platform == 0 ? 0 : 64;
@@ -72,16 +72,24 @@ public sealed class TlsParityGuardTests
         byte[] payload = new byte[1024];
         byte[] clientReceived = new byte[1024];
         byte[] serverReceived = new byte[1024];
-        await using Pair pair = await (managed ? Pair.OpenManaged(certificate) : Pair.OpenPlatform(certificate));
+        await using Pair pair = await (managed ? Pair.OpenManagedMemory(certificate) : Pair.OpenPlatformMemory(certificate));
         Exception? serverError = null;
+        long serverAllocated = 0;
         using var finished = new ManualResetEventSlim(false);
         var server = new Thread(() =>
         {
             try
             {
-                for (int i = 0; i < 1002; i++)
+                for (int i = 0; i < 2; i++)
                 {
                     ReadAndWrite(pair.Server, serverReceived, payload);
+                }
+
+                for (int i = 0; i < 1000; i++)
+                {
+                    long mark = GC.GetAllocatedBytesForCurrentThread();
+                    ReadAndWrite(pair.Server, serverReceived, payload);
+                    serverAllocated += GC.GetAllocatedBytesForCurrentThread() - mark;
                 }
             }
             catch (Exception ex)
@@ -102,20 +110,21 @@ public sealed class TlsParityGuardTests
             WriteAndRead(pair.Client, payload, clientReceived);
         }
 
-        long before = GC.GetTotalAllocatedBytes(precise: true);
+        long clientAllocated = 0;
         for (int i = 0; i < 1000; i++)
         {
+            long mark = GC.GetAllocatedBytesForCurrentThread();
             WriteAndRead(pair.Client, payload, clientReceived);
+            clientAllocated += GC.GetAllocatedBytesForCurrentThread() - mark;
         }
 
-        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
         finished.Wait();
         if (serverError is not null)
         {
             throw serverError;
         }
 
-        return allocated / 1000;
+        return (clientAllocated + serverAllocated) / 1000;
     }
 
     [TestMethod]
@@ -289,16 +298,16 @@ public sealed class TlsParityGuardTests
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, critical: false));
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
     }
 
     private sealed class Pair : IAsyncDisposable
     {
-        private readonly TcpListener _listener;
-        private readonly TcpClient _clientTcp;
-        private readonly TcpClient _serverTcp;
+        private readonly TcpListener? _listener;
+        private readonly TcpClient? _clientTcp;
+        private readonly TcpClient? _serverTcp;
 
-        private Pair(TcpListener listener, TcpClient clientTcp, TcpClient serverTcp, System.IO.Stream client, System.IO.Stream server)
+        private Pair(TcpListener? listener, TcpClient? clientTcp, TcpClient? serverTcp, System.IO.Stream client, System.IO.Stream server)
         {
             _listener = listener;
             _clientTcp = clientTcp;
@@ -337,6 +346,54 @@ public sealed class TlsParityGuardTests
             return new Pair(listener, clientTcp, serverTcp, client, server);
         }
 
+        internal static Task<Pair> OpenManagedMemory(X509Certificate2 certificate) =>
+            OpenMemory(certificate, managed: true);
+
+        internal static Task<Pair> OpenPlatformMemory(X509Certificate2 certificate) =>
+            OpenMemory(certificate, managed: false);
+
+        private static async Task<Pair> OpenMemory(X509Certificate2 certificate, bool managed)
+        {
+            var forward = new BlockingBuffer(256 * 1024);
+            var backward = new BlockingBuffer(256 * 1024);
+            System.IO.Stream clientInner = new PairedStream(backward, forward);
+            System.IO.Stream serverInner = new PairedStream(forward, backward);
+            System.IO.Stream client = managed ? new TlsStream(clientInner) : new SslStream(clientInner, leaveInnerStreamOpen: false);
+            System.IO.Stream server = managed ? new TlsStream(serverInner) : new SslStream(serverInner, leaveInnerStreamOpen: false);
+            Task serverAuth = managed
+                ? ((TlsStream)server).AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                })
+                : ((SslStream)server).AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                });
+            if (managed)
+            {
+                await ((TlsStream)client).AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                });
+            }
+            else
+            {
+                await ((SslStream)client).AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                });
+            }
+
+            await serverAuth;
+            return new Pair(null, null, null, client, server);
+        }
+
         /// <summary>The same topology on <see cref="SslStream"/>, so a guard can compare the two stacks on this machine.</summary>
         internal static async Task<Pair> OpenPlatform(X509Certificate2 certificate)
         {
@@ -368,9 +425,190 @@ public sealed class TlsParityGuardTests
         {
             await Client.DisposeAsync();
             await Server.DisposeAsync();
-            _clientTcp.Dispose();
-            _serverTcp.Dispose();
-            _listener.Stop();
+            _clientTcp?.Dispose();
+            _serverTcp?.Dispose();
+            _listener?.Stop();
+        }
+    }
+
+    /// <summary>One direction of the in-memory duplex. Reads block until a write arrives. Steady-state copies do not allocate.</summary>
+    private sealed class BlockingBuffer
+    {
+        private readonly byte[] _data;
+        private readonly object _gate = new();
+        private int _head;
+        private int _count;
+        private bool _completed;
+
+        internal BlockingBuffer(int capacity) => _data = new byte[capacity];
+
+        internal void Write(ReadOnlySpan<byte> source)
+        {
+            int offset = 0;
+            while (offset < source.Length)
+            {
+                lock (_gate)
+                {
+                    while (_count == _data.Length && !_completed)
+                    {
+                        WaitForPeer();
+                    }
+
+                    if (_completed)
+                    {
+                        throw new System.IO.IOException("The in-memory transport is closed.");
+                    }
+
+                    int tail = (_head + _count) % _data.Length;
+                    int run = _data.Length - tail;
+                    int space = _data.Length - _count;
+                    if (run > space)
+                    {
+                        run = space;
+                    }
+
+                    int take = source.Length - offset;
+                    if (take > run)
+                    {
+                        take = run;
+                    }
+
+                    source.Slice(offset, take).CopyTo(_data.AsSpan(tail, take));
+                    _count += take;
+                    offset += take;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+        }
+
+        internal int Read(Span<byte> destination)
+        {
+            if (destination.IsEmpty)
+            {
+                return 0;
+            }
+
+            lock (_gate)
+            {
+                while (_count == 0 && !_completed)
+                {
+                    WaitForPeer();
+                }
+
+                if (_count == 0)
+                {
+                    return 0;
+                }
+
+                int take = destination.Length;
+                if (take > _count)
+                {
+                    take = _count;
+                }
+
+                int run = _data.Length - _head;
+                if (take <= run)
+                {
+                    _data.AsSpan(_head, take).CopyTo(destination);
+                    _head = (_head + take) % _data.Length;
+                }
+                else
+                {
+                    _data.AsSpan(_head, run).CopyTo(destination);
+                    _data.AsSpan(0, take - run).CopyTo(destination[run..]);
+                    _head = take - run;
+                }
+
+                _count -= take;
+                Monitor.PulseAll(_gate);
+                return take;
+            }
+        }
+
+        internal void Complete()
+        {
+            lock (_gate)
+            {
+                _completed = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        private void WaitForPeer()
+        {
+            if (!Monitor.Wait(_gate, TimeSpan.FromSeconds(15)))
+            {
+                throw new System.IO.IOException("The in-memory transport timed out.");
+            }
+        }
+    }
+
+    private sealed class PairedStream : System.IO.Stream
+    {
+        private readonly BlockingBuffer _read;
+        private readonly BlockingBuffer _write;
+
+        internal PairedStream(BlockingBuffer read, BlockingBuffer write)
+        {
+            _read = read;
+            _write = write;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer) => _read.Read(buffer);
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer) => _write.Write(buffer);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // The handshake awaits this. Blocking on the caller would stall the peer's write
+            // before that write is started. The allocation guard calls the synchronous Read.
+            return new ValueTask<int>(Task.Run(() => Read(buffer.Span), cancellationToken));
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Write(buffer.Span);
+            return default;
+        }
+
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                // Only the outbound side. Completing the inbound buffer too would reject the
+                // peer's close_notify, which it writes while disposing.
+                _write.Complete();
+            }
+
+            base.Dispose(disposing);
         }
     }
 }

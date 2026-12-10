@@ -8,7 +8,11 @@ public sealed class TlsStreamOptions
     /// <summary>The ClientHello profile. The engine hello does not use it yet; <see cref="TlsStream.FingerprintFidelity"/> still reports it.</summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
-    /// <summary>When true, a transport end without <c>close_notify</c> throws. The default matches <c>SslStream</c> and also throws.</summary>
+    /// <summary>
+    /// When true, a transport end without <c>close_notify</c> throws. The default matches
+    /// <c>SslStream</c> after the handshake: a clean TCP close with no partial record returns zero.
+    /// A truncated record, or EOF before authentication, still throws.
+    /// </summary>
     public bool StrictCloseNotify { get; set; }
 
     /// <summary>Optional NSS key log. Leave null except while debugging.</summary>
@@ -59,6 +63,8 @@ public sealed class TlsStreamOptions
     internal bool SendOversizedEarlyData { get; set; }
 
     internal bool RequestClientCertificate { get; set; }
+
+    internal bool SuppressExtendedMasterSecret { get; set; }
 
     internal X509Certificate2Collection? ClientTrustAnchors { get; set; }
 }

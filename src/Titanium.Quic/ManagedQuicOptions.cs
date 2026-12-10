@@ -36,6 +36,12 @@ public sealed class ManagedQuicListenerOptions
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
+    /// When true on Linux, datagrams use <c>io_uring</c> after the probe accepts the kernel.
+    /// A miss uses the socket transport. Other operating systems ignore this switch.
+    /// </summary>
+    internal bool UseIoUring { get; set; }
+
+    /// <summary>
     /// When true, and <see cref="EarlyDataSession"/> is set, resumed connections may accept QUIC 0-RTT.
     /// Off by default. 0-RTT is not forward secret. A fingerprint profile on the accepted connection suppresses it.
     /// </summary>
@@ -79,14 +85,18 @@ public sealed class ManagedQuicClientConnectionOptions
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
-    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A connection
-    /// with a profile keeps the Chrome-compatible acknowledgement policy: one acknowledgement for every second ack-eliciting packet.
+    /// When true on Linux, datagrams use <c>io_uring</c> after the probe accepts the kernel.
+    /// A miss uses the socket transport. Other operating systems ignore this switch.
+    /// </summary>
+    internal bool UseIoUring { get; set; }
+
+    /// <summary>
+    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A profile keeps the default acknowledgement policy.
     /// </summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
     /// <summary>
-    /// The experiment switch for acknowledging every fourth in-order packet instead of every second. Off by default; measured,
-    /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
+    /// When set, in-order packets are acknowledged every fourth packet. Ignored when a fingerprint profile is set.
     /// </summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
 
@@ -170,14 +180,12 @@ public sealed class ManagedQuicServerConnectionOptions
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
-    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A connection
-    /// with a profile keeps the Chrome-compatible acknowledgement policy: one acknowledgement for every second ack-eliciting packet.
+    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A profile keeps the default acknowledgement policy.
     /// </summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
     /// <summary>
-    /// The experiment switch for acknowledging every fourth in-order packet instead of every second. Off by default; measured,
-    /// fingerprint-visible, not on by default. It takes effect only when <see cref="FingerprintProfile"/> is null.
+    /// When set, in-order packets are acknowledged every fourth packet. Ignored when a fingerprint profile is set.
     /// </summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; set; }
 

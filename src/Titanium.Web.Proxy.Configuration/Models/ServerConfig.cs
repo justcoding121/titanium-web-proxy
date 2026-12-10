@@ -44,14 +44,14 @@ public sealed class ServerConfig
     /// <summary>
     ///     When true, sets both <c>UseManagedTlsStack</c> and <c>UseManagedQuicStack</c>.
     ///     <see cref="ManagedTls"/> and <see cref="ManagedQuic"/> override this per protocol.
-    ///     Null leaves the library default, which is off.
+    ///     Null leaves the library default, which is on.
     /// </summary>
     public bool? ManagedStack { get; set; }
 
-    /// <summary>Overrides <see cref="ManagedStack"/> for TLS. Null inherits the umbrella, then the library default.</summary>
+    /// <summary>Overrides <see cref="ManagedStack"/> for TLS. Null inherits the umbrella, then the library default (on).</summary>
     public bool? ManagedTls { get; set; }
 
-    /// <summary>Overrides <see cref="ManagedStack"/> for QUIC. Null inherits the umbrella, then the library default.</summary>
+    /// <summary>Overrides <see cref="ManagedStack"/> for QUIC. Null inherits the umbrella, then the library default (on).</summary>
     public bool? ManagedQuic { get; set; }
 
     /// <summary>
@@ -60,6 +60,22 @@ public sealed class ServerConfig
     ///     <c>TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1</c> is the same switch for library callers.
     /// </summary>
     public bool? ManagedStackFipsOverride { get; set; }
+
+    /// <summary>
+    ///     Linux socket transport: Auto, Epoll, IoUring, or NetworkStream.
+    ///     Null leaves Auto. Other operating systems keep the socket stream.
+    /// </summary>
+    public string? LinuxTransport { get; set; }
+
+    /// <summary>
+    ///     <c>io_uring</c> reactor count, from 1 through 16. Null leaves 4, or <c>TITANIUM_IO_URING_SHARDS</c> when that is in range.
+    /// </summary>
+    public int? IoUringShards { get; set; }
+
+    /// <summary>
+    ///     <c>io_uring</c> buffer count, from 8 through 4096. Null leaves 256, or <c>TITANIUM_IO_URING_BUFFERS</c> when that is in range.
+    /// </summary>
+    public int? IoUringBuffers { get; set; }
 
     public bool? EnableRfc8441 { get; set; }
 
@@ -385,6 +401,8 @@ public sealed class LimitsConfig
     public int? MaxCachedConnectionsPerHost { get; set; }
 
     public int? MaxOriginHttp2ConnectionsPerAuthority { get; set; }
+
+    public int? MaxOriginQuicConnectionsPerAuthority { get; set; }
 
     public int? MaxCertificateCacheEntries { get; set; }
 

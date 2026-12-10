@@ -645,6 +645,20 @@ internal static partial class Http3OriginBridge
                 try { await originStream.DisposeAsync(); } catch { /* best effort */ }
             }
 
+            if (quicConn != null && !requestSent && QuicServerConnection.IsPeerStreamCreditFailure(ex))
+            {
+                // Stream credit is not a dead connection. Leave siblings and in-flight streams alone and
+                // ask the pool for a different member (it dials when this one is at the peer's limit).
+                quicConn.NotePeerStreamCreditExhausted();
+                await QuicConnectionPool.ReleaseAsync(quicConn);
+                quicConn = null;
+                if (staleConnectionRetries < QuicConnectionPool.MaxStaleConnectionRetries)
+                {
+                    staleConnectionRetries++;
+                    continue;
+                }
+            }
+
             if (quicConn != null)
             {
                 // Any exception while using the request stream makes the connection suspect.
@@ -1024,6 +1038,22 @@ internal static partial class Http3OriginBridge
                     if (originStream != null)
                     {
                         try { await originStream.DisposeAsync(); } catch { /* best effort */ }
+                    }
+
+                    if (quicConn != null && !requestSent && QuicServerConnection.IsPeerStreamCreditFailure(ex))
+                    {
+                        quicConn.NotePeerStreamCreditExhausted();
+                        await QuicConnectionPool.ReleaseAsync(quicConn);
+                        quicConn = null;
+                        if (staleConnectionRetries < QuicConnectionPool.MaxStaleConnectionRetries)
+                        {
+                            staleConnectionRetries++;
+                            requestSent = false;
+                            continue;
+                        }
+
+                        fwd.Response = MakeBadGatewayResponse(ex.Message);
+                        return false;
                     }
 
                     if (quicConn != null)

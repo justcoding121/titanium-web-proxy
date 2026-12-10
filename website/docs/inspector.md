@@ -13,7 +13,7 @@ Desktop debugger for HTTP and HTTPS traffic. Decrypt HTTPS (man-in-the-middle / 
 
 HTTPS stays encrypted (opaque tunnels) until **Decrypt HTTPS** is on.
 
-Inspector keeps the platform TLS and QUIC stacks. A later default that turns the managed stacks on waits on the throughput comparison against the platform stack. `TITANIUM_MANAGED_STACK=0` is the kill switch for that later default. The stacks are not a FIPS-validated module.
+Inspector uses the managed TLS and QUIC stacks by default. `TITANIUM_MANAGED_STACK=0` (or `false`) and FIPS mode keep the platform stacks and show the reason. Choosing the platform stacks in Advanced sets both flags off before the proxy starts. The stacks are not a FIPS-validated module. With the FIPS override, FIPS mode keeps the managed stacks on the FIPS-approved algorithm set.
 
 ### Bind address
 

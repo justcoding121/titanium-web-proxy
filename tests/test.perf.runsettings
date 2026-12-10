@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RunSettings>
+  <RunConfiguration>
+    <!-- The steady-state allocation guard counts the client and server threads. The code-coverage
+         collector instruments only the managed assembly and, on a 2-vCPU runner, moves the platform
+         arm's socket traffic off those threads, so the guard has to run without it. -->
+    <TestSessionTimeout>5400000</TestSessionTimeout>
+    <EnvironmentVariables>
+      <TITANIUM_SKIP_ROOT_STORE_UI>1</TITANIUM_SKIP_ROOT_STORE_UI>
+      <TITANIUM_NO_ELEVATE>1</TITANIUM_NO_ELEVATE>
+    </EnvironmentVariables>
+  </RunConfiguration>
+  <MSTest>
+    <TestTimeout>300000</TestTimeout>
+  </MSTest>
+</RunSettings>

@@ -28,6 +28,14 @@ internal enum TlsEngineState
     WaitFinished = 8,
     Connected = 9,
     Closed = 10,
+    WaitTls12Certificate = 15,
+    WaitTls12ServerKeyExchange = 16,
+    WaitTls12ServerHelloDone = 17,
+    WaitTls12ServerChangeCipherSpec = 18,
+    WaitTls12ServerFinished = 19,
+    WaitTls12ClientKeyExchange = 20,
+    WaitTls12ClientChangeCipherSpec = 21,
+    WaitTls12ClientFinished = 22,
 }
 
 internal enum TlsEventKind
@@ -259,6 +267,9 @@ internal sealed partial class TlsEngine : IDisposable
 
     internal bool SendKeyUpdate;
 
+    /// <summary>The peer sent <c>close_notify</c>. Reads end; this side may still write.</summary>
+    private bool _peerReadClosed;
+
     internal byte LastLocalAlert { get; private set; }
 
     /// <summary>QUIC carries handshake bytes without TLS records. Packet protection is outside this engine.</summary>
@@ -379,6 +390,16 @@ internal sealed partial class TlsEngine : IDisposable
 
             if (contentType == 20)
             {
+                if (TryConsumeTls12ChangeCipherSpec(recordLength, output))
+                {
+                    if (State == TlsEngineState.Closed)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
                 bool beforeHello = _role == TlsRole.Server && _firstHello is null;
                 bool accepted = !beforeHello &&
                     _pendingHandshake == 0 &&
@@ -394,7 +415,8 @@ internal sealed partial class TlsEngine : IDisposable
                 continue;
             }
 
-            if (contentType == 21)
+            bool tls12Ciphertext = _read is { IsTls12: true } && contentType is 21 or 22 or 23;
+            if (contentType == 21 && !tls12Ciphertext)
             {
                 if (_read != null)
                 {
@@ -416,12 +438,15 @@ internal sealed partial class TlsEngine : IDisposable
                 break;
             }
 
-            if (contentType == 22)
+            if (contentType == 22 && !tls12Ciphertext)
             {
                 if (_read != null)
                 {
                     Consume(recordLength);
-                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                    byte description = _negotiatedVersion == 0x0303 && State == TlsEngineState.Connected
+                        ? AlertNoRenegotiation
+                        : (byte)TlsRecordAlert.UnexpectedMessage;
+                    Fail(output, description);
                     break;
                 }
 
@@ -435,7 +460,7 @@ internal sealed partial class TlsEngine : IDisposable
                 continue;
             }
 
-            if (contentType == 23)
+            if (contentType == 23 || tls12Ciphertext)
             {
                 if (_read == null)
                 {
@@ -534,17 +559,15 @@ internal sealed partial class TlsEngine : IDisposable
                         break;
                     }
 
-                    byte description = _stash[TlsRecordProtector.HeaderLength + 1];
+                    byte description = _stash[result.ContentOffset + 1];
                     Consume(recordLength);
-                    output.AddEvent(TlsEventKind.PeerAlert, description);
-                    State = TlsEngineState.Closed;
-                    _paused = false;
+                    NoteCloseNotify(description, output);
                     break;
                 }
 
                 if (result.ContentType == 22)
                 {
-                    bool ok = AppendHandshake(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength), output) && DrainHandshake(output);
+                    bool ok = AppendHandshake(_stash.AsSpan(result.ContentOffset, result.ContentLength), output) && DrainHandshake(output);
                     Consume(recordLength);
                     if (!ok || _paused || State == TlsEngineState.Closed)
                     {
@@ -566,7 +589,7 @@ internal sealed partial class TlsEngine : IDisposable
                     _earlyReceived += result.ContentLength;
                     if (result.ContentLength > 0)
                     {
-                        AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                        AppendPlaintext(_stash.AsSpan(result.ContentOffset, result.ContentLength));
                         _keepRecordBuffer = true;
                     }
 
@@ -581,7 +604,7 @@ internal sealed partial class TlsEngine : IDisposable
                     break;
                 }
 
-                AppendPlaintext(_stash.AsSpan(TlsRecordProtector.HeaderLength, result.ContentLength));
+                AppendPlaintext(_stash.AsSpan(result.ContentOffset, result.ContentLength));
                 _keepRecordBuffer = true;
                 Consume(recordLength);
                 if (result.ContentLength > 0)
@@ -643,6 +666,13 @@ internal sealed partial class TlsEngine : IDisposable
         if (State == TlsEngineState.WaitClientCertificateDecision)
         {
             State = TlsEngineState.WaitClientCertificateVerify;
+            DrainHandshake(output);
+            return;
+        }
+
+        if (_tls12Handshake && State == TlsEngineState.WaitCertificateDecision)
+        {
+            State = TlsEngineState.WaitTls12ServerKeyExchange;
             DrainHandshake(output);
             return;
         }
@@ -718,6 +748,7 @@ internal sealed partial class TlsEngine : IDisposable
         _schedule = null;
         _transcript?.Dispose();
         _transcript = null;
+        ReleaseTls12Material();
     }
 
     private void ReleaseFlightWriters()
@@ -881,6 +912,12 @@ internal sealed partial class TlsEngine : IDisposable
                 _pendingHandshake = 0;
             }
 
+            if (State == TlsEngineState.Connected && _negotiatedVersion == 0x0303 && type is HandshakeType.HelloRequest or HandshakeType.ClientHello)
+            {
+                Fail(output, AlertNoRenegotiation);
+                return false;
+            }
+
             if (!Accepts(type))
             {
                 Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
@@ -919,7 +956,12 @@ internal sealed partial class TlsEngine : IDisposable
                 TlsEngineState.WaitCertificate => type == HandshakeType.Certificate,
                 TlsEngineState.WaitCertificateVerify => type == HandshakeType.CertificateVerify,
                 TlsEngineState.WaitFinished => type == HandshakeType.Finished,
-                TlsEngineState.Connected => type is HandshakeType.NewSessionTicket or HandshakeType.KeyUpdate,
+                TlsEngineState.WaitTls12Certificate => type == HandshakeType.Certificate,
+                TlsEngineState.WaitTls12ServerKeyExchange => type is HandshakeType.CertificateStatus or HandshakeType.ServerKeyExchange,
+                TlsEngineState.WaitTls12ServerHelloDone => type is HandshakeType.CertificateRequest or HandshakeType.ServerHelloDone,
+                TlsEngineState.WaitTls12ServerChangeCipherSpec => type == HandshakeType.NewSessionTicket,
+                TlsEngineState.WaitTls12ServerFinished => type == HandshakeType.Finished,
+                TlsEngineState.Connected => _negotiatedVersion != 0x0303 && type is HandshakeType.NewSessionTicket or HandshakeType.KeyUpdate,
                 _ => false,
             };
         }
@@ -930,7 +972,9 @@ internal sealed partial class TlsEngine : IDisposable
             TlsEngineState.WaitClientCertificate => type == HandshakeType.Certificate,
             TlsEngineState.WaitClientCertificateVerify => type == HandshakeType.CertificateVerify,
             TlsEngineState.WaitFinished => type == HandshakeType.Finished || (_acceptEarly && type == HandshakeType.EndOfEarlyData),
-            TlsEngineState.Connected => type == HandshakeType.KeyUpdate,
+            TlsEngineState.WaitTls12ClientKeyExchange => type == HandshakeType.ClientKeyExchange,
+            TlsEngineState.WaitTls12ClientFinished => type == HandshakeType.Finished,
+            TlsEngineState.Connected => _negotiatedVersion != 0x0303 && type == HandshakeType.KeyUpdate,
             _ => false,
         };
     }
@@ -972,6 +1016,19 @@ internal sealed partial class TlsEngine : IDisposable
         }
 
         DrainHandshake(output);
+    }
+
+    private void NoteCloseNotify(byte description, TlsOutput output)
+    {
+        output.AddEvent(TlsEventKind.PeerAlert, description);
+        _paused = false;
+        if (description == 0 && State == TlsEngineState.Connected)
+        {
+            // The peer will not send more. This side can still write the reply.
+            _peerReadClosed = true;
+        }
+
+        State = TlsEngineState.Closed;
     }
 
     private void Fail(TlsOutput output, byte description)

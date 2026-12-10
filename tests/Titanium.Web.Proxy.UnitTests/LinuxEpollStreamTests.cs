@@ -1,0 +1,631 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Network.Tcp;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+[DoNotParallelize]
+public sealed class LinuxEpollStreamTests
+{
+    [TestMethod]
+    public void UdpOffload_DoesNotReferenceHigherLayers()
+    {
+        var names = typeof(LinuxEpollEngine).Assembly.GetReferencedAssemblies().Select(static item => item.Name).ToArray();
+        CollectionAssert.DoesNotContain(names, "Titanium.Tls");
+        CollectionAssert.DoesNotContain(names, "Titanium.Quic");
+        CollectionAssert.DoesNotContain(names, "Titanium.Web.Proxy");
+    }
+
+    /// <summary>
+    ///     The record layout the reactor hands to <c>epoll_wait</c>. Linux declares <c>struct epoll_event</c> with
+    ///     <c>EPOLL_PACKED</c> only on x86_64 (12 bytes, <c>data</c> at 4); every other architecture keeps natural
+    ///     alignment (16 bytes, <c>data</c> at 8). Reading the wrong stride scrambles every entry after the first.
+    /// </summary>
+    [TestMethod]
+    public void EpollEventRecord_MatchesTheKernelAbi()
+    {
+        bool x64 = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                   == System.Runtime.InteropServices.Architecture.X64;
+        Assert.AreEqual(x64 ? 12 : 16, LinuxEpollNative.EventStride);
+        Assert.AreEqual(x64 ? 4 : 8, LinuxEpollNative.DataOffset);
+
+        // The two layouts Linux can produce, laid out by the same rules the header uses.
+        Assert.AreEqual(12, Marshal.SizeOf<PackedEventRecord>());
+        Assert.AreEqual(4, (int)Marshal.OffsetOf<PackedEventRecord>(nameof(PackedEventRecord.Data)));
+        Assert.AreEqual(16, Marshal.SizeOf<AlignedEventRecord>());
+        Assert.AreEqual(8, (int)Marshal.OffsetOf<AlignedEventRecord>(nameof(AlignedEventRecord.Data)));
+
+        // The stride in use must be the one the kernel on this architecture actually produces.
+        Assert.AreEqual(
+            x64 ? Marshal.SizeOf<PackedEventRecord>() : Marshal.SizeOf<AlignedEventRecord>(),
+            LinuxEpollNative.EventStride);
+        Assert.AreEqual(
+            x64 ? (int)Marshal.OffsetOf<PackedEventRecord>(nameof(PackedEventRecord.Data))
+                : (int)Marshal.OffsetOf<AlignedEventRecord>(nameof(AlignedEventRecord.Data)),
+            LinuxEpollNative.DataOffset);
+    }
+
+    [TestMethod]
+    public void EpollEventRecord_WritesAndReadsBackAtTheDeclaredStride()
+    {
+        const uint events = LinuxEpollNative.EpollIn | LinuxEpollNative.EpollEt;
+        const ulong data = 0x0000_0002_0000_0009UL;
+        Span<byte> slot = stackalloc byte[LinuxEpollNative.EventStride];
+        LinuxEpollNative.WriteEvent(slot, events, data);
+        Assert.AreEqual(events, LinuxEpollNative.ReadEvents(slot));
+        Assert.AreEqual(data, LinuxEpollNative.ReadData(slot));
+    }
+
+    [TestMethod]
+    public void EpollEventRecord_ConsecutiveEntriesDoNotOverlap()
+    {
+        // A 16-byte stride over 12-byte records makes entry N+1 start inside entry N.
+        byte[] buffer = new byte[LinuxEpollNative.EventStride * 4];
+        for (int i = 0; i < 4; i++)
+        {
+            LinuxEpollNative.WriteEvent(
+                buffer.AsSpan(i * LinuxEpollNative.EventStride), (uint)(0x10 + i), (ulong)(0x1000 + i));
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            ReadOnlySpan<byte> slot = buffer.AsSpan(i * LinuxEpollNative.EventStride);
+            Assert.AreEqual((uint)(0x10 + i), LinuxEpollNative.ReadEvents(slot), "events " + i);
+            Assert.AreEqual((ulong)(0x1000 + i), LinuxEpollNative.ReadData(slot), "data " + i);
+        }
+    }
+
+    /// <summary>x86_64: <c>__attribute__((packed))</c>, so 12 bytes with <c>data</c> at offset 4.</summary>
+    [System.Runtime.InteropServices.StructLayout(
+        System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 1)]
+    private struct PackedEventRecord
+    {
+        public uint Events;
+        public ulong Data;
+    }
+
+    /// <summary>arm64 and the rest: natural alignment, so 16 bytes with <c>data</c> at offset 8.</summary>
+    [System.Runtime.InteropServices.StructLayout(
+        System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct AlignedEventRecord
+    {
+        public uint Events;
+        public ulong Data;
+    }
+
+    [TestMethod]
+    public void Factory_UsesNetworkStreamOffLinux()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The off-Linux transport is covered on Windows and macOS.");
+            return;
+        }
+
+        var (client, server) = Pair();
+        using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        server.Dispose();
+        Assert.IsInstanceOfType(stream, typeof(NetworkStream));
+        Assert.IsFalse(stream is ISyscallTransport);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void Factory_OnLinux_ReturnsEpollStream()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        server.Dispose();
+        if (LinuxIoUringEngine.IsSelected)
+        {
+            Assert.IsInstanceOfType(stream, typeof(LinuxIoUringStream));
+        }
+        else
+        {
+            Assert.IsInstanceOfType(stream, typeof(LinuxEpollStream));
+        }
+
+        Assert.IsInstanceOfType(stream, typeof(ISyscallTransport));
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void KillSwitchProbe_ReturnsNetworkStream()
+    {
+        RequireLinux();
+        if (!string.Equals(Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL"), "0", StringComparison.Ordinal))
+        {
+            Assert.Inconclusive("Runs in a fresh process with the kill switch set.");
+            return;
+        }
+
+        var (client, server) = Pair();
+        using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        server.Dispose();
+        Assert.IsInstanceOfType(stream, typeof(NetworkStream));
+    }
+
+    [TestMethod]
+    [Timeout(120000)]
+    public void KillSwitch_LatchesOffAndFallsBackToNetworkStream()
+    {
+        RequireLinux();
+        Assert.IsTrue(LinuxEpollEngine.EnabledFor(null));
+        Assert.IsTrue(LinuxEpollEngine.EnabledFor("1"));
+        Assert.IsFalse(LinuxEpollEngine.EnabledFor("0"));
+        Assert.IsTrue(LinuxEpollEngine.IsEnabled);
+
+        string assemblyDir = Path.GetDirectoryName(typeof(LinuxEpollStreamTests).Assembly.Location)!;
+        string project = Path.GetFullPath(Path.Combine(assemblyDir, "..", "..", "..", "Titanium.Web.Proxy.UnitTests.csproj"));
+        var start = new ProcessStartInfo
+        {
+            FileName = FindDotNet(),
+            Arguments = "test \"" + project + "\" -c Release --no-build --nologo --filter FullyQualifiedName~KillSwitchProbe_ReturnsNetworkStream",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        start.Environment["TITANIUM_LINUX_EPOLL"] = "0";
+        start.Environment["TITANIUM_IO_URING"] = "0";
+        using var process = Process.Start(start)!;
+        string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.AreEqual(0, process.ExitCode, output);
+        Assert.IsTrue(LinuxEpollEngine.IsEnabled);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task KeepAliveRequestResponse()
+    {
+        RequireLinux();
+        await WarmAsync();
+        long modifies = LinuxEpollEngine.ModifyCount;
+        long adds = LinuxEpollEngine.AddCount;
+        await using var pair = await OpenAsync();
+        byte[] request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"u8.ToArray();
+        byte[] response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        for (int i = 0; i < 20; i++)
+        {
+            await pair.Client.WriteAsync(request);
+            await ReadExactly(pair.Server, request.Length);
+            await pair.Server.WriteAsync(response);
+            byte[] got = await ReadExactly(pair.Client, response.Length);
+            CollectionAssert.AreEqual(response, got);
+        }
+
+        Assert.AreEqual(modifies, LinuxEpollEngine.ModifyCount);
+        Assert.AreEqual(adds + 2, LinuxEpollEngine.AddCount);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task StreamingTwoMegabytesFullAndPartialBuffers()
+    {
+        RequireLinux();
+        byte[] payload = new byte[2 * 1024 * 1024];
+        Random.Shared.NextBytes(payload);
+        await using (var pair = await OpenAsync())
+        {
+            await pair.Server.WriteAsync(payload);
+            byte[] got = await ReadExactly(pair.Client, payload.Length, 64 * 1024);
+            CollectionAssert.AreEqual(payload, got);
+        }
+
+        await using (var pair = await OpenAsync())
+        {
+            await pair.Server.WriteAsync(payload);
+            byte[] got = await ReadExactly(pair.Client, payload.Length, 100);
+            CollectionAssert.AreEqual(payload, got);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ShortReadWaitsForTheNextEdge()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        await pair.Server.WriteAsync(new byte[] { 1, 2, 3, 4, 5 });
+        byte[] first = new byte[4096];
+        int firstCount = await pair.Client.ReadAsync(first);
+        Assert.AreEqual(5, firstCount);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5 }, first[..5]);
+        byte[] second = new byte[16];
+        Task<int> pending = pair.Client.ReadAsync(second).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted);
+        await pair.Server.WriteAsync(new byte[] { 9 });
+        int n = await pending;
+        Assert.AreEqual(1, n);
+        Assert.AreEqual(9, second[0]);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ShortReadThenPeerCloseReturnsEof()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        await pair.Server.WriteAsync(new byte[] { 1, 2, 3, 4, 5 });
+        pair.ServerSocket.Shutdown(SocketShutdown.Send);
+        byte[] first = new byte[4096];
+        int firstCount = await pair.Client.ReadAsync(first);
+        Assert.AreEqual(5, firstCount);
+        byte[] second = new byte[16];
+        Task<int> pending = pair.Client.ReadAsync(second).AsTask();
+        Task finished = await Task.WhenAny(pending, Task.Delay(2000));
+        Assert.AreSame(pending, finished);
+        Assert.AreEqual(0, await pending);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task BidirectionalConcurrentEcho()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        await Task.WhenAll(Echo(pair.Client, pair.Server, 1), Echo(pair.Server, pair.Client, 2));
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task CancellationDuringReadCompletes()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        using var cancel = new CancellationTokenSource();
+        Task<int> pending = pair.Client.ReadAsync(new byte[32], cancel.Token).AsTask();
+        await Task.Delay(40);
+        cancel.Cancel();
+        Task finished = await Task.WhenAny(pending, Task.Delay(3000));
+        Assert.AreSame(pending, finished);
+        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await pending);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task DisposeDuringReadReleasesDescriptors()
+    {
+        RequireLinux();
+        await WarmAsync();
+        int before = StableFdCount();
+        var (client, server) = Pair();
+        var stream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        Task<int> pending = stream.ReadAsync(new byte[32]).AsTask();
+        await Task.Delay(40);
+        stream.Dispose();
+        server.Dispose();
+        Task finished = await Task.WhenAny(pending, Task.Delay(3000));
+        Assert.AreSame(pending, finished);
+        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await pending);
+        Assert.AreEqual(0, StableFdCount() - before);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task DisposeAsyncDuringReadReleasesDescriptors()
+    {
+        RequireLinux();
+        await WarmAsync();
+        int before = StableFdCount();
+        var (client, server) = Pair();
+        var stream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        Task<int> pending = stream.ReadAsync(new byte[32]).AsTask();
+        await Task.Delay(40);
+        await stream.DisposeAsync();
+        server.Dispose();
+        Task finished = await Task.WhenAny(pending, Task.Delay(3000));
+        Assert.AreSame(pending, finished);
+        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await pending);
+        Assert.AreEqual(0, StableFdCount() - before);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void SyncReadAndWriteHonorTimeout()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using var clientStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        using var serverStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(server, ownsSocket: true);
+        byte[] payload = [7, 8, 9, 10];
+        clientStream.Write(payload);
+        byte[] got = new byte[payload.Length];
+        ReadExactlySync(serverStream, got);
+        CollectionAssert.AreEqual(payload, got);
+
+        serverStream.ReadTimeout = 200;
+        IOException error = Assert.ThrowsException<IOException>(() => serverStream.Read(new byte[8]));
+        Assert.IsInstanceOfType(error.InnerException, typeof(SocketException));
+        Assert.AreEqual(SocketError.TimedOut, ((SocketException)error.InnerException).SocketErrorCode);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void AFullSendBufferParksTheWriteUntilThePeerReads()
+    {
+        RequireLinux();
+        if (LinuxIoUringProbe.IsEnvRequested())
+        {
+            Assert.Inconclusive("This test uses the epoll stream.");
+            return;
+        }
+
+        (Socket clientSocket, Socket serverSocket) = Pair();
+        clientSocket.SendBufferSize = 1024;
+        serverSocket.ReceiveBufferSize = 1024;
+        using var client = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(clientSocket, ownsSocket: true);
+        using var server = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(serverSocket, ownsSocket: true);
+        byte[] payload = new byte[256 * 1024];
+        payload[1] = 3;
+        Task write = Task.Run(() => client.Write(payload));
+        byte[] got = new byte[payload.Length];
+        int filled = 0;
+        while (filled < got.Length)
+        {
+            int read = server.Read(got, filled, Math.Min(4096, got.Length - filled));
+            if (read == 0)
+            {
+                break;
+            }
+
+            filled += read;
+        }
+
+        Assert.IsTrue(write.Wait(TimeSpan.FromSeconds(10)));
+        Assert.AreEqual(payload.Length, filled);
+        Assert.AreEqual(3, got[1]);
+        client.Write(ReadOnlySpan<byte>.Empty);
+        serverSocket.Shutdown(SocketShutdown.Send);
+        Assert.AreEqual(0, client.Read(new byte[4]));
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task EmptyReadAndWriteAndEof()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        Assert.AreEqual(0, await pair.Client.ReadAsync(Memory<byte>.Empty));
+        await pair.Client.WriteAsync(ReadOnlyMemory<byte>.Empty);
+        pair.ServerSocket.Shutdown(SocketShutdown.Send);
+        byte[] buffer = new byte[8];
+        Assert.AreEqual(0, await pair.Client.ReadAsync(buffer));
+        Assert.AreEqual(0, await pair.Client.ReadAsync(buffer));
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ConcurrentConnectionsRoundTrip()
+    {
+        RequireLinux();
+        const int connections = 32;
+        Task[] work = new Task[connections];
+        for (int i = 0; i < connections; i++)
+        {
+            byte marker = (byte)(i + 1);
+            work[i] = RoundTrip(marker);
+        }
+
+        await Task.WhenAll(work);
+    }
+
+    private static async Task RoundTrip(byte marker)
+    {
+        await using var pair = await OpenAsync();
+        for (int i = 0; i < 20; i++)
+        {
+            byte[] message = new byte[1024];
+            Array.Fill(message, marker);
+            await pair.Client.WriteAsync(message);
+            byte[] got = await ReadExactly(pair.Server, message.Length);
+            CollectionAssert.AreEqual(message, got);
+        }
+    }
+
+    private static async Task Echo(Stream from, Stream to, byte marker)
+    {
+        byte[] message = new byte[8192];
+        Array.Fill(message, marker);
+        Task write = from.WriteAsync(message).AsTask();
+        byte[] got = await ReadExactly(to, message.Length);
+        await write;
+        CollectionAssert.AreEqual(message, got);
+    }
+
+    private static async Task WarmAsync()
+    {
+        await using var pair = await OpenAsync();
+        await pair.Client.WriteAsync(new byte[] { 1 });
+        await ReadExactly(pair.Server, 1);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void SyncSurfaceAndADisposedSocketFallBack()
+    {
+        RequireLinux();
+        (Socket client, Socket server) = Pair();
+        using (server)
+        using (var stream = new LinuxEpollStream(client, ownsSocket: false))
+        {
+            Assert.IsTrue(stream.CanRead);
+            Assert.IsTrue(stream.CanWrite);
+            Assert.IsFalse(stream.CanSeek);
+            Assert.IsTrue(stream.CanTimeout);
+            Assert.ThrowsException<NotSupportedException>(() => _ = stream.Length);
+            Assert.ThrowsException<NotSupportedException>(() => _ = stream.Position);
+            Assert.ThrowsException<NotSupportedException>(() => stream.Position = 1);
+            Assert.ThrowsException<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
+            Assert.ThrowsException<NotSupportedException>(() => stream.SetLength(1));
+            stream.Flush();
+            stream.FlushAsync().GetAwaiter().GetResult();
+            stream.ReadTimeout = 2000;
+            stream.WriteTimeout = 2000;
+            Assert.AreEqual(2000, stream.ReadTimeout);
+            Assert.AreEqual(2000, stream.WriteTimeout);
+            Assert.AreEqual(0, stream.Read(Array.Empty<byte>(), 0, 0));
+            stream.Write(Array.Empty<byte>(), 0, 0);
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            Assert.IsTrue(stream.ReadAsync(new byte[1], 0, 1, canceled.Token).IsCanceled);
+            Assert.IsTrue(stream.WriteAsync(new byte[1], 0, 1, canceled.Token).IsCanceled);
+            Assert.IsTrue(stream.FlushAsync(canceled.Token).IsCanceled);
+            server.Send(new byte[] { 6 });
+            var got = new byte[1];
+            Assert.AreEqual(1, stream.Read(got, 0, 1));
+            Assert.AreEqual(6, got[0]);
+            stream.Write(new byte[] { 8 }, 0, 1);
+            Assert.AreEqual(1, server.Receive(got));
+            Assert.AreEqual(8, got[0]);
+            stream.ShutdownSend();
+            stream.Dispose();
+            stream.Dispose();
+            Assert.IsFalse(stream.CanRead);
+            Assert.ThrowsException<ObjectDisposedException>(() => stream.Read(got, 0, 1));
+            Assert.ThrowsException<ObjectDisposedException>(() => stream.Write(got, 0, 1));
+            Assert.ThrowsException<ObjectDisposedException>(() => _ = stream.ReadTimeout);
+            Assert.ThrowsException<ObjectDisposedException>(() => stream.ShutdownSend());
+        }
+
+        client.Dispose();
+        var closed = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        closed.Dispose();
+        using var fallen = new LinuxEpollStream(closed, ownsSocket: false);
+        Assert.ThrowsException<IOException>(() => fallen.Read(new byte[1], 0, 1));
+    }
+
+    private static async Task<Connected> OpenAsync()
+    {
+        var (client, server) = Pair();
+        var clientStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        var serverStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(server, ownsSocket: true);
+        await Task.Yield();
+        return new Connected(clientStream, serverStream, server);
+    }
+
+    private static async Task<byte[]> ReadExactly(Stream stream, int length, int chunk = 0)
+    {
+        byte[] buffer = new byte[length];
+        int offset = 0;
+        while (offset < length)
+        {
+            int size = chunk <= 0 ? length - offset : Math.Min(chunk, length - offset);
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, size));
+            if (read == 0)
+            {
+                throw new IOException("The peer closed the socket before the expected bytes arrived.");
+            }
+
+            offset += read;
+        }
+
+        return buffer;
+    }
+
+    private static void ReadExactlySync(Stream stream, Span<byte> buffer)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int read = stream.Read(buffer[offset..]);
+            if (read == 0)
+            {
+                throw new IOException("The peer closed the socket before the expected bytes arrived.");
+            }
+
+            offset += read;
+        }
+    }
+
+    private static (Socket Client, Socket Server) Pair()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(64);
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.Connect((IPEndPoint)listener.LocalEndPoint!);
+        Socket server = listener.Accept();
+        client.NoDelay = true;
+        server.NoDelay = true;
+        return (client, server);
+    }
+
+    private static int StableFdCount()
+    {
+        int first = CountFds();
+        int second = CountFds();
+        return Math.Min(first, second);
+    }
+
+    private static int CountFds()
+    {
+        int count = 0;
+        foreach (string _ in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private static string FindDotNet()
+    {
+        string file = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        string? root = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        if (!string.IsNullOrEmpty(root))
+        {
+            string rooted = Path.Combine(root, file);
+            if (File.Exists(rooted))
+            {
+                return rooted;
+            }
+        }
+
+        string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", file);
+        return File.Exists(local) ? local : file;
+    }
+
+    private static void RequireLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Linux epoll transport is exercised on Linux.");
+        }
+    }
+
+    private sealed class Connected : IAsyncDisposable
+    {
+        internal Connected(LinuxEpollStream client, LinuxEpollStream server, Socket serverSocket)
+        {
+            Client = client;
+            Server = server;
+            ServerSocket = serverSocket;
+        }
+
+        internal LinuxEpollStream Client { get; }
+
+        internal LinuxEpollStream Server { get; }
+
+        internal Socket ServerSocket { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Client.DisposeAsync();
+            await Server.DisposeAsync();
+        }
+    }
+}

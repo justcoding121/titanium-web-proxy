@@ -130,6 +130,18 @@ for path in sorted(root.glob("*.yml")):
         & $psRunner -NoProfile -File tools/test-hygiene/Find-PollingLoops.ps1 -SelfTest
         Write-Check 'Find-PollingLoops -SelfTest' ($LASTEXITCODE -eq 0)
     }
+    if (Test-Path 'tools/test-hygiene/Repair-DynamicCoverageXml.ps1') {
+        & $psRunner -NoProfile -File tools/test-hygiene/Repair-DynamicCoverageXml.ps1 -SelfTest
+        Write-Check 'Repair-DynamicCoverageXml -SelfTest' ($LASTEXITCODE -eq 0)
+    }
+    if (Test-Path 'tools/test-hygiene/Show-FileCoverage.ps1') {
+        & $psRunner -NoProfile -File tools/test-hygiene/Show-FileCoverage.ps1 -SelfTest
+        Write-Check 'Show-FileCoverage -SelfTest' ($LASTEXITCODE -eq 0)
+    }
+    if (Test-Path 'tools/test-hygiene/Assert-DiffCoverage.ps1') {
+        & $psRunner -NoProfile -File tools/test-hygiene/Assert-DiffCoverage.ps1 -SelfTest
+        Write-Check 'Assert-DiffCoverage -SelfTest' ($LASTEXITCODE -eq 0)
+    }
         if (Test-Path 'tools/ci/assert-release-assets.ps1') {
             & $psRunner -NoProfile -File tools/ci/assert-release-assets.ps1 -SelfTest
             Write-Check 'assert-release-assets -SelfTest' ($LASTEXITCODE -eq 0)

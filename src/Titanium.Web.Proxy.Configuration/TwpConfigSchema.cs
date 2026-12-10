@@ -110,6 +110,17 @@ public static class TwpConfigSchema
     {
         switch (key)
         {
+            case "ServerConfig.LinuxTransport":
+                schema["enum"] = new JsonArray { "Auto", "Epoll", "IoUring", "NetworkStream" };
+                break;
+            case "ServerConfig.IoUringShards":
+                schema[MinimumKey] = 1;
+                schema[MaximumKey] = 16;
+                break;
+            case "ServerConfig.IoUringBuffers":
+                schema[MinimumKey] = 8;
+                schema[MaximumKey] = 4096;
+                break;
             case "ClusterHttpClientConfig.MaxConnectionsPerServer":
                 schema["description"] =
                     "Hard cap on open upstream connections per destination, including idle pooled sockets. Waiters time out after the connect timeout with 503 and Retry-After.";

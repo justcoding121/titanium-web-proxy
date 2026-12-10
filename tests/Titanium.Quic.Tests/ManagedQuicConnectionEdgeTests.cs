@@ -51,7 +51,7 @@ public sealed class ManagedQuicConnectionEdgeTests
             RemoteEndPoint = listener.LocalEndPoint,
             LocalEndPoint = new IPEndPoint(IPAddress.Loopback, localPort),
             HandshakeTimeout = TimeSpan.Zero,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = string.Empty },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = string.Empty, RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         Assert.AreEqual(localPort, client.LocalEndPoint.Port);
         await using ManagedQuicConnection server = await accepted;
@@ -131,7 +131,7 @@ public sealed class ManagedQuicConnectionEdgeTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -197,7 +197,7 @@ public sealed class ManagedQuicConnectionEdgeTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         Assert.AreEqual("example.test", serverName);

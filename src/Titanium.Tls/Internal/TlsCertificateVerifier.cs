@@ -12,6 +12,7 @@ internal static class TlsCertificateVerifier
     private const int MinimumRsaBits = 2048;
     private const string P256 = "1.2.840.10045.3.1.7";
     private const string P384 = "1.3.132.0.34";
+    private const string P521 = "1.3.132.0.35";
     private const string RsaPss = "1.2.840.113549.1.1.10";
 
     internal static bool Verify(X509Certificate2 certificate, ushort scheme, ReadOnlySpan<byte> content, ReadOnlySpan<byte> signature)
@@ -64,5 +65,71 @@ internal static class TlsCertificateVerifier
         }
 
         return key.VerifyData(content, signature, hash, RSASignaturePadding.Pss);
+    }
+
+    /// <summary>
+    /// Verifies a TLS 1.2 ServerKeyExchange signature over <c>client_random || server_random || ServerECDHParams</c>.
+    /// The scheme family must match both the leaf key and the cipher's authentication family.
+    /// </summary>
+    internal static bool VerifyTls12(X509Certificate2 certificate, ushort scheme, bool ecdsaSuite, ReadOnlySpan<byte> content, ReadOnlySpan<byte> signature)
+    {
+        ArgumentNullException.ThrowIfNull(certificate);
+        if (signature.IsEmpty)
+        {
+            return false;
+        }
+
+        try
+        {
+            bool ecdsaScheme = scheme is 0x0403 or 0x0503 or 0x0603;
+            bool rsaScheme = scheme is 0x0804 or 0x0805 or 0x0806 or 0x0401 or 0x0501 or 0x0601;
+            if (ecdsaScheme != ecdsaSuite || ecdsaScheme == rsaScheme)
+            {
+                return false;
+            }
+
+            if (ecdsaScheme)
+            {
+                return scheme switch
+                {
+                    0x0403 => VerifyEcdsa(certificate, content, signature, HashAlgorithmName.SHA256, P256),
+                    0x0503 => VerifyEcdsa(certificate, content, signature, HashAlgorithmName.SHA384, P384),
+                    _ => VerifyEcdsa(certificate, content, signature, HashAlgorithmName.SHA512, P521),
+                };
+            }
+
+            using RSA? key = certificate.GetRSAPublicKey();
+            if (key is null || key.KeySize < MinimumRsaBits)
+            {
+                return false;
+            }
+
+            bool pssKey = string.Equals(certificate.PublicKey.Oid.Value, RsaPss, StringComparison.Ordinal);
+            HashAlgorithmName hash = scheme is 0x0804 or 0x0401
+                ? HashAlgorithmName.SHA256
+                : scheme is 0x0805 or 0x0501
+                    ? HashAlgorithmName.SHA384
+                    : HashAlgorithmName.SHA512;
+            if (scheme is 0x0804 or 0x0805 or 0x0806)
+            {
+                if (pssKey)
+                {
+                    return false;
+                }
+
+                return key.VerifyData(content, signature, hash, RSASignaturePadding.Pss);
+            }
+
+            if (pssKey)
+            {
+                return false;
+            }
+
+            return key.VerifyData(content, signature, hash, RSASignaturePadding.Pkcs1);
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
     }
 }

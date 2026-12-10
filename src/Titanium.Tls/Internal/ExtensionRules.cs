@@ -96,6 +96,15 @@ internal static class ExtensionRules
                 ExtensionType.EncryptedClientHello or
                 ExtensionType.RenegotiationInfo,
             HandshakeMessageKind.ServerHello => type is ExtensionType.PreSharedKey or ExtensionType.SupportedVersions or ExtensionType.KeyShare,
+            HandshakeMessageKind.ServerHelloTls12 => type is
+                ExtensionType.ServerName or
+                ExtensionType.StatusRequest or
+                ExtensionType.EcPointFormats or
+                ExtensionType.ApplicationLayerProtocolNegotiation or
+                ExtensionType.ExtendedMasterSecret or
+                ExtensionType.SessionTicket or
+                ExtensionType.SupportedVersions or
+                ExtensionType.RenegotiationInfo,
             HandshakeMessageKind.HelloRetryRequest => type is ExtensionType.SupportedVersions or ExtensionType.Cookie or ExtensionType.KeyShare,
             HandshakeMessageKind.EncryptedExtensions => type is
                 ExtensionType.ServerName or

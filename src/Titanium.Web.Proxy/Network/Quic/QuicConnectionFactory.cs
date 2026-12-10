@@ -166,6 +166,7 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
             MaxInboundUnidirectionalStreams = clientOptions.MaxInboundUnidirectionalStreams,
         };
         ManagedQuicClientConnectionOptions managedOptions = QuicClientOptionsAdapter.ToManaged(translated);
+        managedOptions.UseIoUring = _proxyServer.ResolveQuicUseIoUring();
         if (_proxyServer.AllowManagedStackUnderFips)
         {
             managedOptions.AllowManagedStackUnderFips = true;

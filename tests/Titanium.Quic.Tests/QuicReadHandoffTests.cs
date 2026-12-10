@@ -247,16 +247,54 @@ public sealed class QuicReadHandoffTests
         Assert.AreEqual(1, await inbound.ReadAsync(new byte[4], cancel.Token));
 
         ValueTask<int> parked = outbound.ReadAsync(new byte[SmallReadBytes], cancel.Token);
-        Assert.IsFalse(parked.IsCompleted);
+        Assert.IsFalse(parked.IsCompleted, "the read must park: the peer has sent no byte of its own");
 
         outbound.Abort(QuicAbortDirection.Read, 9);
-        await Assert.ThrowsExactlyAsync<QuicException>(async () => await parked);
+        QuicException abortedRead = await Assert.ThrowsExactlyAsync<QuicException>(async () => await parked);
+        Assert.AreEqual(9, abortedRead.ApplicationErrorCode);
 
-        // A read after the abort reports the abort again, whatever the peer did with the stream in the meantime.
-        await inbound.WriteAsync(new byte[] { 0x44 }, completeWrites: true, cancel.Token);
+        // The local read fails as soon as the abort flag is published. STOP_SENDING still has to reach the peer
+        // before its send side is closed (RFC 9000 section 3.5). A write that races ahead of that frame is accepted.
+        while (!inbound.PeerStoppedSending)
+        {
+            await Task.Delay(1, cancel.Token);
+        }
+
+        QuicException rejected = await Assert.ThrowsExactlyAsync<QuicException>(async () =>
+            await inbound.WriteAsync(new byte[] { 0x44 }, completeWrites: true, cancel.Token));
+        Assert.AreEqual(9, rejected.ApplicationErrorCode);
         QuicException after = await Assert.ThrowsExactlyAsync<QuicException>(
             async () => _ = await outbound.ReadAsync(new byte[SmallReadBytes], cancel.Token));
         Assert.AreEqual(9, after.ApplicationErrorCode);
+        await outbound.DisposeAsync();
+        await inbound.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ABulkReadAbortWhileParkedReportsTheAbortInsteadOfBytes()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using X509Certificate2 certificate = Certificate();
+        await using ManagedQuicListener listener = await Listen(certificate, cancel.Token);
+        await using ManagedQuicConnection client = await Connect(listener, cancel.Token);
+        await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await outbound.WriteAsync(new byte[] { 0x33 }, cancel.Token);
+        ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        Assert.AreEqual(1, await inbound.ReadAsync(new byte[4], cancel.Token));
+
+        ValueTask<int> parked = outbound.ReadAsync(new byte[4096], cancel.Token);
+        Assert.IsFalse(parked.IsCompleted);
+
+        outbound.Abort(QuicAbortDirection.Read, -4);
+        QuicException aborted = await Assert.ThrowsExactlyAsync<QuicException>(async () => await parked);
+        Assert.AreEqual(0, aborted.ApplicationErrorCode);
+
+        QuicException after = await Assert.ThrowsExactlyAsync<QuicException>(
+            async () => _ = await outbound.ReadAsync(new byte[4096], cancel.Token));
+        Assert.AreEqual(0, after.ApplicationErrorCode);
         await outbound.DisposeAsync();
         await inbound.DisposeAsync();
     }
@@ -394,7 +432,7 @@ public sealed class QuicReadHandoffTests
         byte[] slab1 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab1[0] = 0xA1;
         slab1[1] = 0xB2;
-        Assert.IsTrue(stream.FinishPrePull(slab1, count: 2, readClosed: false, coreDrained: true, out bool consumed1, out ManagedQuicStream.ReadOp? woken1));
+        Assert.IsTrue(stream.FinishPrePull(slab1, count: 2, readClosed: false, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed1, out ManagedQuicStream.ReadOp? woken1));
         Assert.IsTrue(consumed1);
         Assert.IsNotNull(woken1);
         stream.AdvanceReadOffset(2);
@@ -420,7 +458,7 @@ public sealed class QuicReadHandoffTests
 
             byte[] slab2 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
             slab2[0] = 0xC3;
-            Assert.IsTrue(stream.FinishPrePull(slab2, count: 1, readClosed: true, coreDrained: true, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
+            Assert.IsTrue(stream.FinishPrePull(slab2, count: 1, readClosed: true, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
             Assert.IsTrue(consumed2);
             Assert.IsNotNull(woken2);
             stream.AdvanceReadOffset(3);
@@ -452,7 +490,7 @@ public sealed class QuicReadHandoffTests
         ValueTask<int> firstRead = stream.ReadAsync(firstBuf, CancellationToken.None);
         byte[] slab1 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab1[0] = 0x10;
-        Assert.IsTrue(stream.FinishPrePull(slab1, count: 1, readClosed: false, coreDrained: true, out _, out ManagedQuicStream.ReadOp? woken1));
+        Assert.IsTrue(stream.FinishPrePull(slab1, count: 1, readClosed: false, coreDrained: true, peerReset: false, peerResetError: 0, out _, out ManagedQuicStream.ReadOp? woken1));
         stream.AdvanceReadOffset(1);
         woken1!.Wake();
         Assert.AreEqual(1, await firstRead);
@@ -463,7 +501,7 @@ public sealed class QuicReadHandoffTests
         byte[] slab2 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab2[0] = 0x20;
         slab2[1] = 0x30;
-        Assert.IsTrue(stream.FinishPrePull(slab2, count: 2, readClosed: true, coreDrained: true, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
+        Assert.IsTrue(stream.FinishPrePull(slab2, count: 2, readClosed: true, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
         Assert.IsTrue(consumed2);
         Assert.IsNull(woken2, "no read was parked, so FinishPrePull stages the slab without waking a ReadOp");
         stream.AdvanceReadOffset(3);
@@ -591,7 +629,7 @@ public sealed class QuicReadHandoffTests
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancellationToken).AsTask();
 
     private static X509Certificate2 Certificate()

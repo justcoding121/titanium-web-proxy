@@ -103,8 +103,15 @@ def main() -> None:
     parser.add_argument("--run", required=True, type=int)
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--prior-sha", default="", help="SHA of rows this run does not re-measure")
+    parser.add_argument(
+        "--platform-spotcheck",
+        default="",
+        help="JSON of Platform/Managed ratios. Omit to leave the table unchanged.",
+    )
     args = parser.parse_args()
     ph = load_paste()
+    if args.platform_spotcheck:
+        ph.PLATFORM_RATIOS = ph.load_platform_ratios(args.platform_spotcheck)
 
     text = WIKI.read_text(encoding="utf-8")
     start = text.find("## Editions (CLI / Plus / Intercept)")
@@ -120,9 +127,10 @@ def main() -> None:
         if line.startswith("| `"):
             existing_rows[line.split("|")[1].strip()] = line
 
+    platform = ph.PLATFORM_RATIOS is not None
     lines = [
-        "| Arm | Linux | Lin÷ | Gate |",
-        "|---|---:|---:|---|",
+        "| Arm | Linux | Lin÷ | Gate |" + (" Platform/Managed |" if platform else ""),
+        "|---|---:|---:|---|" + ("---:|" if platform else ""),
     ]
     updated = 0
     for label, num, den in ROWS:
@@ -134,7 +142,10 @@ def main() -> None:
             updated += 1
         else:
             lin_cell, lin_ratio = linux_cells(existing)
-        lines.append(f"| {label} | {lin_cell} | {lin_ratio} | ≥ **0.50×** |")
+        extra = ""
+        if platform:
+            extra = " " + ph.format_platform_ratio("ubuntu-26.04", num) + " |"
+        lines.append(f"| {label} | {lin_cell} | {lin_ratio} | ≥ **0.50×** |{extra}")
     if updated == 0:
         raise SystemExit("no edition pair found in a single CSV")
     table = "\n".join(lines)

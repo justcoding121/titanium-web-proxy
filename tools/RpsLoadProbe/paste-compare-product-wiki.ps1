@@ -6,10 +6,44 @@ param(
     [string] $ResultsRoot = 'tools/RpsLoadProbe/results/gha-dl',
     [string] $HeadSha = 'df172718',
     [string] $PrimaryRunId = '33041445371',
-    [string] $OutFile = ''
+    [string] $OutFile = '',
+    # Optional spotcheck JSON: { "<os>": { "<arm>": <platform/managed ratio> } }.
+    # Absent leaves every table on the managed columns only.
+    [string] $PlatformSpotcheckJson = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$script:PlatformRatios = $null
+if ($PlatformSpotcheckJson) {
+    $script:PlatformRatios = Get-Content -Raw -Path $PlatformSpotcheckJson | ConvertFrom-Json
+}
+
+function Test-PlatformColumn { return $null -ne $script:PlatformRatios }
+
+function Format-PlatformCell([string]$OsFolder, [string]$Arm) {
+    if ([string]::IsNullOrEmpty($Arm) -or $null -eq $script:PlatformRatios) { return '—' }
+    $osNames = switch ($OsFolder) {
+        'windows-latest' { @('windows-latest', 'windows') }
+        'ubuntu-26.04' { @('ubuntu-26.04', 'linux') }
+        'macos-15' { @('macos-15', 'macos') }
+        default { @($OsFolder) }
+    }
+    $node = $null
+    foreach ($name in $osNames) {
+        $prop = $script:PlatformRatios.PSObject.Properties[$name]
+        if ($null -ne $prop) { $node = $prop.Value; break }
+    }
+    if ($null -eq $node) { return '—' }
+    $armProp = $node.PSObject.Properties[$Arm]
+    if ($null -eq $armProp -or $null -eq $armProp.Value) { return '—' }
+    $value = $armProp.Value
+    if ($value -is [System.Management.Automation.PSCustomObject]) {
+        $ratioProp = $value.PSObject.Properties['ratio']
+        if ($null -eq $ratioProp) { return '—' }
+        $value = $ratioProp.Value
+    }
+    return ('{0:0.00}' -f [double]$value)
+}
 if ($RunIds.Count -eq 1 -and $RunIds[0] -match ',') {
     $RunIds = $RunIds[0].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 }
@@ -282,12 +316,14 @@ function Format-TerminatePeerCell(
 
 function Emit-ReverseTable([string]$OsFolder) {
     $omitNative = ($OsFolder -eq 'windows-latest')
+    $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
+    $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
     if ($omitNative) {
-        Write-Output '| Client | Origin | TWP | nginx | YARP |'
-        Write-Output '|---|---|---:|---:|---:|'
+        Write-Output ("| Client | Origin | TWP | nginx | YARP |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|{0}" -f $platformRule)
     } else {
-        Write-Output '| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP |'
-        Write-Output '|---|---|---:|---:|---:|---:|---:|'
+        Write-Output ("| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|---:|---:|{0}" -f $platformRule)
     }
     foreach ($w in $wires) {
         $twp = Get-MedianMetrics $OsFolder $w.Rev
@@ -316,18 +352,21 @@ function Emit-ReverseTable([string]$OsFolder) {
                 Select-Object -First 1
         ).K
         $cpus = Get-LogicalCpus $OsFolder
+        $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Rev) + ' |' } else { '' }
         if ($omitNative) {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} |" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} |{5}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
-                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus))
+                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                $ratio)
         } else {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |{7}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
                 (Format-TerminatePeerCell $OsFolder $w 'Haproxy' $haproxy -Medal:($best -eq 'haproxy')),
                 (Format-TerminatePeerCell $OsFolder $w 'Envoy' $envoy -Medal:($best -eq 'envoy')),
-                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus))
+                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                $ratio)
         }
     }
 }
@@ -359,8 +398,10 @@ function Get-OsArmNames([string]$OsFolder) {
 }
 
 function Emit-MitmTable([string]$OsFolder) {
-    Write-Output '| Client | Origin | Lite sustain | Full sustain | Lite÷Reverse | Full÷Reverse |'
-    Write-Output '|---|---|---:|---:|---:|---:|'
+    $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
+    $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
+    Write-Output ("| Client | Origin | Lite sustain | Full sustain | Lite÷Reverse | Full÷Reverse |{0}" -f $platform)
+    Write-Output ("|---|---|---:|---:|---:|---:|{0}" -f $platformRule)
     foreach ($w in $wires) {
         $rev = Get-MedianMetrics $OsFolder $w.Rev
         $lite = Get-MedianMetrics $OsFolder $w.Lite
@@ -368,8 +409,9 @@ function Emit-MitmTable([string]$OsFolder) {
         if (-not $rev) { continue }
         $lr = if ($lite) { [math]::Round($lite.Sustain / $rev.Sustain, 2) } else { 0 }
         $fr = if ($full) { [math]::Round($full.Sustain / $rev.Sustain, 2) } else { 0 }
-        Write-Output ("| {0} | {1} | {2} | {3} | **{4}{5}** | **{6}{5}** |" -f $w.C, $w.O,
-            (Format-RpsCell $lite), (Format-RpsCell $full), $lr, $mul, $fr)
+        $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Lite) + ' |' } else { '' }
+        Write-Output ("| {0} | {1} | {2} | {3} | **{4}{5}** | **{6}{5}** |{7}" -f $w.C, $w.O,
+            (Format-RpsCell $lite), (Format-RpsCell $full), $lr, $mul, $fr, $ratio)
     }
 }
 

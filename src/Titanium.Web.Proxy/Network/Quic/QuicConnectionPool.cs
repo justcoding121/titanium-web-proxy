@@ -11,20 +11,15 @@ using Titanium.Web.Proxy.Models;
 namespace Titanium.Web.Proxy.Network.Quic;
 
 /// <summary>
-///     Holds one shared <see cref="QuicServerConnection" /> per origin cache key.
-///     <para>
-///         Unlike the HTTP/1.1 pool in <see cref="Tcp.TcpConnectionFactory" />, connections here are
-///         <em>not</em> checked out exclusively. A single QUIC connection carries arbitrarily many
-///         concurrent request streams, so concurrent requests to the same origin share one connection
-///         and open a stream each. Handing each request its own connection instead would make every
-///         concurrent request pay a fresh QUIC handshake — which is the cost HTTP/3 exists to avoid,
-///         and which measurably made HTTP/3 origins slower than HTTP/2 ones.
-///     </para>
+///     Shares origin QUIC connections for one cache key. A cold authority uses one connection.
+///     Further connections are dialed only when every live connection is past its soft stream cap
+///     or the peer's bidirectional stream credit is exhausted, and never beyond
+///     <see cref="Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority" />.
 ///     <para>
 ///         Callers obtain a connection with <see cref="GetOrCreateAsync" />, which registers an
 ///         in-flight stream, and must pair it with <see cref="ReleaseAsync" />. A connection that
 ///         turns out to be unusable is retired via <see cref="InvalidateAsync" /> so that later
-///         requests build a fresh one, while streams still running on it are allowed to finish.
+///         requests miss that instance only; healthy siblings stay in the pool.
 ///     </para>
 /// </summary>
 internal sealed class QuicConnectionPool : IAsyncDisposable
@@ -60,6 +55,12 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
     private readonly Task _cleanupTask;
     private volatile bool _draining;
 
+    /// <summary>
+    ///     Test hook. Runs after a handshake returns and before the connection is published, while
+    ///     the dial lock is held. Production leaves this null.
+    /// </summary>
+    internal Func<string, QuicServerConnection, Task>? BeforePublishForTests { get; set; }
+
     internal QuicConnectionPool(ProxyServer proxyServer)
         : this(proxyServer, new QuicConnectionFactory(proxyServer))
     {
@@ -93,10 +94,10 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
     }
 
     /// <summary>
-    ///     Returns the shared <see cref="QuicServerConnection" /> for the given origin, creating it if
-    ///     there is none, with one in-flight stream already registered on the caller's behalf. The
-    ///     caller must pass the result to <see cref="ReleaseAsync" /> or <see cref="InvalidateAsync" />
-    ///     exactly once.
+    ///     Returns a <see cref="QuicServerConnection" /> for the given origin, creating one when every
+    ///     live connection is past its soft cap and the authority is under its connection cap. One
+    ///     in-flight stream is already registered. The caller must pass the result to
+    ///     <see cref="ReleaseAsync" /> or <see cref="InvalidateAsync" /> exactly once.
     /// </summary>
     /// <param name="connectHost">
     ///     The DNS/hostname used for the actual QUIC UDP connection. When an HTTPS/SVCB record
@@ -138,17 +139,42 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         Interlocked.Increment(ref entry.Interest);
         try
         {
-            // Fast path: an established connection is already shared for this origin.
-            if (TryAcquireCurrent(entry, out var shared)) return shared;
+            if (TryPick(entry, out var shared)) return shared;
 
-            // Slow path. The gate is what turns a cold burst of concurrent requests to one origin into a
-            // single handshake: the first caller connects while the rest wait here and then reuse the
-            // result, instead of every one of them opening its own connection.
+            return await DialAsync(
+                entry, connectHost, effectiveSniHost, port, upStreamEndPoint, upStreamProxy, cacheKey,
+                remoteCertificateValidationCallback, cancellationToken, failFastHandshake, capabilityKey,
+                tlsMaterial);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref entry.Interest);
+        }
+    }
+
+    private async ValueTask<QuicServerConnection> DialAsync(
+        OriginEntry entry,
+        string connectHost,
+        string effectiveSniHost,
+        int port,
+        IPEndPoint? upStreamEndPoint,
+        IExternalProxy? upStreamProxy,
+        string cacheKey,
+        RemoteCertificateValidationCallback? remoteCertificateValidationCallback,
+        CancellationToken cancellationToken,
+        bool failFastHandshake,
+        string? capabilityKey,
+        UpstreamTlsMaterial? tlsMaterial)
+    {
+        QuicServerConnection? spare = null;
+        QuicServerConnection? discard = null;
+        try
+        {
             await entry.CreationGate.WaitAsync(cancellationToken);
             try
             {
                 if (_draining) throw new InvalidOperationException("QuicConnectionPool is draining.");
-                if (TryAcquireCurrent(entry, out shared)) return shared;
+                if (TryPick(entry, out var shared)) return shared;
 
                 // The caller may have queued behind another handshake that has since failed. Re-check
                 // before dialing: running a second doomed handshake right after the origin was marked
@@ -171,15 +197,25 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
                     // Re-read after the await. A drain can start while the handshake is in flight, and the
                     // check before the dial does not cover that. Mark while still holding CreationGate.
                     NoteUnreachableUnlessDraining(capabilityKey);
-
                     throw;
                 }
 
-                // Nothing else can see `created` yet, so this cannot fail.
-                created.TryAcquireStream();
-                entry.Current = created;
-                _proxyServer.Http3WarmOrigins.Mark(effectiveSniHost, port);
-                return created;
+                if (_draining)
+                {
+                    discard = created;
+                    throw new InvalidOperationException("QuicConnectionPool is draining.");
+                }
+
+                if (!created.TryAcquireStream())
+                {
+                    discard = created;
+                    throw new InvalidOperationException("QUIC connection closed before its first stream could be registered.");
+                }
+
+                if (BeforePublishForTests != null)
+                    await BeforePublishForTests(cacheKey, created);
+
+                return Publish(entry, created, effectiveSniHost, port, out spare);
             }
             finally
             {
@@ -188,7 +224,13 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         }
         finally
         {
-            Interlocked.Decrement(ref entry.Interest);
+            if (discard != null)
+            {
+                try { await discard.DisposeAsync(); } catch { /* best effort */ }
+            }
+
+            if (spare != null)
+                await DisposeSpareAsync(spare);
         }
     }
 
@@ -207,9 +249,44 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
 
     internal bool HasLiveConnection(string cacheKey)
     {
-        return _pool.TryGetValue(cacheKey, out var entry)
-               && Volatile.Read(ref entry.Current) is { IsClosed: false };
+        if (!_pool.TryGetValue(cacheKey, out var entry)) return false;
+        lock (entry.MembersLock)
+        {
+            foreach (var member in entry.Members)
+            {
+                if (!member.IsClosed) return true;
+            }
+        }
+
+        return false;
     }
+
+    /// <summary>How many non-closed members the authority currently holds. Test hook.</summary>
+    internal int LiveConnectionCountForTests(string cacheKey)
+    {
+        if (!_pool.TryGetValue(cacheKey, out var entry)) return 0;
+        lock (entry.MembersLock)
+        {
+            var live = 0;
+            foreach (var member in entry.Members)
+            {
+                if (!member.IsClosed) live++;
+            }
+
+            return live;
+        }
+    }
+
+    /// <summary>Inserts a connection that already exists, as if a racer published it. Test hook.</summary>
+    internal void AddLiveMemberForTests(string cacheKey, QuicServerConnection connection)
+    {
+        var entry = _pool.GetOrAdd(cacheKey, static _ => new OriginEntry());
+        lock (entry.MembersLock)
+            entry.Members.Add(connection);
+    }
+
+    /// <summary>Runs one idle-eviction pass. Test hook.</summary>
+    internal Task SweepIdleForTests() => SweepOnceAsync(CancellationToken.None);
 
     /// <summary>
     ///     Releases a stream previously registered by <see cref="GetOrCreateAsync" />. The connection
@@ -226,16 +303,23 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
     }
 
     /// <summary>
-    ///     Retires a connection that has proven unusable and releases the caller's stream. It is
-    ///     removed from the pool immediately so later requests build a fresh one, and disposed once
-    ///     the streams still running on it have finished.
+    ///     Retires one connection that has proven unusable and releases the caller's stream. Sibling
+    ///     members of the same authority stay pooled. The connection is disposed once the streams
+    ///     still running on it have finished.
     /// </summary>
     internal async ValueTask InvalidateAsync(QuicServerConnection connection)
     {
+        var clearWarm = true;
         if (_pool.TryGetValue(connection.CacheKey, out var entry))
-            Interlocked.CompareExchange(ref entry.Current, null, connection);
+        {
+            lock (entry.MembersLock)
+            {
+                entry.Members.Remove(connection);
+                clearWarm = !HasOpenMember(entry);
+            }
+        }
 
-        Retire(connection);
+        Retire(connection, clearWarm);
         await ReleaseAsync(connection);
     }
 
@@ -293,10 +377,11 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         }, _cleanupCts.Token);
     }
 
-    private void Retire(QuicServerConnection connection)
+    private void Retire(QuicServerConnection connection, bool clearWarm)
     {
         connection.TryScheduleDisposal();
-        _proxyServer.Http3WarmOrigins.Clear(connection.HostName, connection.Port);
+        if (clearWarm)
+            _proxyServer.Http3WarmOrigins.Clear(connection.HostName, connection.Port);
     }
 
     private static string OriginKey(string sniHost, int port) => $"{sniHost}:{port}";
@@ -314,11 +399,18 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
             {
                 if (!_pool.TryRemove(key, out var entry)) continue;
 
-                var connection = Interlocked.Exchange(ref entry.Current, null);
-                if (connection == null) continue;
+                QuicServerConnection[] snapshot;
+                lock (entry.MembersLock)
+                {
+                    snapshot = entry.Members.ToArray();
+                    entry.Members.Clear();
+                }
 
-                Retire(connection);
-                try { await connection.DisposeAsync(); } catch { /* best effort */ }
+                foreach (var connection in snapshot)
+                {
+                    Retire(connection, clearWarm: true);
+                    try { await connection.DisposeAsync(); } catch { /* best effort */ }
+                }
             }
         }
         finally
@@ -338,22 +430,192 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         _drainGate.Dispose();
     }
 
-    private static bool TryAcquireCurrent(OriginEntry entry, out QuicServerConnection connection)
+    private int MaxConnections() =>
+        Math.Max(1, _proxyServer.ResourceLimits.EffectiveMaxOriginQuicConnectionsPerAuthority());
+
+    private int SoftCap(int maxConns)
     {
-        var current = Volatile.Read(ref entry.Current);
-        if (current != null && current.TryAcquireStream())
+        var streams = _proxyServer.ResourceLimits.MaxConcurrentStreamsPerConnection;
+        return Math.Max(1, streams / Math.Max(1, maxConns * 4));
+    }
+
+    /// <summary>
+    ///     Picks a member that is under the soft cap, or the least-loaded member when the authority
+    ///     is already at its connection cap. Returns <see langword="false" /> when the caller should dial.
+    /// </summary>
+    private bool TryPick(OriginEntry entry, out QuicServerConnection connection)
+    {
+        var maxConns = MaxConnections();
+        var soft = SoftCap(maxConns);
+        List<QuicServerConnection>? doomed = null;
+        var picked = false;
+        connection = null!;
+        lock (entry.MembersLock)
         {
-            connection = current;
-            return true;
+            doomed = RemoveClosed(entry);
+            var live = entry.Members.Count;
+            if (live != 0)
+            {
+                var start = entry.RrIndex % live;
+                if (start < 0) start = 0;
+                for (var n = 0; n < live; n++)
+                {
+                    var index = start + n;
+                    if (index >= live) index -= live;
+                    var member = entry.Members[index];
+                    if (member.InFlightStreams >= soft || member.ApproachesPeerStreamLimit)
+                        continue;
+                    if (!member.TryAcquireStream())
+                        continue;
+
+                    entry.RrIndex = index + 1 == live ? 0 : index + 1;
+                    connection = member;
+                    picked = true;
+                    break;
+                }
+
+                if (!picked && live >= maxConns)
+                    picked = TryAcquireLeastLoaded(entry, ref doomed, out connection);
+            }
         }
 
-        // Retired or disposed: clear it so the creation path below replaces it rather than handing
-        // the same dead connection to every subsequent caller.
-        if (current != null)
-            Interlocked.CompareExchange(ref entry.Current, null, current);
+        AbandonClosed(entry, doomed);
+        return picked;
+    }
+
+    private QuicServerConnection Publish(OriginEntry entry, QuicServerConnection created, string sniHost, int port,
+        out QuicServerConnection? spare)
+    {
+        var maxConns = MaxConnections();
+        List<QuicServerConnection>? doomed;
+        QuicServerConnection result;
+        lock (entry.MembersLock)
+        {
+            doomed = RemoveClosed(entry);
+            spare = null;
+            if (entry.Members.Count >= maxConns && TryAcquireLeastLoaded(entry, ref doomed, out var least))
+            {
+                spare = created;
+                result = least;
+            }
+            else
+            {
+                entry.Members.Add(created);
+                result = created;
+            }
+        }
+
+        AbandonClosed(entry, doomed);
+        if (spare == null)
+            _proxyServer.Http3WarmOrigins.Mark(sniHost, port);
+        return result;
+    }
+
+    // Caller holds MembersLock. Closed members with no streams are returned so the caller can dispose
+    // them after releasing the lock.
+    private static List<QuicServerConnection>? RemoveClosed(OriginEntry entry)
+    {
+        List<QuicServerConnection>? doomed = null;
+        for (var i = entry.Members.Count - 1; i >= 0; i--)
+        {
+            var member = entry.Members[i];
+            if (!member.IsClosed) continue;
+            entry.Members.RemoveAt(i);
+            if (member.InFlightStreams > 0) continue;
+            doomed ??= new List<QuicServerConnection>();
+            doomed.Add(member);
+        }
+
+        return doomed;
+    }
+
+    // Caller holds MembersLock.
+    private static bool TryAcquireLeastLoaded(OriginEntry entry, ref List<QuicServerConnection>? doomed,
+        out QuicServerConnection connection)
+    {
+        while (entry.Members.Count > 0)
+        {
+            var bestIndex = 0;
+            var bestLoad = entry.Members[0].InFlightStreams;
+            for (var i = 1; i < entry.Members.Count; i++)
+            {
+                var load = entry.Members[i].InFlightStreams;
+                if (load < bestLoad)
+                {
+                    bestLoad = load;
+                    bestIndex = i;
+                }
+            }
+
+            var best = entry.Members[bestIndex];
+            if (best.TryAcquireStream())
+            {
+                connection = best;
+                return true;
+            }
+
+            entry.Members.RemoveAt(bestIndex);
+            if (best.InFlightStreams <= 0)
+            {
+                doomed ??= new List<QuicServerConnection>();
+                doomed.Add(best);
+            }
+        }
 
         connection = null!;
         return false;
+    }
+
+    private static bool HasOpenMember(OriginEntry entry)
+    {
+        foreach (var member in entry.Members)
+        {
+            if (!member.IsClosed) return true;
+        }
+
+        return false;
+    }
+
+    private void AbandonClosed(OriginEntry entry, List<QuicServerConnection>? doomed)
+    {
+        if (doomed == null || doomed.Count == 0) return;
+
+        var host = doomed[0].HostName;
+        var port = doomed[0].Port;
+        foreach (var member in doomed)
+        {
+            if (member.InFlightStreams > 0)
+            {
+                lock (entry.MembersLock)
+                {
+                    if (!entry.Members.Contains(member))
+                        entry.Members.Add(member);
+                }
+
+                continue;
+            }
+
+            member.TryScheduleDisposal();
+            _ = member.DisposeAsync().AsTask();
+        }
+
+        bool anyLive;
+        lock (entry.MembersLock)
+            anyLive = HasOpenMember(entry);
+        if (!anyLive)
+            _proxyServer.Http3WarmOrigins.Clear(host, port);
+    }
+
+    private static async ValueTask DisposeSpareAsync(QuicServerConnection spare)
+    {
+        // The spare was acquired so it could be published. Nothing else can see it.
+        if (spare.InFlightStreams > 0)
+            spare.ReleaseStream();
+        if (spare.InFlightStreams > 0)
+            return;
+
+        spare.TryScheduleDisposal();
+        try { await spare.DisposeAsync(); } catch { /* best effort */ }
     }
 
     /// <summary>
@@ -369,48 +631,7 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         {
             try
             {
-                foreach (var (key, entry) in _pool)
-                {
-                    var current = Volatile.Read(ref entry.Current);
-
-                    if (current != null)
-                    {
-                        // A connection with streams in flight is busy by definition, however long ago
-                        // it was created.
-                        var expired = current.IsClosed
-                            || (current.InFlightStreams == 0
-                                && DateTime.UtcNow - current.LastAccess >= IdleConnectionTimeout);
-
-                        if (!expired) continue;
-
-                        if (Interlocked.CompareExchange(ref entry.Current, null, current) == current)
-                        {
-                            Retire(current);
-                            if (current.InFlightStreams <= 0)
-                                _ = current.DisposeAsync().AsTask();
-                        }
-
-                        continue;
-                    }
-
-                    // Drop empty entries only when no GetOrCreateAsync caller still holds Interest.
-                    // Taking CreationGate alone is not enough: a caller can already have GetOrAdd'd
-                    // this entry and not yet reached WaitAsync, which used to let the sweep remove
-                    // the entry and force a second handshake for concurrent cold acquires.
-                    if (Volatile.Read(ref entry.Interest) != 0) continue;
-                    if (!await entry.CreationGate.WaitAsync(0, _cleanupCts.Token)) continue;
-                    try
-                    {
-                        if (Volatile.Read(ref entry.Interest) != 0) continue;
-                        if (Volatile.Read(ref entry.Current) == null)
-                            ((ICollection<KeyValuePair<string, OriginEntry>>)_pool)
-                                .Remove(new KeyValuePair<string, OriginEntry>(key, entry));
-                    }
-                    finally
-                    {
-                        entry.CreationGate.Release();
-                    }
-                }
+                await SweepOnceAsync(_cleanupCts.Token);
             }
             catch
             {
@@ -428,16 +649,116 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         }
     }
 
+    private async Task SweepOnceAsync(CancellationToken cancellationToken)
+    {
+        foreach (var (key, entry) in _pool)
+        {
+            var retiring = new List<QuicServerConnection>();
+            TakeIdleMembers(entry, retiring);
+            foreach (var member in retiring)
+            {
+                if (member.InFlightStreams > 0)
+                {
+                    lock (entry.MembersLock)
+                    {
+                        if (!entry.Members.Contains(member))
+                            entry.Members.Add(member);
+                    }
+
+                    continue;
+                }
+
+                bool clearWarm;
+                lock (entry.MembersLock)
+                    clearWarm = !HasOpenMember(entry);
+                Retire(member, clearWarm);
+                try { await member.DisposeAsync(); } catch { /* best effort */ }
+            }
+
+            // Drop empty entries only when no GetOrCreateAsync caller still holds Interest.
+            // Taking CreationGate alone is not enough: a caller can already have GetOrAdd'd
+            // this entry and not yet reached WaitAsync, which used to let the sweep remove
+            // the entry and force a second handshake for concurrent cold acquires.
+            if (Volatile.Read(ref entry.Interest) != 0) continue;
+            if (!await entry.CreationGate.WaitAsync(0, cancellationToken)) continue;
+            try
+            {
+                if (Volatile.Read(ref entry.Interest) != 0) continue;
+                bool empty;
+                lock (entry.MembersLock)
+                    empty = entry.Members.Count == 0;
+                if (empty)
+                {
+                    ((ICollection<KeyValuePair<string, OriginEntry>>)_pool)
+                        .Remove(new KeyValuePair<string, OriginEntry>(key, entry));
+                }
+            }
+            finally
+            {
+                entry.CreationGate.Release();
+            }
+        }
+    }
+
+    private static void TakeIdleMembers(OriginEntry entry, List<QuicServerConnection> retiring)
+    {
+        lock (entry.MembersLock)
+        {
+            if (entry.Members.Count == 0) return;
+
+            var now = DateTime.UtcNow;
+            var idle = new List<QuicServerConnection>();
+            foreach (var member in entry.Members)
+            {
+                // A connection with streams in flight is busy, however long ago it was created.
+                if (member.InFlightStreams > 0) continue;
+                if (member.IsClosed || now - member.LastAccess >= IdleConnectionTimeout)
+                    idle.Add(member);
+            }
+
+            if (idle.Count == 0) return;
+
+            var startedAboveOne = entry.Members.Count > 1;
+            var newest = entry.Members[0];
+            for (var i = 1; i < entry.Members.Count; i++)
+            {
+                if (entry.Members[i].LastAccess > newest.LastAccess)
+                    newest = entry.Members[i];
+            }
+
+            foreach (var member in idle)
+            {
+                if (!entry.Members.Contains(member)) continue;
+                if (entry.Members.Count > 1)
+                {
+                    // Keep the single newest warm connection; retire the other idle members.
+                    if (ReferenceEquals(member, newest)) continue;
+                    entry.Members.Remove(member);
+                    retiring.Add(member);
+                    continue;
+                }
+
+                // N -> 1 already happened in this pass. The survivor waits for a later sweep.
+                if (startedAboveOne) break;
+
+                entry.Members.Remove(member);
+                retiring.Add(member);
+                break;
+            }
+        }
+    }
+
     /// <summary>
-    ///     The shared connection for one origin, plus the gate that keeps concurrent cold requests
-    ///     from each establishing their own.
+    ///     The shared connections for one origin, plus the gate that keeps concurrent dials
+    ///     single-flight. <see cref="MembersLock" /> is never held across
+    ///     <see cref="IQuicConnectionFactory.CreateAsync" /> or
+    ///     <see cref="QuicServerConnection.DisposeAsync" />.
     /// </summary>
     private sealed class OriginEntry
     {
         internal readonly SemaphoreSlim CreationGate = new(1, 1);
-
-        // Field rather than a property so Interlocked/Volatile can operate on it directly.
-        internal QuicServerConnection? Current;
+        internal readonly object MembersLock = new();
+        internal readonly List<QuicServerConnection> Members = new();
 
         /// <summary>
         ///     Number of <see cref="GetOrCreateAsync" /> callers currently using this entry. Prevents the
@@ -445,6 +766,9 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         ///     <see cref="CreationGate" />.
         /// </summary>
         internal int Interest;
+
+        /// <summary>Round-robin start index for the next under-cap pick.</summary>
+        internal int RrIndex;
     }
 }
 #pragma warning restore CA1416

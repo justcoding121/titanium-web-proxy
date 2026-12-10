@@ -1,0 +1,423 @@
+using System;
+using System.IO;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
+
+namespace Titanium.Web.Proxy.Network.Tcp;
+
+/// <summary>
+/// Linux TCP stream over a single-issuer <c>io_uring</c> reactor. The multishot receive is armed on the
+/// first read, after the accept path's zero-byte receive has completed. A failed arm keeps the epoll stream.
+/// </summary>
+internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
+{
+    private readonly Socket _socket;
+
+    private readonly bool _ownsSocket;
+
+    private readonly Func<Socket, LinuxIoUringEngine.Registration?> _bind;
+
+    private readonly object _gate = new();
+
+    private LinuxIoUringEngine.Registration? _registration;
+
+    private Stream? _fallback;
+
+    private int _mode;
+
+    internal LinuxIoUringStream(Socket socket, bool ownsSocket)
+        : this(socket, ownsSocket, static socket => LinuxIoUringEngine.TryRegister(socket, out LinuxIoUringEngine.Registration? registration) ? registration : null)
+    {
+    }
+
+    internal LinuxIoUringStream(Socket socket, bool ownsSocket, int shards, int buffers)
+        : this(socket, ownsSocket, candidate => LinuxIoUringEngine.TryRegister(candidate, out LinuxIoUringEngine.Registration? registration, shards, buffers) ? registration : null)
+    {
+    }
+
+    internal LinuxIoUringStream(Socket socket, bool ownsSocket, Func<Socket, LinuxIoUringEngine.Registration?> bind)
+    {
+        ArgumentNullException.ThrowIfNull(socket);
+        ArgumentNullException.ThrowIfNull(bind);
+        _socket = socket;
+        _ownsSocket = ownsSocket;
+        _bind = bind;
+    }
+
+    public override bool CanRead => Volatile.Read(ref _mode) != 3;
+
+    public override bool CanWrite => Volatile.Read(ref _mode) != 3;
+
+    public override bool CanSeek => false;
+
+    public override bool CanTimeout => true;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override int ReadTimeout
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _socket.ReceiveTimeout;
+        }
+
+        set
+        {
+            ThrowIfDisposed();
+            _socket.ReceiveTimeout = value;
+        }
+    }
+
+    public override int WriteTimeout
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _socket.SendTimeout;
+        }
+
+        set
+        {
+            ThrowIfDisposed();
+            _socket.SendTimeout = value;
+        }
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        Validate(buffer, offset, count);
+        return Read(buffer.AsSpan(offset, count));
+    }
+
+    public override int Read(Span<byte> buffer)
+    {
+        if (buffer.Length == 0)
+        {
+            return 0;
+        }
+
+        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
+        {
+            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
+        }
+
+        if (fallback != null)
+        {
+            return fallback.Read(buffer);
+        }
+
+        byte[] copy = new byte[buffer.Length];
+        int read = ReadWithTimeout(registration!, copy, _socket.ReceiveTimeout);
+        copy.AsSpan(0, read).CopyTo(buffer);
+        return read;
+    }
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        Validate(buffer, offset, count);
+        Write(buffer.AsSpan(offset, count));
+    }
+
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length == 0)
+        {
+            return;
+        }
+
+        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
+        {
+            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
+        }
+
+        if (fallback != null)
+        {
+            fallback.Write(buffer);
+            return;
+        }
+
+        WriteWithTimeout(registration!, buffer, _socket.SendTimeout);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        Validate(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (buffer.Length == 0)
+        {
+            return new ValueTask<int>(0);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        }
+
+        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
+        {
+            return ValueTask.FromException<int>(new ObjectDisposedException(nameof(LinuxIoUringStream)));
+        }
+
+        if (fallback != null)
+        {
+            return fallback.ReadAsync(buffer, cancellationToken);
+        }
+
+        return registration!.ReadAsync(buffer, cancellationToken);
+    }
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        Validate(buffer, offset, count);
+        return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (buffer.Length == 0)
+        {
+            return default;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
+        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
+        {
+            return ValueTask.FromException(new ObjectDisposedException(nameof(LinuxIoUringStream)));
+        }
+
+        if (fallback != null)
+        {
+            return fallback.WriteAsync(buffer, cancellationToken);
+        }
+
+        return registration!.WriteAsync(buffer, cancellationToken);
+    }
+
+    internal void ShutdownSend()
+    {
+        ThrowIfDisposed();
+        _socket.Shutdown(SocketShutdown.Send);
+    }
+
+    public override void Flush()
+    {
+    }
+
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override ValueTask DisposeAsync()
+    {
+        DisposeCore();
+        return default;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            DisposeCore();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private bool TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback)
+    {
+        int mode = Volatile.Read(ref _mode);
+        if (mode == 2)
+        {
+            registration = _registration;
+            fallback = null;
+            return registration != null;
+        }
+
+        if (mode == 1)
+        {
+            registration = null;
+            fallback = _fallback;
+            return fallback != null;
+        }
+
+        if (mode == 3)
+        {
+            registration = null;
+            fallback = null;
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (_mode == 3)
+            {
+                registration = null;
+                fallback = null;
+                return false;
+            }
+
+            if (_mode == 2)
+            {
+                registration = _registration;
+                fallback = null;
+                return true;
+            }
+
+            if (_mode == 1)
+            {
+                registration = null;
+                fallback = _fallback;
+                return true;
+            }
+
+            LinuxIoUringEngine.Registration? created = _bind(_socket);
+            if (created != null)
+            {
+                _registration = created;
+                Volatile.Write(ref _mode, 2);
+                registration = created;
+                fallback = null;
+                return true;
+            }
+
+            _fallback = LinuxEpollEngine.IsEnabled
+                ? new LinuxEpollStream(_socket, ownsSocket: false)
+                : new NetworkStream(_socket, ownsSocket: false);
+            Volatile.Write(ref _mode, 1);
+            registration = null;
+            fallback = _fallback;
+            return true;
+        }
+    }
+
+    private void DisposeCore()
+    {
+        LinuxIoUringEngine.Registration? registration;
+        Stream? fallback;
+        lock (_gate)
+        {
+            if (_mode == 3)
+            {
+                return;
+            }
+
+            registration = _registration;
+            fallback = _fallback;
+            _registration = null;
+            _fallback = null;
+            Volatile.Write(ref _mode, 3);
+        }
+
+        registration?.Dispose();
+        fallback?.Dispose();
+        if (!_ownsSocket)
+        {
+            return;
+        }
+
+        try
+        {
+            _socket.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void WriteWithTimeout(LinuxIoUringEngine.Registration registration, ReadOnlySpan<byte> buffer, int timeout)
+    {
+        CancellationToken token = CancellationToken.None;
+        CancellationTokenSource? source = null;
+        if (timeout > 0)
+        {
+            source = new CancellationTokenSource(timeout);
+            token = source.Token;
+        }
+
+        try
+        {
+            registration.Write(buffer, token);
+        }
+        catch (OperationCanceledException) when (timeout > 0)
+        {
+            var socketEx = new SocketException((int)SocketError.TimedOut);
+            throw new IOException("Unable to write the transport connection: " + socketEx.Message + ".", socketEx);
+        }
+        finally
+        {
+            source?.Dispose();
+        }
+    }
+
+    private static int ReadWithTimeout(LinuxIoUringEngine.Registration registration, byte[] buffer, int timeout)
+    {
+        CancellationToken token = CancellationToken.None;
+        CancellationTokenSource? source = null;
+        if (timeout > 0)
+        {
+            source = new CancellationTokenSource(timeout);
+            token = source.Token;
+        }
+
+        try
+        {
+            return registration.Read(buffer, token);
+        }
+        catch (OperationCanceledException) when (timeout > 0)
+        {
+            var socketEx = new SocketException((int)SocketError.TimedOut);
+            throw new IOException("Unable to read the transport connection: " + socketEx.Message + ".", socketEx);
+        }
+        finally
+        {
+            source?.Dispose();
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _mode) == 3)
+        {
+            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
+        }
+    }
+
+    private static void Validate(byte[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (buffer.Length - offset < count)
+        {
+            throw new ArgumentException("The offset and count leave the buffer.");
+        }
+    }
+}

@@ -462,7 +462,7 @@ public sealed class QuicListenerPathTests
     {
         RemoteEndPoint = remote,
         HandshakeTimeout = TimeSpan.FromSeconds(5),
-        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test" },
+        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "example.test", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
     };
 
     private static ValueTask<ManagedQuicListener> Listen(X509Certificate2 certificate, TimeSpan handshakeTimeout) =>

@@ -4,6 +4,8 @@ Titanium targets low-overhead reverse proxying and HTTPS interception: connectio
 
 **RPS** is requests per second. gRPC bars are **RPC/s** (unary calls). Read **within** a chart (same OS), not Windows vs Linux as one number. Missing bars mean that peer cannot run that wire on that OS or that wire is currently unmeasured on that runner.
 
+The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default and the numbers these charts plot, on Windows, Linux, and macOS. Future RPS runs use that default. A platform spotcheck (`SslStream` and MsQuic) is `--platform-stack` on the load probe, with the same pool caps, and is reported as a **Platform/Managed** ratio (platform sustain divided by managed sustain) in the wiki tables. The charts themselves stay on the managed TWP bars. HTTP/2 and HTTP/3 origin pools adapt from 1 connection under low concurrency up to 4. The load generator uses one handler per client connection. Interception mode uses a single origin HTTP/2 connection per authority.
+
 ## Practical reverse RPS (tiny requests)
 
 Common reverse wires with **tiny keep-alive GET (~56 B)**, plus WebSocket and unary gRPC — one chart per OS. How to read medals and workload shape: [Performance wiki](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance#user-content-why-this-comparison-is-fair).

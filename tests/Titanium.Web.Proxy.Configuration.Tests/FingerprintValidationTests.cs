@@ -12,7 +12,7 @@ public class FingerprintValidationTests
     [TestMethod]
     public void FingerprintWithoutTheManagedStackIsAnError()
     {
-        var errors = string.Join("; ", TwpConfigValidator.Validate(Config(managedStack: null)));
+        var errors = string.Join("; ", TwpConfigValidator.Validate(Config(managedStack: false)));
         StringAssert.Contains(errors, "UseManagedTlsStack");
         StringAssert.Contains(errors, "TITANIUM_MANAGED_STACK");
         StringAssert.Contains(errors, ManagedStackRequiredException.Reason);
@@ -29,6 +29,13 @@ public class FingerprintValidationTests
     public void ChromeWithTheManagedStackIsAccepted()
     {
         var errors = TwpConfigValidator.Validate(Config(managedStack: true));
+        Assert.AreEqual(0, errors.Count, string.Join("; ", errors));
+    }
+
+    [TestMethod]
+    public void ChromeWithTheOmittedManagedStackIsAccepted()
+    {
+        var errors = TwpConfigValidator.Validate(Config(managedStack: null));
         Assert.AreEqual(0, errors.Count, string.Join("; ", errors));
     }
 

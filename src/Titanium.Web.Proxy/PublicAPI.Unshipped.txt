@@ -39,9 +39,12 @@ static Titanium.Web.Proxy.Network.CertificateManager.SuppressInteractiveRootStor
 static Titanium.Web.Proxy.Network.CertificateManager.SuppressInteractiveRootStoreMutations.set -> void
 Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxCertificateDiskCacheEntries.get -> int?
 Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginHttp2ConnectionsPerAuthority.get -> int
+Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority.get -> int
 Titanium.Web.Proxy.Options.ProxyResourceLimits.WithCertificateCacheBounds(int? maxCertificateCacheEntries, int? maxCertificateDiskCacheEntries) -> Titanium.Web.Proxy.Options.ProxyResourceLimits!
 Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxConcurrentStreamsPerConnection(int maxConcurrentStreamsPerConnection) -> Titanium.Web.Proxy.Options.ProxyResourceLimits!
 Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginHttp2ConnectionsPerAuthority(int maxOriginHttp2ConnectionsPerAuthority) -> Titanium.Web.Proxy.Options.ProxyResourceLimits!
+Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int maxOriginQuicConnectionsPerAuthority) -> Titanium.Web.Proxy.Options.ProxyResourceLimits!
+Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int? configured, Titanium.Web.Proxy.Options.ProxyResourceLimits! previous) -> Titanium.Web.Proxy.Options.ProxyResourceLimits!
 Titanium.Web.Proxy.EventArguments.BeforeHttpAuthenticateEventArgs
 Titanium.Web.Proxy.EventArguments.BeforeHttpAuthenticateEventArgs.AllowHttpProtocolTranslation.get -> bool
 Titanium.Web.Proxy.EventArguments.BeforeHttpAuthenticateEventArgs.AllowHttpProtocolTranslation.set -> void
@@ -105,8 +108,21 @@ Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips.get -> bool
 Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips.set -> void
 Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack.get -> bool
 Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack.set -> void
+Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls.get -> bool
+Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls.set -> void
 Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack.get -> bool
 Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack.set -> void
+Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.LinuxTransportMode.Auto = 0 -> Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.LinuxTransportMode.Epoll = 1 -> Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.LinuxTransportMode.IoUring = 2 -> Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.LinuxTransportMode.NetworkStream = 3 -> Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.ProxyServer.IoUringBuffers.get -> int
+Titanium.Web.Proxy.ProxyServer.IoUringBuffers.set -> void
+Titanium.Web.Proxy.ProxyServer.IoUringShards.get -> int
+Titanium.Web.Proxy.ProxyServer.IoUringShards.set -> void
+Titanium.Web.Proxy.ProxyServer.LinuxTransport.get -> Titanium.Web.Proxy.LinuxTransportMode
+Titanium.Web.Proxy.ProxyServer.LinuxTransport.set -> void
 Titanium.Web.Proxy.ProxyServer.IgnoreServerCertificateErrors.get -> bool
 Titanium.Web.Proxy.ProxyServer.IgnoreServerCertificateErrors.set -> void
 Titanium.Web.Proxy.ProxyServer.TryEnableHttp3IfSupported() -> bool

@@ -65,7 +65,7 @@ internal sealed partial class TlsEngine
 
     internal int ProtectApplication(ReadOnlySpan<byte> plaintext, Span<byte> destination, int padding = 0)
     {
-        if (State != TlsEngineState.Connected || _write is null)
+        if (_write is null || (State != TlsEngineState.Connected && !_peerReadClosed))
         {
             throw new InvalidOperationException("The handshake is not complete.");
         }
@@ -144,18 +144,16 @@ internal sealed partial class TlsEngine
                 return DirectRecordKind.Control;
             }
 
-            byte description = record[TlsRecordProtector.HeaderLength + 1];
+            byte description = record[result.ContentOffset + 1];
             WipeProtected(record, cipherLength);
             consumed = total;
-            output.AddEvent(TlsEventKind.PeerAlert, description);
-            State = TlsEngineState.Closed;
-            _paused = false;
+            NoteCloseNotify(description, output);
             return DirectRecordKind.Control;
         }
 
         if (result.ContentType == 22)
         {
-            bool ok = AppendHandshake(record.Slice(TlsRecordProtector.HeaderLength, result.ContentLength), output) && DrainHandshake(output);
+            bool ok = AppendHandshake(record.Slice(result.ContentOffset, result.ContentLength), output) && DrainHandshake(output);
             WipeProtected(record, cipherLength);
             consumed = total;
             if (_stashLength == 0 && _pendingHandshake == 0)
@@ -180,7 +178,7 @@ internal sealed partial class TlsEngine
         }
 
         int length = result.ContentLength;
-        Span<byte> plain = record.Slice(TlsRecordProtector.HeaderLength, length);
+        Span<byte> plain = record.Slice(result.ContentOffset, length);
         if (length <= destination.Length)
         {
             plain.CopyTo(destination);

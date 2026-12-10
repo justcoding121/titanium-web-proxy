@@ -111,6 +111,32 @@ public sealed class CertificateKeysTests
         Assert.IsTrue(microseconds < 9000, $"A cached RSA 2048 signature took {microseconds:F0} microseconds.");
     }
 
+    [TestMethod]
+    public void OnWindowsTheCachedRsaKeySignsInProcess()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The certificate-provider signing cost is specific to Windows.");
+        }
+
+        using X509Certificate2 certificate = CreateRsa(exportable: true);
+        RSA key = CertificateKeys.Rsa(certificate)!;
+        for (int i = 0; i < 5; i++)
+        {
+            key.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        }
+
+        const int Signatures = 20;
+        var watch = Stopwatch.StartNew();
+        for (int i = 0; i < Signatures; i++)
+        {
+            key.SignData(Content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        }
+
+        double microseconds = watch.Elapsed.TotalMicroseconds / Signatures;
+        Assert.IsTrue(microseconds < 2500, $"A cached RSA 2048 signature took {microseconds:F0} microseconds.");
+    }
+
     private static X509Certificate2 CreateEcdsa(bool exportable, ECCurve? curve = null)
     {
         using ECDsa key = ECDsa.Create(curve ?? ECCurve.NamedCurves.nistP256);
@@ -128,6 +154,6 @@ public sealed class CertificateKeysTests
     private static X509Certificate2 Load(CertificateRequest request, bool exportable)
     {
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(2));
-        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, exportable ? X509KeyStorageFlags.Exportable : X509KeyStorageFlags.DefaultKeySet);
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, exportable ? X509KeyStorageFlags.Exportable : X509KeyStorageFlags.DefaultKeySet);
     }
 }

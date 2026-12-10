@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 
 namespace Titanium.Tls;
@@ -19,11 +20,18 @@ internal enum TlsRecordAlert
 
 internal readonly struct RecordResult
 {
+    public RecordResult()
+    {
+        ContentOffset = TlsRecordProtector.HeaderLength;
+    }
+
     internal bool Success { get; init; }
 
     internal byte ContentType { get; init; }
 
     internal int ContentLength { get; init; }
+
+    internal int ContentOffset { get; init; }
 
     internal TlsRecordAlert Alert { get; init; }
 }
@@ -40,7 +48,8 @@ internal sealed class TlsRecordException : Exception
 }
 
 /// <summary>
-/// TLS 1.3 record protection (RFC 8446 section 5). One direction, one key generation.
+/// One direction of TLS record protection. TLS 1.3 follows RFC 8446 section 5.
+/// TLS 1.2 AEAD follows RFC 5288 and RFC 7905.
 /// </summary>
 internal sealed class TlsRecordProtector : IDisposable
 {
@@ -48,12 +57,15 @@ internal sealed class TlsRecordProtector : IDisposable
     internal const int MaxCiphertext = MaxPlaintext + 256;
     internal const int HeaderLength = 5;
     internal const int TagLength = 16;
+    internal const int Tls12ExplicitNonceLength = 8;
+    internal const int Tls12MaxRecordLength = HeaderLength + Tls12ExplicitNonceLength + MaxPlaintext + TagLength;
 
     private readonly AesGcm? _aes;
     private readonly ChaCha20Poly1305? _chacha;
     private readonly byte[] _iv;
     private readonly ulong _keyUpdateAfter;
     private ulong _sequence;
+    private readonly bool _isTls12;
     private bool _disposed;
 
     internal TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ulong keyUpdateAfter = 1UL << 23)
@@ -82,7 +94,42 @@ internal sealed class TlsRecordProtector : IDisposable
         }
     }
 
+    private TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, bool tls12)
+    {
+        _isTls12 = tls12;
+        _keyUpdateAfter = ulong.MaxValue;
+        _iv = new byte[iv.Length];
+        iv.CopyTo(_iv);
+        if (suite == TlsAeadSuite.ChaCha20Poly1305)
+        {
+            _chacha = new ChaCha20Poly1305(key);
+        }
+        else
+        {
+            _aes = new AesGcm(key, TagLength);
+        }
+    }
+
+    internal static TlsRecordProtector CreateTls12(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv)
+    {
+        int expectedKey = suite == TlsAeadSuite.Aes128Gcm ? 16 : 32;
+        if (key.Length != expectedKey)
+        {
+            throw new ArgumentException("AEAD key length does not match the suite.", nameof(key));
+        }
+
+        int expectedIv = suite == TlsAeadSuite.ChaCha20Poly1305 ? 12 : 4;
+        if (iv.Length != expectedIv)
+        {
+            throw new ArgumentException("TLS 1.2 fixed IV length does not match the suite.", nameof(iv));
+        }
+
+        return new TlsRecordProtector(suite, key, iv, tls12: true);
+    }
+
     internal ulong Sequence => _sequence;
+
+    internal bool IsTls12 => _isTls12;
 
     internal void SetSequence(ulong sequence) => _sequence = sequence;
 
@@ -106,6 +153,11 @@ internal sealed class TlsRecordProtector : IDisposable
 
     internal int Protect(byte contentType, ReadOnlySpan<byte> plaintext, Span<byte> destination, int padding = 0)
     {
+        if (_isTls12)
+        {
+            return Protect12(contentType, plaintext, destination, padding);
+        }
+
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (padding < 0)
         {
@@ -120,11 +172,9 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         int innerLength = (int)innerLengthLong;
+        // Tag plus the inner plaintext stays under MaxCiphertext once the check above has held:
+        // the largest accepted inner length is MaxPlaintext + 1, and MaxCiphertext is MaxPlaintext + 256.
         int cipherLength = innerLength + TagLength;
-        if (cipherLength > MaxCiphertext)
-        {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
-        }
 
         if (destination.Length < HeaderLength + cipherLength)
         {
@@ -166,6 +216,11 @@ internal sealed class TlsRecordProtector : IDisposable
 
     internal RecordResult TryUnprotect(Span<byte> record)
     {
+        if (_isTls12)
+        {
+            return TryUnprotect12(record);
+        }
+
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (record.Length < HeaderLength || record[0] != 23 || record[1] != 3 || record[2] != 3)
         {
@@ -209,7 +264,218 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         _sequence++;
-        return new RecordResult { Success = true, ContentType = contentType, ContentLength = contentLength };
+        return new RecordResult { Success = true, ContentType = contentType, ContentLength = contentLength, ContentOffset = HeaderLength };
+    }
+
+    private int Protect12(byte contentType, ReadOnlySpan<byte> plaintext, Span<byte> destination, int padding)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNotEqual(padding, 0);
+
+        if (plaintext.Length > MaxPlaintext)
+        {
+            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+        }
+
+        EnsureSequence();
+        if (contentType is not (21 or 22 or 23))
+        {
+            throw new ArgumentOutOfRangeException(nameof(contentType));
+        }
+
+        if (_aes != null)
+        {
+            int payloadLength = Tls12ExplicitNonceLength + plaintext.Length + TagLength;
+            if (destination.Length < HeaderLength + payloadLength)
+            {
+                throw new ArgumentException("Destination is shorter than the record.", nameof(destination));
+            }
+
+            Span<byte> nonce = stackalloc byte[12];
+            Span<byte> aad = stackalloc byte[13];
+            _iv.CopyTo(nonce);
+            BinaryPrimitives.WriteUInt64BigEndian(nonce[4..], _sequence);
+            WriteTls12Aad(aad, contentType, plaintext.Length);
+            Span<byte> body = destination.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintext.Length);
+            CopyPlaintext(plaintext, body);
+            nonce.Slice(4, Tls12ExplicitNonceLength).CopyTo(destination.Slice(HeaderLength, Tls12ExplicitNonceLength));
+            Span<byte> tag = destination.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintext.Length, TagLength);
+            _aes.Encrypt(nonce, body, body, tag, aad);
+            WriteTls12Header(destination, contentType, payloadLength);
+            _sequence++;
+            return HeaderLength + payloadLength;
+        }
+
+        int chachaPayload = plaintext.Length + TagLength;
+        if (destination.Length < HeaderLength + chachaPayload)
+        {
+            throw new ArgumentException("Destination is shorter than the record.", nameof(destination));
+        }
+
+        Span<byte> chachaNonce = stackalloc byte[12];
+        Span<byte> chachaAad = stackalloc byte[13];
+        WriteNonce(chachaNonce);
+        WriteTls12Aad(chachaAad, contentType, plaintext.Length);
+        Span<byte> chachaBody = destination.Slice(HeaderLength, plaintext.Length);
+        CopyPlaintext(plaintext, chachaBody);
+        Span<byte> chachaTag = destination.Slice(HeaderLength + plaintext.Length, TagLength);
+        _chacha!.Encrypt(chachaNonce, chachaBody, chachaBody, chachaTag, chachaAad);
+        WriteTls12Header(destination, contentType, chachaPayload);
+        _sequence++;
+        return HeaderLength + chachaPayload;
+    }
+
+    private RecordResult TryUnprotect12(Span<byte> record)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (record.Length < HeaderLength || record[1] != 0x03 || record[2] != 0x03)
+        {
+            return Fail(TlsRecordAlert.UnexpectedMessage);
+        }
+
+        byte outerType = record[0];
+        if (outerType is not (21 or 22 or 23))
+        {
+            return Fail(TlsRecordAlert.UnexpectedMessage);
+        }
+
+        int payloadLength = (record[3] << 8) | record[4];
+        if (record.Length < HeaderLength + payloadLength)
+        {
+            return Fail(TlsRecordAlert.UnexpectedMessage);
+        }
+
+        if (_sequence == ulong.MaxValue)
+        {
+            return Fail(TlsRecordAlert.RecordOverflow);
+        }
+
+        if (_aes != null)
+        {
+            if (payloadLength < Tls12ExplicitNonceLength + TagLength)
+            {
+                return Fail(TlsRecordAlert.BadRecordMac);
+            }
+
+            int plaintextLength = payloadLength - Tls12ExplicitNonceLength - TagLength;
+            if (plaintextLength > MaxPlaintext)
+            {
+                return Fail(TlsRecordAlert.RecordOverflow);
+            }
+
+            Span<byte> nonce = stackalloc byte[12];
+            Span<byte> aad = stackalloc byte[13];
+            _iv.CopyTo(nonce);
+            record.Slice(HeaderLength, Tls12ExplicitNonceLength).CopyTo(nonce[4..]);
+            WriteTls12Aad(aad, outerType, plaintextLength);
+            Span<byte> body = record.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintextLength);
+            Span<byte> tag = record.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintextLength, TagLength);
+            try
+            {
+                _aes.Decrypt(nonce, body, tag, body, aad);
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                return Fail(TlsRecordAlert.BadRecordMac);
+            }
+
+            _sequence++;
+            return new RecordResult
+            {
+                Success = true,
+                ContentType = outerType,
+                ContentOffset = HeaderLength + Tls12ExplicitNonceLength,
+                ContentLength = plaintextLength,
+            };
+        }
+
+        if (payloadLength < TagLength)
+        {
+            return Fail(TlsRecordAlert.BadRecordMac);
+        }
+
+        int chachaPlaintext = payloadLength - TagLength;
+        if (chachaPlaintext > MaxPlaintext)
+        {
+            return Fail(TlsRecordAlert.RecordOverflow);
+        }
+
+        Span<byte> chachaNonce = stackalloc byte[12];
+        Span<byte> chachaAad = stackalloc byte[13];
+        WriteNonce(chachaNonce);
+        WriteTls12Aad(chachaAad, outerType, chachaPlaintext);
+        Span<byte> chachaBody = record.Slice(HeaderLength, chachaPlaintext);
+        Span<byte> chachaTag = record.Slice(HeaderLength + chachaPlaintext, TagLength);
+        try
+        {
+            _chacha!.Decrypt(chachaNonce, chachaBody, chachaTag, chachaBody, chachaAad);
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            return Fail(TlsRecordAlert.BadRecordMac);
+        }
+
+        _sequence++;
+        return new RecordResult
+        {
+            Success = true,
+            ContentType = outerType,
+            ContentOffset = HeaderLength,
+            ContentLength = chachaPlaintext,
+        };
+    }
+
+    private void WriteTls12Aad(Span<byte> aad, byte contentType, int plaintextLength)
+    {
+        BinaryPrimitives.WriteUInt64BigEndian(aad, _sequence);
+        aad[8] = contentType;
+        aad[9] = 0x03;
+        aad[10] = 0x03;
+        aad[11] = (byte)(plaintextLength >> 8);
+        aad[12] = (byte)plaintextLength;
+    }
+
+    private static void WriteTls12Header(Span<byte> destination, byte contentType, int payloadLength)
+    {
+        destination[0] = contentType;
+        destination[1] = 0x03;
+        destination[2] = 0x03;
+        destination[3] = (byte)(payloadLength >> 8);
+        destination[4] = (byte)payloadLength;
+    }
+
+    private static void CopyPlaintext(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        if (source.IsEmpty)
+        {
+            return;
+        }
+
+        if (!source.Overlaps(destination, out int elementOffset))
+        {
+            source.CopyTo(destination);
+            return;
+        }
+
+        if (elementOffset == 0)
+        {
+            return;
+        }
+
+        if (elementOffset > 0)
+        {
+            for (int i = source.Length - 1; i >= 0; i--)
+            {
+                destination[i] = source[i];
+            }
+
+            return;
+        }
+
+        for (int i = 0; i < source.Length; i++)
+        {
+            destination[i] = source[i];
+        }
     }
 
     private static RecordResult Fail(TlsRecordAlert alert)

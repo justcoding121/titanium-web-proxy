@@ -889,7 +889,7 @@ internal sealed class ScriptedServer : IDisposable
         _serverHandshake = serverHandshake;
     }
 
-    internal static ScriptedServer Accept(byte[] clientRecord)
+    internal static ScriptedServer Accept(byte[] clientRecord, bool applicationSettings = false, bool settingsOnly = false)
     {
         byte[] handshake = clientRecord.AsSpan(5, ((clientRecord[3] << 8) | clientRecord[4])).ToArray();
         Assert.IsTrue(HandshakeMessages.TryReadClientHello(handshake, out ClientHelloView hello, out _));
@@ -916,7 +916,11 @@ internal sealed class ScriptedServer : IDisposable
         var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256)!;
         var request = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
         X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        byte[] ee = [8, 0, 0, 2, 0, 0];
+        byte[] ee = applicationSettings
+            ? [8, 0, 0, 15, 0, 13, 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x32, 0x44, 0xCD, 0x00, 0x00]
+            : settingsOnly
+                ? [8, 0, 0, 6, 0, 4, 0x44, 0xCD, 0x00, 0x00]
+                : [8, 0, 0, 2, 0, 0];
         byte[] certificateMessage = CertificateMessage(certificate.RawData);
         transcript.Append(ee);
         transcript.Append(certificateMessage);

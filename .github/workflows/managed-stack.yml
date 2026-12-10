@@ -91,6 +91,9 @@ jobs:
 
       - name: Managed TLS suite
         shell: pwsh
+        env:
+          # Linux suites exercise the io_uring paths the Windows unit job cannot reach.
+          TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore `
             --settings tests/test.runsettings `
@@ -101,6 +104,8 @@ jobs:
 
       - name: Managed QUIC suite
         shell: pwsh
+        env:
+          TITANIUM_IO_URING: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore `
             --settings tests/test.runsettings `
@@ -108,6 +113,36 @@ jobs:
             --logger "trx;LogFileName=managed-quic.trx" `
             --results-directory "artifacts/managed-quic-${{ matrix.os }}" --nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The proxy unit job is Windows-only, so the Linux epoll and io_uring streams never reach the
+      # coverage merge unless this leg runs them. Epoll tests cast the transport, so they stay off
+      # the io_uring switch; the io_uring tests run with it on.
+      - name: Linux transport coverage
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release `
+            --settings tests/test.runsettings `
+            --filter "FullyQualifiedName~LinuxEpoll" `
+            --logger "trx;LogFileName=linux-epoll.trx" `
+            --results-directory "artifacts/linux-epoll" --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:TITANIUM_IO_URING = '1'
+          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-restore `
+            --settings tests/test.runsettings `
+            --filter "FullyQualifiedName~LinuxIoUring" `
+            --logger "trx;LogFileName=linux-iouring.trx" `
+            --results-directory "artifacts/linux-iouring" --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload managed-stack coverage
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-managed-${{ matrix.os }}
+          path: artifacts/**/*.coverage
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload suite results
         if: failure()
@@ -143,7 +178,8 @@ jobs:
 
       # The guards and the benchmark cells compare the managed stack with SslStream on this machine.
       # The platform QUIC arm stays off (TITANIUM_QUIC_PLATFORM_LISTENER is unset), so the QUIC cells
-      # report the managed stack only.
+      # report the managed stack only. test.perf.runsettings omits the coverage collector: it
+      # instruments only the managed assembly and makes the steady-state guard incomparable.
       - name: Perf guards (TestCategory=Perf)
         shell: pwsh
         run: |
@@ -151,9 +187,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --warnaserror
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --nologo --filter "TestCategory=Perf"
+          dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --nologo --settings tests/test.perf.runsettings --filter "TestCategory=Perf"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --nologo --filter "TestCategory=Perf"
+          dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --nologo --settings tests/test.perf.runsettings --filter "TestCategory=Perf"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Quick cells only: handshake and small exchange. The bulk cells move 256 MiB per iteration and

@@ -83,6 +83,7 @@ internal sealed class Http3Pool : IDisposable
                     () => ReleaseAsync(entry, flight),
                     entry.Qpack,
                     entry.Encoder,
+                    handler.AutomaticDecompression,
                     cancellationToken).ConfigureAwait(false);
             }
             catch (QuicException ex) when (IsStreamLimit(ex) && retries++ < 1)

@@ -696,8 +696,12 @@ jobs:
 
   # Merge shard coverage, finish Sonar (same workspace path the begin step recorded), then publish docs.
   coverage:
-    needs: [changes, sonar-build, unit, heavy-suites, integration]
-    if: needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success'
+    needs: [changes, sonar-build, unit, heavy-suites, integration, managed-stack]
+    # always() is required: an if that only compares needs.*.result does not override the
+    # default success() check, so the managed-stack failure arm never ran and a cancelled
+    # dependency could still schedule the merge. Coverage still waits for the code jobs
+    # that produce the artifacts, and it runs when managed-stack succeeded or failed.
+    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success' && (needs.managed-stack.result == 'success' || needs.managed-stack.result == 'failure')
     runs-on: windows-latest
     # DocFX publish and Sonar end usually finish under 10 minutes; keep headroom for artifact download.
     timeout-minutes: 30
@@ -775,6 +779,17 @@ jobs:
           Write-Error "coverage.xml from dotnet-coverage merge is not well formed: $($_.Exception.Message)"
           exit 1
         }
+        # dotnet-coverage merge repeats <source_file id="1"> inside a module. ReportGenerator 5.6.3
+        # inserts those ids into a dictionary (DynamicCodeCoverageReportPreprocessor) and throws
+        # "An item with the same key has already been added. Key: 1". The dynamic-coverage parser
+        # already keeps the first path for an id. This is not a Cobertura <line number> clash.
+        powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-hygiene/Repair-DynamicCoverageXml.ps1 -CoverageXml coverage/coverage.xml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Linux and macOS shards keep absolute paths from those runners. SonarCloud analyzes this
+        # Windows checkout and drops coverage whose path is not in the tree, so new-code coverage
+        # reported ~78% while the diff gate (which matches on the repo-relative suffix) saw ~90%.
+        powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-hygiene/Normalize-CoverageXmlPaths.ps1 -CoverageXml coverage/coverage.xml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         # Assert-DiffCoverage diffs origin/<base>...HEAD, which is a three-dot diff and therefore needs a
         # merge base. A --depth=1 fetch leaves none on a branch that has diverged, and git then fails with
         # "no merge base" - the gate reads that as "every changed line is uncovered" and fails the PR even

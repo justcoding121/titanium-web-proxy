@@ -194,6 +194,7 @@ public partial class ProxyServer : IDisposable
             () => ResourceLimits.MaxCertificateCacheEntries,
             () => ResourceLimits.MaxCertificateDiskCacheEntries);
         ApplyManagedStackSuiteSwitch();
+        ApplyManagedStackKillSwitch();
     }
 
     /// <summary>

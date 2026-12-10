@@ -19,6 +19,8 @@ internal class TcpClientConnection : IDisposable
 {
     private readonly Socket? tcpClientSocket;
 
+    private Stream? _transport;
+
     private int disposed; // 0 = live, 1 = disposed (Interlocked)
 
     private int? processId;
@@ -222,9 +224,12 @@ internal class TcpClientConnection : IDisposable
         if (tcpClientSocket == null)
             throw new InvalidOperationException(
                 "GetStream() is not supported on non-TCP connections. Use the QUIC stream API directly.");
-        // ownsSocket:true — HttpClientStream dispose closes the handle. Connection.Dispose then
+        // One transport per socket. A second call used to build another NetworkStream over the same
+        // handle; an epoll registration can be added only once, so the later call must share it.
+        // ownsSocket:true — disposing the transport closes the handle. Connection.Dispose then
         // may race; CloseClientSocket treats ObjectDisposedException as expected (no ReportBenign).
-        return new NetworkStream(tcpClientSocket, ownsSocket: true);
+        return _transport ??= TcpTransportFactory.CreateTcpTransport(
+            tcpClientSocket, ownsSocket: true, ProxyServer.LinuxTransport, ProxyServer.EffectiveIoUringShards(), ProxyServer.EffectiveIoUringBuffers());
     }
 
     public int GetProcessId(ProxyEndPoint endPoint)

@@ -24,6 +24,41 @@ RUNS = {
 }
 MEDAL = "\U0001F947"
 STEPS = 4
+# Optional spotcheck map. None keeps every table on the managed columns only.
+PLATFORM_RATIOS: Optional[dict] = None
+_OS_ALIASES = {
+    "windows-latest": ("windows-latest", "windows"),
+    "ubuntu-26.04": ("ubuntu-26.04", "linux"),
+    "macos-15": ("macos-15", "macos"),
+    "windows": ("windows", "windows-latest"),
+    "linux": ("linux", "ubuntu-26.04"),
+    "macos": ("macos", "macos-15"),
+}
+
+
+def load_platform_ratios(path: Optional[str]) -> Optional[dict]:
+    if not path:
+        return None
+    import json
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def format_platform_ratio(os_key: str, arm: Optional[str]) -> str:
+    if not arm or PLATFORM_RATIOS is None:
+        return "—"
+    node = None
+    for name in _OS_ALIASES.get(os_key, (os_key,)):
+        if name in PLATFORM_RATIOS:
+            node = PLATFORM_RATIOS[name]
+            break
+    if not isinstance(node, dict) or arm not in node or node[arm] is None:
+        return "—"
+    value = node[arm]
+    if isinstance(value, dict):
+        value = value.get("ratio")
+    if value is None:
+        return "—"
+    return f"{float(value):.2f}"
 
 
 def median(vals: List[float]) -> Optional[float]:
@@ -269,11 +304,16 @@ WIN_NO_HAPROXY_ENVOY_NOTE = (
 
 def peer_cols(include_haproxy_envoy: bool) -> str:
     mid = "HAProxy | Envoy | " if include_haproxy_envoy else ""
-    return f"TWP | nginx | {mid}YARP"
+    base = f"TWP | nginx | {mid}YARP"
+    if PLATFORM_RATIOS is None:
+        return base
+    return base + " | Platform/Managed"
 
 
 def peer_rule(include_haproxy_envoy: bool) -> str:
     n = 5 if include_haproxy_envoy else 3
+    if PLATFORM_RATIOS is not None:
+        n += 1
     return "|".join(["---:"] * n)
 
 
@@ -296,6 +336,7 @@ def peer_row(
     haproxy_a: Optional[str] = None,
     envoy_a: Optional[str] = None,
     cpus: int = 4,
+    os_key: str = "",
 ) -> str:
     twp = data.get(twp_a) if twp_a else None
     nginx = data.get(nginx_a) if nginx_a else None
@@ -332,6 +373,8 @@ def peer_row(
     cells += [
         fmt_cell(yarp, medal=(medal == "yarp"), cpus=cpus),
     ]
+    if PLATFORM_RATIOS is not None:
+        cells.append(format_platform_ratio(os_key, twp_a))
     return "| " + " | ".join(cells) + " |"
 
 
@@ -358,12 +401,19 @@ def main() -> None:
     global HEAD
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--head-sha", default=HEAD, help="Short commit SHA stamped into wiki intros")
+    ap.add_argument(
+        "--platform-spotcheck",
+        default="",
+        help="JSON of Platform/Managed ratios. Omit to leave tables unchanged.",
+    )
     for mode in RUNS:
         ap.add_argument(f"--{mode}", help="Run id or comma-separated shard ids")
     args = ap.parse_args()
     HEAD = (args.head_sha or HEAD).strip()
     if len(HEAD) > 12:
         HEAD = HEAD[:12]
+    global PLATFORM_RATIOS
+    PLATFORM_RATIOS = load_platform_ratios(args.platform_spotcheck)
 
     runs: Dict[str, RunIds] = dict(RUNS)
     for mode in RUNS:
@@ -410,7 +460,7 @@ def main() -> None:
         ("256 KiB", "HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-body256k", "nginx-reverse-http3-to-https-http1-body256k", "yarp-reverse-http3-to-https-http1-body256k"),
     ]
 
-    def bodies_table(data: dict, is_win: bool, cpus: int = 4) -> str:
+    def bodies_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
         include_he = not is_win
         rows = [
             f"| Body | Client | Origin | {peer_cols(include_he)} |",
@@ -422,7 +472,7 @@ def main() -> None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([body, c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, **extra)
+                peer_row([body, c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
@@ -437,7 +487,7 @@ def main() -> None:
         ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-post64k", "nginx-reverse-http3-to-https-http1-post64k", "yarp-reverse-http3-to-https-http1-post64k"),
     ]
 
-    def post_table(data: dict, is_win: bool, cpus: int = 4) -> str:
+    def post_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
         include_he = not is_win
         rows = [
             f"| Client | Origin | {peer_cols(include_he)} |",
@@ -449,7 +499,7 @@ def main() -> None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, **extra)
+                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
@@ -464,7 +514,7 @@ def main() -> None:
         ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-lossy", "nginx-reverse-http3-to-https-http1-lossy", "yarp-reverse-http3-to-https-http1-lossy"),
     ]
 
-    def lossy_table(data: dict, is_win: bool, cpus: int = 4) -> str:
+    def lossy_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
         include_he = not is_win
         rows = [
             f"| Client | Origin | {peer_cols(include_he)} |",
@@ -476,7 +526,7 @@ def main() -> None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, **extra)
+                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
@@ -494,7 +544,7 @@ def main() -> None:
         ("Duplex (WebSocket / H1 Upgrade)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-duplex-ws", "nginx-reverse-http1-tls-duplex-ws", "yarp-reverse-http1-tls-duplex-ws"),
     ]
 
-    def arch_table(data: dict, is_win: bool, cpus: int = 4) -> str:
+    def arch_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
         include_he = not is_win
         rows = [
             f"| Scenario | Client | Origin | {peer_cols(include_he)} |",
@@ -518,6 +568,7 @@ def main() -> None:
                     win_no_quic=is_win and bool(n and "http3" in n),
                     win_no_haproxy_envoy=is_win,
                     cpus=cpus,
+                    os_key=os_key,
                     **extra,
                 )
             )
@@ -529,14 +580,14 @@ def main() -> None:
         ("Keep-alive · 256 KiB GET", "twp-reverse-http1-tls-ka-256k", "nginx-reverse-http1-tls-ka-256k", "yarp-reverse-http1-tls-ka-256k"),
     ]
 
-    def tls_table(data: dict, is_win: bool, cpus: int = 4) -> str:
+    def tls_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
         include_he = not is_win
         rows = [
             f"| Workload | {peer_cols(include_he)} |",
             f"|---|{peer_rule(include_he)}|",
         ]
         for label, t, n, y in tls_spec:
-            rows.append(peer_row([label], t, n, y, data, win_no_haproxy_envoy=is_win, cpus=cpus))
+            rows.append(peer_row([label], t, n, y, data, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key))
         return "\n".join(rows)
 
     def sat_block_a(data: dict) -> str:
@@ -808,36 +859,36 @@ def main() -> None:
     patch_heavier(
         "### Windows — heavier reverse GET (64 KiB / 256 KiB)",
         f"Median of **3** repeats on `windows-latest` @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s. **RPS cells** include `(MiB / CPU%)` footprints.\n\n{WIN_NO_HAPROXY_ENVOY_NOTE}",
-        bodies_table(win["bodies"], True),
+        bodies_table(win["bodies"], True, os_key="windows-latest"),
     )
     patch_heavier(
         "### Linux — heavier reverse GET (64 KiB / 256 KiB)",
         f"Median of **3** repeats @ `{HEAD}`. Source: Actions [{rid_b}]({run_url(rid_b)}) (`compare-bodies`). Warmup 2s / measure 8s.\n",
-        bodies_table(lin["bodies"], False),
+        bodies_table(lin["bodies"], False, os_key="ubuntu-26.04"),
     )
     if has_os(runs["post"], "windows-latest"):
         patch_heavier(
             "### Windows — POST 64 KiB request + 64 KiB response",
             f"Median of **3** repeats on `windows-latest` @ `{HEAD}`. Source: Actions [{rid_p}]({run_url(rid_p)}) (`compare-post`).\n\n{WIN_NO_HAPROXY_ENVOY_NOTE}",
-            post_table(win["post"], True),
+            post_table(win["post"], True, os_key="windows-latest"),
         )
     if has_os(runs["post"], "ubuntu-26.04"):
         patch_heavier(
             "### Linux — POST 64 KiB request + 64 KiB response",
             f"Median of **3** repeats @ `{HEAD}`. Source: Actions [{rid_p}]({run_url(rid_p)}) (`compare-post`).\n",
-            post_table(lin["post"], False),
+            post_table(lin["post"], False, os_key="ubuntu-26.04"),
         )
     if has_os(runs["lossy"], "windows-latest"):
         patch_heavier(
             "### Windows — lossy / high-RTT (H2 HOL / H3 loss)",
             f"Userspace **5 ms** one-way delay + **1%** TCP connection stall (H1/H2); UDP is **loss% only** (no per-datagram delay; MsQuic-safe) + **1%** datagram drop (H3); **64 KiB** GET. Median of **3** repeats on `windows-latest` @ `{HEAD}` — [{rid_l}]({run_url(rid_l)}) (`compare-lossy`).\n\n{WIN_NO_HAPROXY_ENVOY_NOTE}",
-            lossy_table(win["lossy"], True),
+            lossy_table(win["lossy"], True, os_key="windows-latest"),
         )
     if has_os(runs["lossy"], "ubuntu-26.04"):
         patch_heavier(
             "### Linux — lossy / high-RTT (H2 HOL / H3 loss)",
             f"Median of **3** repeats @ `{HEAD}`. Source: [{rid_l}]({run_url(rid_l)}) (`compare-lossy`; lossy H3 uses `quic-http3`, UDP drop-only).\n",
-            lossy_table(lin["lossy"], False),
+            lossy_table(lin["lossy"], False, os_key="ubuntu-26.04"),
         )
 
     arch_win = has_os(runs["arch"], "windows-latest")
@@ -853,11 +904,11 @@ def main() -> None:
     if arch_win:
         w = text.find("#### Windows", arch)
         arch_w = text.find("| Scenario |", w)
-        text = replace_table_at(text, arch_w, arch_table(win["arch"], True))
+        text = replace_table_at(text, arch_w, arch_table(win["arch"], True, os_key="windows-latest"))
     if arch_lin:
         l = text.find("#### Linux", text.find("### Architecture-sensitive"))
         arch_l = text.find("| Scenario |", l)
-        text = replace_table_at(text, arch_l, arch_table(lin["arch"], False))
+        text = replace_table_at(text, arch_l, arch_table(lin["arch"], False, os_key="ubuntu-26.04"))
 
     if has_os(runs["tls"], "windows-latest"):
         tls = text.find("### TLS termination cost")
@@ -870,7 +921,7 @@ def main() -> None:
             count=1,
         )
         tls_tbl_w = text2.find("| Workload |")
-        text2 = replace_table_at(text2, tls_tbl_w, tls_table(win["tls"], True))
+        text2 = replace_table_at(text2, tls_tbl_w, tls_table(win["tls"], True, os_key="windows-latest"))
         text = text[:w] + text2
 
     if has_os(runs["tls"], "ubuntu-26.04"):
@@ -884,7 +935,7 @@ def main() -> None:
             count=1,
         )
         tls_tbl_l = text2.find("| Workload |")
-        text2 = replace_table_at(text2, tls_tbl_l, tls_table(lin["tls"], False))
+        text2 = replace_table_at(text2, tls_tbl_l, tls_table(lin["tls"], False, os_key="ubuntu-26.04"))
         text = text[:l] + text2
 
     if has_os(runs["tls"], mac_folder):
@@ -894,7 +945,7 @@ def main() -> None:
             f"Median of **3** repeats on `{mac_folder}` @ `{HEAD}`. "
             f"Source: Actions [{rid_t_mac}]({run_url(rid_t_mac)}).\n\n"
         )
-        mac_tbl = tls_table(mac["tls"], False, cpus=3)
+        mac_tbl = tls_table(mac["tls"], False, cpus=3, os_key="macos-15")
         mac_section = mac_hdr + mac_tbl + "\n\n"
         m = text.find("#### macOS", tls)
         next_h2 = text.find("\n## ", tls + 1)
@@ -964,7 +1015,7 @@ def main() -> None:
             "### Windows — POST 64 KiB request + 64 KiB response",
             "### macOS — heavier reverse GET (64 KiB / 256 KiB)",
             f"{mac_intro} Source: Actions [{rid_b_mac}]({run_url(rid_b_mac)}) (`compare-bodies`). Warmup 2s / measure 8s.",
-            bodies_table(mac["bodies"], False, cpus=3),
+            bodies_table(mac["bodies"], False, cpus=3, os_key="macos-15"),
         )
     if has_os(runs["post"], mac_folder):
         ensure_mac_heading(
@@ -972,7 +1023,7 @@ def main() -> None:
             "### Windows — lossy / high-RTT (H2 HOL / H3 loss)",
             "### macOS — POST 64 KiB request + 64 KiB response",
             f"{mac_intro} Source: Actions [{rid_p_mac}]({run_url(rid_p_mac)}) (`compare-post`).",
-            post_table(mac["post"], False, cpus=3),
+            post_table(mac["post"], False, cpus=3, os_key="macos-15"),
         )
     if has_os(runs["lossy"], mac_folder):
         ensure_mac_heading(
@@ -980,7 +1031,7 @@ def main() -> None:
             "### Architecture-sensitive",
             "### macOS — lossy / high-RTT (H2 HOL / H3 loss)",
             f"{mac_intro} Source: [{rid_l_mac}]({run_url(rid_l_mac)}) (`compare-lossy`; lossy H3 uses `quic-http3`, UDP drop-only).",
-            lossy_table(mac["lossy"], False, cpus=3),
+            lossy_table(mac["lossy"], False, cpus=3, os_key="macos-15"),
         )
     if has_os(runs["arch"], mac_folder):
         ensure_mac_heading(
@@ -988,7 +1039,7 @@ def main() -> None:
             "Slow consumer is sleep-bound",
             "#### macOS",
             f"{mac_intro} Source: Actions [{rid_a_mac}]({run_url(rid_a_mac)}) (`compare-arch`).",
-            arch_table(mac["arch"], False, cpus=3),
+            arch_table(mac["arch"], False, cpus=3, os_key="macos-15"),
         )
 
     text = re.sub(r"\nH1-client rows[^\n]*\n", "\n", text)

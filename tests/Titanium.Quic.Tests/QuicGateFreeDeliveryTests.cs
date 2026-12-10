@@ -133,8 +133,13 @@ public sealed class QuicGateFreeDeliveryTests
         ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
         Assert.AreEqual(1, await inbound.ReadAsync(new byte[1], cancel.Token));
         inbound.Abort(QuicAbortDirection.Write, 7);
-        int afterReset = await outbound.ReadAsync(new byte[8], cancel.Token);
-        Assert.AreEqual(0, afterReset);
+        // A peer RESET_STREAM is an abort, the same as System.Net.Quic. A clean FIN is the read that returns zero.
+        QuicException reset = await Assert.ThrowsExactlyAsync<QuicException>(async () =>
+        {
+            int count = await outbound.ReadAsync(new byte[8], cancel.Token);
+            Assert.Fail("a peer reset must throw, not return " + count);
+        });
+        Assert.AreEqual(7, reset.ApplicationErrorCode);
         await client.CloseAsync(0, cancel.Token);
         int afterClose = await inbound.ReadAsync(new byte[8], cancel.Token);
         Assert.AreEqual(0, afterClose);
@@ -264,7 +269,7 @@ public sealed class QuicGateFreeDeliveryTests
         ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancellationToken).AsTask();
 
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];

@@ -41,7 +41,7 @@ public sealed class QuicAckPolicyGateTests
             await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
             {
                 RemoteEndPoint = listener.LocalEndPoint,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
                 AcknowledgeEveryFourthInOrderPacket = switchOn,
                 FingerprintProfile = profile ? TlsFingerprintProfiles.Chrome : null,
             }, cancel.Token);

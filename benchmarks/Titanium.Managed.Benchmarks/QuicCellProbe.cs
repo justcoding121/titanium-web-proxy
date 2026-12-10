@@ -126,7 +126,9 @@ internal static class QuicCellProbe
                     + $"aead-seals={counters.AeadSeals / perTransfer:F2} aead-opens={counters.AeadOpens / perTransfer:F2} "
                     + $"aead-seal-bytes={counters.AeadSealBytes / perTransfer:F0} aead-open-bytes={counters.AeadOpenBytes / perTransfer:F0} "
                     + $"aead-us={counters.AeadTicks * 1_000_000.0 / Stopwatch.Frequency / perTransfer:F2} "
-                    + $"receive-from={counters.ReceiveFromReads / perTransfer:F1} receive-from-stop={counters.ReceiveFromStops / perTransfer:F1}"));
+                    + $"receive-from={counters.ReceiveFromReads / perTransfer:F1} receive-from-stop={counters.ReceiveFromStops / perTransfer:F1} "
+                    + $"queue-schedules={counters.QueueSchedules / perTransfer:F1} send-async={counters.SendAsyncHops / perTransfer:F1} "
+                    + $"recv-async={counters.RecvAsyncHops / perTransfer:F1} actor-schedules={counters.ActorSchedules / perTransfer:F1}"));
         }
 
         // Per-thread CPU over the window. A thread that did not exist before the window is counted from zero; a thread that ended is not listed, so the

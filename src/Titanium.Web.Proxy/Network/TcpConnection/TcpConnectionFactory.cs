@@ -962,6 +962,7 @@ internal partial class TcpConnectionFactory : IDisposable
         var usedClientCertificate = false;
 
         var retry = true;
+        var legacyCipherFallback = false;
         var enabledSslProtocols = sslProtocol;
 
         // Populated once (if enabled) and shared across a TLS-downgrade retry (see the `goto retry;` below,
@@ -1350,7 +1351,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
             await proxyServer.InvokeServerConnectionCreateEvent(tcpServerSocket);
 
-            var networkStream = new NetworkStream(tcpServerSocket, true);
+            var networkStream = TcpTransportFactory.CreateTcpTransport(
+                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers());
 
             // Direct HTTPS (no HTTP CONNECT hop): SslStream must wrap NetworkStream, not an
             // intermediate HttpServerStream. Nesting HttpServerStream→SslStream→HttpServerStream
@@ -1391,14 +1393,27 @@ internal partial class TcpConnectionFactory : IDisposable
                     // CONNECT tunnel: wrap TLS on the existing HttpServerStream (may hold buffered
                     // bytes from the CONNECT response). leaveInnerOpen:false — disposing the outer
                     // HttpServerStream tears down the chain.
-                    if (proxyServer.UseManagedTlsStack)
+                    if (UseManagedOriginTls(proxyServer, remoteHostName, legacyCipherFallback))
                     {
-                        var managed = proxyServer.CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
-                        stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
-                        (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
-                            proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
-                            enabledSslProtocols, timing, cancellationToken);
-                        usedClientCertificate |= usedManagedCertificate;
+                        try
+                        {
+                            var managed = proxyServer.CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
+                            stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
+                            (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
+                                proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
+                                enabledSslProtocols, timing, cancellationToken);
+                            usedClientCertificate |= usedManagedCertificate;
+                        }
+                        catch (Exception ex) when (IsLegacyCipherFailure(ex))
+                        {
+                            RememberLegacyCipherHost(remoteHostName);
+                            if (stream != null) await stream.DisposeAsync();
+                            tcpServerSocket?.Close();
+                            stream = null;
+                            tcpServerSocket = null;
+                            legacyCipherFallback = true;
+                            goto retry;
+                        }
                     }
                     else
                     {
@@ -1437,14 +1452,27 @@ internal partial class TcpConnectionFactory : IDisposable
             else if (isHttps)
             {
                 proxyServer.RejectUpstreamFingerprint(sessionArgs?.UpstreamHttpClient);
-                if (proxyServer.UseManagedTlsStack)
+                if (UseManagedOriginTls(proxyServer, remoteHostName, legacyCipherFallback))
                 {
-                    var managed = proxyServer.CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
-                    stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
-                    (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
-                        proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
-                        enabledSslProtocols, timing, cancellationToken);
-                    usedClientCertificate |= usedManagedCertificate;
+                    try
+                    {
+                        var managed = proxyServer.CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
+                        stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
+                        (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
+                            proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
+                            enabledSslProtocols, timing, cancellationToken);
+                        usedClientCertificate |= usedManagedCertificate;
+                    }
+                    catch (Exception ex) when (IsLegacyCipherFailure(ex))
+                    {
+                        RememberLegacyCipherHost(remoteHostName);
+                        if (stream != null) await stream.DisposeAsync();
+                        tcpServerSocket?.Close();
+                        stream = null;
+                        tcpServerSocket = null;
+                        legacyCipherFallback = true;
+                        goto retry;
+                    }
                 }
                 else
                 {
@@ -2129,7 +2157,8 @@ internal partial class TcpConnectionFactory : IDisposable
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
             var stream = new HttpServerStream(
-                proxyServer, new NetworkStream(socket, ownsSocket: true), proxyServer.BufferPool, cancellationToken);
+                proxyServer, TcpTransportFactory.CreateTcpTransport(
+                    socket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers()), proxyServer.BufferPool, cancellationToken);
             return new TcpServerConnection(
                 proxyServer, socket, stream, remoteHostName, remotePort, false, default, httpVersion, null, null, cacheKey)
             {

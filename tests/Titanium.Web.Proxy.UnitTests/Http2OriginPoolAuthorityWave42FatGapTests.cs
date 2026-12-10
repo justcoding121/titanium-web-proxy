@@ -62,7 +62,9 @@ public class Http2OriginPoolAuthorityWave42FatGapTests
         var limits = ProxyResourceLimits.Default.WithMaxOriginHttp2ConnectionsPerAuthority(4);
         var canOpen = typeof(Http2OriginConnectionPool).GetMethod("CanOpenAnother", Wave42FatGapTestSupport.PrivateStatic)!;
         Assert.IsTrue((bool)canOpen.Invoke(null, [entry, limits])!);
-        Assert.IsFalse((bool)canOpen.Invoke(null, [entry, ProxyResourceLimits.Default])!); // default max=1
+        Assert.IsTrue((bool)canOpen.Invoke(null, [entry, ProxyResourceLimits.Default])!); // default max=4
+        var single = ProxyResourceLimits.Default.WithMaxOriginHttp2ConnectionsPerAuthority(1);
+        Assert.IsFalse((bool)canOpen.Invoke(null, [entry, single])!);
 
         for (var i = connections.Count; i < 4; i++)
             connections.Add(await Wave42FatGapTestSupport.CreateShellAsync(proxy));

@@ -89,13 +89,24 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
-    public async Task TransportEndWithoutCloseNotifyThrows()
+    public async Task TransportEndWithoutCloseNotifyReturnsZero()
     {
         using X509Certificate2 certificate = Certificate();
         (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null);
         await using TlsStream client = pair.Client;
         await pair.Server.DisposeAsync();
-        Assert.ThrowsException<IOException>(() => client.Read(new byte[4]));
+        Assert.AreEqual(0, client.Read(new byte[4]));
+    }
+
+    [TestMethod]
+    public async Task StrictTransportEndWithoutCloseNotifyThrows()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null, new TlsStreamOptions { StrictCloseNotify = true });
+        await using TlsStream client = pair.Client;
+        await pair.Server.DisposeAsync();
+        IOException error = Assert.ThrowsException<IOException>(() => client.Read(new byte[4]));
+        Assert.AreEqual("The remote party closed the connection without a close_notify alert.", error.Message);
     }
 
     [TestMethod]
@@ -369,12 +380,17 @@ public sealed class TlsStreamTests
         return encoded;
     }
 
-    private static async Task<(TlsStream Client, TlsStream Server)> Pair(X509Certificate2 certificate, Action<SslServerAuthenticationOptions>? configure)
+    private static Task<(TlsStream Client, TlsStream Server)> Pair(X509Certificate2 certificate, Action<SslServerAuthenticationOptions>? configure)
+    {
+        return Pair(certificate, configure, null);
+    }
+
+    private static async Task<(TlsStream Client, TlsStream Server)> Pair(X509Certificate2 certificate, Action<SslServerAuthenticationOptions>? configure, TlsStreamOptions? clientOptions)
     {
         TcpListener listener = Listen();
         Task<TlsStream> accepted = AcceptServer(listener, certificate, configure, null);
         TcpClient clientTcp = Connect(listener);
-        var client = new TlsStream(clientTcp.GetStream());
+        var client = new TlsStream(clientTcp.GetStream(), clientOptions);
         await client.AuthenticateAsClientAsync(ClientOptions());
         TlsStream server = await accepted;
         listener.Stop();
@@ -446,7 +462,7 @@ public sealed class TlsStreamTests
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=client", key, HashAlgorithmName.SHA256);
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
     }
 
     private static X509Certificate2 Certificate()
@@ -455,6 +471,6 @@ public sealed class TlsStreamTests
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, critical: false));
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
     }
 }

@@ -108,6 +108,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     // on drain. The flag on the stream stops a second push while the first is still queued.
     private ManagedQuicStream? _dirtyHead;
 
+    // Write completions captured under _gate. Taken before the gate drops and run as one pool item, so SetResult never
+    // runs while the gate is held. Dispose and abort still complete inline and do not touch this list.
+    private readonly List<WriteSignal> _writeSignals = new(4);
+
     internal QuicConnectionSession(QuicConnectionCore core, IUdpPacketTransport transport, IPEndPoint local, IPEndPoint remote, bool ownsTransport)
     {
         _core = core;
@@ -122,7 +126,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     internal IPEndPoint RemoteEndPoint { get; private set; }
 
     /// <summary>The receive buffer this connection's socket holds, in bytes, or zero for a session that reads no socket.</summary>
-    internal int ReceiveBufferBytes => (_transport as UdpSocketTransport)?.ReceiveBufferBytes ?? 0;
+    internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
 
     internal Task Handshake => _handshake.Task;
 
@@ -248,7 +252,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     internal void Handle(ReadOnlySpan<byte> datagram, in PathInfo path, DateTimeOffset now, bool holdAcknowledgement = false)
     {
         // Test hook: a stalled worker. See HoldForTest.
-        HoldForTest?.Wait(TimeSpan.FromSeconds(30));
+        HoldForTest?.Wait(TimeSpan.FromSeconds(30), _stop.Token);
         lock (_gate)
         {
             if (_disposed)
@@ -321,10 +325,17 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool more = false;
         bool inline = false;
         TaskCompletionSource<bool>? idle = null;
+        WriteSignal[]? writeSignals = null;
+        bool bulkExtended = false;
+        List<BulkDone>? bulkDone = null;
         try
         {
+            try
+            {
             lock (_gate)
             {
+                try
+                {
                 if (_disposed)
                 {
                     return default;
@@ -376,6 +387,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                                 continue;
                             }
 
+                            if (stream.MayTakeBulkHandoff && stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int handedCount, out bool grew))
+                            {
+                                if (grew)
+                                {
+                                    bulkExtended = true;
+                                }
+
+                                if (handed is not null)
+                                {
+                                    bulkDone ??= new List<BulkDone>(1);
+                                    bulkDone.Add(new BulkDone(handed, handedCount));
+                                }
+
+                                continue;
+                            }
+
                             wakes.Add(stream);
                         }
                     }
@@ -420,6 +447,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 }
 
                 PublishNextTimeoutLocked();
+                }
+                finally
+                {
+                    writeSignals = TakeWriteSignalsLocked();
+                }
+            }
+            }
+            finally
+            {
+                // Completions leave the gate before the send. Bulk reads already own their bytes, so they finish here
+                // and are not woken. Write results share one pool item.
+                DispatchWriteSignals(writeSignals);
+                if (bulkDone is not null)
+                {
+                    CompleteBulk(bulkDone, bulkExtended);
+                }
             }
         }
         catch (Exception error)
@@ -483,7 +526,17 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool coreDrained = count < ManagedQuicStream.ReadAheadBytes;
         long newOffset = offset + count;
         bool readClosed = _core.IsStreamReadClosed(streamId, count > 0 ? newOffset : offset);
-        if (!stream.FinishPrePull(spare, count, readClosed, coreDrained, out bool consumed, out ManagedQuicStream.ReadOp? woken))
+        // A wake that copied nothing while bytes are waiting has to notify. Swallowing it leaves the
+        // reader parked on a generation that already observed this datagram.
+        if (count == 0 && !readClosed && _core.AvailableDelivered(streamId, offset) > 0)
+        {
+            return false;
+        }
+
+        long resetAt = count > 0 ? newOffset : offset;
+        long peerResetError = 0;
+        bool peerReset = readClosed && _core.TryGetPeerReset(streamId, resetAt, out peerResetError);
+        if (!stream.FinishPrePull(spare, count, readClosed, coreDrained, peerReset, peerResetError, out bool consumed, out ManagedQuicStream.ReadOp? woken))
         {
             return false;
         }
@@ -620,6 +673,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         session.Apply(_core, payload, fingerprintProfile);
 
     internal void DisableEarlyData() => _core.DisableEarlyData();
+
+    internal void UseRevocationMode(X509RevocationMode mode)
+    {
+        lock (_gate)
+        {
+            _core.UseRevocationMode(mode);
+        }
+    }
 
     internal bool CompleteHello(X509Certificate2 certificate, string[]? applicationProtocols = null)
     {
@@ -940,6 +1001,84 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return false;
     }
 
+    // Caller holds _gate. These do not take it again: a bulk handoff already holds the gate and may hold _readGate.
+    internal int CopyDeliveredHeld(ulong streamId, long offset, Span<byte> destination) =>
+        _core.CopyDelivered(streamId, offset, destination);
+
+    internal int AvailableDeliveredHeld(ulong streamId, long offset) => _core.AvailableDelivered(streamId, offset);
+
+    internal bool IsStreamReadClosedHeld(ulong streamId, long offset) => _core.IsStreamReadClosed(streamId, offset);
+
+    internal bool TryGetPeerReset(ulong streamId, long offset, out long applicationError)
+    {
+        lock (_gate)
+        {
+            return _core.TryGetPeerReset(streamId, offset, out applicationError);
+        }
+    }
+
+    internal bool TryGetPeerStop(ulong streamId, out long applicationError)
+    {
+        lock (_gate)
+        {
+            return _core.TryGetPeerStop(streamId, out applicationError);
+        }
+    }
+
+    // Caller holds _gate.
+    internal bool TryGetPeerResetHeld(ulong streamId, long offset, out long applicationError) =>
+        _core.TryGetPeerReset(streamId, offset, out applicationError);
+
+    internal bool IsClosedHeld => _core.IsClosed;
+
+    internal bool ExtendReadWindowHeld(ulong streamId, long newOffset)
+    {
+        if (!_core.TryExtendReadWindow(streamId, newOffset, out ulong streamLimit, out ulong connectionLimit))
+        {
+            return false;
+        }
+
+        _core.GrantStreamCredit(streamId, streamLimit, connectionLimit);
+        return true;
+    }
+
+    // Caller holds _gate.
+    internal void CaptureWriteSignal(ManagedQuicStream stream, Exception? error) =>
+        _writeSignals.Add(new WriteSignal(stream, error));
+
+    private WriteSignal[]? TakeWriteSignalsLocked()
+    {
+        int count = _writeSignals.Count;
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var batch = new WriteSignal[count];
+        for (int i = 0; i < count; i++)
+        {
+            batch[i] = _writeSignals[i];
+        }
+
+        _writeSignals.Clear();
+        return batch;
+    }
+
+    private static void DispatchWriteSignals(WriteSignal[]? batch)
+    {
+        if (batch is null)
+        {
+            return;
+        }
+
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.ActorSchedule();
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(new WriteSignalBatch(batch), preferLocal: false);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination)
     {
@@ -1145,6 +1284,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             {
                 if (Interlocked.CompareExchange(ref _actorState, ActorScheduled, ActorIdle) == ActorIdle)
                 {
+                    if (QuicPathCounters.Enabled)
+                    {
+                        QuicPathCounters.ActorSchedule();
+                    }
+
                     ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
                     return;
                 }
@@ -1175,10 +1319,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int count = 0;
         bool more = false;
         bool flightHeld = false;
+        WriteSignal[]? writeSignals = null;
         try
         {
+            try
+            {
             lock (_gate)
             {
+                try
+                {
                 if (_disposed)
                 {
                     return default;
@@ -1227,6 +1376,16 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                     _flushIdle ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     joined = _flushIdle.Task;
                 }
+                }
+                finally
+                {
+                    writeSignals = TakeWriteSignalsLocked();
+                }
+            }
+            }
+            finally
+            {
+                DispatchWriteSignals(writeSignals);
             }
         }
         catch (Exception error)
@@ -1333,7 +1492,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 catch (Exception error)
                 {
                     stream.ClearQueued();
-                    stream.FailPending(error);
+                    stream.FailPendingDeferred(error);
                     stream = next;
                     continue;
                 }
@@ -1409,11 +1568,26 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int count;
         bool more;
         bool flightHeld = false;
+        WriteSignal[]? writeSignals = null;
         try
         {
-            lock (_gate)
+            try
             {
-                count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                lock (_gate)
+                {
+                    try
+                    {
+                        count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                    }
+                    finally
+                    {
+                        writeSignals = TakeWriteSignalsLocked();
+                    }
+                }
+            }
+            finally
+            {
+                DispatchWriteSignals(writeSignals);
             }
         }
         catch (Exception error)
@@ -1434,18 +1608,33 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         if (count == 0)
         {
             // A writer can queue between the drain and the idle transition. Fold that into this pass before giving the actor up.
-            lock (_gate)
+            WriteSignal[]? writeSignals = null;
+            try
             {
-                int state = Volatile.Read(ref _actorState);
-                if (!_disposed && (state == ActorRunningMore || HasDirty || _core.HasPendingTransmit()))
+                lock (_gate)
                 {
-                    if (state == ActorRunningMore)
+                    try
                     {
-                        Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
-                    }
+                        int state = Volatile.Read(ref _actorState);
+                        if (!_disposed && (state == ActorRunningMore || HasDirty || _core.HasPendingTransmit()))
+                        {
+                            if (state == ActorRunningMore)
+                            {
+                                Interlocked.CompareExchange(ref _actorState, ActorRunning, ActorRunningMore);
+                            }
 
-                    count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                            count = DrainHeld(ref buffer, slices, out more, ref flightHeld);
+                        }
+                    }
+                    finally
+                    {
+                        writeSignals = TakeWriteSignalsLocked();
+                    }
                 }
+            }
+            finally
+            {
+                DispatchWriteSignals(writeSignals);
             }
         }
 
@@ -1621,8 +1810,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         TaskCompletionSource<bool>? idle = null;
         int produced = 0;
         bool reschedule = false;
+        WriteSignal[]? writeSignals = null;
         lock (_gate)
         {
+            try
+            {
             IngestDirtyLocked();
             for (int pass = 0; pass < 8 && produced == 0; pass++)
             {
@@ -1666,8 +1858,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 reschedule = true;
                 idle = null;
             }
+            }
+            finally
+            {
+                writeSignals = TakeWriteSignalsLocked();
+            }
         }
 
+        DispatchWriteSignals(writeSignals);
         if (produced > 0)
         {
             return true;
@@ -1675,6 +1873,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         if (reschedule)
         {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ActorSchedule();
+            }
+
             ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
             return false;
         }
@@ -1700,6 +1903,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         if (stay)
         {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ActorSchedule();
+            }
+
             ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
             return;
         }
@@ -1888,6 +2096,34 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    /// <summary>
+    /// How many more bidirectional streams the client may open. Null until the peer has advertised a limit.
+    /// </summary>
+    internal long? ClientBidirectionalCreditRemaining()
+    {
+        if (Volatile.Read(ref _clientFastBidi) != 0)
+        {
+            long limit = Volatile.Read(ref _fastBidiLimit);
+            if (limit <= 0)
+                return null;
+
+            long next = Volatile.Read(ref _fastNextBidi);
+            long remaining = limit - next;
+            return remaining < 0 ? 0 : remaining;
+        }
+
+        lock (_gate)
+        {
+            long limit = (long)_core.PeerBidirectionalStreamLimit;
+            if (limit <= 0)
+                return null;
+
+            long used = (long)_core.LocalBidirectionalAllocated;
+            long remaining = limit - used;
+            return remaining < 0 ? 0 : remaining;
+        }
+    }
+
     /// <summary>Test hook. The number of reader wakes the most recent <see cref="NotifyStreams"/> performed.</summary>
     internal int LastWakeCount { get; private set; }
 
@@ -1896,16 +2132,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// stream the connection has carried: on one shared origin connection at concurrency 64 this was 64 wakes per datagram,
     /// about 2.5 million thread-pool work items a second for 8.5 thousand requests a second (the origin-leg c=64 cliff).
     /// A closed connection still wakes every stream, because each parked read has to observe the close.
+    /// A parked bulk read is copied here and completed after the gate drops. Pass <paramref name="deferBulk"/> to keep those
+    /// reads parked until <see cref="FinishDeferredBulk"/>; small reads and every other stream are still listed immediately.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void NotifyStreams()
+    internal void NotifyStreams(List<ManagedQuicStream>? deferBulk = null)
     {
         List<ManagedQuicStream>? targets = Interlocked.Exchange(ref _wakeTargets, null);
         List<ulong>? wake = Interlocked.Exchange(ref _wakeIds, null);
         List<ManagedQuicStream.ReadOp> direct = Interlocked.Exchange(ref _wakeDirect, null) ?? [];
-        // The spare slab is claimed, not read: a listener notifies from more than one socket thread, and two callers
-        // sharing one slab would hand the same bytes to two streams. A caller that finds it taken rents its own.
-        byte[]? spare = Interlocked.Exchange(ref _listenerSpare, null);
         targets ??= new List<ManagedQuicStream>(8);
         wake ??= new List<ulong>(8);
         direct.Clear();
@@ -1913,11 +2148,76 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         wake.Clear();
         try
         {
+            CollectInbound(deferBulk, targets, direct, wake);
+            PublishInbound(targets, direct);
+        }
+        finally
+        {
+            direct.Clear();
+
+            // The list must not keep a stream alive, and the kept one is only a cache.
+            targets.Clear();
+            wake.Clear();
+            if (Volatile.Read(ref _wakeTargets) is null)
+            {
+                Volatile.Write(ref _wakeTargets, targets);
+            }
+
+            if (Volatile.Read(ref _wakeIds) is null)
+            {
+                Volatile.Write(ref _wakeIds, wake);
+            }
+
+            if (Volatile.Read(ref _wakeDirect) is null)
+            {
+                Volatile.Write(ref _wakeDirect, direct);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Classifies readable streams under the gate. Small reads are pre-pulled into <paramref name="direct"/>. Bulk reads are
+    /// copied now, unless <paramref name="deferBulk"/> is set, in which case they are remembered and left parked. Everyone
+    /// else is added to <paramref name="notify"/> and is not woken here.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void CollectInbound(
+        List<ManagedQuicStream>? deferBulk,
+        List<ManagedQuicStream> notify,
+        List<ManagedQuicStream.ReadOp> direct,
+        List<ulong>? wakeIds = null)
+    {
+        // The spare slab is claimed, not read: a listener notifies from more than one socket thread, and two callers
+        // sharing one slab would hand the same bytes to two streams. A caller that finds it taken rents its own.
+        byte[]? spare = Interlocked.Exchange(ref _listenerSpare, null);
+        List<ulong>? wake = wakeIds;
+        bool borrowedWake = false;
+        if (wake is null)
+        {
+            wake = Interlocked.Exchange(ref _wakeIds, null) ?? new List<ulong>(8);
+            wake.Clear();
+            borrowedWake = true;
+        }
+
+        List<BulkDone>? bulkDone = null;
+        bool bulkExtended = false;
+        try
+        {
             lock (_gate)
             {
                 if (_core.IsClosed)
                 {
                     Volatile.Write(ref _alive, 0);
+                    if (deferBulk is not null)
+                    {
+                        for (int i = 0; i < deferBulk.Count; i++)
+                        {
+                            deferBulk[i].ClearBulkDeferred();
+                        }
+
+                        deferBulk.Clear();
+                    }
+
                     lock (_streamsLock)
                     {
                         for (int i = 0; i < _streams.Count; i++)
@@ -1944,51 +2244,205 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                                 continue;
                             }
 
-                            targets.Add(stream);
+                            if (stream.MayTakeBulkHandoff)
+                            {
+                                if (deferBulk is not null)
+                                {
+                                    if (stream.TryMarkBulkDeferred())
+                                    {
+                                        deferBulk.Add(stream);
+                                    }
+
+                                    continue;
+                                }
+
+                                if (stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int handedCount, out bool grew))
+                                {
+                                    if (grew)
+                                    {
+                                        bulkExtended = true;
+                                    }
+
+                                    if (handed is not null)
+                                    {
+                                        bulkDone ??= new List<BulkDone>(1);
+                                        bulkDone.Add(new BulkDone(handed, handedCount));
+                                    }
+
+                                    continue;
+                                }
+                            }
+
+                            notify.Add(stream);
                         }
                     }
                 }
             }
 
-            LastWakeCount = targets.Count;
-
-            // The gate is dropped, and the handed-off readers go before the notified ones.
-            for (int i = 0; i < direct.Count; i++)
+            LastWakeCount = notify.Count;
+            if (bulkDone is not null)
             {
-                direct[i].Wake();
-            }
-
-            if (targets.Count > 0)
-            {
-                DispatchInbound(targets);
+                CompleteBulk(bulkDone, bulkExtended);
             }
         }
         finally
         {
-            direct.Clear();
-
-            // The list must not keep a stream alive, and the kept one is only a cache.
-            targets.Clear();
-            wake.Clear();
-            if (Volatile.Read(ref _wakeTargets) is null)
+            if (borrowedWake)
             {
-                Volatile.Write(ref _wakeTargets, targets);
-            }
-
-            if (Volatile.Read(ref _wakeIds) is null)
-            {
-                Volatile.Write(ref _wakeIds, wake);
-            }
-
-            if (Volatile.Read(ref _wakeDirect) is null)
-            {
-                Volatile.Write(ref _wakeDirect, direct);
+                wake.Clear();
+                if (Volatile.Read(ref _wakeIds) is null)
+                {
+                    Volatile.Write(ref _wakeIds, wake);
+                }
             }
 
             if (spare is not null)
             {
                 Interlocked.CompareExchange(ref _listenerSpare, spare, null);
             }
+        }
+    }
+
+    /// <summary>
+    /// Copies every deferred bulk read that should complete now. <paramref name="force"/> is set when the drain is empty
+    /// or the datagram cap has been reached. Otherwise the copy runs only when some parked destination can be filled.
+    /// Streams that are no longer a bulk handoff are added to <paramref name="notify"/> so they still wake.
+    /// </summary>
+    internal bool FinishDeferredBulk(
+        List<ManagedQuicStream> deferred,
+        bool force,
+        List<ManagedQuicStream> notify,
+        List<ManagedQuicStream.ReadOp> direct)
+    {
+        if (deferred.Count == 0)
+        {
+            return false;
+        }
+
+        List<BulkDone>? done = null;
+        bool extended = false;
+        bool ran = false;
+        lock (_gate)
+        {
+            if (!_disposed && !force && !AnyBulkDestinationFullLocked(deferred))
+            {
+                return false;
+            }
+
+            ran = true;
+            if (_disposed || _core.IsClosed)
+            {
+                Volatile.Write(ref _alive, 0);
+                for (int i = 0; i < deferred.Count; i++)
+                {
+                    ManagedQuicStream stream = deferred[i];
+                    stream.ClearBulkDeferred();
+                    if (!_disposed)
+                    {
+                        stream.MarkConnectionClosed(direct);
+                    }
+                }
+
+                deferred.Clear();
+            }
+            else
+            {
+                lock (_streamsLock)
+                {
+                    for (int i = 0; i < deferred.Count; i++)
+                    {
+                        ManagedQuicStream stream = deferred[i];
+                        stream.ClearBulkDeferred();
+                        if (!stream.TryBulkHandoff(out ManagedQuicStream.ReadOp? handed, out int handedCount, out bool grew))
+                        {
+                            notify.Add(stream);
+                            continue;
+                        }
+
+                        if (grew)
+                        {
+                            extended = true;
+                        }
+
+                        if (handed is not null)
+                        {
+                            done ??= new List<BulkDone>(deferred.Count);
+                            done.Add(new BulkDone(handed, handedCount));
+                        }
+                    }
+
+                    deferred.Clear();
+                }
+            }
+        }
+
+        if (done is not null)
+        {
+            CompleteBulk(done, extended);
+        }
+        else if (extended)
+        {
+            ScheduleFlush();
+        }
+
+        return ran;
+    }
+
+    /// <summary>True when a deferred bulk read already has enough bytes to fill its destination.</summary>
+    internal bool DeferredBulkCanFill(List<ManagedQuicStream> deferred)
+    {
+        if (deferred.Count == 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return AnyBulkDestinationFullLocked(deferred);
+        }
+    }
+
+    // Caller holds _gate. Takes _readGate per stream and never takes _streamsLock.
+    private static bool AnyBulkDestinationFullLocked(List<ManagedQuicStream> deferred)
+    {
+        for (int i = 0; i < deferred.Count; i++)
+        {
+            if (deferred[i].BulkDestinationFull())
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CompleteBulk(List<BulkDone> done, bool extended)
+    {
+        for (int i = 0; i < done.Count; i++)
+        {
+            done[i].Operation.CompleteFromDelivery(done[i].Count);
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.ReaderNotify();
+            }
+        }
+
+        if (extended)
+        {
+            ScheduleFlush();
+        }
+    }
+
+    internal void PublishInbound(List<ManagedQuicStream> notify, List<ManagedQuicStream.ReadOp> direct)
+    {
+        for (int i = 0; i < direct.Count; i++)
+        {
+            direct[i].Wake();
+        }
+
+        if (notify.Count > 0)
+        {
+            DispatchInbound(notify);
         }
     }
 
@@ -2004,6 +2458,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     {
         // The flag and the core change together under the gate. A listener that still tracks this
         // session sees the flag instead of driving a core whose keys are gone.
+        List<ManagedQuicStream.ReadOp>? wakes = null;
+        TaskCompletionSource<bool>? flushIdle = null;
         lock (_gate)
         {
             if (_disposed)
@@ -2015,8 +2471,33 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             Volatile.Write(ref _disposedFlag, 1);
             Volatile.Write(ref _alive, 0);
             DropDirtyLocked(new ObjectDisposedException(nameof(QuicConnectionSession)));
+            wakes = new List<ManagedQuicStream.ReadOp>();
+            lock (_streamsLock)
+            {
+                for (int i = 0; i < _streams.Count; i++)
+                {
+                    _streams[i].MarkConnectionClosed(wakes);
+                }
+            }
+
             FailPeerWaiter();
             ReleaseStreamCreditWaiters();
+            // A flush that already decided to wait on the actor must not outlive the session. SendGoAway and an open
+            // tunnel's FlushAsync otherwise sit on _flushIdle after the socket is gone, and the connection task never
+            // reaches the point that drops the inbound HTTP/3 count.
+            flushIdle = _flushIdle;
+            _flushIdle = null;
+            Interlocked.Exchange(ref _actorState, ActorIdle);
+        }
+
+        flushIdle?.TrySetResult(true);
+
+        if (wakes is not null)
+        {
+            for (int i = 0; i < wakes.Count; i++)
+            {
+                wakes[i].Wake();
+            }
         }
 
         _stop.Cancel();
@@ -2184,27 +2665,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool MoreDatagramsBuffered()
     {
-        if (_transport is not UdpSocketTransport udp)
-        {
-            return false;
-        }
-
-        if (OperatingSystem.IsLinux())
-        {
-            return udp.LinuxBatchPending || udp.ClientDrainArmed;
-        }
-
-        if (!udp.PlainDrainArmed && !udp.ClientDrainArmed)
-        {
-            return false;
-        }
-
-        if (udp.ReceiveIsNonBlocking)
-        {
-            return true;
-        }
-
-        return udp.DatagramPending;
+        return _transport is IBatchReceiveUdpTransport batch && batch.HasBufferedDatagrams;
     }
 
     private async Task RunClientAsync(CancellationToken cancellationToken)
@@ -2356,6 +2817,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                             ? race.Take()
                             : await pending.ConfigureAwait(false);
                         immediate = 0;
+                    }
+
+                    if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+                    {
+                        // The datagram is already in the buffer. Linux completed that read on the shared poll
+                        // thread, and decrypting it there stalls every other socket on the same thread. One pool
+                        // hop puts this connection back beside the others and lets the poll thread wait again.
+                        await Task.Yield();
                     }
 #if QUIC_TRACE
                     QuicTrace.Record(QuicTrace.TraceKind.RecvWake, LocalEndPoint.Port, 1);
@@ -2559,7 +3028,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             _peerAccept = null;
         }
 
-        waiter.TrySetCanceled();
+        waiter.TrySetCanceled(_stop.Token);
     }
 
     private QuicException PeerClosed() =>
@@ -2629,6 +3098,31 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 QuicError.ConnectionRefused,
                 null,
                 "The managed QUIC stack is disabled while FIPS mode is on. Set AllowManagedStackUnderFips or TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1.");
+        }
+    }
+
+    private readonly struct BulkDone(ManagedQuicStream.ReadOp operation, int count)
+    {
+        internal ManagedQuicStream.ReadOp Operation { get; } = operation;
+
+        internal int Count { get; } = count;
+    }
+
+    private readonly struct WriteSignal(ManagedQuicStream stream, Exception? error)
+    {
+        internal ManagedQuicStream Stream { get; } = stream;
+
+        internal Exception? Error { get; } = error;
+    }
+
+    private sealed class WriteSignalBatch(WriteSignal[] items) : IThreadPoolWorkItem
+    {
+        void IThreadPoolWorkItem.Execute()
+        {
+            for (int i = 0; i < items.Length; i++)
+            {
+                items[i].Stream.CompleteCapturedWrite(items[i].Error);
+            }
         }
     }
 }

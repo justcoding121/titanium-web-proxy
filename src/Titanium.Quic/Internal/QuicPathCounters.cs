@@ -42,6 +42,16 @@ internal static class QuicPathCounters
 
     private static long _receiveFromStops;
 
+    // PROBE-ONLY. Hops that become thread-pool items on the steady transfer: a short-header drain start, a send that
+    // did not finish in the caller, a receive posted because nothing was already queued, and an actor turn.
+    private static long _queueSchedules;
+
+    private static long _sendAsyncHops;
+
+    private static long _recvAsyncHops;
+
+    private static long _actorSchedules;
+
     /// <summary>Gets or sets whether the counters count. A probe sets this before it opens a connection.</summary>
     internal static bool Enabled { get; set; }
 
@@ -73,6 +83,14 @@ internal static class QuicPathCounters
         Interlocked.Increment(ref _sendCalls);
         Interlocked.Add(ref _sentDatagrams, datagrams);
     }
+
+    internal static void QueueSchedule() => Interlocked.Increment(ref _queueSchedules);
+
+    internal static void SendAsyncHop() => Interlocked.Increment(ref _sendAsyncHops);
+
+    internal static void RecvAsyncHop() => Interlocked.Increment(ref _recvAsyncHops);
+
+    internal static void ActorSchedule() => Interlocked.Increment(ref _actorSchedules);
 
     /// <summary>PROBE-ONLY. Counts non-blocking <c>ReceiveFrom</c> reads and the drains that stopped on <c>WouldBlock</c>.</summary>
     internal static void ReceiveFrom(int reads, int stops)
@@ -124,7 +142,11 @@ internal static class QuicPathCounters
         Interlocked.Read(ref _aeadOpenBytes),
         Interlocked.Read(ref _aeadTicks),
         Interlocked.Read(ref _receiveFromReads),
-        Interlocked.Read(ref _receiveFromStops));
+        Interlocked.Read(ref _receiveFromStops),
+        Interlocked.Read(ref _queueSchedules),
+        Interlocked.Read(ref _sendAsyncHops),
+        Interlocked.Read(ref _recvAsyncHops),
+        Interlocked.Read(ref _actorSchedules));
 
     internal readonly record struct Snapshot(
         long ListenerDatagrams,
@@ -142,7 +164,11 @@ internal static class QuicPathCounters
         long AeadOpenBytes,
         long AeadTicks,
         long ReceiveFromReads,
-        long ReceiveFromStops)
+        long ReceiveFromStops,
+        long QueueSchedules,
+        long SendAsyncHops,
+        long RecvAsyncHops,
+        long ActorSchedules)
     {
         internal Snapshot Since(Snapshot earlier) => new(
             ListenerDatagrams - earlier.ListenerDatagrams,
@@ -160,6 +186,10 @@ internal static class QuicPathCounters
             AeadOpenBytes - earlier.AeadOpenBytes,
             AeadTicks - earlier.AeadTicks,
             ReceiveFromReads - earlier.ReceiveFromReads,
-            ReceiveFromStops - earlier.ReceiveFromStops);
+            ReceiveFromStops - earlier.ReceiveFromStops,
+            QueueSchedules - earlier.QueueSchedules,
+            SendAsyncHops - earlier.SendAsyncHops,
+            RecvAsyncHops - earlier.RecvAsyncHops,
+            ActorSchedules - earlier.ActorSchedules);
     }
 }

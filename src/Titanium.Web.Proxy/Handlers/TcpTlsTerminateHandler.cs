@@ -19,6 +19,7 @@ using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy;
 
@@ -44,7 +45,8 @@ public partial class ProxyServer
 
         try
         {
-            await using var networkStream = new NetworkStream(client, ownsSocket: false);
+            await using var networkStream = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
+                client, ownsSocket: false, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers());
             if (UseManagedTlsStack)
             {
                 await using var managed = CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
@@ -405,6 +407,7 @@ public partial class ProxyServer
         var host = ResolveDestinationHost(manager, destination);
         var port = DestinationPort(destination);
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        Stream? transport = null;
         try
         {
             if (options.ConnectTimeout > TimeSpan.Zero)
@@ -418,15 +421,18 @@ public partial class ProxyServer
                 await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
             }
 
-            var stream = new NetworkStream(socket, ownsSocket: true);
+            transport = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
+                socket, ownsSocket: true, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers());
             if (!options.Preamble.IsEmpty)
             {
-                await stream.WriteAsync(options.Preamble, cancellationToken).ConfigureAwait(false);
+                await transport.WriteAsync(options.Preamble, cancellationToken).ConfigureAwait(false);
             }
 
             if (!destination.UseHttps)
             {
-                return stream;
+                Stream open = transport;
+                transport = null;
+                return open;
             }
 
             RejectUpstreamFingerprint(cluster.HttpClient);
@@ -434,7 +440,7 @@ public partial class ProxyServer
             {
                 var managedMaterial = UpstreamTlsMaterial.For(cluster.HttpClient);
                 managedMaterial?.ThrowIfFaulted();
-                var managed = CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
+                var managed = CreateManagedTlsStream(transport, leaveInnerStreamOpen: false);
                 var managedHost = managedMaterial?.ServerName ?? host;
                 var managedAuth = new SslClientAuthenticationOptions
                 {
@@ -451,12 +457,13 @@ public partial class ProxyServer
                 }
 
                 await managed.AuthenticateAsClientAsync(managedAuth, cancellationToken).ConfigureAwait(false);
+                transport = null;
                 return managed;
             }
 
             var material = UpstreamTlsMaterial.For(cluster.HttpClient);
             material?.ThrowIfFaulted();
-            var ssl = new SslStream(stream, leaveInnerStreamOpen: false,
+            var ssl = new SslStream(transport, leaveInnerStreamOpen: false,
                 (_, certificate, chain, errors) => ValidateUpstreamCertificate(material, certificate, chain, errors),
                 (_, _, _, _, _) => material?.ClientCertificate!);
             var targetHost = material?.ServerName ?? host;
@@ -472,10 +479,14 @@ public partial class ProxyServer
             }
 
             await ssl.AuthenticateAsClientAsync(auth, cancellationToken).ConfigureAwait(false);
+            transport = null;
             return ssl;
         }
         catch
         {
+            // Release the epoll registration before closing the socket. CloseAsIs waits until
+            // the handle reference drops, and the registration is what holds that reference.
+            transport?.Dispose();
             socket.Dispose();
             throw;
         }
@@ -635,6 +646,18 @@ public partial class ProxyServer
             if (sink is NetworkStream network)
             {
                 network.Socket.Shutdown(SocketShutdown.Send);
+                return;
+            }
+
+            if (sink is LinuxEpollStream epoll)
+            {
+                epoll.ShutdownSend();
+                return;
+            }
+
+            if (sink is LinuxIoUringStream uring)
+            {
+                uring.ShutdownSend();
             }
         }
         catch (Exception)

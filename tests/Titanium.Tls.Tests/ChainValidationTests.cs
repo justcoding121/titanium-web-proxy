@@ -70,6 +70,59 @@ public sealed class ChainValidationTests
     }
 
     [TestMethod]
+    public void RevocationModeIsAppliedToTheChainPolicy()
+    {
+        using X509Certificate2 root = Authority("CN=Test Root");
+        using X509Certificate2 leaf = Issue(root, "CN=localhost", ca: false, dns: "localhost", eku: ServerAuth, NotBefore, NotAfter);
+        var trust = new X509Certificate2Collection(root);
+        byte[] list = CertificateList(null, null, leaf, root);
+        using TlsCertificateCheck defaults = TlsChainValidator.Evaluate(list, "localhost", trust, serverCertificate: true);
+        using TlsCertificateCheck offline = TlsChainValidator.Evaluate(list, "localhost", trust, serverCertificate: true, X509RevocationMode.Offline);
+        Assert.AreEqual(X509RevocationMode.NoCheck, defaults.Chain!.ChainPolicy.RevocationMode);
+        Assert.AreEqual(X509RevocationMode.Offline, offline.Chain!.ChainPolicy.RevocationMode);
+    }
+
+    [TestMethod]
+    public void ClientAuthenticationOptionsPropagateRevocationMode()
+    {
+        using X509Certificate2 certificate = Authority("CN=localhost");
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task server = Task.Run(() =>
+        {
+            using TcpClient accepted = listener.AcceptTcpClient();
+            using var stream = new TlsStream(accepted.GetStream());
+            stream.AuthenticateAsServer(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = certificate,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.Offline,
+            });
+        });
+        X509RevocationMode? seen = null;
+        using (var tcp = new TcpClient(IPAddress.Loopback.ToString(), port))
+        using (var stream = new TlsStream(tcp.GetStream()))
+        {
+            stream.AuthenticateAsClient(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.Offline,
+                RemoteCertificateValidationCallback = (_, _, chain, _) =>
+                {
+                    seen = chain?.ChainPolicy.RevocationMode;
+                    return true;
+                },
+            });
+        }
+
+        server.GetAwaiter().GetResult();
+        listener.Stop();
+        Assert.AreEqual(X509RevocationMode.Offline, seen);
+    }
+
+    [TestMethod]
     public void EmptyListIsNotAvailableAndStapledBytesAreCopied()
     {
         using TlsCertificateCheck empty = TlsChainValidator.Evaluate([], "localhost", new X509Certificate2Collection(), serverCertificate: true);
@@ -339,7 +392,7 @@ public sealed class ChainValidationTests
     private static X509Certificate2 Persist(X509Certificate2 certificate)
     {
         byte[] pfx = certificate.Export(X509ContentType.Pfx);
-        return X509CertificateLoader.LoadPkcs12(pfx, password: null, X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.Exportable);
     }
 
     private static X509Certificate2 SelfSigned(AsymmetricAlgorithm key, string subject)

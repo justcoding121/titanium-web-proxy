@@ -221,7 +221,7 @@ internal static class ClientHelloBuilder
             ExtensionKind.GreaseOneByte => pins.GreaseOneByte ??= EntropyDraw.Bytes(entropy, 1),
             ExtensionKind.Constant => planned.Spec.ConstantBody ?? [],
             ExtensionKind.ServerName => ServerName(context.ServerName),
-            ExtensionKind.Alpn => Alpn(context.ApplicationProtocols ?? template.ApplicationProtocols),
+            ExtensionKind.Alpn => ApplicationProtocols(context, template),
             ExtensionKind.NamedGroups => Codes(template.Groups, grease.Group, template.Fidelity),
             ExtensionKind.Versions => VersionList(template.Versions, grease.Version),
             ExtensionKind.SignatureAlgorithms => Codes(template.SignatureAlgorithms, grease.Signature, template.Fidelity),
@@ -248,6 +248,19 @@ internal static class ClientHelloBuilder
         buffer[4] = (byte)host.Length;
         host.CopyTo(buffer.AsSpan(5));
         return buffer;
+    }
+
+    private static byte[]? ApplicationProtocols(ClientHelloContext context, ClientHelloTemplate template)
+    {
+        // A null list is the profile's own ALPN (the captured browser hello). An empty list means
+        // the caller did not request a protocol, so the extension is left out. Advertising the
+        // profile list in that case lets the peer select h2, which the engine then rejects.
+        if (context.ApplicationProtocols is { } specified)
+        {
+            return specified.Count == 0 ? null : Alpn(specified);
+        }
+
+        return Alpn(template.ApplicationProtocols);
     }
 
     private static byte[] Alpn(IReadOnlyList<string> protocols)

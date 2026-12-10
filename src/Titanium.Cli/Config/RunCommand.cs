@@ -64,6 +64,7 @@ internal static class RunCommand
         var watch = ParseWatch(args);
         var zoneOverride = ParseZone(args);
         var managedStackOverride = ParseManagedStack(args);
+        var linuxTransportOverride = ParseLinuxTransport(args);
         var serviceName = ParseServiceName(args) ?? Service.ServiceDefaults.DefaultServiceName;
 
         if (serviceMode && OperatingSystem.IsWindows())
@@ -72,7 +73,7 @@ internal static class RunCommand
                 .ConfigureAwait(false);
         }
 
-        return await ExecuteCoreAsync(configPath, verbose, serviceMode, CancellationToken.None, watch, zoneOverride, managedStackOverride)
+        return await ExecuteCoreAsync(configPath, verbose, serviceMode, CancellationToken.None, watch, zoneOverride, managedStackOverride, linuxTransportOverride)
             .ConfigureAwait(false);
     }
 
@@ -84,7 +85,8 @@ internal static class RunCommand
         CancellationToken stoppingToken,
         bool watch = false,
         string? zoneOverride = null,
-        bool? managedStackOverride = null)
+        bool? managedStackOverride = null,
+        LinuxTransportMode? linuxTransportOverride = null)
     {
         // Hashed before the load: if the file is replaced in between (a ConfigMap swap while the pod starts), the run
         // loads the newer content but reports the older hash, and the check after the watcher starts reloads it.
@@ -154,6 +156,7 @@ internal static class RunCommand
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
         ApplyManagedStackOverride(proxy, managedStackOverride);
+        ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         using var geoIpHost = new GeoIpResolverHost();
         var plusEnabled = loaded.Config.Plus?.Enabled == true;
         if (!string.IsNullOrWhiteSpace(loaded.Config.Server?.GeoIpDatabasePath) && !plusEnabled)
@@ -359,7 +362,8 @@ internal static class RunCommand
                     scriptPipeline: scriptPipeline,
                     stoppingToken: ct,
                     runningListeners: runningListeners,
-                    managedStackOverride: managedStackOverride).ConfigureAwait(false);
+                    managedStackOverride: managedStackOverride,
+                    linuxTransportOverride: linuxTransportOverride).ConfigureAwait(false);
                 configHash = AdminHost.ComputeConfigHash(configPath);
                 AsyncConsole.WriteLine("Config reloaded.");
                 await AsyncConsole.FlushAsync().ConfigureAwait(false);
@@ -745,7 +749,8 @@ internal static class RunCommand
         SemaphoreSlim? configEditGate = null,
         Dictionary<ListenerKey, (ListenerConfig Config, ProxyEndPoint Endpoint)>? runningListeners = null,
         CancellationToken stoppingToken = default,
-        bool? managedStackOverride = null)
+        bool? managedStackOverride = null,
+        LinuxTransportMode? linuxTransportOverride = null)
     {
         if (configEditGate is not null)
         {
@@ -789,6 +794,7 @@ internal static class RunCommand
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
         ApplyManagedStackOverride(proxy, managedStackOverride);
+        ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         if (loaded.Config.Plus?.Enabled == true)
         {
             geoIpHost?.Apply(loaded.Config.Server?.GeoIpDatabasePath, startup: false, warn: AsyncConsole.WriteError);
@@ -1133,11 +1139,20 @@ internal static class RunCommand
               --watch        Debounced reload when the config file changes (off by default).
               --managed-stack [true|false]
                              Use Titanium's TLS and QUIC stacks. Also reads TITANIUM_MANAGED_STACK
-                             (1, true, 0, or false). The flag wins, then the variable, then the config file.
+                             (1, true, 0, or false). The flag wins, then the variable, then the config file,
+                             then the library default, which is on. 0 or false selects the platform stacks.
                              Fingerprint shaping and terminating QUIC from raw datagrams need these stacks.
                              The platform APIs do not expose the ClientHello layout or those datagrams.
-                             While FIPS mode is on, startup refuses the stacks unless
-                             TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1. They are not a FIPS-validated module.
+                             While FIPS mode is on, Start falls back to the platform stacks unless
+                             TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1. A config file that explicitly turns
+                             the stacks on under FIPS without that override is rejected at validation.
+                             With the override the handshake uses the FIPS-approved algorithm set.
+                             They are not a FIPS-validated module.
+              --linux-transport <Auto|Epoll|IoUring|NetworkStream>
+                             Linux socket transport. Applied after the config file.
+                             Auto uses io_uring when TITANIUM_IO_URING=1, the socket stream when
+                             TITANIUM_LINUX_EPOLL=0, and epoll otherwise.
+                             Other operating systems keep the socket stream.
 
             Starts the proxy and blocks until Ctrl+C, SIGTERM, or the service manager stops it.
             With server.admin enabled, /readyz answers 503 as soon as a stop is requested, then the
@@ -2481,6 +2496,49 @@ internal static class RunCommand
             proxy.UseManagedQuicStack = enabled;
         }
     }
+
+    internal static LinuxTransportMode? ParseLinuxTransport(string[] args)
+    {
+        LinuxTransportMode? value = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i].Equals("--linux-transport", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || !TryParseLinuxTransportValue(args[i + 1], out var next))
+                {
+                    throw new ArgumentException("--linux-transport expects Auto, Epoll, IoUring, or NetworkStream.");
+                }
+
+                value = next;
+                i++;
+                continue;
+            }
+
+            if (args[i].StartsWith("--linux-transport=", StringComparison.OrdinalIgnoreCase))
+            {
+                var text = args[i]["--linux-transport=".Length..];
+                if (!TryParseLinuxTransportValue(text, out var parsed))
+                {
+                    throw new ArgumentException("--linux-transport expects Auto, Epoll, IoUring, or NetworkStream.");
+                }
+
+                value = parsed;
+            }
+        }
+
+        return value;
+    }
+
+    internal static void ApplyLinuxTransportOverride(ProxyServer proxy, LinuxTransportMode? cliOverride)
+    {
+        if (cliOverride is LinuxTransportMode mode)
+        {
+            proxy.LinuxTransport = mode;
+        }
+    }
+
+    private static bool TryParseLinuxTransportValue(string text, out LinuxTransportMode value) =>
+        Enum.TryParse(text.Trim(), ignoreCase: true, out value) && Enum.IsDefined(value);
 
     private static bool TryParseManagedStackValue(string text, out bool value)
     {

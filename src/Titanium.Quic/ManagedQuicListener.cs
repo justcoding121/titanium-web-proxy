@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -20,10 +21,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // Datagrams one wake of the receive loop takes before it goes back to the timers.
     private const int MaxBatch = 32;
 
-    // Every connection's first datagram, a padded 1200 byte Initial, arrives on this one socket. A burst of handshakes from many clients at once
-    // overflows the 64 KiB Windows default after about 48 of them, and the 208 KiB Linux default also overflows (UdpRcvbufErrors), and the operating
-    // system drops the rest without a trace. A dropped client Finished is resent and a dropped connection close is not, so the buffer is sized for a burst. The host clamps
-    // the request to its own limit (net.core.rmem_max on Linux), and the memory is used only while datagrams are queued.
+    // Receive buffer for the shared listener socket. The host may clamp the request.
     private const int ListenerReceiveBufferBytes = 4 * 1024 * 1024;
 
     private readonly object _gate = new();
@@ -70,7 +68,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     public IPEndPoint LocalEndPoint { get; }
 
     /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
-    internal int ReceiveBufferBytes => (_transport as UdpSocketTransport)?.ReceiveBufferBytes ?? 0;
+    internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
 
     /// <summary>Binds a UDP socket and starts accepting.</summary>
     /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
@@ -83,11 +81,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.ConnectionOptionsCallback);
         cancellationToken.ThrowIfCancellationRequested();
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
-        var transport = new UdpSocketTransport(options.ListenEndPoint, ListenerReceiveBufferBytes);
+        IUdpPacketTransport transport = UdpTransports.Open(options.ListenEndPoint, ListenerReceiveBufferBytes, options.UseIoUring);
         try
         {
             // The listener loop is the only reader of this socket.
-            transport.EnableReceiveOffload();
+            if (transport is UdpSocketTransport socketTransport)
+            {
+                socketTransport.EnableReceiveOffload();
+            }
             return ValueTask.FromResult(new ManagedQuicListener(transport, options.ConnectionOptionsCallback, options.HandshakeTimeout, injected: false, options.EnableEarlyData, options.EarlyDataSession));
         }
         catch
@@ -229,7 +230,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         for (int i = 0; i < waiters.Length; i++)
         {
-            waiters[i].TrySetCanceled();
+            waiters[i].TrySetCanceled(_stop.Token);
         }
 
         for (int i = 0; i < tracked.Length; i++)
@@ -408,6 +409,14 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             carried = more;
                             hasCarried = true;
                             break;
+                        }
+
+                        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+                        {
+                            // Another datagram is already queued. Draining it on the shared poll thread holds every
+                            // client socket behind this burst. One hop moves the rest of the burst onto the pool.
+                            // An idle wake, with nothing else queued, does not take the hop.
+                            await Task.Yield();
                         }
 
                         backlog = true;
@@ -645,6 +654,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     // the work moved off the listener thread.
     private const int DrainBatch = 32;
 
+    // A deferred bulk read is completed at least this often, even when the queue never sits empty.
+    private const int BulkHandoffDatagrams = DrainBatch * 2;
+
+    // How long an empty drain waits for the next datagram before completing a bulk read that is not yet full.
+    // A burst's next datagram is usually already queued inside this window. The acknowledgement is not held longer than that.
+    private static readonly long BulkFollowOnTicks = Math.Max(1, Stopwatch.Frequency * 30 / 1_000_000);
+
     private static void DrainQueue(ShortHeaderQueue queue)
     {
         byte[][] batch = queue.Batch;
@@ -668,9 +684,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             if (taken == 0)
             {
                 // Only Stop under the gate ends the drain, so a datagram posted during this pass keeps it alive and a queue never
-                // runs two drains over the same scratch.
+                // runs two drains over the same scratch. An empty queue is also the point a deferred bulk read is completed.
                 if (queue.Stop())
                 {
+                    FinishBulk(queue, force: true);
+                    DeliverPending(queue);
                     return;
                 }
 
@@ -683,7 +701,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 if (!queue.Session.IsDisposed)
                 {
                     // One hold and one release for the batch, then one flush, as the listener did for the datagrams it read in
-                    // one pass. One notification covers the batch, so a reader is woken once for a burst.
+                    // one pass. Small reads and ordinary notifies still run on every batch. Bulk reads stay parked across
+                    // batches until the queue is empty, a destination can be filled, or the datagram cap is reached.
                     for (int i = 0; i < taken && !queue.Session.IsDisposed; i++)
                     {
                         PathInfo path = queue.Session.CurrentPath();
@@ -695,6 +714,28 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                     {
                         queue.Session.ReleaseAcknowledgement();
                         held = false;
+                        queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
+                        if (queue.DeferredBulk.Count == 0)
+                        {
+                            queue.DatagramsSinceBulk = 0;
+                        }
+                        else
+                        {
+                            queue.DatagramsSinceBulk += taken;
+                            bool queueEmpty = queue.Count == 0;
+                            if (queueEmpty && !queue.Session.DeferredBulkCanFill(queue.DeferredBulk))
+                            {
+                                WaitForQueuedDatagram(queue, BulkFollowOnTicks);
+                                queueEmpty = queue.Count == 0;
+                            }
+
+                            bool cap = queue.DatagramsSinceBulk >= BulkHandoffDatagrams;
+                            if (queue.Session.FinishDeferredBulk(queue.DeferredBulk, cap || queueEmpty, queue.PendingNotify, queue.PendingDirect))
+                            {
+                                queue.DatagramsSinceBulk = 0;
+                            }
+                        }
+
                         ValueTask flush = queue.Session.FlushAsync();
                         if (flush.IsCompletedSuccessfully)
                         {
@@ -706,7 +747,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                             return;
                         }
 
-                        queue.Session.NotifyStreams();
+                        DeliverPending(queue);
                     }
                 }
             }
@@ -714,6 +755,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 // A connection that faults on its own thread must not take the drain down: the next datagram is still the
                 // listener's to route, and the connection's own close path reports the fault to its reader.
+                DeliverPending(queue);
             }
 
             if (held)
@@ -726,10 +768,49 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             {
                 if (queue.Stop())
                 {
+                    FinishBulk(queue, force: true);
+                    DeliverPending(queue);
                     return;
                 }
             }
         }
+    }
+
+    // The next datagram of a paced burst is often already in flight. A destination that is already full does not wait,
+    // and a small read never reaches this path.
+    private static void WaitForQueuedDatagram(ShortHeaderQueue queue, long budgetTicks)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (queue.Count == 0 && Stopwatch.GetTimestamp() - start < budgetTicks)
+        {
+            Thread.SpinWait(32);
+        }
+    }
+
+    private static void FinishBulk(ShortHeaderQueue queue, bool force)
+    {
+        if (queue.DeferredBulk.Count == 0)
+        {
+            queue.DatagramsSinceBulk = 0;
+            return;
+        }
+
+        if (queue.Session.FinishDeferredBulk(queue.DeferredBulk, force, queue.PendingNotify, queue.PendingDirect))
+        {
+            queue.DatagramsSinceBulk = 0;
+        }
+    }
+
+    private static void DeliverPending(ShortHeaderQueue queue)
+    {
+        if (queue.PendingDirect.Count == 0 && queue.PendingNotify.Count == 0)
+        {
+            return;
+        }
+
+        queue.Session.PublishInbound(queue.PendingNotify, queue.PendingDirect);
+        queue.PendingNotify.Clear();
+        queue.PendingDirect.Clear();
     }
 
     private static void TryRelease(ShortHeaderQueue queue)
@@ -763,7 +844,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 var (owner, buffers, count) = ((ShortHeaderQueue, byte[][], int))state!;
                 _ = task.Exception;
                 ReturnBatch(owner, buffers, count);
-                owner.Session.NotifyStreams();
+                DeliverPending(owner);
                 if (task.Exception?.InnerException is OperationCanceledException)
                 {
                     owner.Stop();
@@ -841,6 +922,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 tracked.Session.ApplyEarlyData(chosen.EarlyDataSession, default, fingerprintProfile: false);
             }
             X509Certificate2 certificate = Certificate(chosen);
+            tracked.Session.UseRevocationMode(chosen.ServerAuthenticationOptions?.CertificateRevocationCheckMode ?? X509RevocationMode.NoCheck);
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {
                 Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));
@@ -1118,6 +1200,15 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         internal int[] Lengths { get; } = new int[ManagedQuicListener.DrainBatch];
 
+        // Bulk reads deferred across consecutive batches of this drain. One drain owns the queue, so these lists are not shared.
+        internal List<ManagedQuicStream> DeferredBulk { get; } = new(2);
+
+        internal List<ManagedQuicStream> PendingNotify { get; } = new(4);
+
+        internal List<ManagedQuicStream.ReadOp> PendingDirect { get; } = new(2);
+
+        internal int DatagramsSinceBulk;
+
         internal ShortHeaderQueue() => Work = new DrainItem(this);
 
         internal int Count
@@ -1197,6 +1288,11 @@ public sealed class ManagedQuicListener : IAsyncDisposable
                 }
 
                 _running = true;
+            }
+
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.QueueSchedule();
             }
 
             ThreadPool.UnsafeQueueUserWorkItem(Work, preferLocal: false);
