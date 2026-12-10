@@ -16,23 +16,21 @@ internal static class Ed25519Verifier
     internal const int SignatureLength = 64;
 
     private static readonly BigInteger Order = (BigInteger.One << 252) + BigInteger.Parse("27742317777372353535851937790883648493", CultureInfo.InvariantCulture);
-    private static readonly Curve25519Field D;
-    private static readonly Curve25519Field SqrtNegativeOne;
-    private static readonly Point BasePoint;
+    private static readonly Curve25519Field D = Curve25519Field.Zero - (Curve25519Field.FromUInt64(121665) * Curve25519Field.FromUInt64(121666).Invert());
+    private static readonly Curve25519Field SqrtNegativeOne = PowerOfTwo();
+    private static readonly Point BasePoint = DecodeBasePoint();
     private static readonly byte[] Cofactor = [8];
-
-    static Ed25519Verifier()
-    {
-        D = Curve25519Field.Zero - (Curve25519Field.FromUInt64(121665) * Curve25519Field.FromUInt64(121666).Invert());
-        SqrtNegativeOne = PowerOfTwo();
-        Curve25519Field y = Curve25519Field.FromUInt64(4) * Curve25519Field.FromUInt64(5).Invert();
-        Span<byte> encoded = stackalloc byte[PublicKeyLength];
-        y.ToBytes(encoded);
-        BasePoint = DecodeBasePoint(encoded);
-    }
 
     /// <summary>Decodes a candidate base point. A point that is not on the curve fails the type initializer's check.</summary>
     internal static void EnsureDecodedBasePoint(ReadOnlySpan<byte> encoded) => _ = DecodeBasePoint(encoded);
+
+    private static Point DecodeBasePoint()
+    {
+        Curve25519Field y = Curve25519Field.FromUInt64(4) * Curve25519Field.FromUInt64(5).Invert();
+        Span<byte> encoded = stackalloc byte[PublicKeyLength];
+        y.ToBytes(encoded);
+        return DecodeBasePoint(encoded);
+    }
 
     private static Point DecodeBasePoint(ReadOnlySpan<byte> encoded)
     {

@@ -369,13 +369,12 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         else
         {
             // No timer is armed. The posted receive is the only way out of this pass.
-            ready = false;
         }
 
         // The receive stays posted. A timer must not cancel it: the cancelled read drops a datagram the socket
-        // already queued, and the acknowledgement in it is what opens the congestion window.
+        // already queued, and the acknowledgement in it is what opens the congestion window. race is set only on
+        // the not-ready branches above, so a second ready check would always be false here.
         if (race is TimeSpan delay
-            && !ready
             && !await receiveRace.WaitForReceiveAsync(carried, delay, cancellationToken).ConfigureAwait(false)
             && !receiveRace.Ready
             && !_transport.DatagramPending)
