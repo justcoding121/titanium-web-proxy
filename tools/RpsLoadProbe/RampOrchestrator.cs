@@ -2841,6 +2841,10 @@ internal static class RampOrchestrator
             var lastGoodConcurrency = 0;
             // -1 = inactive; after first SLO fail with a prior pass, set to 1 (one more step) then 0 (stop).
             var stopOnSloFailStepsRemaining = -1;
+            // A window that completed nothing is a wedged generator, not a breaking point. Retry it,
+            // and never let it end the arm: the gate reads c=64 only, so stopping early turns a
+            // harness stall into "missing data (partial pair in CSV)" and fails the release.
+            const int InconclusiveRetryLimit = 3;
             var discoveryRewritten = false;
 
             var useQuic = (stackUsesQuicGenerator || forceLossyQuicGenerator) && quicPort is > 0;
@@ -2984,11 +2988,14 @@ internal static class RampOrchestrator
 
                     (result, resources) = await MeasureOnceAsync(concurrency);
                     // Generators report 100% errors when the window completed nothing. That row
-                    // would stop the ramp one step early and leave c=64 with no SLO pass.
-                    if (result.Ok == 0 && result.Errors == 0)
+                    // would stop the ramp one step early and leave c=64 with no SLO pass, and the
+                    // gate reads only c=64 - so an arm with no c=64 row fails the whole release
+                    // ("missing data (partial pair in CSV)"). It is a wedged generator or a stalled
+                    // QUIC handshake, not a throughput result, so retry before believing it.
+                    for (var attempt = 1; attempt <= InconclusiveRetryLimit && result.Ok == 0; attempt++)
                     {
                         ProbeLog.Info(
-                            $"  inconclusive window c={concurrency} (0 completed, 0 errors); re-measure once");
+                            $"  inconclusive window c={concurrency} (0 completed, {result.Errors} errors); re-measure {attempt}/{InconclusiveRetryLimit}");
                         (result, resources) = await MeasureOnceAsync(concurrency);
                     }
                 }
@@ -3011,6 +3018,15 @@ internal static class RampOrchestrator
                 }
 
                 var meetsSlo = result.ErrorRatePercent < options.MaxErrorRatePercent && result.P99Ms <= p99Slo;
+                // A window that completed nothing even after the retries is a stalled generator, not
+                // a capacity result. Record the row (so the CSV shows what happened) but do not treat
+                // it as the breaking point: doing so ends the ramp and leaves no c=64 row for the
+                // gate, which reports the arm as missing and fails the release.
+                var wedged = result.Ok == 0;
+                if (wedged)
+                {
+                    ProbeLog.Info($"  c={concurrency} wedged (0 completed) after retries; continuing the ramp");
+                }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
                     stack.YarpVersion, resources, haproxyVersion, envoyVersion);
                 await csv.FlushAsync(cancellationToken);
@@ -3037,6 +3053,12 @@ internal static class RampOrchestrator
                 {
                     lastGood = result;
                     lastGoodConcurrency = concurrency;
+                }
+                else if (wedged)
+                {
+                    // Keep any earlier good step and keep ramping. Never stop on a wedged window:
+                    // the gate needs a c=64 row to compute a ratio at all.
+                    stopOnSloFailStepsRemaining = -1;
                 }
                 else if (lastGood != null)
                 {

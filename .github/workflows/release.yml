@@ -1076,6 +1076,12 @@ jobs:
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: false
+          # Always re-pull the base image. Without this, cache-from reuses a cached FROM layer and
+          # the published image keeps whatever libc6/openssl the base had when the cache was
+          # written. That is how v8.0.12 shipped with a HIGH libc6 CVE the base had already fixed:
+          # the scan was right, the build was stale. image-scan runs after publish and cannot
+          # un-ship NuGet, Chocolatey, or Homebrew, so the stale base has to be fixed here.
+          pull: true
           outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
           sbom: true
           provenance: mode=max
@@ -1235,6 +1241,10 @@ jobs:
       - name: compare-product-smoke (Linux)
         shell: pwsh
         run: |
+          # -NoStopOnSloFail: the gate compares arms at c=64 only. Stop-on-slo-fail ends an arm at
+          # its first bad step, so a slow c=16 leaves no c=64 row and validate-compare-product-gates
+          # reports "missing data (partial pair in CSV)" and fails the release. A full ramp costs a
+          # few extra minutes per arm and yields a comparable number for every arm.
           pwsh tools/RpsLoadProbe/run-rps.ps1 `
             -Mode compare-product-smoke `
             -Concurrency '8,16,32,64' `
@@ -1242,6 +1252,7 @@ jobs:
             -DurationSec 8 `
             -Repeats 1 `
             -ResultsDir tools/RpsLoadProbe/results `
+            -NoStopOnSloFail `
             -BombardierCheck
           $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -1965,7 +1976,19 @@ jobs:
 
   yank-failed-release:
     needs: [resolve-version, publish-release, publish-image, publish-gateway-image, publish-manager-image, publish-chocolatey, publish-charts, publish-homebrew, image-scan]
-    if: failure() && needs.publish-release.result == 'success'
+    # Only a failed *publish* job can justify deleting the release, and only before the other
+    # channels have consumed it. NuGet, Chocolatey and Homebrew are already live by the time
+    # image-scan runs, so a vulnerability finding must never trigger a delete the other channels
+    # cannot follow (and cannot be undone by re-running). A finding is reported by
+    # image-scan-alert below instead.
+    if: |
+      failure() && needs.publish-release.result == 'success' &&
+      (needs.publish-image.result != 'success' ||
+       needs.publish-gateway-image.result != 'success' ||
+       needs.publish-manager-image.result != 'success' ||
+       needs.publish-chocolatey.result != 'success' ||
+       needs.publish-charts.result != 'success' ||
+       needs.publish-homebrew.result != 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1974,8 +1997,46 @@ jobs:
       - name: Delete the GitHub release and open an incident
         env:
           GH_TOKEN: ${{ github.token }}
+          # No checkout in this job, so gh cannot infer the repository from a remote and every
+          # call fails with "fatal: not a git repository". That silently skipped the yank and
+          # left a published release behind a red pipeline. GH_REPO makes both calls work.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve-version.outputs.release_tag }}
         run: |
           set -euo pipefail
           gh release delete "$TAG" --yes --cleanup-tag || echo "No GitHub release to delete for $TAG"
           gh issue create --title "Release ${TAG} yanked" --body "A publish job failed for ${TAG}. The GitHub release was deleted. NuGet packages cannot be yanked from this workflow; unlist Titanium.Web.Proxy, Titanium.Web.Proxy.Abstractions, and Titanium.Web.Proxy.Configuration for ${TAG} by hand if they were pushed. Chocolatey and Homebrew versions need a manual unlist where those channels do not support an API yank."
+
+  # A vulnerability found in a published image is a security follow-up on a release that has
+  # already shipped to NuGet, Chocolatey, Homebrew, and the website. Deleting the GitHub release
+  # cannot recall any of those, so the scan reports and the pipeline stays honest about what is
+  # live rather than pretending the release never happened.
+  image-scan-alert:
+    needs: [resolve-version, publish-release, image-scan]
+    if: always() && needs.image-scan.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open an issue for the image scan finding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve-version.outputs.release_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BODY="The published container images for ${TAG} have a HIGH or CRITICAL vulnerability finding.
+
+          - Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}
+          - Scan log: ${RUN_URL}
+
+          The release was NOT withdrawn. NuGet, Chocolatey, Homebrew, and the website already serve
+          ${TAG}, and none of them can be recalled by deleting the GitHub release.
+
+          Next step: rebuild the affected images on a refreshed base
+          (mcr.microsoft.com/dotnet/runtime-deps:10.0-noble-chiseled-extra), or add a reviewed CVE
+          to .trivyignore with a written justification if it is not exploitable here."
+          gh issue create --title "Image scan failed for ${TAG}" --body "$BODY"
+

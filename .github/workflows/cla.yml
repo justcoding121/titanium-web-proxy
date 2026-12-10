@@ -1,7 +1,12 @@
 name: CLA
 
+# `pull_request_target` reads the workflow from the BASE branch and, on this repository, fails at
+# startup on every branch (no jobs, conclusion `startup_failure`, "cannot be retried") while the
+# identical file runs fine for `issue_comment`. That made the required `cla` context impossible to
+# satisfy on any release PR. `pull_request` runs the workflow from the PR head instead, so a fix
+# takes effect on the very PR that carries it, and same-repository branches get a writable token.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
   issue_comment:
     types: [created]
@@ -14,13 +19,17 @@ permissions:
 jobs:
   cla:
     runs-on: ubuntu-latest
+    # Pull request events only run the assistant for same-repository heads: a fork head gets a
+    # read-only token, so it cannot write signatures or comment. Fork contributors are covered by
+    # the `issue_comment` path once a maintainer asks them to sign.
+    if: >
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event.issue.pull_request &&
+       (contains(github.event.comment.body, 'I have read the CLA and I hereby sign the CLA') ||
+        github.event.comment.body == 'recheck'))
     steps:
       - name: CLA Assistant
-        if: >
-          (github.event.issue.pull_request &&
-            (contains(github.event.comment.body, 'I have read the CLA and I hereby sign the CLA') ||
-             github.event.comment.body == 'recheck')) ||
-          github.event_name == 'pull_request_target'
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
