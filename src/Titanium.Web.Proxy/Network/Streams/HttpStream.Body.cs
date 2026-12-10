@@ -542,6 +542,21 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     protected ValueTask WriteAsync(RequestResponseBase requestResponse, HeaderBuilder headerBuilder,
         bool deferHeadersForBody, CancellationToken cancellationToken)
     {
+        if (requestResponse.TryAppendSplicedHeaders(headerBuilder, out var includedBody))
+        {
+            var splicedVt = WriteHeadersAsync(headerBuilder, cancellationToken);
+            if (!includedBody)
+                return splicedVt;
+
+            if (splicedVt.IsCompletedSuccessfully)
+            {
+                requestResponse.IsBodySent = true;
+                return default;
+            }
+
+            return MarkBodySentAfterWriteAsync(splicedVt, requestResponse);
+        }
+
         var body = requestResponse.CompressBodyAndUpdateContentLength();
         headerBuilder.WriteHeaders(requestResponse.Headers);
 

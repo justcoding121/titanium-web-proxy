@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
@@ -174,6 +175,162 @@ public static class ReverseProxyFastPath
     private static bool DestinationHasExtraBehavior(DestinationConfig dest) =>
         dest.MaxConcurrentRequests is not null || dest.Priority != 0 || dest.Backup || dest.SlowStartSeconds > 0 ||
         dest.DnsRefreshSeconds > 0 || dest.UseDestinationHost;
+
+    /// <summary>
+    ///     True when one unconstrained route points at a cluster the session-less picker can serve.
+    ///     Session affinity, retries, queues, and unsupported transforms stay on the full session path.
+    /// </summary>
+    internal static bool IsFlatDispatchable(ReverseProxyOptions? options) =>
+        TryGetFlatCluster(options, out _, out _);
+
+    internal static bool TryGetFlatCluster(
+        ReverseProxyOptions? options,
+        out RouteConfig route,
+        out ClusterConfig cluster)
+    {
+        route = null!;
+        cluster = null!;
+        if (options?.Routes is not { Count: 1 } routes)
+            return false;
+
+        var candidate = routes[0];
+        if (candidate.Match is null || !RouteMatcher.IsUnconstrained(candidate.Match) || !RouteAllowsFlat(candidate))
+            return false;
+
+        var snapshot = options.ClusterManager?.Snapshot;
+        if (snapshot is null || !snapshot.Clusters.TryGetValue(candidate.ClusterId, out var found) || !ClusterAllowsFlat(found))
+            return false;
+
+        route = candidate;
+        cluster = found;
+        return true;
+    }
+
+    /// <summary>
+    ///     Picks a healthy destination. A single eligible destination is returned without touching
+    ///     <paramref name="roundRobin"/>. Null when every destination is ineligible or the algorithm is not session-less.
+    /// </summary>
+    internal static DestinationConfig? SelectFlatDestination(
+        ClusterConfig cluster,
+        ImmutableClusterSnapshot snapshot,
+        Func<string, long>? activeRequests,
+        ref int roundRobin)
+    {
+        Span<int> eligible = stackalloc int[cluster.Destinations.Count];
+        var count = 0;
+        for (var i = 0; i < cluster.Destinations.Count; i++)
+        {
+            if (IsFlatEligible(cluster.Destinations[i], snapshot))
+                eligible[count++] = i;
+        }
+
+        if (count == 0)
+            return null;
+        if (count == 1)
+            return cluster.Destinations[eligible[0]];
+
+        return cluster.Algorithm switch
+        {
+            LoadBalanceAlgorithm.Random => PickWeighted(cluster, eligible.Slice(0, count), Random.Shared.Next(WeightSum(cluster, eligible.Slice(0, count)))),
+            LoadBalanceAlgorithm.LeastRequests => PickLeastRequests(cluster, eligible.Slice(0, count), activeRequests),
+            LoadBalanceAlgorithm.RoundRobin => PickWeighted(
+                cluster,
+                eligible.Slice(0, count),
+                (int)((uint)Interlocked.Increment(ref roundRobin) % (uint)WeightSum(cluster, eligible.Slice(0, count)))),
+            _ => null,
+        };
+    }
+
+    private static bool RouteAllowsFlat(RouteConfig route) =>
+        route.Limits is null && route.Retry is not { Attempts: > 0 } && route.Redirect is null &&
+        route.DirectResponse is null && route.Clusters is not { Count: > 0 } && route.Mirror is null &&
+        route.ErrorPages is not { Count: > 0 } && !route.GrpcWeb && route.Middleware is not { Count: > 0 } &&
+        route.Policies is not { Count: > 0 } &&
+        string.IsNullOrEmpty(route.SplitOverrideHeader) && string.IsNullOrEmpty(route.SplitOverrideCookie) &&
+        FlatWirePlan.TransformsAreFlat(route.Transforms);
+
+    private static bool ClusterAllowsFlat(ClusterConfig cluster)
+    {
+        if (cluster.Destinations.Count < 1)
+            return false;
+        if (cluster.Retry is { Attempts: > 0 } || cluster.Queue is not null || cluster.SlowStartSeconds > 0)
+            return false;
+        if (cluster.SessionAffinity is not null || cluster.HashKey is not null || cluster.ZoneAware is not null)
+            return false;
+        if (!string.IsNullOrEmpty(cluster.LoadBalancingPolicy) || !string.IsNullOrEmpty(cluster.HttpClient?.ConnectionKey))
+            return false;
+        if (cluster.HealthCheck?.Passive is { Enabled: true })
+            return false;
+        if (!string.IsNullOrEmpty(cluster.AffinityCookie) || !string.IsNullOrEmpty(cluster.AffinityHeader))
+            return false;
+        if (cluster.Algorithm is not (LoadBalanceAlgorithm.RoundRobin or LoadBalanceAlgorithm.Random or LoadBalanceAlgorithm.LeastRequests))
+            return false;
+
+        for (var i = 0; i < cluster.Destinations.Count; i++)
+        {
+            var dest = cluster.Destinations[i];
+            if (dest.MaxConcurrentRequests is not null || dest.Priority != 0 || dest.Backup ||
+                dest.SlowStartSeconds > 0 || dest.DnsRefreshSeconds > 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsFlatEligible(DestinationConfig dest, ImmutableClusterSnapshot snapshot)
+    {
+        if (!snapshot.DestinationStates.TryGetValue(dest.Id, out var state))
+            return true;
+        return state == DestinationState.Healthy;
+    }
+
+    private static int WeightSum(ClusterConfig cluster, ReadOnlySpan<int> eligible)
+    {
+        var total = 0;
+        for (var i = 0; i < eligible.Length; i++)
+            total += WeightOf(cluster.Destinations[eligible[i]]);
+        return total;
+    }
+
+    private static DestinationConfig PickWeighted(ClusterConfig cluster, ReadOnlySpan<int> eligible, int slot)
+    {
+        var cursor = 0;
+        for (var i = 0; i < eligible.Length; i++)
+        {
+            var dest = cluster.Destinations[eligible[i]];
+            cursor += WeightOf(dest);
+            if (slot < cursor)
+                return dest;
+        }
+
+        return cluster.Destinations[eligible[0]];
+    }
+
+    private static DestinationConfig PickLeastRequests(
+        ClusterConfig cluster,
+        ReadOnlySpan<int> eligible,
+        Func<string, long>? activeRequests)
+    {
+        var best = cluster.Destinations[eligible[0]];
+        var bestCount = activeRequests?.Invoke(best.Id) ?? 0;
+        var bestWeight = WeightOf(best);
+        for (var i = 1; i < eligible.Length; i++)
+        {
+            var dest = cluster.Destinations[eligible[i]];
+            var count = activeRequests?.Invoke(dest.Id) ?? 0;
+            var weight = WeightOf(dest);
+            if (count * bestWeight < bestCount * weight)
+            {
+                best = dest;
+                bestCount = count;
+                bestWeight = weight;
+            }
+        }
+
+        return best;
+    }
+
+    private static int WeightOf(DestinationConfig dest) => dest.Weight < 1 ? 1 : dest.Weight;
 }
 
 internal sealed class ForwardHostEquivalenceCache

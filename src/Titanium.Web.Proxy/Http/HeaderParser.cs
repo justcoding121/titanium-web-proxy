@@ -130,6 +130,7 @@ internal static class HeaderParser
             var (pending, cancelled) = await pendingLine;
             if (cancelled) return false;
             if (string.IsNullOrEmpty(pending)) return true;
+            reader.FailRawHeaderCapture();
             Account(ref count, ref aggregate, ref observed, pending.Length, budget);
             AddHeaderLine(headerCollection, pending);
         }
@@ -147,6 +148,7 @@ internal static class HeaderParser
             var (tmpLine, cancelled) = await reader.ReadLineWithResultAsync(cancellationToken);
             if (cancelled) return false;
             if (string.IsNullOrEmpty(tmpLine)) return true;
+            reader.FailRawHeaderCapture();
             Account(ref count, ref aggregate, ref observed, tmpLine.Length, budget);
             AddHeaderLine(headerCollection, tmpLine);
         }

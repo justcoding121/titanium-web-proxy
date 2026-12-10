@@ -452,6 +452,8 @@ public class HttpWebClient
         if (Response.StatusCode != 0) return default;
 
         Response.RequestMethod = Request.Method;
+        if (HasConnection)
+            Connection.Stream.PrepareResponseCapture(Response);
 
         ValueTask<ResponseStatusInfo?> statusVt;
         try
@@ -474,6 +476,8 @@ public class HttpWebClient
     {
         if (httpStatus == null)
         {
+            if (HasConnection)
+                Connection.Stream.EndHeaderCapture();
             // EOF before any response bytes: typically a stale pooled keep-alive connection.
             // Only replay-safe for idempotent methods with a replayable body (same gate as
             // malformed status). A POST that already reached the origin must not be replayed.
@@ -494,12 +498,13 @@ public class HttpWebClient
             Connection.Stream.HeaderBudget(isRequest: false));
         if (headersVt.IsCompletedSuccessfully)
         {
+            Connection.Stream.EndHeaderCapture();
             if (!headersVt.Result)
                 cancellationToken.ThrowIfCancellationRequested();
             return default;
         }
 
-        return ReceiveResponseAwaitHeadersAsync(headersVt, cancellationToken);
+        return ReceiveResponseAwaitHeadersAsync(headersVt, Connection.Stream, cancellationToken);
     }
 
     private async ValueTask ReceiveResponseSlowAsync(ValueTask<ResponseStatusInfo?> statusVt,
@@ -556,10 +561,17 @@ public class HttpWebClient
         new("Server returned a response that did not start with an HTTP status line.", ex);
 
     private static async ValueTask ReceiveResponseAwaitHeadersAsync(ValueTask<bool> headersVt,
-        CancellationToken cancellationToken)
+        Helpers.HttpStream stream, CancellationToken cancellationToken)
     {
-        if (!await headersVt)
-            cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            if (!await headersVt)
+                cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            stream.EndHeaderCapture();
+        }
     }
 
     /// <summary>

@@ -182,7 +182,8 @@ internal static partial class H1FlatWireRelay
         ReadOnlyMemory<byte> bodyTail,
         H1FlatRequestHead head,
         H1FlatRewrite rewrite,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Http.HeaderWirePatch patch = default)
     {
         var bodyLength = head.ContentLength < 0 ? 0 : (int)head.ContentLength;
         var inBuffer = buffered.Length - head.HeadLength;
@@ -191,12 +192,32 @@ internal static partial class H1FlatWireRelay
         if (inBuffer > bodyLength)
             inBuffer = bodyLength;
 
-        if (bodyTail.IsEmpty && !NeedsRequestRewrite(head, rewrite) && head.HeadLength + bodyLength <= MaxFlatBodyBytes
+        if (patch.IsEmpty && bodyTail.IsEmpty && !NeedsRequestRewrite(head, rewrite) && head.HeadLength + bodyLength <= MaxFlatBodyBytes
             && buffered.Length >= head.HeadLength + bodyLength)
         {
             await destination.WriteAsync(buffered.Slice(0, head.HeadLength + bodyLength), cancellationToken)
                 .ConfigureAwait(false);
             return;
+        }
+
+        if (!patch.IsEmpty)
+        {
+            var merged = MergeRewrite(patch, head, rewrite, buffered.Span);
+            var splicedNeed = head.HeadLength + bodyLength + merged.EstimateExtra() + 64;
+            var spliced = ArrayPool<byte>.Shared.Rent(splicedNeed);
+            try
+            {
+                var count = merged.Write(spliced, buffered.Span, head.HeadLength, bodyTail.Span, bodyLength, inBuffer);
+                if (count > 0)
+                {
+                    await destination.WriteAsync(spliced.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(spliced);
+            }
         }
 
         var extra = EstimateRewriteExtra(rewrite);
@@ -714,6 +735,94 @@ internal static partial class H1FlatWireRelay
                 return false;
         }
 
+        return true;
+    }
+
+    private static Http.HeaderWirePatch MergeRewrite(
+        Http.HeaderWirePatch patch,
+        in H1FlatRequestHead head,
+        in H1FlatRewrite rewrite,
+        ReadOnlySpan<byte> message)
+    {
+        if (rewrite.HostOverride != null && !patch.Contains("Host"))
+            patch.TrySet("Host", rewrite.HostOverride);
+        if (rewrite.StripConnection)
+        {
+            patch.TryRemove("Connection");
+            for (var i = 0; i < head.HopCount; i++)
+            {
+                var hop = head.HopName(i, message);
+                if (!hop.IsEmpty)
+                    patch.TryRemove(Latin1(hop));
+            }
+        }
+
+        if (rewrite.StripProxyHeaders)
+        {
+            patch.TryRemove("Proxy-Connection");
+            patch.TryRemove("Proxy-Authorization");
+        }
+
+        if (rewrite.AddKeepAlive && !patch.Contains("Connection"))
+            patch.TrySet("Connection", "keep-alive");
+        if (rewrite.ProxyAuthorizationValue != null)
+        {
+            patch.TrySet("Proxy-Connection", "keep-alive");
+            patch.TrySet("Proxy-Authorization", rewrite.ProxyAuthorizationValue);
+        }
+
+        if (patch.TargetOverride == null && (rewrite.ToOriginForm || rewrite.AbsolutePrefix != null) &&
+            head.TargetLength > 0 && head.TargetOffset >= 0 && head.TargetOffset + head.TargetLength <= message.Length)
+        {
+            var target = message.Slice(head.TargetOffset, head.TargetLength);
+            if (rewrite.AbsolutePrefix != null && !IsAbsoluteHttp(target))
+            {
+                var path = Latin1(target);
+                patch.TargetOverride = path.Length > 0 && path[0] == '/'
+                    ? rewrite.AbsolutePrefix + path
+                    : rewrite.AbsolutePrefix + "/" + path;
+            }
+            else if (rewrite.ToOriginForm)
+            {
+                patch.TargetOverride = Latin1(OriginFormPath(target));
+            }
+        }
+
+        if (rewrite.ForceHttp11 && patch.VersionOverride == null)
+            patch.VersionOverride = "HTTP/1.1";
+        return patch;
+    }
+
+    private static string Latin1(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+            return string.Empty;
+        var chars = new char[bytes.Length];
+        for (var i = 0; i < bytes.Length; i++)
+            chars[i] = (char)bytes[i];
+        return new string(chars);
+    }
+
+    internal static bool TrySpliceResponse(
+        Span<byte> destination,
+        ReadOnlySpan<byte> message,
+        int headLength,
+        int bodyLength,
+        in Http.HeaderWirePatch patch,
+        out int written)
+    {
+        written = 0;
+        if (patch.IsEmpty)
+            return false;
+        var inBuffer = message.Length - headLength;
+        if (inBuffer < 0)
+            inBuffer = 0;
+        if (bodyLength >= 0 && inBuffer > bodyLength)
+            inBuffer = bodyLength;
+        var count = patch.Write(destination, message, headLength, ReadOnlySpan<byte>.Empty, bodyLength < 0 ? 0 : bodyLength, inBuffer);
+        if (count < 0)
+            return false;
+        written = count;
         return true;
     }
 

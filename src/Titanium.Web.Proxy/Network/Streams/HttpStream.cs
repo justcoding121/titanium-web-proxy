@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Security;
@@ -32,6 +33,12 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     private static readonly bool networkStreamHack = false;
 
     private int bufferPos;
+
+    internal RequestResponseBase? RawHeaderCapture;
+    private byte[]? pendingStartLine;
+    private int pendingStartLineLength;
+    private bool captureRequestStartLine;
+    private bool startLineCaptureFailed;
 
     private bool disposed;
 
@@ -694,6 +701,11 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
                 if (ownsStreamBuffer)
                     bufferPool.ReturnBuffer(streamBuffer);
+                if (pendingStartLine != null)
+                {
+                    ArrayPool<byte>.Shared.Return(pendingStartLine);
+                    pendingStartLine = null;
+                }
             }
         }
 

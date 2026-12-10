@@ -57,12 +57,26 @@ public class HeaderCollection : IEnumerable<HttpHeader>
     private int _mitmRelayCowNonUniqueNames;
     private Helpers.MitmCompressedRelayHelper.AddedHeaderBuffer _mitmRelayAppends;
     private bool _mitmRelayAppendDirty;
+    private HeaderWirePatch _wirePatch;
 
     /// <summary>
     ///     Arm copy-on-write baseline for MITM unchanged-lite. Call after wire decode, before handlers.
     ///     Lite (no mutations) never allocates a header snapshot; Full append-only logs adds without
     ///     cloning the wire header maps.
     /// </summary>
+    internal bool MitmRelayArmed => _mitmRelayCowArmed;
+
+    internal void DisarmMitmRelayBaseline()
+    {
+        _mitmRelayCowArmed = false;
+        _mitmRelayCowUnique = null;
+        _mitmRelayCowNonUnique = null;
+        _mitmRelayCowNonUniqueNames = 0;
+        _mitmRelayAppends = default;
+        _mitmRelayAppendDirty = false;
+        _wirePatch = default;
+    }
+
     internal void ArmMitmRelayBaseline()
     {
         _mitmRelayCowArmed = true;
@@ -72,6 +86,23 @@ public class HeaderCollection : IEnumerable<HttpHeader>
         _mitmRelayCowNonUniqueNames = 0;
         _mitmRelayAppends = default;
         _mitmRelayAppendDirty = false;
+        _wirePatch = default;
+    }
+
+    /// <summary>
+    ///     Header edits recorded while the MITM baseline is armed. Empty when the callback did not
+    ///     change headers, or when a later complex edit forced a full re-encode.
+    /// </summary>
+    internal bool TryCopyWirePatch(out HeaderWirePatch patch)
+    {
+        if (_mitmRelayAppendDirty || _mitmRelayCowUnique is not null || _wirePatch.IsEmpty || _wirePatch.Overflow)
+        {
+            patch = default;
+            return false;
+        }
+
+        patch = _wirePatch;
+        return patch.Count > 0 || patch.HasLineOverride;
     }
 
     /// <summary>
@@ -83,7 +114,7 @@ public class HeaderCollection : IEnumerable<HttpHeader>
         _mitmRelayCowArmed = false;
         if (_mitmRelayCowUnique is null)
         {
-            if (!_mitmRelayAppendDirty && _mitmRelayAppends.Count > 0)
+            if (!_mitmRelayAppendDirty && _mitmRelayAppends.Count > 0 && !_wirePatch.HasRemoveOrSet)
             {
                 var appendBaseline = Helpers.MitmCompressedRelayHelper.HeaderRelayBaseline.FromAppendLog(
                     _mitmRelayCowMutationCount, _mitmRelayAppends);
@@ -132,16 +163,78 @@ public class HeaderCollection : IEnumerable<HttpHeader>
             (source.nonUniqueHeadersReadOnly, nonUniqueHeadersReadOnly);
         MutationCount = source.MutationCount;
         source.MutationCount = 0;
+        // The swapped maps belong to the source baseline. Destination's previous COW state
+        // described different maps and must not survive the swap.
+        _mitmRelayCowArmed = source._mitmRelayCowArmed;
+        _mitmRelayCowMutationCount = source._mitmRelayCowMutationCount;
+        _mitmRelayCowUnique = source._mitmRelayCowUnique;
+        _mitmRelayCowNonUnique = source._mitmRelayCowNonUnique;
+        _mitmRelayCowNonUniqueNames = source._mitmRelayCowNonUniqueNames;
+        _mitmRelayAppends = source._mitmRelayAppends;
+        _mitmRelayAppendDirty = source._mitmRelayAppendDirty;
+        _wirePatch = source._wirePatch;
         source._mitmRelayCowArmed = false;
         source._mitmRelayCowUnique = null;
         source._mitmRelayCowNonUnique = null;
         source._mitmRelayCowNonUniqueNames = 0;
         source._mitmRelayAppends = default;
         source._mitmRelayAppendDirty = false;
+        source._wirePatch = default;
         headersView = null;
         nonUniqueHeadersView = null;
         source.headersView = null;
         source.nonUniqueHeadersView = null;
+    }
+
+    private bool TryRecordWireSet(string headerName, string value)
+    {
+        if (!_mitmRelayCowArmed || _mitmRelayCowUnique is not null || _mitmRelayAppendDirty)
+            return false;
+
+        if (_mitmRelayAppends.ContainsName(headerName))
+        {
+            InvalidateMitmRelayAppendLog();
+            return false;
+        }
+
+        if (_wirePatch.TrySet(headerName, value))
+            return true;
+
+        InvalidateMitmRelayAppendLog();
+        return false;
+    }
+
+    private bool TryRecordWireRemove(string headerName)
+    {
+        if (!_mitmRelayCowArmed || _mitmRelayCowUnique is not null || _mitmRelayAppendDirty)
+            return false;
+
+        if (_mitmRelayAppends.ContainsName(headerName))
+        {
+            InvalidateMitmRelayAppendLog();
+            _wirePatch.Drop(headerName);
+            return false;
+        }
+
+        if (_wirePatch.TryRemove(headerName))
+            return true;
+
+        InvalidateMitmRelayAppendLog();
+        return false;
+    }
+
+    private bool RemoveHeaderMaps(string headerName)
+    {
+        var result = headers.Remove(headerName);
+        if (nonUniqueHeaders is not null && nonUniqueHeaders.Remove(headerName))
+        {
+            nonUniqueHeadersReadOnly!.Remove(headerName);
+            result = true;
+        }
+
+        if (result)
+            MutationCount++;
+        return result;
     }
 
     private void InvalidateMitmRelayAppendLog()
@@ -157,7 +250,7 @@ public class HeaderCollection : IEnumerable<HttpHeader>
 
         // Append-log already committed adds into this collection; falling back to a snapshot of the
         // *current* maps would treat those adds as baseline. Mark dirty so Take forces re-encode.
-        if (_mitmRelayAppends.Count > 0 || _mitmRelayAppendDirty)
+        if (_mitmRelayAppends.Count > 0 || _mitmRelayAppendDirty || _wirePatch.Count > 0 || _wirePatch.Overflow)
         {
             InvalidateMitmRelayAppendLog();
             return;
@@ -462,11 +555,15 @@ public class HeaderCollection : IEnumerable<HttpHeader>
             && _mitmRelayAppends.Count < Helpers.MitmCompressedRelayHelper.DefaultMaxAppendHeaders)
         {
             // Pure append of a new unique name: log for compressed relay without cloning wire headers.
+            _wirePatch.TryAppend(newHeader.Name, newHeader.Value);
             _mitmRelayAppends.Add(newHeader);
             MutationCount++;
             headers.Add(newHeader.Name, newHeader);
             return;
         }
+
+        if (_mitmRelayCowArmed && _mitmRelayCowUnique is null && !_mitmRelayAppendDirty)
+            _wirePatch.TryAppend(newHeader.Name, newHeader.Value);
 
         EnsureMitmRelayCowSnapshot();
         MutationCount++;
@@ -548,6 +645,9 @@ public class HeaderCollection : IEnumerable<HttpHeader>
     /// </returns>
     public bool RemoveHeader(string headerName)
     {
+        if (TryRecordWireRemove(headerName))
+            return RemoveHeaderMaps(headerName);
+
         EnsureMitmRelayCowSnapshot();
         var result = headers.Remove(headerName);
 
@@ -572,6 +672,9 @@ public class HeaderCollection : IEnumerable<HttpHeader>
     /// </returns>
     public bool RemoveHeader(KnownHeader headerName)
     {
+        if (TryRecordWireRemove(headerName.String))
+            return RemoveHeaderMaps(headerName.String);
+
         EnsureMitmRelayCowSnapshot();
         var result = headers.Remove(headerName.String);
 
@@ -645,6 +748,7 @@ public class HeaderCollection : IEnumerable<HttpHeader>
         _mitmRelayCowNonUniqueNames = 0;
         _mitmRelayAppends = default;
         _mitmRelayAppendDirty = false;
+        _wirePatch = default;
     }
 
     /// <summary>
@@ -723,7 +827,8 @@ public class HeaderCollection : IEnumerable<HttpHeader>
 
         if (headers.TryGetValue(headerName.String, out var header))
         {
-            EnsureMitmRelayCowSnapshot();
+            if (!TryRecordWireSet(headerName.String, value))
+                EnsureMitmRelayCowSnapshot();
             MutationCount++;
             if (header.IsSharedStaticTableEntry)
                 headers[headerName.String] = new HttpHeader(headerName, value);
@@ -740,7 +845,8 @@ public class HeaderCollection : IEnumerable<HttpHeader>
     {
         if (headers.TryGetValue(headerName.String, out var header))
         {
-            EnsureMitmRelayCowSnapshot();
+            if (!TryRecordWireSet(headerName.String, value.String))
+                EnsureMitmRelayCowSnapshot();
             MutationCount++;
             if (header.IsSharedStaticTableEntry)
                 headers[headerName.String] = new HttpHeader(headerName, value);
