@@ -1133,13 +1133,33 @@ internal sealed class TitaniumCliHost : IDisposable
             "Titanium.Plus.dll not found. Build src/Titanium.Plus before Plus edition arms.");
     }
 
+    // Ports this process has already handed out. Probing with bind(0) and then closing returns the
+    // socket to the ephemeral pool, so two calls made close together can return the SAME number.
+    // Several arms start concurrently (and a Plus arm probes three ports at once), which is how
+    // v8.0.12 hit "Failed to bind transparent listener 127.0.0.1:44311: address already in use"
+    // and lost the twp-cli-plus-jwt-http1 arm, failing the edition gate for a harness reason.
+    private static readonly HashSet<int> ReservedPorts = new();
+
     private static int GetFreeTcpPort()
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        for (var attempt = 0; attempt < 64; attempt++)
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+
+            lock (ReservedPorts)
+            {
+                if (ReservedPorts.Add(port))
+                {
+                    return port;
+                }
+            }
+        }
+
+        throw new InvalidOperationException(
+            "Could not obtain a unique loopback port after 64 attempts; another arm is holding them.");
     }
 
     public void Dispose()
