@@ -10,7 +10,9 @@ public sealed class ArchitectureTests
     [TestMethod]
     public void HostRuns()
     {
-        Assert.AreEqual("Titanium.Net.Compatibility", AssemblyMarker.Name);
+        string? assemblyName = typeof(AssemblyMarker).Assembly.GetName().Name;
+        Assert.AreEqual("Titanium.Net.Compatibility", assemblyName);
+        Assert.AreEqual(AssemblyMarker.Name, assemblyName);
     }
 
     [TestMethod]

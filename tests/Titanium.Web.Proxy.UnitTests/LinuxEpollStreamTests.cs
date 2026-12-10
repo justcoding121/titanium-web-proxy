@@ -116,7 +116,7 @@ public sealed class LinuxEpollStreamTests
         var (client, server) = Pair();
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
-        Assert.IsInstanceOfType(stream, typeof(NetworkStream));
+        Assert.IsInstanceOfType<NetworkStream>(stream);
         Assert.IsFalse(stream is ISyscallTransport);
     }
 
@@ -130,14 +130,14 @@ public sealed class LinuxEpollStreamTests
         server.Dispose();
         if (LinuxIoUringEngine.IsSelected)
         {
-            Assert.IsInstanceOfType(stream, typeof(LinuxIoUringStream));
+            Assert.IsInstanceOfType<LinuxIoUringStream>(stream);
         }
         else
         {
-            Assert.IsInstanceOfType(stream, typeof(LinuxEpollStream));
+            Assert.IsInstanceOfType<LinuxEpollStream>(stream);
         }
 
-        Assert.IsInstanceOfType(stream, typeof(ISyscallTransport));
+        Assert.IsInstanceOfType<ISyscallTransport>(stream);
     }
 
     [TestMethod]
@@ -154,7 +154,7 @@ public sealed class LinuxEpollStreamTests
         var (client, server) = Pair();
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
-        Assert.IsInstanceOfType(stream, typeof(NetworkStream));
+        Assert.IsInstanceOfType<NetworkStream>(stream);
     }
 
     [TestMethod]
@@ -292,7 +292,7 @@ public sealed class LinuxEpollStreamTests
         cancel.Cancel();
         Task finished = await Task.WhenAny(pending, Task.Delay(3000));
         Assert.AreSame(pending, finished);
-        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await pending);
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await pending);
     }
 
     [TestMethod]
@@ -310,7 +310,7 @@ public sealed class LinuxEpollStreamTests
         server.Dispose();
         Task finished = await Task.WhenAny(pending, Task.Delay(3000));
         Assert.AreSame(pending, finished);
-        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await pending);
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await pending);
         Assert.AreEqual(0, StableFdCount() - before);
     }
 
@@ -329,7 +329,7 @@ public sealed class LinuxEpollStreamTests
         server.Dispose();
         Task finished = await Task.WhenAny(pending, Task.Delay(3000));
         Assert.AreSame(pending, finished);
-        await Assert.ThrowsExceptionAsync<ObjectDisposedException>(async () => await pending);
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await pending);
         Assert.AreEqual(0, StableFdCount() - before);
     }
 
@@ -348,8 +348,8 @@ public sealed class LinuxEpollStreamTests
         CollectionAssert.AreEqual(payload, got);
 
         serverStream.ReadTimeout = 200;
-        IOException error = Assert.ThrowsException<IOException>(() => serverStream.Read(new byte[8]));
-        Assert.IsInstanceOfType(error.InnerException, typeof(SocketException));
+        IOException error = Assert.Throws<IOException>(() => serverStream.Read(new byte[8]));
+        Assert.IsInstanceOfType<SocketException>(error.InnerException);
         Assert.AreEqual(SocketError.TimedOut, ((SocketException)error.InnerException).SocketErrorCode);
     }
 
@@ -466,11 +466,11 @@ public sealed class LinuxEpollStreamTests
             Assert.IsTrue(stream.CanWrite);
             Assert.IsFalse(stream.CanSeek);
             Assert.IsTrue(stream.CanTimeout);
-            Assert.ThrowsException<NotSupportedException>(() => _ = stream.Length);
-            Assert.ThrowsException<NotSupportedException>(() => _ = stream.Position);
-            Assert.ThrowsException<NotSupportedException>(() => stream.Position = 1);
-            Assert.ThrowsException<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
-            Assert.ThrowsException<NotSupportedException>(() => stream.SetLength(1));
+            Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Length);
+            Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Position);
+            Assert.ThrowsExactly<NotSupportedException>(() => stream.Position = 1);
+            Assert.ThrowsExactly<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
+            Assert.ThrowsExactly<NotSupportedException>(() => stream.SetLength(1));
             stream.Flush();
             stream.FlushAsync().GetAwaiter().GetResult();
             stream.ReadTimeout = 2000;
@@ -495,17 +495,17 @@ public sealed class LinuxEpollStreamTests
             stream.Dispose();
             stream.Dispose();
             Assert.IsFalse(stream.CanRead);
-            Assert.ThrowsException<ObjectDisposedException>(() => stream.Read(got, 0, 1));
-            Assert.ThrowsException<ObjectDisposedException>(() => stream.Write(got, 0, 1));
-            Assert.ThrowsException<ObjectDisposedException>(() => _ = stream.ReadTimeout);
-            Assert.ThrowsException<ObjectDisposedException>(() => stream.ShutdownSend());
+            Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Read(got, 0, 1));
+            Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Write(got, 0, 1));
+            Assert.ThrowsExactly<ObjectDisposedException>(() => _ = stream.ReadTimeout);
+            Assert.ThrowsExactly<ObjectDisposedException>(() => stream.ShutdownSend());
         }
 
         client.Dispose();
         var closed = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         closed.Dispose();
         using var fallen = new LinuxEpollStream(closed, ownsSocket: false);
-        Assert.ThrowsException<IOException>(() => fallen.Read(new byte[1], 0, 1));
+        Assert.Throws<IOException>(() => fallen.Read(new byte[1], 0, 1));
     }
 
     private static async Task<Connected> OpenAsync()

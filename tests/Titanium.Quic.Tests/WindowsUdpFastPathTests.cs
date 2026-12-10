@@ -73,7 +73,7 @@ public sealed class WindowsUdpFastPathTests
         if (FastReceive)
         {
             Assert.IsTrue(pending.IsCompletedSuccessfully, family + " queued datagram");
-            UdpReceived received = pending.GetAwaiter().GetResult();
+            UdpReceived received = pending.IsCompleted ? pending.Result : await pending;
             Assert.AreEqual(payload.Length, received.Count, family.ToString());
             CollectionAssert.AreEqual(payload, buffer.AsSpan(0, received.Count).ToArray());
             Assert.AreEqual(sender.LocalEndpoint.Port, received.Remote.Port);
@@ -84,7 +84,7 @@ public sealed class WindowsUdpFastPathTests
             await SendAndWait(sender, receiver, second);
             ValueTask<UdpReceived> follow = receiver.ReceiveAsync(again, cancel.Token);
             Assert.IsTrue(follow.IsCompletedSuccessfully, family + " second datagram");
-            UdpReceived repeated = follow.GetAwaiter().GetResult();
+            UdpReceived repeated = follow.IsCompleted ? follow.Result : await follow;
             Assert.AreEqual(second.Length, repeated.Count);
             Assert.AreSame(received.Remote, repeated.Remote, family + " cached peer");
         }

@@ -28,7 +28,7 @@ public sealed class QuicRetryTests
     public void AppendixRetrySampleVerifies()
     {
         var tag = new byte[16];
-        Assert.IsTrue(QuicRetry.TryWriteTag(OriginalDestinationConnectionId, Sample[..^16], tag));
+        Assert.IsTrue(QuicRetry.TryWriteTag(OriginalDestinationConnectionId, Sample.AsSpan(0, Sample.Length - 16), tag));
         CollectionAssert.AreEqual(Sample[^16..], tag);
         Assert.IsTrue(QuicRetry.TryVerify(OriginalDestinationConnectionId, Sample));
     }

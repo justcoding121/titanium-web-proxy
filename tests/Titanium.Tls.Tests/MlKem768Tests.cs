@@ -21,7 +21,7 @@ public sealed class KeccakTests
         byte[] message = "ML-KEM"u8.ToArray();
         Span<byte> managed = stackalloc byte[64];
         Span<byte> platform = stackalloc byte[64];
-        IKeccak keccak = ManagedKeccak.Instance;
+        ManagedKeccak keccak = ManagedKeccak.Instance;
         keccak.Sha3_256(message, managed[..32]);
         SHA3_256.HashData(message, platform[..32]);
         Assert.IsTrue(managed[..32].SequenceEqual(platform[..32]));
@@ -42,7 +42,7 @@ public sealed class KeccakTests
     [TestMethod]
     public void ManagedSha3MatchesNistShortVectors()
     {
-        IKeccak keccak = ManagedKeccak.Instance;
+        ManagedKeccak keccak = ManagedKeccak.Instance;
         Span<byte> output = stackalloc byte[200];
         keccak.Sha3_256(ReadOnlySpan<byte>.Empty, output[..32]);
         Assert.IsTrue(output[..32].SequenceEqual(Convert.FromHexString("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")));
@@ -81,13 +81,13 @@ public sealed class MlKem768Tests
         Assert.AreEqual(3289, Pow(17, BitRev7(3)));
         Assert.AreEqual(17, Pow(17, (2 * BitRev7(0)) + 1));
         Assert.AreEqual(3329 - 17, Pow(17, (2 * BitRev7(1)) + 1));
-        Assert.AreEqual(1, (3303 * 128) % 3329);
+        Assert.AreEqual(1, (3303 * Pow(2, 7)) % 3329);
     }
 
     [TestMethod]
     public void ManagedRoundTripAgreesWithItself()
     {
-        IMlKem768 kem = ManagedMlKem768.Instance;
+        ManagedMlKem768 kem = ManagedMlKem768.Instance;
         byte[] d = new byte[32];
         byte[] z = new byte[32];
         d[0] = 1;
@@ -118,7 +118,7 @@ public sealed class MlKem768Tests
             return;
         }
 
-        IMlKem768 managed = ManagedMlKem768.Instance;
+        ManagedMlKem768 managed = ManagedMlKem768.Instance;
         byte[] ek = new byte[ManagedMlKem768.EncapsulationKeyLength];
         byte[] dk = new byte[ManagedMlKem768.DecapsulationKeyLength];
         managed.GenerateKeyPair(ek, dk);
@@ -147,7 +147,7 @@ public sealed class MlKem768Tests
     [TestMethod]
     public void SeededEncapsulationAllocatesNothingAfterWarmup()
     {
-        IMlKem768 kem = ManagedMlKem768.Instance;
+        ManagedMlKem768 kem = ManagedMlKem768.Instance;
         byte[] ek = new byte[ManagedMlKem768.EncapsulationKeyLength];
         byte[] dk = new byte[ManagedMlKem768.DecapsulationKeyLength];
         kem.GenerateKeyPair(ek, dk);
@@ -166,7 +166,7 @@ public sealed class MlKem768Tests
             return;
         }
 
-        IMlKem768 managed = ManagedMlKem768.Instance;
+        ManagedMlKem768 managed = ManagedMlKem768.Instance;
         byte[] ek = new byte[ManagedMlKem768.EncapsulationKeyLength];
         byte[] dk = new byte[ManagedMlKem768.DecapsulationKeyLength];
         managed.GenerateKeyPair(ek, dk);
@@ -199,7 +199,7 @@ public sealed class MlKem768Tests
     [TestMethod]
     public void MalformedKeysAreRejected()
     {
-        IMlKem768 kem = ManagedMlKem768.Instance;
+        ManagedMlKem768 kem = ManagedMlKem768.Instance;
         byte[] ek = new byte[ManagedMlKem768.EncapsulationKeyLength];
         byte[] dk = new byte[ManagedMlKem768.DecapsulationKeyLength];
         kem.GenerateKeyPair(ek, dk);
@@ -213,7 +213,7 @@ public sealed class MlKem768Tests
     [TestMethod]
     public void TwoManagedPeersDeriveTheSameHybridSecret()
     {
-        IKeyExchangeGroup group = new HybridKeyExchange(forceManaged: true);
+        HybridKeyExchange group = new HybridKeyExchange(forceManaged: true);
         using IPrivateKeyShare client = group.GenerateKeyShare(new SystemEntropy());
         byte[] clientShare = new byte[group.PublicKeyLength];
         client.WritePublicKey(clientShare);
@@ -231,7 +231,7 @@ public sealed class MlKem768Tests
     [TestMethod]
     public void TamperedCiphertextReturnsTheImplicitRejectionSecret()
     {
-        IMlKem768 kem = ManagedMlKem768.Instance;
+        ManagedMlKem768 kem = ManagedMlKem768.Instance;
         byte[] d = new byte[32];
         byte[] z = new byte[32];
         d[0] = 9;

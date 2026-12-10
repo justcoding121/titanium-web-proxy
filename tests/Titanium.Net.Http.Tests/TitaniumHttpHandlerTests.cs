@@ -35,6 +35,14 @@ namespace Titanium.Net.Http.Tests;
 [TestClass]
 public sealed class TitaniumHttpHandlerTests
 {
+    private static readonly string[] TraceOneTwo = ["one", "two"];
+
+    private static readonly string[] HeadMethod = ["HEAD"];
+
+    private static readonly string[] TraceOne = ["one"];
+
+    private static readonly string[] TraceJoined = ["one, two"];
+
     [TestMethod]
     public void HttpsDefaultPortStays443()
     {
@@ -951,7 +959,7 @@ public sealed class TitaniumHttpHandlerTests
             Version = HttpVersion.Version30,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
-        Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", new[] { "one", "two" }));
+        Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", TraceOneTwo));
         Task<HttpResponseMessage> pending = client.SendAsync(request, cancel.Token);
         ManagedQuicConnection server = await accepted;
         ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
@@ -974,7 +982,7 @@ public sealed class TitaniumHttpHandlerTests
         using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
-        CollectionAssert.AreEqual(new[] { "one", "two" }, traces);
+        CollectionAssert.AreEqual(TraceOneTwo, traces);
         Assert.AreEqual(3, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
         await server.DisposeAsync();
@@ -3133,7 +3141,7 @@ public sealed class TitaniumHttpHandlerTests
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
         Assert.IsTrue(response.Headers.TryGetValues("x-trace", out IEnumerable<string>? values));
-        CollectionAssert.AreEqual(new[] { "one", "two" }, values!.ToArray());
+        CollectionAssert.AreEqual(TraceOneTwo, values!.ToArray());
         Assert.AreEqual("/hello", path);
         Assert.AreEqual(3, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
@@ -3741,7 +3749,7 @@ public sealed class TitaniumHttpHandlerTests
         await using LoopbackServer server = await LoopbackServer.StartAsync(
             static app => app.MapMethods(
                 "/hello",
-                new[] { "HEAD" },
+                HeadMethod,
                 (HttpRequest request) =>
                 {
                     request.HttpContext.Response.Headers["X-Method"] = request.Method;
@@ -6581,7 +6589,7 @@ public sealed class TitaniumHttpHandlerTests
             Version = HttpVersion.Version11,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
-        Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", new[] { "one", "two" }));
+        Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", TraceOneTwo));
         using HttpResponseMessage response = await client.SendAsync(request);
         string body = await response.Content.ReadAsStringAsync();
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
@@ -6595,7 +6603,7 @@ public sealed class TitaniumHttpHandlerTests
     public async Task Http11SendsAuthorization()
     {
         await using LoopbackServer server = await LoopbackServer.StartAsync(
-            static app => app.MapGet("/hello", (HttpRequest request) => request.Headers["Authorization"].ToString()),
+            static app => app.MapGet("/hello", (HttpRequest request) => request.Headers.Authorization.ToString()),
             null,
             HttpProtocols.Http1);
         using TitaniumHttpHandler handler = Handler();
@@ -6674,7 +6682,7 @@ public sealed class TitaniumHttpHandlerTests
         string body = await response.Content.ReadAsStringAsync();
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
         Assert.AreEqual("payload", body);
-        Assert.IsTrue(expect?.Contains("100-continue", StringComparison.OrdinalIgnoreCase) == true, expect);
+        Assert.IsTrue(expect?.Contains("100-continue", StringComparison.OrdinalIgnoreCase) ?? false, expect);
         Assert.AreEqual(1, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
     }
@@ -7194,7 +7202,7 @@ public sealed class TitaniumHttpHandlerTests
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
         using X509Certificate2 certificate = CreateTlsServerCertificate();
-        Task<string> wire = ReadHttps11RequestCoreAsync(listener, certificate, cancel.Token, "Fine");
+        Task<string> wire = ReadHttps11RequestCoreAsync(listener, certificate, "Fine", cancellationToken: cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7239,9 +7247,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Trace: one\r\nX-Trace: two\r\n");
+            "X-Trace: one\r\nX-Trace: two\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7255,7 +7264,7 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.IsTrue(response.Headers.TryGetValues("X-Trace", out IEnumerable<string>? values), "missing X-Trace");
-            CollectionAssert.AreEqual(new[] { "one", "two" }, values!.ToArray());
+            CollectionAssert.AreEqual(TraceOneTwo, values!.ToArray());
             Assert.AreEqual(1, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
@@ -7286,9 +7295,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Type: text/plain\r\n");
+            "Content-Type: text/plain\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7332,9 +7342,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Trace: one\r\n");
+            "X-Trace: one\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7353,7 +7364,7 @@ public sealed class TitaniumHttpHandlerTests
                 if (string.Equals(header.Key, "X-Trace", StringComparison.OrdinalIgnoreCase))
                 {
                     observed = header.Key;
-                    CollectionAssert.AreEqual(new[] { "one" }, header.Value.ToArray());
+                    CollectionAssert.AreEqual(TraceOne, header.Value.ToArray());
                 }
             }
 
@@ -7388,9 +7399,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7434,10 +7446,11 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
             rawResponse: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok",
-            closeNotify: true);
+            closeNotify: true,
+            cancellationToken: cancel.Token
+        );
         try
         {
             using (TitaniumHttpHandler handler = Handler())
@@ -7484,9 +7497,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Trace:\r\n");
+            "X-Trace:\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7531,9 +7545,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Trace:  one \r\n");
+            "X-Trace:  one \r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7547,7 +7562,7 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.IsTrue(response.Headers.TryGetValues("X-Trace", out IEnumerable<string>? values));
-            CollectionAssert.AreEqual(new[] { "one" }, values!.ToArray());
+            CollectionAssert.AreEqual(TraceOne, values!.ToArray());
             Assert.AreEqual(1, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
@@ -7621,9 +7636,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+            rawResponse: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7667,9 +7683,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Type: text/plain; charset=utf-8\r\n");
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7882,9 +7899,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            rawResponse: "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7928,9 +7946,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n");
+            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -7974,9 +7993,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n");
+            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8020,9 +8040,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2;ext=1\r\nok\r\n0\r\n\r\n");
+            rawResponse: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2;ext=1\r\nok\r\n0\r\n\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8066,9 +8087,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Trace: one, two\r\n");
+            "X-Trace: one, two\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8082,7 +8104,7 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.IsTrue(response.Headers.TryGetValues("X-Trace", out IEnumerable<string>? values));
-            CollectionAssert.AreEqual(new[] { "one, two" }, values!.ToArray());
+            CollectionAssert.AreEqual(TraceJoined, values!.ToArray());
             Assert.AreEqual(1, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
@@ -8155,9 +8177,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Cache-Control: no-cache, no-store\r\n");
+            "Cache-Control: no-cache, no-store\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8202,9 +8225,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "ETag: \"abc\"\r\n");
+            "ETag: \"abc\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8293,9 +8317,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Not Modified",
-            rawResponse: "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+            rawResponse: "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8338,9 +8363,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Created",
-            rawResponse: "HTTP/1.1 201 Created\r\nLocation: /land\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmade");
+            rawResponse: "HTTP/1.1 201 Created\r\nLocation: /land\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmade",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8353,7 +8379,7 @@ public sealed class TitaniumHttpHandlerTests
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
             Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
             Assert.AreEqual("made", await response.Content.ReadAsStringAsync(cancel.Token));
-            Assert.IsTrue(response.Headers.Location?.OriginalString.EndsWith("/land", StringComparison.Ordinal) == true);
+            Assert.IsTrue(response.Headers.Location?.OriginalString.EndsWith("/land", StringComparison.Ordinal) ?? false);
             Assert.AreEqual(1, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
             string raw = await wire.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
@@ -8386,9 +8412,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            rawResponse: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8432,9 +8459,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Unauthorized",
-            rawResponse: "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied");
+            rawResponse: "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8480,9 +8508,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n");
+            "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8526,9 +8555,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            rawResponse: "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain");
+            rawResponse: "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8574,9 +8604,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Partial Content",
-            rawResponse: "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+            rawResponse: "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8620,9 +8651,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Retry-After: 120\r\n");
+            "Retry-After: 120\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8709,9 +8741,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Method Not Allowed",
-            rawResponse: "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+            rawResponse: "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8756,9 +8789,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Disposition: attachment; filename=\"report.txt\"\r\n");
+            "Content-Disposition: attachment; filename=\"report.txt\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -8991,9 +9025,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Internal Server Error",
-            rawResponse: "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown");
+            rawResponse: "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9037,9 +9072,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n");
+            "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9084,9 +9120,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Age: 30\r\n");
+            "Age: 30\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9130,9 +9167,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Server: origin/1.0\r\n");
+            "Server: origin/1.0\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9218,9 +9256,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Language: en\r\n");
+            "Content-Language: en\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9306,9 +9345,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Vary: Accept\r\n");
+            "Vary: Accept\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9352,9 +9392,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Via: 1.1 edge\r\n");
+            "Via: 1.1 edge\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9398,9 +9439,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Location: /report\r\n");
+            "Content-Location: /report\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9448,9 +9490,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Warning: 199 - \"stale\"\r\n");
+            "Warning: 199 - \"stale\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9580,9 +9623,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Pragma: no-cache\r\n");
+            "Pragma: no-cache\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9711,9 +9755,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Expires: Sun, 06 Nov 1994 08:49:37 GMT\r\n");
+            "Expires: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9759,9 +9804,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Location: https://example.test/report\r\n");
+            "Content-Location: https://example.test/report\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9893,9 +9939,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Bad Gateway",
-            rawResponse: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss");
+            rawResponse: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -9939,9 +9986,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Link: </style.css>; rel=stylesheet\r\n");
+            "Link: </style.css>; rel=stylesheet\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10028,9 +10076,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Upgrade: websocket\r\n");
+            "Upgrade: websocket\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10118,9 +10167,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Proxy Authentication Required",
-            rawResponse: "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+            rawResponse: "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10209,9 +10259,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Accept-Ranges: bytes\r\n");
+            "Accept-Ranges: bytes\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10300,9 +10351,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Access-Control-Allow-Origin: https://example.test\r\n");
+            "Access-Control-Allow-Origin: https://example.test\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10349,9 +10401,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Precondition Failed",
-            rawResponse: "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+            rawResponse: "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10440,9 +10493,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n");
+            "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10489,9 +10543,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Disposition: attachment; filename*=UTF-8''report%20name.txt\r\n");
+            "Content-Disposition: attachment; filename*=UTF-8''report%20name.txt\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10539,9 +10594,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "ETag: W/\"abc\"\r\n");
+            "ETag: W/\"abc\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10590,9 +10646,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Preference-Applied: return=minimal\r\n");
+            "Preference-Applied: return=minimal\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10682,9 +10739,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Service Unavailable",
-            rawResponse: "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy");
+            rawResponse: "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10729,9 +10787,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Accept-Patch: application/merge-patch+json\r\n");
+            "Accept-Patch: application/merge-patch+json\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10821,9 +10880,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Cache-Control: max-age=60\r\n");
+            "Cache-Control: max-age=60\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10872,9 +10932,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-MD5: REvLOj/Pg4kpbElGfyfh1g==\r\n");
+            "Content-MD5: REvLOj/Pg4kpbElGfyfh1g==\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10921,9 +10982,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Content-Type-Options: nosniff\r\n");
+            "X-Content-Type-Options: nosniff\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -10971,9 +11033,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Gateway Timeout",
-            rawResponse: "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate");
+            rawResponse: "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11018,9 +11081,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Server-Timing: app;dur=12\r\n");
+            "Server-Timing: app;dur=12\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11155,9 +11219,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Referrer-Policy: no-referrer\r\n");
+            "Referrer-Policy: no-referrer\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11205,9 +11270,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Conflict",
-            rawResponse: "HTTP/1.1 409 Conflict\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclash");
+            rawResponse: "HTTP/1.1 409 Conflict\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclash",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11251,9 +11317,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Frame-Options: DENY\r\n");
+            "X-Frame-Options: DENY\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11300,9 +11367,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Strict-Transport-Security: max-age=31536000\r\n");
+            "Strict-Transport-Security: max-age=31536000\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11393,9 +11461,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Permissions-Policy: camera=()\r\n");
+            "Permissions-Policy: camera=()\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11442,9 +11511,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Accept-CH: Sec-CH-UA\r\n");
+            "Accept-CH: Sec-CH-UA\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11492,9 +11562,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Cross-Origin-Embedder-Policy: require-corp\r\n");
+            "Cross-Origin-Embedder-Policy: require-corp\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11542,9 +11613,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "Gone",
-            rawResponse: "HTTP/1.1 410 Gone\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone");
+            rawResponse: "HTTP/1.1 410 Gone\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11589,9 +11661,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Content-Security-Policy: default-src 'none'\r\n");
+            "Content-Security-Policy: default-src 'none'\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11638,9 +11711,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Clear-Site-Data: \"cache\"\r\n");
+            "Clear-Site-Data: \"cache\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11687,9 +11761,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Timing-Allow-Origin: *\r\n");
+            "Timing-Allow-Origin: *\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11737,9 +11812,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Origin-Agent-Cluster: ?1\r\n");
+            "Origin-Agent-Cluster: ?1\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11787,9 +11863,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-DNS-Prefetch-Control: off\r\n");
+            "X-DNS-Prefetch-Control: off\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11880,9 +11957,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Accept-Post: application/json\r\n");
+            "Accept-Post: application/json\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11929,9 +12007,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Service-Worker-Allowed: /\r\n");
+            "Service-Worker-Allowed: /\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -11978,9 +12057,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Supports-Loading-Mode: credentialed-prerender\r\n");
+            "Supports-Loading-Mode: credentialed-prerender\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12027,9 +12107,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Robots-Tag: noindex\r\n");
+            "X-Robots-Tag: noindex\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12121,9 +12202,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Reporting-Endpoints: default=\"https://example.test/reports\"\r\n");
+            "Reporting-Endpoints: default=\"https://example.test/reports\"\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12171,9 +12253,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Refresh: 5\r\n");
+            "Refresh: 5\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12221,9 +12304,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Document-Policy: force-load-at-top\r\n");
+            "Document-Policy: force-load-at-top\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12315,9 +12399,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-XSS-Protection: 0\r\n");
+            "X-XSS-Protection: 0\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12364,9 +12449,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Permitted-Cross-Domain-Policies: none\r\n");
+            "X-Permitted-Cross-Domain-Policies: none\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12413,9 +12499,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-Download-Options: noopen\r\n");
+            "X-Download-Options: noopen\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12507,9 +12594,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Sunset: Sun, 06 Nov 1994 08:49:37 GMT\r\n");
+            "Sunset: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12647,9 +12735,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Cross-Origin-Opener-Policy: same-origin\r\n");
+            "Cross-Origin-Opener-Policy: same-origin\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12698,9 +12787,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "CDN-Cache-Control: no-store\r\n");
+            "CDN-Cache-Control: no-store\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12749,9 +12839,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "Access-Control-Allow-Methods: GET\r\n");
+            "Access-Control-Allow-Methods: GET\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -12800,9 +12891,10 @@ public sealed class TitaniumHttpHandlerTests
         Task<string> wire = ReadHttps11RequestCoreAsync(
             listener,
             certificate,
-            cancel.Token,
             "OK",
-            "X-UA-Compatible: IE=edge\r\n");
+            "X-UA-Compatible: IE=edge\r\n",
+            cancellationToken: cancel.Token
+        );
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -13226,7 +13318,7 @@ public sealed class TitaniumHttpHandlerTests
         string body = await response.Content.ReadAsStringAsync();
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
         Assert.AreEqual("hello", body);
-        Assert.IsTrue(acceptEncoding?.Contains("gzip", StringComparison.OrdinalIgnoreCase) == true, acceptEncoding);
+        Assert.IsTrue(acceptEncoding?.Contains("gzip", StringComparison.OrdinalIgnoreCase) ?? false, acceptEncoding);
         Assert.AreEqual(1, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
     }
@@ -13315,7 +13407,7 @@ public sealed class TitaniumHttpHandlerTests
         string body = await response.Content.ReadAsStringAsync();
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
         Assert.AreEqual("hello", body);
-        Assert.IsTrue(acceptEncoding?.Contains("deflate", StringComparison.OrdinalIgnoreCase) == true, acceptEncoding);
+        Assert.IsTrue(acceptEncoding?.Contains("deflate", StringComparison.OrdinalIgnoreCase) ?? false, acceptEncoding);
         Assert.AreEqual(1, response.Version.Major);
         Assert.AreSame(request, response.RequestMessage);
     }
@@ -13855,7 +13947,7 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreSame(request, response.RequestMessage);
             release.TrySetResult();
             string? acceptEncoding = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
-            Assert.IsTrue(acceptEncoding?.Contains("gzip", StringComparison.OrdinalIgnoreCase) == true, acceptEncoding);
+            Assert.IsTrue(acceptEncoding?.Contains("gzip", StringComparison.OrdinalIgnoreCase) ?? false, acceptEncoding);
         }
         finally
         {
@@ -14605,7 +14697,7 @@ public sealed class TitaniumHttpHandlerTests
                 Version = HttpVersion.Version20,
                 VersionPolicy = HttpVersionPolicy.RequestVersionExact,
             };
-            Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", new[] { "one", "two" }));
+            Assert.IsTrue(request.Headers.TryAddWithoutValidation("X-Trace", TraceOneTwo));
             using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
             string body = await response.Content.ReadAsStringAsync(cancel.Token);
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
@@ -15253,7 +15345,7 @@ public sealed class TitaniumHttpHandlerTests
         using X509Certificate2 certificate = CreateTlsServerCertificate();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> server =
-            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, cancel.Token, emptyBody: true);
+            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, true, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -15302,7 +15394,7 @@ public sealed class TitaniumHttpHandlerTests
         using X509Certificate2 certificate = CreateTlsServerCertificate();
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> server =
-            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, cancel.Token);
+            ServeHttp2SeeOtherAsync(listener, certificate, port, release.Task, false, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -16675,15 +16767,15 @@ public sealed class TitaniumHttpHandlerTests
         int port,
         Task release,
         CancellationToken cancellationToken) =>
-        ServeHttp2SeeOtherAsync(listener, certificate, port, release, cancellationToken, emptyBody: false);
+        ServeHttp2SeeOtherAsync(listener, certificate, port, release, false, cancellationToken);
 
     private static async Task<(SslApplicationProtocol Protocol, byte[] FirstHeaders, byte[] SecondHeaders)> ServeHttp2SeeOtherAsync(
         TcpListener listener,
         X509Certificate2 certificate,
         int port,
         Task release,
-        CancellationToken cancellationToken,
-        bool emptyBody)
+        bool emptyBody,
+        CancellationToken cancellationToken)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
         client.NoDelay = true;
@@ -18167,16 +18259,16 @@ public sealed class TitaniumHttpHandlerTests
         TcpListener listener,
         X509Certificate2 certificate,
         CancellationToken cancellationToken) =>
-        ReadHttps11RequestCoreAsync(listener, certificate, cancellationToken, "OK");
+        ReadHttps11RequestCoreAsync(listener, certificate, "OK", cancellationToken: cancellationToken);
 
     private static async Task<string> ReadHttps11RequestCoreAsync(
         TcpListener listener,
         X509Certificate2 certificate,
-        CancellationToken cancellationToken,
         string reasonPhrase,
         string extraHeaders = "",
         string? rawResponse = null,
-        bool closeNotify = false)
+        bool closeNotify = false,
+        CancellationToken cancellationToken = default)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
         client.NoDelay = true;

@@ -43,7 +43,7 @@ public sealed class QuicSoakTests
         using var stop = new CancellationTokenSource();
         var errors = new ConcurrentQueue<string>();
         var servers = new ConcurrentBag<Task>();
-        Task accept = AcceptLoop(listener, stop.Token, errors, servers);
+        Task accept = AcceptLoop(listener, errors, servers, stop.Token);
         for (int i = 0; i < 4; i++)
         {
             await Exchange(listener.LocalEndPoint, stop.Token);
@@ -160,7 +160,7 @@ public sealed class QuicSoakTests
         Assert.IsTrue(after < baseline + (64L * 1024L * 1024L), after + " against " + baseline);
     }
 
-    private static async Task AcceptLoop(ManagedQuicListener listener, CancellationToken token, ConcurrentQueue<string> errors, ConcurrentBag<Task> servers)
+    private static async Task AcceptLoop(ManagedQuicListener listener, ConcurrentQueue<string> errors, ConcurrentBag<Task> servers, CancellationToken token)
     {
         try
         {
@@ -176,7 +176,7 @@ public sealed class QuicSoakTests
                     continue;
                 }
 
-                servers.Add(Serve(server, token, errors));
+                servers.Add(Serve(server, errors, token));
             }
         }
         catch (Exception ex) when (Expected(ex))
@@ -184,7 +184,7 @@ public sealed class QuicSoakTests
         }
     }
 
-    private static async Task Serve(ManagedQuicConnection server, CancellationToken token, ConcurrentQueue<string> errors)
+    private static async Task Serve(ManagedQuicConnection server, ConcurrentQueue<string> errors, CancellationToken token)
     {
         try
         {

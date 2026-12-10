@@ -120,7 +120,7 @@ public sealed class Tls12NegativeFlightTests
         using var inner = new MemoryStream();
         using var stream = new TlsStream(inner);
         var policy = new CipherSuitesPolicy([TlsCipherSuite.TLS_AES_256_GCM_SHA384]);
-        AuthenticationException error = Assert.ThrowsException<AuthenticationException>(() => stream.AuthenticateAsClient(new SslClientAuthenticationOptions
+        AuthenticationException error = Assert.ThrowsExactly<AuthenticationException>(() => stream.AuthenticateAsClient(new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",
             CipherSuitesPolicy = policy,
@@ -130,7 +130,7 @@ public sealed class Tls12NegativeFlightTests
         using var tls12 = new MemoryStream();
         using var legacy = new TlsStream(tls12);
         var tls12Policy = new CipherSuitesPolicy([TlsCipherSuite.TLS_AES_128_GCM_SHA256]);
-        AuthenticationException legacyError = Assert.ThrowsException<AuthenticationException>(() => legacy.AuthenticateAsClient(new SslClientAuthenticationOptions
+        AuthenticationException legacyError = Assert.ThrowsExactly<AuthenticationException>(() => legacy.AuthenticateAsClient(new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",
             EnabledSslProtocols = SslProtocols.Tls12,
@@ -188,10 +188,10 @@ public sealed class Tls12NegativeFlightTests
     public async Task RejectedCertificatesTakeTheSyncAndAsyncAlertPaths()
     {
         using X509Certificate2 certificate = Issue();
-        await Assert.ThrowsExceptionAsync<AuthenticationException>(() => RejectedClientAsync(certificate, async: false));
-        await Assert.ThrowsExceptionAsync<AuthenticationException>(() => RejectedClientAsync(certificate, async: true));
-        await Assert.ThrowsExceptionAsync<AuthenticationException>(() => RejectedServerAsync(certificate, async: false));
-        await Assert.ThrowsExceptionAsync<AuthenticationException>(() => RejectedServerAsync(certificate, async: true));
+        await Assert.ThrowsExactlyAsync<AuthenticationException>(() => RejectedClientAsync(certificate, async: false));
+        await Assert.ThrowsExactlyAsync<AuthenticationException>(() => RejectedClientAsync(certificate, async: true));
+        await Assert.ThrowsExactlyAsync<AuthenticationException>(() => RejectedServerAsync(certificate, async: false));
+        await Assert.ThrowsExactlyAsync<AuthenticationException>(() => RejectedServerAsync(certificate, async: true));
         await AcceptedMutualAsync(certificate);
     }
 
@@ -212,7 +212,7 @@ public sealed class Tls12NegativeFlightTests
             });
             Assert.IsNotNull(stream.RemoteCertificate);
             stream.Write(new byte[] { 7 }, 0, 1);
-            Assert.ThrowsException<NotSupportedException>(() => _ = stream.Length);
+            Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Length);
         });
         using TcpClient clientTcp = new();
         clientTcp.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);

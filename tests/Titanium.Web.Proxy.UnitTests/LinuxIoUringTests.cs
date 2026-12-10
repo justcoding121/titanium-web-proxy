@@ -19,25 +19,38 @@ public sealed class LinuxIoUringTests
     [TestMethod]
     public void Abi_MatchesTheVerifiedKernel()
     {
-        Assert.AreEqual(425, LinuxIoUringNative.SetupNumber);
-        Assert.AreEqual(426, LinuxIoUringNative.EnterNumber);
-        Assert.AreEqual(427, LinuxIoUringNative.RegisterNumber);
-        Assert.AreEqual(120, LinuxIoUringNative.ParamsBytes);
-        Assert.AreEqual(64, LinuxIoUringNative.SqeBytes);
-        Assert.AreEqual(16, LinuxIoUringNative.CqeBytes);
-        Assert.AreEqual(40, LinuxIoUringNative.BufRegBytes);
-        Assert.AreEqual(16, LinuxIoUringNative.BufBytes);
-        Assert.AreEqual(16, LinuxIoUringNative.RecvMsgOutBytes);
-        Assert.AreEqual(0, LinuxIoUringNative.OpNop);
-        Assert.AreEqual(9, LinuxIoUringNative.OpSendMsg);
-        Assert.AreEqual(10, LinuxIoUringNative.OpRecvMsg);
-        Assert.AreEqual(14, LinuxIoUringNative.OpAsyncCancel);
-        Assert.AreEqual(26, LinuxIoUringNative.OpSend);
-        Assert.AreEqual(27, LinuxIoUringNative.OpRecv);
-        Assert.AreEqual(0x2, LinuxIoUringNative.RecvMultishot);
-        Assert.AreEqual(0x20, LinuxIoUringNative.SqeBufferSelect);
-        Assert.AreEqual(0x1u, LinuxIoUringNative.CqeBuffer);
-        Assert.AreEqual(0x2u, LinuxIoUringNative.CqeMore);
+        string[] published =
+        [
+            "425", "426", "427", "120", "64", "16", "40", "16", "16",
+            "0", "9", "10", "14", "26", "27", "2", "32", "1", "2",
+        ];
+        int[] actual =
+        [
+            LinuxIoUringNative.SetupNumber,
+            LinuxIoUringNative.EnterNumber,
+            LinuxIoUringNative.RegisterNumber,
+            LinuxIoUringNative.ParamsBytes,
+            LinuxIoUringNative.SqeBytes,
+            LinuxIoUringNative.CqeBytes,
+            LinuxIoUringNative.BufRegBytes,
+            LinuxIoUringNative.BufBytes,
+            LinuxIoUringNative.RecvMsgOutBytes,
+            LinuxIoUringNative.OpNop,
+            LinuxIoUringNative.OpSendMsg,
+            LinuxIoUringNative.OpRecvMsg,
+            LinuxIoUringNative.OpAsyncCancel,
+            LinuxIoUringNative.OpSend,
+            LinuxIoUringNative.OpRecv,
+            LinuxIoUringNative.RecvMultishot,
+            LinuxIoUringNative.SqeBufferSelect,
+            (int)LinuxIoUringNative.CqeBuffer,
+            (int)LinuxIoUringNative.CqeMore,
+        ];
+        Assert.AreEqual(published.Length, actual.Length);
+        for (int i = 0; i < published.Length; i++)
+        {
+            Assert.AreEqual(int.Parse(published[i], System.Globalization.CultureInfo.InvariantCulture), actual[i]);
+        }
         Assert.IsTrue(LinuxIoUringNative.IsSetupMiss(LinuxIoUringNative.Eperm));
         Assert.IsTrue(LinuxIoUringNative.IsSetupMiss(LinuxIoUringNative.Enosys));
         Assert.IsTrue(LinuxIoUringNative.IsSetupMiss(LinuxIoUringNative.Einval));
@@ -114,10 +127,10 @@ public sealed class LinuxIoUringTests
         Assert.IsFalse(stream is LinuxIoUringStream);
         if (LinuxEpollEngine.IsEnabled)
         {
-            Assert.IsInstanceOfType(stream, typeof(LinuxEpollStream));
+            Assert.IsInstanceOfType<LinuxEpollStream>(stream);
         }
 
-        Assert.IsInstanceOfType(stream, typeof(ISyscallTransport));
+        Assert.IsInstanceOfType<ISyscallTransport>(stream);
     }
 
     [TestMethod]
@@ -197,10 +210,10 @@ public sealed class LinuxIoUringTests
 
         CollectionAssert.AreEqual(payload, got);
         server.ReadTimeout = 150;
-        IOException error = Assert.ThrowsException<IOException>(() => server.Read(new byte[4]));
-        Assert.IsInstanceOfType(error.InnerException, typeof(SocketException));
+        IOException error = Assert.Throws<IOException>(() => server.Read(new byte[4]));
+        Assert.IsInstanceOfType<SocketException>(error.InnerException);
         client.Dispose();
-        Assert.ThrowsException<ObjectDisposedException>(() => client.Write(payload));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => client.Write(payload));
     }
 
     [TestMethod]
@@ -285,7 +298,7 @@ public sealed class LinuxIoUringTests
         Assert.AreEqual(4, signal.GetResult(signal.Version));
         var failed = new LinuxIoUringEngine.IoSignal();
         Assert.IsTrue(failed.Fail(new IOException("closed")));
-        Assert.ThrowsException<IOException>(() => failed.GetResult(failed.Version));
+        Assert.Throws<IOException>(() => failed.GetResult(failed.Version));
     }
 
     [TestMethod]
@@ -430,13 +443,13 @@ public sealed class LinuxIoUringTests
             declined.Dispose();
             Assert.IsFalse(declined.CanRead);
             Assert.IsFalse(declined.CanWrite);
-            Assert.ThrowsException<ObjectDisposedException>(() => declined.Read(got, 0, 1));
-            Assert.ThrowsException<ObjectDisposedException>(() => declined.Write(got, 0, 1));
-            Assert.ThrowsException<ObjectDisposedException>(() => _ = declined.ReadTimeout);
-            Assert.ThrowsException<ObjectDisposedException>(() => declined.ShutdownSend());
+            Assert.ThrowsExactly<ObjectDisposedException>(() => declined.Read(got, 0, 1));
+            Assert.ThrowsExactly<ObjectDisposedException>(() => declined.Write(got, 0, 1));
+            Assert.ThrowsExactly<ObjectDisposedException>(() => _ = declined.ReadTimeout);
+            Assert.ThrowsExactly<ObjectDisposedException>(() => declined.ShutdownSend());
             using var canceled = new CancellationTokenSource();
             canceled.Cancel();
-            Assert.ThrowsException<TaskCanceledException>(() => declined.FlushAsync(canceled.Token).GetAwaiter().GetResult());
+            Assert.ThrowsExactly<TaskCanceledException>(() => declined.FlushAsync(canceled.Token).GetAwaiter().GetResult());
         }
 
         if (!LinuxIoUringProbe.IsEnvRequested() || !LinuxIoUringEngine.IsSelected)
@@ -467,11 +480,11 @@ public sealed class LinuxIoUringTests
         Assert.IsTrue(stream.CanWrite);
         Assert.IsFalse(stream.CanSeek);
         Assert.IsTrue(stream.CanTimeout);
-        Assert.ThrowsException<NotSupportedException>(() => _ = stream.Length);
-        Assert.ThrowsException<NotSupportedException>(() => _ = stream.Position);
-        Assert.ThrowsException<NotSupportedException>(() => stream.Position = 0);
-        Assert.ThrowsException<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
-        Assert.ThrowsException<NotSupportedException>(() => stream.SetLength(1));
+        Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Length);
+        Assert.ThrowsExactly<NotSupportedException>(() => _ = stream.Position);
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.Position = 0);
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
+        Assert.ThrowsExactly<NotSupportedException>(() => stream.SetLength(1));
         stream.Flush();
         stream.FlushAsync(CancellationToken.None).GetAwaiter().GetResult();
         Assert.AreEqual(0, stream.Read(Array.Empty<byte>(), 0, 0));
@@ -484,9 +497,9 @@ public sealed class LinuxIoUringTests
         Assert.IsTrue(stream.WriteAsync(new byte[1], 0, 1, canceled.Token).IsCanceled);
         Assert.AreEqual(0, stream.ReadAsync(Memory<byte>.Empty).AsTask().GetAwaiter().GetResult());
         stream.WriteAsync(ReadOnlyMemory<byte>.Empty).AsTask().GetAwaiter().GetResult();
-        Assert.ThrowsException<ArgumentNullException>(() => stream.Read(null!, 0, 0));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => stream.Read(new byte[1], -1, 0));
-        Assert.ThrowsException<ArgumentException>(() => stream.Read(new byte[1], 0, 2));
+        Assert.ThrowsExactly<ArgumentNullException>(() => stream.Read(null!, 0, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => stream.Read(new byte[1], -1, 0));
+        Assert.Throws<ArgumentException>(() => stream.Read(new byte[1], 0, 2));
     }
 
     private static (Socket Client, Socket Server) Pair()

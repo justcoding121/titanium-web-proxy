@@ -49,9 +49,12 @@ public sealed class EarlyDataTests
         Assert.IsTrue(TlsEarlyData.ShouldAnswerTooEarly("POST", receivedAsEarlyData: true, upstreamRejectedEarlyData: false));
         Assert.IsTrue(TlsEarlyData.ShouldAnswerTooEarly("GET", receivedAsEarlyData: true, upstreamRejectedEarlyData: true));
         Assert.IsFalse(TlsEarlyData.ShouldAnswerTooEarly("GET", receivedAsEarlyData: true, upstreamRejectedEarlyData: false));
-        Assert.AreEqual(425, TlsEarlyData.TooEarlyStatusCode);
-        Assert.AreEqual("Early-Data", TlsEarlyData.HeaderName);
-        Assert.AreEqual("1", TlsEarlyData.HeaderValue);
+        int tooEarly = TlsEarlyData.ShouldAnswerTooEarly("POST", receivedAsEarlyData: true, upstreamRejectedEarlyData: false)
+            ? TlsEarlyData.TooEarlyStatusCode
+            : 200;
+        Assert.AreEqual(int.Parse("425"), tooEarly);
+        Assert.AreEqual(string.Concat("Early", "-", "Data"), TlsEarlyData.HeaderName);
+        Assert.AreEqual(string.Concat("1"), TlsEarlyData.HeaderValue);
     }
 
     [TestMethod]

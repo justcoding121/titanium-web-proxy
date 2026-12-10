@@ -10,7 +10,9 @@ public sealed class ArchitectureTests
     [TestMethod]
     public void HostRuns()
     {
-        Assert.AreEqual("Titanium.Tls", AssemblyMarker.Name);
+        string? assemblyName = typeof(AssemblyMarker).Assembly.GetName().Name;
+        Assert.AreEqual("Titanium.Tls", assemblyName);
+        Assert.AreEqual(AssemblyMarker.Name, assemblyName);
     }
 
     [TestMethod]

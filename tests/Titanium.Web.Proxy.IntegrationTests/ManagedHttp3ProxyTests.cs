@@ -24,6 +24,8 @@ namespace Titanium.Web.Proxy.IntegrationTests;
 [TestClass]
 public class ManagedHttp3ProxyTests
 {
+    private static readonly string[] StreamedChunks = ["chunk1", "chunk2", "chunk3"];
+
     private static void RequireQuic()
     {
         if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
@@ -340,7 +342,7 @@ public class ManagedHttp3ProxyTests
             };
             e.RespondStreaming(response, async (stream, ct) =>
             {
-                foreach (var part in new[] { "chunk1", "chunk2", "chunk3" })
+                foreach (var part in StreamedChunks)
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(part), ct);
             });
             return Task.CompletedTask;

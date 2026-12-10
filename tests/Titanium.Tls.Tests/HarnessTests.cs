@@ -26,7 +26,7 @@ public sealed class HarnessTests
         byte[] first = new byte[2];
         entropy.Fill(first);
         CollectionAssert.AreEqual(new byte[] { 1, 2 }, first);
-        Assert.ThrowsException<InvalidOperationException>(() => entropy.Fill(new byte[3]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => entropy.Fill(new byte[3]));
     }
 
     [TestMethod]

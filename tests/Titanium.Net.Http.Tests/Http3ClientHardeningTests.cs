@@ -70,7 +70,8 @@ public sealed class Http3ClientHardeningTests
         using Stream limited = Http3Client.Decompress(new MemoryStream(gzip), [("content-encoding", "gzip")], DecompressionMethods.GZip, maxDecompressedBytes: 4);
         HttpRequestException overflow = Assert.ThrowsExactly<HttpRequestException>(() => ReadAll(limited));
         Assert.AreEqual("The decompressed HTTP/3 response exceeds the limit.", overflow.Message);
-        Assert.AreEqual(64L * 1024L * 1024L, Http3Client.MaxDecompressedBytes);
+        using Stream underDefault = Http3Client.Decompress(new MemoryStream(gzip), [("content-encoding", "gzip")], DecompressionMethods.GZip);
+        Assert.AreEqual("hello", Encoding.ASCII.GetString(ReadAll(underDefault)));
     }
 
     private static byte[] Gzip(byte[] payload)

@@ -16,6 +16,6 @@ public class HexVectorTests
     [TestMethod]
     public void ParseRejectsAnOddNumberOfDigits()
     {
-        Assert.ThrowsException<System.FormatException>(() => HexVectors.Parse("abc"));
+        Assert.ThrowsExactly<System.FormatException>(() => HexVectors.Parse("abc"));
     }
 }

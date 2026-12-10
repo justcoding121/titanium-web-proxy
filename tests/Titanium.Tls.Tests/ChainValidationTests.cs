@@ -162,10 +162,10 @@ public sealed class ChainValidationTests
         using X509Certificate2 certificate = Authority("CN=localhost");
         string invalid = CaptureRejection(certificate, "localhost", callback: false);
         using TlsCertificateCheck check = TlsChainValidator.Evaluate(CertificateList(null, null, certificate), "localhost", trustAnchors: null, serverCertificate: true);
-        AuthenticationException rejectedByUs = Assert.ThrowsException<AuthenticationException>(() => TlsCertificateDecision.ThrowIfRejected(check.Errors, null, null, certificate, check.Chain));
+        AuthenticationException rejectedByUs = Assert.ThrowsExactly<AuthenticationException>(() => TlsCertificateDecision.ThrowIfRejected(check.Errors, null, null, certificate, check.Chain));
         Assert.AreEqual(invalid, rejectedByUs.Message);
         string rejected = CaptureRejection(certificate, "localhost", callback: true);
-        AuthenticationException callbackRejected = Assert.ThrowsException<AuthenticationException>(() => TlsCertificateDecision.ThrowIfRejected(SslPolicyErrors.RemoteCertificateChainErrors, (_, _, _, _) => false, null, certificate, chain: null));
+        AuthenticationException callbackRejected = Assert.ThrowsExactly<AuthenticationException>(() => TlsCertificateDecision.ThrowIfRejected(SslPolicyErrors.RemoteCertificateChainErrors, (_, _, _, _) => false, null, certificate, chain: null));
         Assert.AreEqual(rejected, callbackRejected.Message);
     }
 

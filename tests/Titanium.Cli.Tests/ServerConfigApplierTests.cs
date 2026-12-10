@@ -327,8 +327,8 @@ public class ServerConfigApplierTests
         Assert.AreEqual(4, proxy.MaxConcurrentHttp11HttpsOriginCreates);
         Assert.AreEqual(123, proxy.MaxConcurrentClientConnections);
         Assert.IsTrue(proxy.NoDelay);
-        Assert.AreEqual(false, proxy.ClientNoDelay);
-        Assert.AreEqual(true, proxy.OriginNoDelay);
+        Assert.IsFalse(proxy.ClientNoDelay);
+        Assert.IsTrue(proxy.OriginNoDelay);
         Assert.IsTrue(proxy.EnableTcpKeepAlive);
         Assert.AreEqual(30, proxy.TcpTimeWaitSeconds);
         Assert.AreEqual(64, proxy.ListenerBackLog);

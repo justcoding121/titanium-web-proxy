@@ -22,7 +22,7 @@ public sealed class KeyScheduleTests
         Span<byte> handshake = stackalloc byte[32];
         schedule.CopyStageSecret(KeyScheduleStage.Handshake, handshake);
         Assert.IsTrue(handshake.SequenceEqual(Hex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")));
-        Assert.IsTrue(early.ToArray().Length == 32);
+        Assert.AreEqual(32, early.ToArray().Length);
         Span<byte> earlyAfter = stackalloc byte[32];
         schedule.CopyStageSecret(KeyScheduleStage.Early, earlyAfter);
         Assert.IsTrue(earlyAfter.SequenceEqual(new byte[32]));
@@ -233,9 +233,9 @@ public sealed class KeyScheduleTests
     public void OutOfOrderAdvanceThrows()
     {
         using var schedule = new TlsKeySchedule(HashAlgorithmName.SHA256);
-        Assert.ThrowsException<InvalidOperationException>(() => schedule.AdvanceToHandshake(new byte[32]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => schedule.AdvanceToHandshake(new byte[32]));
         schedule.InitializeEarly(ReadOnlySpan<byte>.Empty);
-        Assert.ThrowsException<InvalidOperationException>(() => schedule.AdvanceToMaster());
+        Assert.ThrowsExactly<InvalidOperationException>(() => schedule.AdvanceToMaster());
     }
 
     private static void AssertEqual(ReadOnlySpan<byte> actual, string expectedHex)

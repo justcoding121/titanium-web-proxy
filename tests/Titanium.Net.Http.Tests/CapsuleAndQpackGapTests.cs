@@ -11,8 +11,8 @@ public sealed class CapsuleAndQpackGapTests
     [TestMethod]
     public void ReaderRejectsANonPositiveLimit()
     {
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => new CapsuleReader(0, 8));
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => new CapsuleReader(8, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new CapsuleReader(0, 8));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new CapsuleReader(8, 0));
     }
 
     [TestMethod]
@@ -114,7 +114,7 @@ public sealed class CapsuleAndQpackGapTests
         first.Dispose();
         first.Dispose();
         using QpackEncoder.ResponseBlockBuilder second = QpackEncoder.RentResponseBlockBuilder(204, null);
-        Assert.ThrowsException<ArgumentException>(() => QpackEncoder.AppendLiteralHeader([0], "x-trace", "1"));
+        Assert.Throws<ArgumentException>(() => QpackEncoder.AppendLiteralHeader([0], "x-trace", "1"));
         byte[] named = QpackEncoder.AppendLiteralHeader(block, "content-type", "text/plain");
         byte[] custom = QpackEncoder.AppendLiteralHeader(block, "x-trace", "1");
         Assert.IsTrue(named.Length > block.Length);

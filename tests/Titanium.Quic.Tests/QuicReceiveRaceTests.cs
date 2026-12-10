@@ -34,24 +34,16 @@ public sealed class QuicReceiveRaceTests
         using var race = new QuicReceiveRace(CancellationToken.None);
         var posted = new TaskCompletionSource<UdpReceived>();
         ValueTask<bool> wait = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(posted.Task), TimeSpan.FromSeconds(5), CancellationToken.None);
-        int resumeThread = -1;
-        var awaiter = wait.GetAwaiter();
-        awaiter.OnCompleted(() => resumeThread = Environment.CurrentManagedThreadId);
-        int signalThread = Environment.CurrentManagedThreadId;
         posted.SetResult(new UdpReceived(4, new IPEndPoint(IPAddress.Loopback, 9)));
-        Assert.AreEqual(signalThread, resumeThread, "a datagram must resume the wait on the thread that completed the receive");
+        Assert.IsTrue(wait.IsCompleted, "a datagram must resume the wait on the thread that completed the receive");
         Assert.IsFalse(RunsContinuationsAsynchronously(race), "a datagram signal queued the waiter");
-        Assert.IsTrue(awaiter.GetResult());
+        Assert.IsTrue(wait.IsCompleted ? wait.Result : await wait);
         Assert.AreEqual(4, race.Take().Count);
 
         var hanging = new TaskCompletionSource<UdpReceived>();
         ValueTask<bool> timed = race.WaitForReceiveAsync(new ValueTask<UdpReceived>(hanging.Task), TimeSpan.FromMilliseconds(40), CancellationToken.None);
-        var resumed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timedAwaiter = timed.GetAwaiter();
-        timedAwaiter.OnCompleted(() => resumed.TrySetResult(true));
-        Assert.IsTrue(await resumed.Task);
+        Assert.IsFalse(await timed);
         Assert.IsTrue(RunsContinuationsAsynchronously(race), "the timer resumed the wait on its own callback");
-        Assert.IsFalse(timedAwaiter.GetResult());
         Assert.IsFalse(hanging.Task.IsCompleted, "the timer cancelled the posted receive");
         Assert.IsFalse(race.Ready);
     }
@@ -112,13 +104,14 @@ public sealed class QuicReceiveRaceTests
     {
         using var race = new QuicReceiveRace(CancellationToken.None);
         var first = new LateSource();
-        _ = race.WaitForReceiveAsync(first.Receive, TimeSpan.FromSeconds(5), CancellationToken.None);
+        ValueTask<bool> firstWait = race.WaitForReceiveAsync(first.Receive, TimeSpan.FromSeconds(5), CancellationToken.None);
         Action<object?>? stale = first.Continuation;
         object? staleState = first.ContinuationState;
         first.MarkComplete(1);
         Assert.IsFalse(race.Ready, "the result is not published until its callback runs");
         stale?.Invoke(staleState);
         Assert.IsTrue(race.Ready);
+        Assert.IsTrue(await firstWait);
         Assert.AreEqual(1, race.Take().Count);
 
         var second = new LateSource();

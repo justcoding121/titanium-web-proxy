@@ -106,7 +106,7 @@ public sealed class ProtocolInvariantGapTests
             InitialSourceConnectionId = [1],
             MaxIdleTimeout = ulong.MaxValue,
         };
-        Assert.ThrowsException<ArgumentOutOfRangeException>(() => QuicTransportParametersCodec.Write(overflow, new byte[128]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => QuicTransportParametersCodec.Write(overflow, new byte[128]));
 
         var preferredAddress = new QuicTransportParameters
         {
@@ -171,7 +171,7 @@ public sealed class ProtocolInvariantGapTests
         Assert.IsFalse(protector.DecryptBody(packet, header, headerLength, number, plaintext, out _), "the recovered header still has to pass the packet tag");
         Assert.AreEqual(0, protector.Seal([], 4, 0, [1, 2, 3]), "a seal into an empty buffer must not report a packet");
         protector.Dispose();
-        Assert.ThrowsException<ObjectDisposedException>(() => protector.Open(packet, 10, null, out _, plaintext, out _));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => protector.Open(packet, 10, null, out _, plaintext, out _));
     }
 
     [TestMethod]

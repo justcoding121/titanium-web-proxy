@@ -218,7 +218,7 @@ public sealed class QuicManagedAesGcmTests
         byte[] otherNonce = (byte[])nonce.Clone();
         otherNonce[11] ^= 1;
         Assert.IsFalse(gcm.Decrypt(otherNonce, cipher, tag, new byte[cipher.Length], aad));
-        Assert.IsFalse(gcm.Decrypt(nonce, cipher, tag, new byte[cipher.Length], aad[..6]));
+        Assert.IsFalse(gcm.Decrypt(nonce, cipher, tag, new byte[cipher.Length], aad.AsSpan(0, 6)));
         Assert.IsFalse(gcm.Decrypt(nonce, cipher, tag, new byte[cipher.Length], []));
         Assert.IsTrue(gcm.Decrypt(nonce, cipher, tag, new byte[cipher.Length], aad));
     }

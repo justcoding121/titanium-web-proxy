@@ -113,7 +113,7 @@ public sealed class QuicStreamOffsetOverflowTests
 
         await write;
         Assert.AreEqual(total, read);
-        Assert.IsTrue(NearTheLimit + total > int.MaxValue);
+        Assert.IsTrue(NearTheLimit + (long)read > int.MaxValue);
         CollectionAssert.AreEqual(payload, received);
 
         // Close detection: the stream reports the end, again, after the final size passed int.MaxValue.

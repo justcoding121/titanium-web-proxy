@@ -170,8 +170,8 @@ public sealed class QuicListenerPathTests
 
         if (OperatingSystem.IsMacOS())
         {
-            // SendTo returns before a loopback datagram is queued. The drain reads only what is already there.
-            Thread.Sleep(5);
+            // SendTo returns before a loopback datagram is queued. Wait until the socket reports one, then drain.
+            Assert.IsTrue(SpinWait.SpinUntil(() => receiver.DatagramPending, TimeSpan.FromSeconds(2)));
         }
 
         int count = receiver.ReceiveQueued(32);
@@ -298,6 +298,11 @@ public sealed class QuicListenerPathTests
 
         await using ManagedQuicStream quietStream = await quiet.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         var request = new byte[100];
+        for (int b = 0; b < request.Length; b++)
+        {
+            request[b] = (byte)(b + 1);
+        }
+
         await quietStream.WriteAsync(request, cancel.Token);
         ManagedQuicStream quietInbound = await quietServer.AcceptInboundStreamAsync(cancel.Token);
         var echo = new byte[100];
@@ -311,6 +316,7 @@ public sealed class QuicListenerPathTests
             await ReadExactlyAsync(quietInbound, echo, cancel.Token);
             await quietInbound.WriteAsync(echo, cancel.Token);
             await ReadExactlyAsync(quietStream, echo, cancel.Token);
+            CollectionAssert.AreEqual(request, echo);
         }
 
         stop.Cancel();
