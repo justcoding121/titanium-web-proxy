@@ -102,18 +102,35 @@ internal static partial class H1FlatWireRelay
         bool originIsHttps,
         CancellationToken cancellationToken)
     {
+        if (endPoint is TransparentBaseProxyEndPoint transparent
+            && connectRequest == null
+            && TryBeginTransparent(server, transparent, originIsHttps, out var lane))
+        {
+            return await RunFlatLoopAsync(server, transparent, client, lane, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await RunGeneralLoopAsync(server, endPoint, client, connectRequest, originIsHttps, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<H1FlatLoopResult> RunGeneralLoopAsync(
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        HttpClientStream client,
+        ConnectRequest? connectRequest,
+        bool originIsHttps,
+        CancellationToken cancellationToken)
+    {
         var mode = ResolveMode(endPoint, connectRequest, originIsHttps);
         TcpServerConnection? origin = null;
         string? poolKey = null;
         string? poolHost = null;
         var poolPort = 0;
         var poolHttps = false;
-        long started = 0;
         try
         {
             while (true)
             {
-                started = Stopwatch.GetTimestamp();
                 var request = await ReadRequestAsync(client, cancellationToken).ConfigureAwait(false);
                 if (request.Closed)
                     return H1FlatLoopResult.Closed;
@@ -138,7 +155,7 @@ internal static partial class H1FlatWireRelay
                 }
 
                 var bodyLength = request.Head.ContentLength < 0 ? 0 : (int)request.Head.ContentLength;
-                var buffered = await BufferBodyAsync(client, request.Head.HeadLength + bodyLength, cancellationToken)
+                var buffered = await BufferBodySlowAsync(client, request.Head.HeadLength + bodyLength, cancellationToken)
                     .ConfigureAwait(false);
                 if (!buffered.Ok)
                     return H1FlatLoopResult.Closed;
@@ -150,7 +167,7 @@ internal static partial class H1FlatWireRelay
                 {
                     var exchanged = await ExchangeOnceAsync(
                         server, endPoint, client, request, destination, origin, poolKey, poolHost, poolPort, poolHttps,
-                        started, cancellationToken).ConfigureAwait(false);
+                        cancellationToken).ConfigureAwait(false);
                     origin = exchanged.Origin;
                     poolKey = exchanged.PoolKey;
                     poolHost = destination.Host;
@@ -173,7 +190,7 @@ internal static partial class H1FlatWireRelay
         }
         catch (OperationCanceledException)
         {
-            NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.None), started);
+            NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.None));
             return H1FlatLoopResult.Closed;
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
@@ -186,6 +203,554 @@ internal static partial class H1FlatWireRelay
                 await server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
         }
     }
+
+    private struct TransparentLane
+    {
+        public FlatDestination Destination;
+        public string? PoolKey;
+        public byte[]? HostOverrideBytes;
+        public string? HostOverride;
+        public string? AbsolutePrefix;
+        public string? ProxyAuthorization;
+        public bool StripProxyHeaders;
+    }
+
+    private struct PreparedWire
+    {
+        public ReadOnlyMemory<byte> Memory;
+        public byte[]? Rented;
+    }
+
+    private readonly struct OriginRecovery
+    {
+        public TcpServerConnection? Origin { get; init; }
+        public bool Stop { get; init; }
+    }
+
+    private static bool TryBeginTransparent(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint transparent,
+        bool originIsHttps,
+        out TransparentLane lane)
+    {
+        lane = default;
+        if (transparent.ForwardHost is not { Length: > 0 } host)
+            return false;
+
+        var https = originIsHttps && !transparent.ForwardCleartext;
+        var port = transparent.ForwardPort ?? (https ? 443 : 80);
+        var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+        var destination = new FlatDestination
+        {
+            Host = host,
+            Port = port,
+            OriginHttps = https,
+            ConnectHost = host,
+            ConnectPort = transparent.ForwardPort,
+            Upstream = upstream,
+        };
+
+        string? hostHeader = null;
+        var effective = TcpConnectionFactory.GetEffectiveUpstreamProxy(upstream, host, port);
+        var upstreamHttp = !https && effective is { ProxyType: ExternalProxyType.Http };
+        if (transparent.ForwardCleartext || upstreamHttp)
+            hostHeader = HttpHostHeader.Format(host, port);
+
+        if (transparent.ForwardCleartext && hostHeader != null)
+        {
+            lane.HostOverride = hostHeader;
+            lane.HostOverrideBytes = Encoding.ASCII.GetBytes(hostHeader);
+        }
+
+        if (upstreamHttp && hostHeader != null)
+        {
+            lane.AbsolutePrefix = "http://" + hostHeader;
+            lane.StripProxyHeaders = true;
+            if (effective != null
+                && !effective.UseDefaultCredentials
+                && !string.IsNullOrEmpty(effective.UserName)
+                && effective.Password != null)
+            {
+                var token = Convert.ToBase64String(Encoding.UTF8.GetBytes(effective.UserName + ":" + effective.Password));
+                lane.ProxyAuthorization = "Basic " + token;
+            }
+        }
+
+        lane.Destination = destination;
+        lane.PoolKey = PoolKeyFor(server, transparent, destination);
+        return true;
+    }
+
+    private static async Task<H1FlatLoopResult> RunFlatLoopAsync(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint endPoint,
+        HttpClientStream client,
+        TransparentLane lane,
+        CancellationToken cancellationToken)
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var poolKey = lane.PoolKey;
+        TcpServerConnection? origin = null;
+        try
+        {
+            while (true)
+            {
+                if (client.UnreadCount == 0)
+                {
+                    if (client.HasPendingHeaders)
+                        await client.FlushHeldHeadersAsync(cancellationToken).ConfigureAwait(false);
+                    if (!client.TryPrepareFill(out var clientMemory))
+                        return H1FlatLoopResult.Closed;
+
+                    int read;
+                    try
+                    {
+                        read = await client.Transport.ReadAsync(clientMemory, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsTransportFault(ex))
+                    {
+                        client.MarkTransportClosed();
+                        return H1FlatLoopResult.Closed;
+                    }
+
+                    if (read <= 0)
+                    {
+                        client.MarkTransportClosed();
+                        return H1FlatLoopResult.Closed;
+                    }
+
+                    client.CommitDirectFill(read);
+                }
+
+                if (!HeadBoundary(client.UnreadSpan))
+                {
+                    var filled = await FillRequestHeadSlowAsync(client, cancellationToken).ConfigureAwait(false);
+                    if (filled != null)
+                        return filled.Value;
+                }
+
+                var head = TryScanRequestHead(client.UnreadSpan);
+                if (head.Kind != H1FlatHeadKind.Ready)
+                {
+                    if (head.Kind == H1FlatHeadKind.Fallback)
+                        NoteHandoff();
+                    return head.Kind == H1FlatHeadKind.Fallback ? H1FlatLoopResult.Handoff : H1FlatLoopResult.Closed;
+                }
+
+                if (head.TargetLength == 1 && client.UnreadSpan[head.TargetOffset] == (byte)'*'
+                    || head.ContentLength > MaxFlatBodyBytes)
+                {
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
+                var bodyLength = head.ContentLength < 0 ? 0 : (int)head.ContentLength;
+                var total = head.HeadLength + bodyLength;
+                byte[]? tail = null;
+                byte[]? rented = null;
+                var tailLength = 0;
+                var prefix = total;
+                try
+                {
+                    if (client.UnreadCount < total)
+                    {
+                        var buffered = await BufferBodySlowAsync(client, total, cancellationToken).ConfigureAwait(false);
+                        if (!buffered.Ok)
+                            return H1FlatLoopResult.Closed;
+                        prefix = buffered.PrefixLength;
+                        tail = buffered.Tail;
+                        tailLength = buffered.TailLength;
+                    }
+
+                    var fromPool = false;
+                    if (!TryTakePooled(server, poolKey, out origin))
+                    {
+                        origin = await DialOriginAsync(server, endPoint, client, lane.Destination, false, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (origin == null)
+                        {
+                            await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+                            return H1FlatLoopResult.Closed;
+                        }
+
+                        poolKey = origin.CacheKey;
+                        endPoint.CachedHttp11PoolKey = origin.CacheKey;
+                        endPoint.CachedHttp11PoolIsHttps = lane.Destination.OriginHttps;
+                    }
+                    else
+                    {
+                        fromPool = true;
+                    }
+
+                    var rewrite = RewriteForLane(server, head, client.UnreadSpan.Slice(head.TargetOffset, head.TargetLength), lane);
+                    var prepared = PrepareHotRequest(scratch, client, head, rewrite, tail, tailLength, prefix, bodyLength);
+                    rented = prepared.Rented;
+                    origin!.MarkExchangeStarted();
+                    var wrote = false;
+                    try
+                    {
+                        await origin.Stream.Transport.WriteAsync(prepared.Memory, cancellationToken).ConfigureAwait(false);
+                        wrote = true;
+                    }
+                    catch (Exception ex) when (IsTransportFault(ex))
+                    {
+                        wrote = false;
+                    }
+
+                    var ready = wrote && origin.Stream.UnreadCount > 0 && HeadBoundary(origin.Stream.UnreadSpan);
+                    if (wrote && !ready && origin.Stream.UnreadCount == 0)
+                    {
+                        if (origin.Stream.HasPendingHeaders)
+                            await origin.Stream.FlushHeldHeadersAsync(cancellationToken).ConfigureAwait(false);
+                        if (origin.Stream.TryPrepareFill(out var originMemory))
+                        {
+                            int read;
+                            try
+                            {
+                                read = await origin.Stream.Transport.ReadAsync(originMemory, cancellationToken).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (IsTransportFault(ex))
+                            {
+                                read = -1;
+                            }
+
+                            if (read > 0)
+                            {
+                                origin.Stream.CommitDirectFill(read);
+                                ready = HeadBoundary(origin.Stream.UnreadSpan);
+                            }
+                            else
+                            {
+                                origin.Stream.MarkTransportClosed();
+                            }
+                        }
+                    }
+
+                    if (!ready)
+                    {
+                        var recovery = await CompleteOrRetryOriginSlowAsync(
+                            server, endPoint, client, origin, fromPool, head.IsIdempotent, prepared.Memory, lane.Destination, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (recovery.Stop)
+                        {
+                            origin = null;
+                            return H1FlatLoopResult.Closed;
+                        }
+
+                        origin = recovery.Origin;
+                        ready = origin != null;
+                    }
+
+                    if (origin == null)
+                    {
+                        await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+                        return H1FlatLoopResult.Closed;
+                    }
+
+                    var response = TryScanResponseHead(origin.Stream.UnreadSpan);
+                    if (response.Kind == H1FlatHeadKind.Ready && IsFastFinalResponse(head, response, origin.Stream.UnreadCount))
+                    {
+                        var responseLength = FastResponseLength(head, response);
+                        Interlocked.Increment(ref Exchanges);
+                        await client.Transport.WriteAsync(origin.Stream.UnreadMemory.Slice(0, responseLength), cancellationToken)
+                            .ConfigureAwait(false);
+                        origin.Stream.ConsumeUnread(responseLength);
+                        var canPool = !response.CloseAfter && origin.Stream.UnreadCount == 0 && !origin.Stream.IsClosed;
+                        _ = server.TcpConnectionFactory.Release(origin, !canPool);
+                        origin = null;
+                        NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None));
+                        if (response.CloseAfter)
+                            return H1FlatLoopResult.Closed;
+                    }
+                    else
+                    {
+                        var stop = await FinishSlowResponseAsync(server, client, origin, response, head, cancellationToken)
+                            .ConfigureAwait(false);
+                        origin = null;
+                        if (stop != null)
+                            return stop.Value;
+                    }
+
+                    client.ConsumeUnread(prefix);
+                    if (client.UnreadCount > 0)
+                        client.ShiftUnreadToStart();
+                    if (head.CloseAfter || client.IsWriteClosed)
+                        return H1FlatLoopResult.Closed;
+                }
+                finally
+                {
+                    if (tail != null)
+                        ArrayPool<byte>.Shared.Return(tail);
+                    if (rented != null)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.None));
+            return H1FlatLoopResult.Closed;
+        }
+        catch (Exception ex) when (IsTransportFault(ex))
+        {
+            return H1FlatLoopResult.Closed;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+            if (origin != null)
+                _ = server.TcpConnectionFactory.Release(origin, true);
+        }
+    }
+
+    private static async Task<H1FlatLoopResult?> FillRequestHeadSlowAsync(HttpClientStream client, CancellationToken cancellationToken)
+    {
+        if (await FillUntilHeadAsync(client, cancellationToken).ConfigureAwait(false))
+            return null;
+
+        if (client.UnreadCount == 0 || !client.HasFillRoom && !HeadBoundary(client.UnreadSpan))
+        {
+            await WriteStatusAsync(client.Transport, 400, cancellationToken).ConfigureAwait(false);
+            return H1FlatLoopResult.Closed;
+        }
+
+        NoteHandoff();
+        return H1FlatLoopResult.Handoff;
+    }
+
+    private static H1FlatRewrite RewriteForLane(
+        ProxyServer server,
+        in H1FlatRequestHead head,
+        ReadOnlySpan<byte> target,
+        in TransparentLane lane)
+    {
+        var rewrite = BaseRewrite(server, head, H1FlatModeKind.Transparent);
+        if (lane.HostOverrideBytes != null)
+        {
+            rewrite.HostOverride = lane.HostOverride;
+            rewrite.HostOverrideBytes = lane.HostOverrideBytes;
+        }
+
+        if (lane.StripProxyHeaders)
+            rewrite.StripProxyHeaders = true;
+        if (lane.ProxyAuthorization != null)
+            rewrite.ProxyAuthorizationValue = lane.ProxyAuthorization;
+        if (lane.AbsolutePrefix != null && !IsAbsoluteHttp(target))
+            rewrite.AbsolutePrefix = lane.AbsolutePrefix;
+        return rewrite;
+    }
+
+    private static bool TryTakePooled(ProxyServer server, string? poolKey, out TcpServerConnection? origin)
+    {
+        origin = null;
+        if (poolKey == null
+            || !server.TcpConnectionFactory.TryRentPooled(server, poolKey, SslExtensions.Http11ProtocolAsList, out var rented)
+            || rented == null)
+            return false;
+
+        if (rented.Stream.UnreadCount == 0 && !rented.IsClosed)
+        {
+            origin = rented;
+            return true;
+        }
+
+        _ = server.TcpConnectionFactory.Release(rented, true);
+        return false;
+    }
+
+    private static PreparedWire PrepareHotRequest(
+        byte[] scratch,
+        HttpClientStream client,
+        in H1FlatRequestHead head,
+        in H1FlatRewrite rewrite,
+        byte[]? tail,
+        int tailLength,
+        int prefix,
+        int bodyLength)
+    {
+        var message = client.UnreadSpan.Slice(0, prefix);
+        var tailSpan = tail == null || tailLength <= 0 ? ReadOnlySpan<byte>.Empty : tail.AsSpan(0, tailLength);
+        var host = rewrite.HostOverrideBytes;
+        if (tailSpan.IsEmpty && host != null && IsHostOnlyRewrite(head, rewrite) && head.HostValueOffset >= 0)
+        {
+            var actual = message.Slice(head.HostValueOffset, head.HostValueLength);
+            if (HostBytesEqual(actual, host))
+                return new PreparedWire { Memory = client.UnreadMemory.Slice(0, prefix) };
+
+            var need = prefix - head.HostValueLength + host.Length;
+            var buffer = scratch;
+            byte[]? rented = null;
+            if (need > scratch.Length)
+            {
+                rented = ArrayPool<byte>.Shared.Rent(need);
+                buffer = rented;
+            }
+
+            var written = SpliceHostValue(buffer, message, head.HostValueOffset, head.HostValueLength, host);
+            return new PreparedWire { Memory = buffer.AsMemory(0, written), Rented = rented };
+        }
+
+        if (tailSpan.IsEmpty && !NeedsRequestRewrite(head, rewrite))
+            return new PreparedWire { Memory = client.UnreadMemory.Slice(0, prefix) };
+
+        var assembleNeed = prefix + tailLength + EstimateRewriteExtra(rewrite) + 64;
+        var destination = scratch;
+        byte[]? rentedAssemble = null;
+        if (assembleNeed > scratch.Length)
+        {
+            rentedAssemble = ArrayPool<byte>.Shared.Rent(assembleNeed);
+            destination = rentedAssemble;
+        }
+
+        var inBuffer = prefix - head.HeadLength;
+        if (inBuffer < 0)
+            inBuffer = 0;
+        if (inBuffer > bodyLength)
+            inBuffer = bodyLength;
+        var count = AssembleRequest(destination, message, tailSpan, head, rewrite, bodyLength, inBuffer);
+        return new PreparedWire { Memory = destination.AsMemory(0, count), Rented = rentedAssemble };
+    }
+
+    private static bool IsFastFinalResponse(in H1FlatRequestHead request, in H1FlatResponseHead response, int unread)
+    {
+        if (response.IsInterim || response.IsChunked)
+            return false;
+        if (request.IsHead || response.StatusCode is 204 or 304 || response.ContentLength == 0)
+            return true;
+        return response.ContentLength > 0
+               && response.ContentLength <= MaxFlatBodyBytes
+               && unread >= response.HeadLength + (int)response.ContentLength;
+    }
+
+    private static int FastResponseLength(in H1FlatRequestHead request, in H1FlatResponseHead response)
+    {
+        if (request.IsHead || response.StatusCode is 204 or 304 || response.ContentLength == 0)
+            return response.HeadLength;
+        return response.HeadLength + (int)response.ContentLength;
+    }
+
+    private static async Task<OriginRecovery> CompleteOrRetryOriginSlowAsync(
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        HttpClientStream client,
+        TcpServerConnection? origin,
+        bool fromPool,
+        bool idempotent,
+        ReadOnlyMemory<byte> request,
+        FlatDestination destination,
+        CancellationToken cancellationToken)
+    {
+        if (origin != null && !origin.Stream.IsClosed && origin.Stream.UnreadCount > 0 && !HeadBoundary(origin.Stream.UnreadSpan))
+        {
+            if (await FillUntilHeadAsync(origin.Stream, cancellationToken).ConfigureAwait(false)
+                && TryScanResponseHead(origin.Stream.UnreadSpan).Kind == H1FlatHeadKind.Ready)
+                return new OriginRecovery { Origin = origin };
+        }
+
+        var stale = origin == null || origin.Stream.IsClosed || origin.Stream.UnreadCount == 0;
+        if (stale && fromPool && idempotent)
+        {
+            if (origin != null)
+                _ = server.TcpConnectionFactory.Release(origin, true);
+
+            var dialed = await DialOriginAsync(server, endPoint, client, destination, true, cancellationToken).ConfigureAwait(false);
+            if (dialed == null)
+            {
+                await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+                return new OriginRecovery { Stop = true };
+            }
+
+            try
+            {
+                dialed.MarkExchangeStarted();
+                await dialed.Stream.Transport.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsTransportFault(ex))
+            {
+                _ = server.TcpConnectionFactory.Release(dialed, true);
+                await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+                return new OriginRecovery { Stop = true };
+            }
+
+            var read = await ReadResponseHeadAsync(dialed.Stream, cancellationToken).ConfigureAwait(false);
+            if (read.Kind != OriginReadKind.Ready)
+            {
+                _ = server.TcpConnectionFactory.Release(dialed, true);
+                await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+                return new OriginRecovery { Stop = true };
+            }
+
+            if (endPoint is TransparentBaseProxyEndPoint transparent)
+            {
+                transparent.CachedHttp11PoolKey = dialed.CacheKey;
+                transparent.CachedHttp11PoolIsHttps = destination.OriginHttps;
+            }
+
+            return new OriginRecovery { Origin = dialed };
+        }
+
+        if (origin != null)
+            _ = server.TcpConnectionFactory.Release(origin, true);
+        await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+        return new OriginRecovery { Stop = true };
+    }
+
+    private static async Task<H1FlatLoopResult?> FinishSlowResponseAsync(
+        ProxyServer server,
+        HttpClientStream client,
+        TcpServerConnection? origin,
+        H1FlatResponseHead response,
+        H1FlatRequestHead request,
+        CancellationToken cancellationToken)
+    {
+        if (origin == null || response.Kind != H1FlatHeadKind.Ready)
+        {
+            await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
+            if (origin != null)
+                _ = server.TcpConnectionFactory.Release(origin, true);
+            return H1FlatLoopResult.Closed;
+        }
+
+        var pool = false;
+        var closeClient = false;
+        var failed = false;
+        var status = 0;
+        try
+        {
+            var outcome = await ContinueResponseAsync(origin.Stream, client.Transport, response, request.IsHead, cancellationToken)
+                .ConfigureAwait(false);
+            failed = outcome.Kind != OriginReadKind.Ready;
+            closeClient = outcome.CloseClient;
+            status = outcome.Head.StatusCode;
+            pool = !failed
+                   && !outcome.Head.CloseAfter
+                   && !outcome.CloseClient
+                   && origin.Stream.UnreadCount == 0
+                   && !origin.Stream.IsClosed;
+        }
+        catch (Exception ex) when (IsTransportFault(ex))
+        {
+            failed = true;
+        }
+
+        if (failed)
+            await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+        _ = server.TcpConnectionFactory.Release(origin, !pool);
+        if (failed)
+            return H1FlatLoopResult.Closed;
+
+        NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None));
+        return closeClient ? H1FlatLoopResult.Closed : null;
+    }
+
+    private static async Task FailOriginAsync(ProxyServer server, HttpClientStream client, CancellationToken cancellationToken)
+    {
+        await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+        NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.Other));
+    }
+
+    private static bool IsTransportFault(Exception ex) =>
+        ex is IOException or SocketException or ObjectDisposedException;
 
     private readonly struct ExchangeStep
     {
@@ -205,7 +770,6 @@ internal static partial class H1FlatWireRelay
         string? poolHost,
         int poolPort,
         bool poolHttps,
-        long started,
         CancellationToken cancellationToken)
     {
         var fromPool = false;
@@ -261,7 +825,7 @@ internal static partial class H1FlatWireRelay
                 {
                     await server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
                     origin = null;
-                    NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.Other), started);
+                    NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.Other));
                     await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
                     return new ExchangeStep { Result = H1FlatLoopResult.Closed };
                 }
@@ -284,7 +848,7 @@ internal static partial class H1FlatWireRelay
                     return new ExchangeStep { PoolKey = cacheKey, Result = H1FlatLoopResult.Closed };
                 }
 
-                NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None), started);
+                NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None));
                 return new ExchangeStep
                 {
                     PoolKey = cacheKey,
@@ -303,7 +867,7 @@ internal static partial class H1FlatWireRelay
                     continue;
 
                 if (!responseStarted)
-                    NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.Other), started);
+                    NoteFlatExchange(server, 0, nameof(Abstractions.Diagnostics.ForwarderError.Other));
                 await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
                 return new ExchangeStep { Result = H1FlatLoopResult.Closed };
             }
@@ -359,12 +923,6 @@ internal static partial class H1FlatWireRelay
 
         var dialed = await DialOriginAsync(server, endPoint, client, destination, noCache, cancellationToken)
             .ConfigureAwait(false);
-        if (dialed != null && endPoint is TransparentBaseProxyEndPoint transparent)
-        {
-            transparent.CachedHttp11PoolKey = dialed.CacheKey;
-            transparent.CachedHttp11PoolIsHttps = destination.OriginHttps;
-        }
-
         return (dialed, false);
     }
 
@@ -443,7 +1001,7 @@ internal static partial class H1FlatWireRelay
         public int TailLength { get; init; }
     }
 
-    private static async ValueTask<BodyBuffer> BufferBodyAsync(HttpStream stream, int total, CancellationToken cancellationToken)
+    private static async ValueTask<BodyBuffer> BufferBodySlowAsync(HttpStream stream, int total, CancellationToken cancellationToken)
     {
         while (stream.UnreadCount < total && stream.HasFillRoom)
         {
@@ -590,7 +1148,7 @@ internal static partial class H1FlatWireRelay
         }
 
         var total = head.HeadLength + (int)head.ContentLength;
-        var buffered = await BufferBodyAsync(origin, total, cancellationToken).ConfigureAwait(false);
+        var buffered = await BufferBodySlowAsync(origin, total, cancellationToken).ConfigureAwait(false);
         if (!buffered.Ok)
             throw new IOException("The origin closed before the response body finished.");
 
@@ -832,14 +1390,10 @@ internal static partial class H1FlatWireRelay
 
     private static void NoteHandoff() => Interlocked.Increment(ref Handoffs);
 
-    private static void NoteFlatExchange(ProxyServer server, int status, string error, long started)
+    private static void NoteFlatExchange(ProxyServer server, int status, string error)
     {
-        if (started == 0 || !ProxyMetrics.RequestMetricsEnabled)
+        if (!ProxyMetrics.RequestMetricsEnabled)
             return;
-
-        var elapsed = Stopwatch.GetTimestamp() - started;
-        if (elapsed <= 0)
-            elapsed = 1;
 
         ProxyMetrics.AddActiveRequest(1);
         ProxyMetrics.AddActiveRequest(-1);
@@ -852,7 +1406,7 @@ internal static partial class H1FlatWireRelay
             Status = status,
             Protocol = "h1",
             Error = error,
-            DurationSeconds = elapsed / (double)Stopwatch.Frequency,
+            DurationSeconds = 1d / Stopwatch.Frequency,
             BytesIn = 0,
             BytesOut = 0,
         });
@@ -914,6 +1468,8 @@ internal static partial class H1FlatWireRelay
         ReadOnlySpan<byte> message,
         H1FlatRequestHead head)
     {
+        _ = endPoint;
+        _ = originIsHttps;
         if (message.Slice(head.TargetOffset, head.TargetLength).SequenceEqual("*"u8))
             return new FlatDestination { Handoff = true };
 
@@ -921,37 +1477,7 @@ internal static partial class H1FlatWireRelay
         {
             H1FlatModeKind.Explicit => ResolveExplicit(server, message, head),
             H1FlatModeKind.Tunnel => ResolveTunnel(server, connectRequest, head),
-            _ => ResolveTransparent(server, endPoint, originIsHttps, message, head),
-        };
-    }
-
-    private static FlatDestination ResolveTransparent(
-        ProxyServer server,
-        ProxyEndPoint endPoint,
-        bool originIsHttps,
-        ReadOnlySpan<byte> message,
-        H1FlatRequestHead head)
-    {
-        if (endPoint is not TransparentBaseProxyEndPoint { ForwardHost: { Length: > 0 } host } transparent)
-            return new FlatDestination { Handoff = true };
-
-        var https = originIsHttps && !transparent.ForwardCleartext;
-        var port = transparent.ForwardPort ?? (https ? 443 : 80);
-        var rewrite = BaseRewrite(server, head, H1FlatModeKind.Transparent);
-        if (transparent.ForwardCleartext)
-            rewrite.HostOverride = HttpHostHeader.Format(host, port);
-
-        var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
-        ApplyUpstreamForm(upstream, host, port, https, message, head, ref rewrite);
-        return new FlatDestination
-        {
-            Host = host,
-            Port = port,
-            OriginHttps = https,
-            ConnectHost = transparent.ForwardHost,
-            ConnectPort = transparent.ForwardPort,
-            Upstream = upstream,
-            Rewrite = rewrite,
+            _ => new FlatDestination { Handoff = true },
         };
     }
 

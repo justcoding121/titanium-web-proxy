@@ -88,6 +88,7 @@ internal struct H1FlatRewrite
     public bool ToOriginForm;
     public string? AbsolutePrefix;
     public string? HostOverride;
+    public byte[]? HostOverrideBytes;
     public string? ProxyAuthorizationValue;
     public bool StripConnection;
     public bool StripProxyHeaders;
@@ -718,8 +719,54 @@ internal static partial class H1FlatWireRelay
 
     private static bool NeedsRequestRewrite(in H1FlatRequestHead head, in H1FlatRewrite rewrite) =>
         rewrite.ToOriginForm || rewrite.AbsolutePrefix != null || rewrite.HostOverride != null
+        || rewrite.HostOverrideBytes != null
         || rewrite.ProxyAuthorizationValue != null || rewrite.StripConnection || rewrite.StripProxyHeaders
         || rewrite.ForceHttp11 || rewrite.AddKeepAlive || (rewrite.StripHopByHop && head.HopCount > 0);
+
+    internal static bool IsHostOnlyRewrite(in H1FlatRequestHead head, in H1FlatRewrite rewrite) =>
+        rewrite.HostOverrideBytes is { Length: > 0 }
+        && !rewrite.ToOriginForm
+        && rewrite.AbsolutePrefix == null
+        && rewrite.ProxyAuthorizationValue == null
+        && !rewrite.StripConnection
+        && !rewrite.StripProxyHeaders
+        && !rewrite.ForceHttp11
+        && !rewrite.AddKeepAlive
+        && !(rewrite.StripHopByHop && head.HopCount > 0);
+
+    internal static bool HostBytesEqual(ReadOnlySpan<byte> actual, ReadOnlySpan<byte> expected)
+    {
+        if (actual.Length != expected.Length)
+            return false;
+
+        for (var i = 0; i < actual.Length; i++)
+        {
+            var left = actual[i];
+            var right = expected[i];
+            if ((uint)(left - (byte)'A') <= 25)
+                left = (byte)(left + 32);
+            if ((uint)(right - (byte)'A') <= 25)
+                right = (byte)(right + 32);
+            if (left != right)
+                return false;
+        }
+
+        return true;
+    }
+
+    internal static int SpliceHostValue(
+        Span<byte> destination,
+        ReadOnlySpan<byte> message,
+        int hostOffset,
+        int hostLength,
+        ReadOnlySpan<byte> hostBytes)
+    {
+        message.Slice(0, hostOffset).CopyTo(destination);
+        hostBytes.CopyTo(destination.Slice(hostOffset));
+        var rest = message.Slice(hostOffset + hostLength);
+        rest.CopyTo(destination.Slice(hostOffset + hostBytes.Length));
+        return hostOffset + hostBytes.Length + rest.Length;
+    }
 
     private static int EstimateRewriteExtra(in H1FlatRewrite rewrite)
     {

@@ -156,6 +156,13 @@ public class H1FlatWireRelayTests
             H1FlatWireRelay.TryScanResponseHead("HTTP/1.1 OK\r\n\r\n"u8).Kind);
         Assert.AreEqual(H1FlatHeadKind.Fallback,
             H1FlatWireRelay.TryScanResponseHead("NOTHTTP/1.1 200 OK\r\n\r\n"u8).Kind);
+        Assert.AreEqual(H1FlatHeadKind.Fallback,
+            H1FlatWireRelay.TryScanResponseHead("HTTP/1.1 20 OK\r\n\r\n"u8).Kind);
+        Assert.AreEqual(H1FlatHeadKind.Fallback,
+            H1FlatWireRelay.TryScanResponseHead("HTTP/1.1 2a0 OK\r\n\r\n"u8).Kind);
+        var secondHop = Scan("GET / HTTP/1.1\r\nHost: h\r\nConnection: close, x-a, x-b\r\nX-A: 1\r\nX-B: 2\r\n\r\n");
+        Assert.IsTrue(secondHop.HopCount >= 2);
+        Assert.IsTrue(secondHop.HopName(1, "GET / HTTP/1.1\r\nHost: h\r\nConnection: close, x-a, x-b\r\nX-A: 1\r\nX-B: 2\r\n\r\n"u8).Length > 0);
 
         var post = Scan("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
         var bytes = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nBODYEXTRA"u8.ToArray();
@@ -211,6 +218,36 @@ public class H1FlatWireRelayTests
                 ProxyAuthorizationValue = "Basic dXNlcjpwYXNz",
                 StripProxyHeaders = true,
             }, CancellationToken.None);
+        var spliceRaw = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: client\r\n\r\n");
+        var spliceHead = H1FlatWireRelay.TryScanRequestHead(spliceRaw);
+        var hostBytes = Encoding.ASCII.GetBytes("127.0.0.1:9");
+        var hostOnly = new H1FlatRewrite { HostOverride = "127.0.0.1:9", HostOverrideBytes = hostBytes };
+        Assert.IsTrue(H1FlatWireRelay.IsHostOnlyRewrite(spliceHead, hostOnly));
+        Assert.IsFalse(H1FlatWireRelay.HostBytesEqual(spliceRaw.AsSpan(spliceHead.HostValueOffset, spliceHead.HostValueLength), hostBytes));
+        Assert.IsTrue(H1FlatWireRelay.HostBytesEqual("Example.Test"u8, "example.test"u8));
+        Assert.IsTrue(H1FlatWireRelay.HostBytesEqual("example.test"u8, "Example.Test"u8));
+        var spliced = new byte[spliceRaw.Length - spliceHead.HostValueLength + hostBytes.Length];
+        var splicedCount = H1FlatWireRelay.SpliceHostValue(spliced, spliceRaw, spliceHead.HostValueOffset, spliceHead.HostValueLength, hostBytes);
+        await using var splicedOut = new MemoryStream();
+        await H1FlatWireRelay.WriteWireRequestAsync(splicedOut, spliceRaw, ReadOnlyMemory<byte>.Empty, spliceHead, hostOnly, CancellationToken.None);
+        CollectionAssert.AreEqual(splicedOut.ToArray(), spliced.AsSpan(0, splicedCount).ToArray());
+        hostOnly.StripConnection = true;
+        Assert.IsFalse(H1FlatWireRelay.IsHostOnlyRewrite(spliceHead, hostOnly));
+
+        var noHost = Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nAccept: */*\r\n\r\n");
+        var noHostHead = H1FlatWireRelay.TryScanRequestHead(noHost);
+        await using var inserted = new MemoryStream();
+        await H1FlatWireRelay.WriteWireRequestAsync(inserted, noHost, ReadOnlyMemory<byte>.Empty, noHostHead,
+            new H1FlatRewrite { HostOverride = "inserted.test" }, CancellationToken.None);
+        StringAssert.Contains(Encoding.ASCII.GetString(inserted.ToArray()), "Host: inserted.test\r\n");
+
+        var bare = Encoding.ASCII.GetBytes("GET via HTTP/1.1\r\nHost: h\r\n\r\n");
+        var bareHead = H1FlatWireRelay.TryScanRequestHead(bare);
+        await using var prefixed = new MemoryStream();
+        await H1FlatWireRelay.WriteWireRequestAsync(prefixed, bare, ReadOnlyMemory<byte>.Empty, bareHead,
+            new H1FlatRewrite { AbsolutePrefix = "http://127.0.0.1:9" }, CancellationToken.None);
+        StringAssert.StartsWith(Encoding.ASCII.GetString(prefixed.ToArray()), "GET http://127.0.0.1:9/via HTTP/1.1\r\n");
+
         var absText = Encoding.ASCII.GetString(absOut.ToArray());
         StringAssert.StartsWith(absText, "GET http://127.0.0.1:9/path HTTP/1.1\r\n");
         StringAssert.Contains(absText, "Connection: keep-alive\r\n");
@@ -409,6 +446,23 @@ public class H1FlatWireRelayTests
         var seen = origin.LastRequestText;
         StringAssert.Contains(seen, $"Host: 127.0.0.1:{origin.Port}\r\n");
         Assert.IsFalse(seen.Contains($"Host: 127.0.0.1:{proxy.Port}", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_MatchingHost_ForwardsOriginalBytes()
+    {
+        await using var origin = await Origin.Start();
+        using var proxy = StartTransparent(origin.Port);
+        var host = $"127.0.0.1:{origin.Port}";
+        var response = await RoundTrip(proxy.Port, $"GET /same HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        Assert.AreEqual(200, response.Status);
+        StringAssert.Contains(origin.LastRequestText, $"Host: {host}\r\n");
+        StringAssert.Contains(origin.LastRequestText, "GET /same HTTP/1.1\r\n");
+
+        var again = await RoundTrip(proxy.Port, $"GET /same2 HTTP/1.1\r\nHost: {host.ToUpperInvariant()}\r\n\r\n");
+        Assert.AreEqual(200, again.Status);
+        StringAssert.Contains(origin.LastRequestText, "GET /same2 HTTP/1.1\r\n");
     }
 
     [TestMethod]
@@ -649,6 +703,98 @@ public class H1FlatWireRelayTests
         var seen = upstream.LastRequestText;
         StringAssert.StartsWith(seen, "GET http://127.0.0.1:9/via HTTP/1.1\r\n");
         StringAssert.Contains(seen, "Proxy-Authorization: Basic ");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ExplicitLane_ExercisesGeneralLoopBranches()
+    {
+        await using var origin = await Origin.Start();
+        await using var other = await Origin.Start();
+        using var proxy = StartExplicit();
+
+        var noContent = await RoundTrip(proxy.Port, $"GET http://127.0.0.1:{origin.Port}/204 HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n");
+        Assert.AreEqual(204, noContent.Status);
+
+        var relative = await RoundTrip(proxy.Port, $"GET /rel HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n");
+        Assert.AreEqual(200, relative.Status);
+        StringAssert.Contains(origin.LastRequestText, "GET /rel ");
+
+        using (var socket = await Connect(proxy.Port))
+        {
+            await socket.WriteAsync(Encoding.ASCII.GetBytes($"GET http://127.0.0.1:{origin.Port}/a HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"));
+            Assert.AreEqual(200, (await ReadHttpResponse(socket)).Status);
+            await socket.WriteAsync(Encoding.ASCII.GetBytes($"GET http://127.0.0.1:{other.Port}/b HTTP/1.1\r\nHost: 127.0.0.1:{other.Port}\r\n\r\n"));
+            Assert.AreEqual(200, (await ReadHttpResponse(socket)).Status);
+        }
+
+        var eof = await RoundTrip(proxy.Port, $"GET http://127.0.0.1:{origin.Port}/eof HTTP/1.0\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n");
+        Assert.AreEqual(200, eof.Status);
+
+        var body = new byte[9000];
+        var postHead = Encoding.ASCII.GetBytes($"POST http://127.0.0.1:{origin.Port}/bulk HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\nContent-Length: {body.Length}\r\n\r\n");
+        var post = new byte[postHead.Length + body.Length];
+        postHead.CopyTo(post, 0);
+        var posted = await RoundTrip(proxy.Port, post);
+        Assert.AreEqual(200, posted.Status);
+
+        H1FlatWireRelay.ResetCounters();
+        var bigger = new byte[H1FlatWireRelay.MaxFlatBodyBytes + 1];
+        var bigHead = Encoding.ASCII.GetBytes($"POST http://127.0.0.1:{origin.Port}/bigger HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\nContent-Length: {bigger.Length}\r\n\r\n");
+        var bigRaw = new byte[bigHead.Length + bigger.Length];
+        bigHead.CopyTo(bigRaw, 0);
+        var handed = await RoundTrip(proxy.Port, bigRaw);
+        Assert.AreEqual(200, handed.Status);
+        Assert.IsTrue(H1FlatWireRelay.Handoffs >= 1);
+
+        var beforeStar = H1FlatWireRelay.Handoffs;
+        await RoundTrip(proxy.Port, "OPTIONS * HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+        Assert.IsTrue(H1FlatWireRelay.Handoffs > beforeStar);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Explicit_StalePooledSocket_RetriesIdempotentGet()
+    {
+        await using var origin = await Origin.Start();
+        using var proxy = StartExplicit();
+        using var socket = await Connect(proxy.Port);
+        await socket.WriteAsync(Encoding.ASCII.GetBytes($"GET http://127.0.0.1:{origin.Port}/slow HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"));
+        Assert.AreEqual(200, (await ReadHttpResponse(socket)).Status);
+        await origin.CloseIdleAsync();
+        await socket.WriteAsync(Encoding.ASCII.GetBytes($"GET http://127.0.0.1:{origin.Port}/retry HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n"));
+        var retried = await ReadHttpResponse(socket);
+        Assert.AreEqual(200, retried.Status);
+        Assert.AreEqual("retry", Encoding.ASCII.GetString(retried.Body));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ExplicitUpstream_RewritesOriginFormToAbsolute()
+    {
+        await using var upstream = await Origin.Start();
+        using var proxy = StartExplicit();
+        proxy.Server.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", upstream.Port, "user", "pass");
+        var response = await RoundTrip(proxy.Port, "GET /via HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n");
+        Assert.AreEqual(200, response.Status);
+        StringAssert.StartsWith(upstream.LastRequestText, "GET http://127.0.0.1:9/via HTTP/1.1\r\n");
+        StringAssert.Contains(upstream.LastRequestText, "Proxy-Authorization: Basic ");
+
+        using var open = StartExplicit();
+        open.Server.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", upstream.Port);
+        var anonymous = await RoundTrip(open.Port, "GET /open HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n");
+        Assert.AreEqual(200, anonymous.Status);
+        StringAssert.StartsWith(upstream.LastRequestText, "GET http://127.0.0.1:9/open HTTP/1.1\r\n");
+        Assert.IsFalse(upstream.LastRequestText.Contains("Proxy-Authorization", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_UnreachableOrigin_Returns502()
+    {
+        using var proxy = StartTransparent(1);
+        var response = await RoundTrip(proxy.Port, "GET /down HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.IsTrue(response.Status is 0 or 502);
     }
 
     [TestMethod]
