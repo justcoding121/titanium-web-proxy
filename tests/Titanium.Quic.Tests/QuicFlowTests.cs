@@ -67,7 +67,7 @@ public sealed class QuicFlowTests
         int framed = QuicFrameWriter.Write(in crypto, default, frame);
         using var send = QuicPacketProtector.FromInitial(ServerId, client: true);
         byte[] packet = new byte[1500];
-        int written = QuicPackets.SealLong(packet, QuicPacketKind.Initial, ServerId, ClientId, 0, frame[..framed], send, 1200);
+        int written = QuicPackets.SealLong(packet, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(ServerId, ClientId, default), 0, frame[..framed], send, 1200);
         Assert.IsTrue(written > 0);
         server.HandleDatagram(Now, packet.AsSpan(0, written), Path);
         Assert.IsTrue(server.IsClosed);

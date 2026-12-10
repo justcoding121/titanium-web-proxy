@@ -171,9 +171,31 @@ internal sealed class QuicLossRecovery
         return room < 0 ? 0 : room;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false, int payloadLength = -1, bool pooled = false)
+    internal readonly struct SentTail
     {
+        internal readonly bool Pmtu;
+        internal readonly int PayloadLength;
+        internal readonly bool Pooled;
+
+        internal SentTail(bool pmtu, int payloadLength, bool pooled)
+        {
+            Pmtu = pmtu;
+            PayloadLength = payloadLength;
+            Pooled = pooled;
+        }
+
+        internal static SentTail Plain => new(false, -1, false);
+    }
+
+    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, bool pmtu = false)
+        => OnPacketSent(kind, number, bytes, sent, payload, new SentTail(pmtu, -1, false));
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void OnPacketSent(QuicPacketKind kind, ulong number, int bytes, DateTimeOffset sent, byte[] payload, SentTail tail)
+    {
+        bool pmtu = tail.Pmtu;
+        int payloadLength = tail.PayloadLength;
+        bool pooled = tail.Pooled;
         int space = Space(kind);
         _sent[space].Add(number);
         int length = payloadLength < 0 ? payload.Length : payloadLength;
@@ -495,8 +517,9 @@ internal sealed class QuicLossRecovery
         DateTimeOffset? earliest = null;
         DateTimeOffset? latest = null;
         int count = 0;
-        foreach (Flight packet in lost)
+        for (int i = 0; i < lost.Count; i++)
         {
+            Flight packet = lost[i];
             if (packet.Sent <= sample)
             {
                 continue;
@@ -514,14 +537,22 @@ internal sealed class QuicLossRecovery
             }
         }
 
-        if (count < 2 || earliest is null || latest is null || latest.Value - earliest.Value <= PersistentDuration())
+        if (count < 2)
         {
             return false;
         }
 
-        foreach (DateTimeOffset acked in _ackedSendTimes)
+        DateTimeOffset start = earliest.GetValueOrDefault();
+        DateTimeOffset end = latest.GetValueOrDefault();
+        if (end - start <= PersistentDuration())
         {
-            if (acked > earliest.Value && acked < latest.Value)
+            return false;
+        }
+
+        for (int i = 0; i < _ackedSendTimes.Count; i++)
+        {
+            DateTimeOffset acked = _ackedSendTimes[i];
+            if (acked > start && acked < end)
             {
                 return false;
             }

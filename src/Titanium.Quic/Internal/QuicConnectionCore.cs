@@ -378,17 +378,37 @@ internal sealed partial class QuicConnectionCore
         _paths[index] = state;
     }
 
-    internal bool TryStageTransmit(
-        in PathInfo path,
-        ReadOnlySpan<byte> datagram,
-        bool track = false,
-        QuicPacketKind kind = default,
-        ulong number = 0,
-        byte[]? payload = null,
-        bool probe = false,
-        bool pmtu = false,
-        bool exempt = false)
+    internal readonly struct TransmitTail
     {
+        internal readonly bool Track;
+        internal readonly QuicPacketKind Kind;
+        internal readonly ulong Number;
+        internal readonly byte[]? Payload;
+        internal readonly bool Probe;
+        internal readonly bool Pmtu;
+        internal readonly bool Exempt;
+
+        internal TransmitTail(bool track, QuicPacketKind kind, ulong number, byte[]? payload, bool probe, bool pmtu, bool exempt)
+        {
+            Track = track;
+            Kind = kind;
+            Number = number;
+            Payload = payload;
+            Probe = probe;
+            Pmtu = pmtu;
+            Exempt = exempt;
+        }
+    }
+
+    internal bool TryStageTransmit(in PathInfo path, ReadOnlySpan<byte> datagram, TransmitTail tail = default)
+    {
+        bool track = tail.Track;
+        QuicPacketKind kind = tail.Kind;
+        ulong number = tail.Number;
+        byte[]? payload = tail.Payload;
+        bool probe = tail.Probe;
+        bool pmtu = tail.Pmtu;
+        bool exempt = tail.Exempt;
         if (datagram.IsEmpty || datagram.Length > 65535)
         {
             return false;
@@ -413,26 +433,46 @@ internal sealed partial class QuicConnectionCore
         return true;
     }
 
+    internal readonly struct SealedPacket
+    {
+        internal QuicPacketKind Kind { get; init; }
+
+        internal ulong Number { get; init; }
+
+        internal byte[] Payload { get; init; }
+
+        internal int PayloadLength { get; init; }
+
+        internal bool PayloadPooled { get; init; }
+
+        internal bool Probe { get; init; }
+
+        internal bool Pmtu { get; init; }
+
+        internal bool Exempt { get; init; }
+
+        internal int Offset { get; init; }
+
+        internal bool Shared { get; init; }
+    }
+
     /// <summary>
     /// Stages a sealed packet without copying it: the rented buffer that the packet was sealed into becomes the staged buffer.
-    /// On true the core owns <paramref name="sealedBuffer"/> (and the payload copy when it is pooled) and returns them after the send or when the connection closes.
+    /// On true the core owns the buffer (and the payload copy when it is pooled) and returns them after the send or when the connection closes.
     /// On false the caller still owns both.
     /// </summary>
-    internal bool TryStageSealed(
-        in PathInfo path,
-        byte[] sealedBuffer,
-        int length,
-        QuicPacketKind kind,
-        ulong number,
-        byte[] payload,
-        int payloadLength,
-        bool payloadPooled,
-        bool probe,
-        bool pmtu,
-        bool exempt,
-        int offset = 0,
-        bool shared = false)
+    internal bool TryStageSealed(in PathInfo path, byte[] sealedBuffer, int length, in SealedPacket sealedPacket)
     {
+        QuicPacketKind kind = sealedPacket.Kind;
+        ulong number = sealedPacket.Number;
+        byte[] payload = sealedPacket.Payload;
+        int payloadLength = sealedPacket.PayloadLength;
+        bool payloadPooled = sealedPacket.PayloadPooled;
+        bool probe = sealedPacket.Probe;
+        bool pmtu = sealedPacket.Pmtu;
+        bool exempt = sealedPacket.Exempt;
+        int offset = sealedPacket.Offset;
+        bool shared = sealedPacket.Shared;
         if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
         {
             return false;
@@ -657,7 +697,7 @@ internal sealed partial class QuicConnectionCore
         if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, staged.Pmtu, staged.PayloadLength, staged.PayloadPooled);
+            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.PayloadLength, staged.PayloadPooled));
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;

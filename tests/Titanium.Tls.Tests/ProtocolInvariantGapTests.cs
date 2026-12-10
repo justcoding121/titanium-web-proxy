@@ -177,7 +177,7 @@ public sealed class ProtocolInvariantGapTests
             shortDestination.TryTake(stackalloc byte[2], out _, out _, out _, out _);
             Assert.Fail("a short destination was accepted");
         }
-        catch (TlsProtocolViolation)
+        catch (InvalidOperationException)
         {
         }
 
@@ -217,7 +217,7 @@ public sealed class ProtocolInvariantGapTests
             writer.TryReserveLength(4, out _);
             Assert.Fail("a 4-byte length prefix was reserved");
         }
-        catch (TlsProtocolViolation)
+        catch (InvalidOperationException)
         {
         }
 
@@ -226,7 +226,7 @@ public sealed class ProtocolInvariantGapTests
             writer.TryPatchLength(0, 4);
             Assert.Fail("a 4-byte length prefix was patched");
         }
-        catch (TlsProtocolViolation)
+        catch (InvalidOperationException)
         {
         }
 
@@ -236,7 +236,7 @@ public sealed class ProtocolInvariantGapTests
             writer.TryPatchLength(8, 1);
             Assert.Fail("a length prefix past the written bytes was patched");
         }
-        catch (TlsProtocolViolation)
+        catch (InvalidOperationException)
         {
         }
 
@@ -269,7 +269,7 @@ public sealed class ProtocolInvariantGapTests
         Assert.Throws<ArgumentException>(() => chacha.Protect(23, [1], new byte[4]));
 
         using var tls13 = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, new byte[16], new byte[12]);
-        Assert.ThrowsExactly<TlsRecordException>(() => tls13.Protect(23, [1], new byte[64], padding: -1));
+        Assert.ThrowsExactly<InvalidOperationException>(() => tls13.Protect(23, [1], new byte[64], padding: -1));
         byte[] overflow = [23, 3, 3, 0x41, 0x01];
         Assert.AreEqual(TlsRecordAlert.RecordOverflow, tls13.TryUnprotect(overflow).Alert);
         byte[] handshake = [22, 3, 3, 0, 1, 0];
@@ -447,11 +447,11 @@ public sealed class ProtocolInvariantGapTests
         var cache = new MemoryTlsSessionCache();
         byte[] firstPsk = new byte[32];
         firstPsk[0] = 0x5A;
-        var first = new TlsResumptionTicket(new byte[16], 3600, 1, [1], firstPsk, 0x1301, issuedUnixSeconds: 10);
+        var first = SessionTestFactory.Ticket(new byte[16], 3600, 1, [1], firstPsk, 0x1301, issuedUnixSeconds: 10);
         cache.Store("first.example", "chrome", first);
         for (int i = 0; i < MemoryTlsSessionCache.Capacity; i++)
         {
-            cache.Store("host-" + i, "chrome", new TlsResumptionTicket(new byte[8], 3600, 1, [1], new byte[32], 0x1301, 10));
+            cache.Store("host-" + i, "chrome", SessionTestFactory.Ticket(new byte[8], 3600, 1, [1], new byte[32], 0x1301, 10));
         }
 
         Assert.IsFalse(cache.TryGet("first.example", "chrome", 10, out _));

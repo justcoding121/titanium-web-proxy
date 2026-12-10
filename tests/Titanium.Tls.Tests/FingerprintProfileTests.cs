@@ -165,7 +165,7 @@ public sealed class FingerprintProfileTests
     {
         ClientHelloTemplate template = Sample();
         template.Ciphers[0] = new AdvertisedCode(0xC013, implemented: true);
-        Assert.ThrowsExactly<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext(), new ArrayBufferWriter<byte>()));
+        Assert.ThrowsExactly<InvalidOperationException>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext(), new ArrayBufferWriter<byte>()));
     }
 
     [TestMethod]
@@ -179,7 +179,7 @@ public sealed class FingerprintProfileTests
         Assert.IsTrue(hello.Length > 5);
 
         template.SignatureAlgorithms = [new AdvertisedCode(0x0201, implemented: true)];
-        Assert.ThrowsExactly<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext { KeyShares = Shares(0x001D, 32) }, new ArrayBufferWriter<byte>()));
+        Assert.ThrowsExactly<InvalidOperationException>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext { KeyShares = Shares(0x001D, 32) }, new ArrayBufferWriter<byte>()));
     }
 
     [TestMethod]

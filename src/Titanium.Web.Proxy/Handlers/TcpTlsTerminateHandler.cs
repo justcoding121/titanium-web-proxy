@@ -486,7 +486,10 @@ public partial class ProxyServer
         {
             // Release the epoll registration before closing the socket. CloseAsIs waits until
             // the handle reference drops, and the registration is what holds that reference.
-            transport?.Dispose();
+            if (transport is not null)
+            {
+                await transport.DisposeAsync().ConfigureAwait(false);
+            }
             socket.Dispose();
             throw;
         }

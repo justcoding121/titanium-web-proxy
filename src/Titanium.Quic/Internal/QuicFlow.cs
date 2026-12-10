@@ -150,8 +150,11 @@ internal sealed class QuicFlow
 
             var all = new byte[count];
             int offset = 0;
-            foreach (StreamFlow stream in _streams.Values)
+            // Dictionary<T>.ValueCollection.Enumerator is a struct. Select would allocate on this copy.
+            Dictionary<ulong, StreamFlow>.ValueCollection.Enumerator streams = _streams.Values.GetEnumerator();
+            while (streams.MoveNext())
             {
+                StreamFlow stream = streams.Current;
                 offset += stream.Receive.CopyTo(stream.Receive.Base, all.AsSpan(offset));
             }
 

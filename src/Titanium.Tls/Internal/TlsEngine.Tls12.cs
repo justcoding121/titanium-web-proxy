@@ -1191,10 +1191,15 @@ internal sealed partial class TlsEngine
         Span<byte> savedServerVerify = stackalloc byte[12];
         try
         {
-            if (!Tls12ServerSessions.TryCopy(_sessionId, Now(), master, savedClientVerify, savedServerVerify, out ushort cipher, out bool sessionEms, out string? alpn, out string thumbprint))
+            if (!Tls12ServerSessions.TryCopy(_sessionId, Now(), master, savedClientVerify, savedServerVerify, out Tls12ServerSessions.Tls12Copied copied))
             {
                 return false;
             }
+
+            ushort cipher = copied.Cipher;
+            bool sessionEms = copied.ExtendedMasterSecret;
+            string? alpn = copied.Alpn;
+            string thumbprint = copied.Thumbprint;
 
             if (!string.Equals(thumbprint, leaf.Thumbprint, StringComparison.Ordinal)
                 || !Tls12KeySchedule.TryGetSuiteInfo(cipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength, out int ivLength, out bool suiteEcdsa))
@@ -1346,22 +1351,24 @@ internal sealed partial class TlsEngine
 
         var master = new byte[48];
         _tls12KeySchedule.CopyMasterSecret(master);
-        Tls12ServerSessions.Store(_sessionId, new Tls12ServerSession(
-            master,
-            clientVerify.ToArray(),
-            serverVerify.ToArray(),
-            _selectedCipher,
-            _tls12UseEms,
-            _selectedAlpn,
-            thumbprint,
-            Now() + Tls12ServerSessions.LifetimeSeconds));
+        Tls12ServerSessions.Store(_sessionId, new Tls12ServerSession(new Tls12ServerSession.Tls12SessionParts
+        {
+            Master = master,
+            ClientVerify = clientVerify.ToArray(),
+            ServerVerify = serverVerify.ToArray(),
+            Cipher = _selectedCipher,
+            ExtendedMasterSecret = _tls12UseEms,
+            Alpn = _selectedAlpn,
+            Thumbprint = thumbprint,
+            ExpiresUnixSeconds = Now() + Tls12ServerSessions.LifetimeSeconds,
+        }));
     }
 
     private static bool OffersProtocol(string[] offered, string protocol)
     {
-        foreach (string candidate in offered)
+        for (int i = 0; i < offered.Length; i++)
         {
-            if (string.Equals(candidate, protocol, StringComparison.Ordinal))
+            if (string.Equals(offered[i], protocol, StringComparison.Ordinal))
             {
                 return true;
             }

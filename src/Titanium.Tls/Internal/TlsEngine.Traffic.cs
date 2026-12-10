@@ -72,7 +72,7 @@ internal sealed partial class TlsEngine
 
         if (plaintext.Length > TlsRecordProtector.MaxPlaintext)
         {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+            throw new InvalidOperationException(nameof(TlsRecordAlert.RecordOverflow));
         }
 
         return _write.Protect(23, plaintext, destination, padding);
@@ -372,9 +372,10 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        foreach (string offered in ApplicationProtocols)
+        string[] offeredProtocols = ApplicationProtocols;
+        for (int i = 0; i < offeredProtocols.Length; i++)
         {
-            if (offered == selected)
+            if (offeredProtocols[i] == selected)
             {
                 _selectedAlpn = selected;
                 return true;

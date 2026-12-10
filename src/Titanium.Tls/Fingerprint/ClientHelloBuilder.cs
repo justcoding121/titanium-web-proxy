@@ -72,9 +72,10 @@ internal static class ClientHelloBuilder
         ushort extFirst = 0;
         ushort extLast = 0;
         int greaseExtensions = 0;
-        foreach (ExtensionSpec extension in template.Extensions)
+        ExtensionSpec[] extensions = template.Extensions;
+        for (int i = 0; i < extensions.Length; i++)
         {
-            if (extension.Kind is ExtensionKind.GreaseEmpty or ExtensionKind.GreaseOneByte)
+            if (extensions[i].Kind is ExtensionKind.GreaseEmpty or ExtensionKind.GreaseOneByte)
             {
                 greaseExtensions++;
             }
@@ -148,11 +149,11 @@ internal static class ClientHelloBuilder
         }
 
         var seen = new HashSet<int>();
-        foreach (ExtensionSpec spec in specs)
+        for (int i = 0; i < specs.Length; i++)
         {
-            if (spec.PermuteGroup >= 0)
+            if (specs[i].PermuteGroup >= 0)
             {
-                seen.Add(spec.PermuteGroup);
+                seen.Add(specs[i].PermuteGroup);
             }
         }
 
@@ -227,9 +228,9 @@ internal static class ClientHelloBuilder
             ExtensionKind.Versions => VersionList(template.Versions, grease.Version),
             ExtensionKind.SignatureAlgorithms => Codes(template.SignatureAlgorithms, grease.Signature, template.Fidelity),
             ExtensionKind.KeyShare => KeyShares(template, context, entropy, grease),
-            ExtensionKind.EncryptedClientHelloGrease => pins.Ech ??= Ech(template, entropy),
+            ExtensionKind.EncryptedClientHelloGrease => pins.EncryptedClientHello ??= Ech(template, entropy),
             ExtensionKind.Padding => [],
-            _ => throw new TlsProtocolViolation("The template has an unknown extension generator."),
+            _ => throw new InvalidOperationException("The template has an unknown extension generator."),
         };
     }
 
@@ -290,9 +291,9 @@ internal static class ClientHelloBuilder
     private static byte[] Codes(AdvertisedCode[] codes, ushort grease, TlsFingerprintFidelity fidelity)
     {
         int count = 0;
-        foreach (AdvertisedCode code in codes)
+        for (int i = 0; i < codes.Length; i++)
         {
-            if (Include(code, fidelity))
+            if (Include(codes[i], fidelity))
             {
                 count++;
             }
@@ -432,7 +433,7 @@ internal static class ClientHelloBuilder
     {
         if (template.EchPayloadLengths is null || template.EchPayloadLengths.Length == 0)
         {
-            throw new TlsProtocolViolation("The template advertises encrypted client hello without a payload length.");
+            throw new InvalidOperationException("The template advertises encrypted client hello without a payload length.");
         }
 
         int payloadLength = template.EchPayloadLengths[EntropyDraw.Below(entropy, template.EchPayloadLengths.Length)];
@@ -504,17 +505,17 @@ internal static class ClientHelloBuilder
         TlsWriter writer = TlsWriter.Over(buffer);
         if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out int lengthAt))
         {
-            throw new TlsProtocolViolation(ShortBuffer);
+            throw new InvalidOperationException(ShortBuffer);
         }
 
         if (!writer.TryWriteUInt16(template.LegacyVersion) || !writer.TryWrite(pins.Random ??= EntropyDraw.Bytes(entropy, 32)))
         {
-            throw new TlsProtocolViolation(ShortBuffer);
+            throw new InvalidOperationException(ShortBuffer);
         }
 
         if (!writer.TryWriteVector8(pins.SessionId ??= EntropyDraw.Bytes(entropy, template.SessionIdLength)))
         {
-            throw new TlsProtocolViolation(ShortBuffer);
+            throw new InvalidOperationException(ShortBuffer);
         }
 
         int cipherCount = IncludedCount(template.Ciphers, template.Fidelity);
@@ -534,25 +535,25 @@ internal static class ClientHelloBuilder
 
         if (!writer.TryWriteVector16(ciphers) || !writer.TryWriteVector8([0]))
         {
-            throw new TlsProtocolViolation(ShortBuffer);
+            throw new InvalidOperationException(ShortBuffer);
         }
 
         if (!writer.TryReserveLength(2, out int extensionsAt))
         {
-            throw new TlsProtocolViolation(ShortBuffer);
+            throw new InvalidOperationException(ShortBuffer);
         }
 
         foreach (RenderedExtension extension in rendered)
         {
-            if (!writer.TryWriteUInt16(extension.Type) || !writer.TryWriteVector16(extension.Body))
+            if (!writer.TryWriteUInt16(extension.Type) || !writer.TryWriteVector16(extension.Payload))
             {
-                throw new TlsProtocolViolation(ShortBuffer);
+                throw new InvalidOperationException(ShortBuffer);
             }
         }
 
         if (!writer.TryPatchLength(extensionsAt, 2) || !writer.TryPatchLength(lengthAt, 3) || writer.Written != buffer.Length)
         {
-            throw new TlsProtocolViolation("The ClientHello length does not match the bytes written.");
+            throw new InvalidOperationException("The ClientHello length does not match the bytes written.");
         }
 
         return buffer;
@@ -563,7 +564,7 @@ internal static class ClientHelloBuilder
         int extensions = 0;
         foreach (RenderedExtension extension in rendered)
         {
-            extensions += 4 + extension.Body.Length;
+            extensions += 4 + extension.Payload.Length;
         }
 
         return 4 + 2 + 32 + 1 + template.SessionIdLength + 2 + (IncludedCount(template.Ciphers, template.Fidelity) * 2) + 2 + 2 + extensions;
@@ -643,8 +644,9 @@ internal static class ClientHelloBuilder
         {
             ushort type = ReadU16(state, 15 + (i * 2));
             ExtensionSpec? match = null;
-            foreach (ExtensionSpec spec in remaining)
+            for (int index = 0; index < remaining.Count; index++)
             {
+                ExtensionSpec spec = remaining[index];
                 bool greaseExtension = spec.Kind is ExtensionKind.GreaseEmpty or ExtensionKind.GreaseOneByte;
                 if (greaseExtension == Grease.IsGrease(type) && (greaseExtension || spec.Type == type))
                 {
@@ -668,9 +670,9 @@ internal static class ClientHelloBuilder
     private static int IncludedCount(AdvertisedCode[] codes, TlsFingerprintFidelity fidelity)
     {
         int count = 0;
-        foreach (AdvertisedCode code in codes)
+        for (int i = 0; i < codes.Length; i++)
         {
-            if (Include(code, fidelity))
+            if (Include(codes[i], fidelity))
             {
                 count++;
             }
@@ -691,9 +693,9 @@ internal static class ClientHelloBuilder
 
     private static bool Uses(AdvertisedCode[] codes, Func<AdvertisedCode, bool> predicate)
     {
-        foreach (AdvertisedCode code in codes)
+        for (int i = 0; i < codes.Length; i++)
         {
-            if (predicate(code))
+            if (predicate(codes[i]))
             {
                 return true;
             }
@@ -704,9 +706,10 @@ internal static class ClientHelloBuilder
 
     private static bool UsesKeyShareGrease(ClientHelloTemplate template)
     {
-        foreach (KeyShareSlot slot in template.KeyShares)
+        KeyShareSlot[] slots = template.KeyShares;
+        for (int i = 0; i < slots.Length; i++)
         {
-            if (slot.Grease)
+            if (slots[i].Grease)
             {
                 return true;
             }
@@ -726,7 +729,7 @@ internal static class ClientHelloBuilder
 
         internal byte[]? GreaseOneByte { get; set; }
 
-        internal byte[]? Ech { get; set; }
+        internal byte[]? EncryptedClientHello { get; set; }
     }
 
     private static int PlanLength(byte[] state)
@@ -736,7 +739,7 @@ internal static class ClientHelloBuilder
 
     private static byte[] WithPins(byte[] plan, RetryPins pins)
     {
-        byte[]?[] values = [pins.Random, pins.SessionId, pins.GreaseOneByte, pins.Ech];
+        byte[]?[] values = [pins.Random, pins.SessionId, pins.GreaseOneByte, pins.EncryptedClientHello];
         int length = PlanLength(plan);
         int total = length + 1;
         byte flags = 0;
@@ -810,7 +813,7 @@ internal static class ClientHelloBuilder
         pins.Random = values[0];
         pins.SessionId = values[1];
         pins.GreaseOneByte = values[2];
-        pins.Ech = values[3];
+        pins.EncryptedClientHello = values[3];
         return pins;
     }
 
@@ -844,12 +847,12 @@ internal static class ClientHelloBuilder
         internal RenderedExtension(ushort type, byte[] body)
         {
             Type = type;
-            Body = body;
+            Payload = body;
         }
 
         internal ushort Type { get; }
 
-        internal byte[] Body { get; }
+        internal byte[] Payload { get; }
     }
 }
 

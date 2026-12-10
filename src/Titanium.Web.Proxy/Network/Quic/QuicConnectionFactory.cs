@@ -115,7 +115,17 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
         if (_proxyServer.UseManagedQuicStack)
         {
             return await CreateManagedAsync(
-                clientOptions, sniHost, port, upStreamProxy, upStreamEndPoint, cacheKey, connectStartedAt, cancellationToken);
+                new ManagedConnect
+                {
+                    ClientOptions = clientOptions,
+                    SniHost = sniHost,
+                    Port = port,
+                    UpStreamProxy = upStreamProxy,
+                    UpStreamEndPoint = upStreamEndPoint,
+                    CacheKey = cacheKey,
+                    ConnectStartedAt = connectStartedAt,
+                },
+                cancellationToken);
         }
 
         var connection = await QuicConnection.ConnectAsync(clientOptions, cancellationToken);
@@ -142,16 +152,32 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
         return serverConnection;
     }
 
-    private async Task<QuicServerConnection> CreateManagedAsync(
-        QuicClientConnectionOptions clientOptions,
-        string sniHost,
-        int port,
-        IExternalProxy? upStreamProxy,
-        IPEndPoint? upStreamEndPoint,
-        string cacheKey,
-        DateTime connectStartedAt,
-        CancellationToken cancellationToken)
+    private readonly struct ManagedConnect
     {
+        internal QuicClientConnectionOptions ClientOptions { get; init; }
+
+        internal string SniHost { get; init; }
+
+        internal int Port { get; init; }
+
+        internal IExternalProxy? UpStreamProxy { get; init; }
+
+        internal IPEndPoint? UpStreamEndPoint { get; init; }
+
+        internal string CacheKey { get; init; }
+
+        internal DateTime ConnectStartedAt { get; init; }
+    }
+
+    private async Task<QuicServerConnection> CreateManagedAsync(ManagedConnect connect, CancellationToken cancellationToken)
+    {
+        QuicClientConnectionOptions clientOptions = connect.ClientOptions;
+        string sniHost = connect.SniHost;
+        int port = connect.Port;
+        IExternalProxy? upStreamProxy = connect.UpStreamProxy;
+        IPEndPoint? upStreamEndPoint = connect.UpStreamEndPoint;
+        string cacheKey = connect.CacheKey;
+        DateTime connectStartedAt = connect.ConnectStartedAt;
         IPEndPoint resolved = await ResolveRemoteAsync(clientOptions.RemoteEndPoint, cancellationToken).ConfigureAwait(false);
         var translated = new QuicClientConnectionOptions
         {

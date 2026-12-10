@@ -347,18 +347,33 @@ internal sealed class QuicPacketProtector : IDisposable
 
 internal static class QuicPackets
 {
+    internal readonly ref struct LongHeaderIds
+    {
+        internal readonly ReadOnlySpan<byte> Destination;
+        internal readonly ReadOnlySpan<byte> Source;
+        internal readonly ReadOnlySpan<byte> Token;
+
+        internal LongHeaderIds(ReadOnlySpan<byte> destination, ReadOnlySpan<byte> source, ReadOnlySpan<byte> token)
+        {
+            Destination = destination;
+            Source = source;
+            Token = token;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static int SealLong(
         Span<byte> destination,
         QuicPacketKind kind,
-        ReadOnlySpan<byte> destinationId,
-        ReadOnlySpan<byte> sourceId,
+        LongHeaderIds ids,
         ulong packetNumber,
         ReadOnlySpan<byte> payload,
         QuicPacketProtector protector,
-        int minimumDatagram,
-        ReadOnlySpan<byte> token = default)
+        int minimumDatagram)
     {
+        ReadOnlySpan<byte> destinationId = ids.Destination;
+        ReadOnlySpan<byte> sourceId = ids.Source;
+        ReadOnlySpan<byte> token = ids.Token;
         const int packetNumberLength = 2;
         bool initial = kind == QuicPacketKind.Initial;
         Span<byte> tokenScratch = stackalloc byte[8];

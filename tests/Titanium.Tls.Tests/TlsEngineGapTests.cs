@@ -70,7 +70,7 @@ public sealed class TlsEngineGapTests
         client.Resume(true, output);
         Assert.AreEqual(TlsEngineState.Connected, client.State);
 
-        Assert.ThrowsExactly<TlsRecordException>(() => client.ProtectApplication(new byte[TlsRecordProtector.MaxPlaintext + 1], new byte[32]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => client.ProtectApplication(new byte[TlsRecordProtector.MaxPlaintext + 1], new byte[32]));
         var sink = new CountingSink();
         client.WriteKeyLog(sink);
         Assert.IsTrue(sink.Lines >= 3);
@@ -120,7 +120,7 @@ public sealed class TlsEngineGapTests
 
         using var violated = new TlsEngine(TlsRole.Client, serverName: "localhost")
         {
-            FingerprintProfile = new ThrowingProfile(new TlsProtocolViolation("bad template")),
+            FingerprintProfile = new ThrowingProfile(new InvalidOperationException("bad template")),
         };
         violated.Advance([], out _, profileOutput);
         Assert.AreEqual(TlsEngineState.Closed, violated.State);
@@ -234,18 +234,22 @@ public sealed class TlsEngineGapTests
         master[0] = 4;
         clientVerify[0] = 5;
         serverVerify[0] = 6;
-        Tls12ServerSessions.Store([1, 2, 3], new Tls12ServerSession(master, clientVerify, serverVerify, 0xC02F, true, "h2", "thumb", 100));
-        Assert.IsFalse(Tls12ServerSessions.TryCopy([1, 2, 3], 50, new byte[48], new byte[12], new byte[12], out _, out _, out _, out _));
-        Tls12ServerSessions.Store(id, new Tls12ServerSession((byte[])master.Clone(), (byte[])clientVerify.Clone(), (byte[])serverVerify.Clone(), 0xC02F, true, "h2", "thumb", 100));
+        Tls12ServerSessions.Store([1, 2, 3], SessionTestFactory.Session(master, clientVerify, serverVerify, 0xC02F, true, "h2", "thumb", 100));
+        Assert.IsFalse(Tls12ServerSessions.TryCopy([1, 2, 3], 50, new byte[48], new byte[12], new byte[12], out _));
+        Tls12ServerSessions.Store(id, SessionTestFactory.Session((byte[])master.Clone(), (byte[])clientVerify.Clone(), (byte[])serverVerify.Clone(), 0xC02F, true, "h2", "thumb", 100));
         var copied = new byte[48];
-        Assert.IsTrue(Tls12ServerSessions.TryCopy(id, 50, copied, new byte[12], new byte[12], out ushort cipher, out bool ems, out string? alpn, out string thumb));
+        Assert.IsTrue(Tls12ServerSessions.TryCopy(id, 50, copied, new byte[12], new byte[12], out Tls12ServerSessions.Tls12Copied resumed));
+        ushort cipher = resumed.Cipher;
+        bool ems = resumed.ExtendedMasterSecret;
+        string? alpn = resumed.Alpn;
+        string thumb = resumed.Thumbprint;
         Assert.AreEqual(0xC02F, cipher);
         Assert.IsTrue(ems);
         Assert.AreEqual("h2", alpn);
         Assert.AreEqual("thumb", thumb);
         Assert.AreEqual(4, copied[0]);
-        Tls12ServerSessions.Store(id, new Tls12ServerSession(new byte[48], new byte[12], new byte[12], 0xC02B, false, null, "next", 200));
-        Assert.IsFalse(Tls12ServerSessions.TryCopy(id, 201, new byte[48], new byte[12], new byte[12], out _, out _, out _, out _));
+        Tls12ServerSessions.Store(id, SessionTestFactory.Session(new byte[48], new byte[12], new byte[12], 0xC02B, false, null, "next", 200));
+        Assert.IsFalse(Tls12ServerSessions.TryCopy(id, 201, new byte[48], new byte[12], new byte[12], out _));
     }
 
     private sealed class ThrowingProfile : TlsFingerprintProfile

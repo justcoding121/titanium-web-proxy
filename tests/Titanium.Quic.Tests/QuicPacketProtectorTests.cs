@@ -93,7 +93,7 @@ public sealed class QuicPacketProtectorTests
         // A long header with a token reaches past the stack copy of the header.
         byte[] token = new byte[200];
         byte[] initial = new byte[512];
-        int longWritten = QuicPackets.SealLong(initial, QuicPacketKind.Initial, DestinationId, SourceId, 7, Payload, protector, 0, token);
+        int longWritten = QuicPackets.SealLong(initial, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, token), 7, Payload, protector, 0);
         int longOffset = longWritten - Payload.Length - 16 - 2;
         Assert.IsTrue(longOffset + 4 > 128);
         byte[] longPlain = new byte[Payload.Length];
@@ -107,7 +107,7 @@ public sealed class QuicPacketProtectorTests
     {
         using var protector = QuicPacketProtector.FromSecret(new byte[32]);
         byte[] initial = new byte[256];
-        int bare = QuicPackets.SealLong(initial, QuicPacketKind.Initial, DestinationId, SourceId, 0x0302, Payload, protector, minimumDatagram: 0);
+        int bare = QuicPackets.SealLong(initial, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 0x0302, Payload, protector, minimumDatagram: 0);
         Assert.AreEqual("C100000001088394C8F03E51570804515151510016D58CAA7475044467EF51033490BF0654C909E24285F4", Convert.ToHexString(initial.AsSpan(0, bare)));
         byte[] plain = new byte[Payload.Length];
         Assert.IsTrue(protector.Open(initial.AsSpan(0, bare), bare - Payload.Length - 16 - 2, largest: 0, out ulong number, plain, out int plainLength));
@@ -116,20 +116,20 @@ public sealed class QuicPacketProtectorTests
         CollectionAssert.AreEqual(Payload, plain);
         byte[] token = [0xAA, 0xBB];
         byte[] tokenPacket = new byte[256];
-        int withToken = QuicPackets.SealLong(tokenPacket, QuicPacketKind.Initial, DestinationId, SourceId, 7, Payload, protector, 0, token);
+        int withToken = QuicPackets.SealLong(tokenPacket, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, token), 7, Payload, protector, 0);
         Assert.AreEqual("C900000001088394C8F03E515708045151515102AABB1644E3FFD6FB7A11FF42596F6A9E5B84F247E87B91FF00", Convert.ToHexString(tokenPacket.AsSpan(0, withToken)));
         byte[] handshakePacket = new byte[256];
-        int handshake = QuicPackets.SealLong(handshakePacket, QuicPacketKind.Handshake, DestinationId, SourceId, 7, Payload, protector, 0);
+        int handshake = QuicPackets.SealLong(handshakePacket, QuicPacketKind.Handshake, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 7, Payload, protector, 0);
         Assert.AreEqual("EC00000001088394C8F03E5157080451515151160DC5FFD6FB7A5A2BC402BF7020DA2CBFDC256AA3B845", Convert.ToHexString(handshakePacket.AsSpan(0, handshake)));
         byte[] fittedLong = new byte[bare];
-        Assert.AreEqual(bare, QuicPackets.SealLong(fittedLong, QuicPacketKind.Initial, DestinationId, SourceId, 0x0302, Payload, protector, 0));
+        Assert.AreEqual(bare, QuicPackets.SealLong(fittedLong, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 0x0302, Payload, protector, 0));
 
-        int padded = QuicPackets.SealLong(new byte[2048], QuicPacketKind.Initial, DestinationId, SourceId, 7, Payload, protector, 1200);
+        int padded = QuicPackets.SealLong(new byte[2048], QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 7, Payload, protector, 1200);
         Assert.IsTrue(padded >= 1200);
-        Assert.AreEqual(0, QuicPackets.SealLong(new byte[32], QuicPacketKind.Handshake, DestinationId, SourceId, 7, Payload, protector, 0));
+        Assert.AreEqual(0, QuicPackets.SealLong(new byte[32], QuicPacketKind.Handshake, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 7, Payload, protector, 0));
 
         byte[] crowded = new byte[64];
-        Assert.IsTrue(QuicPackets.SealLong(new byte[256], QuicPacketKind.Handshake, DestinationId, SourceId, 9, crowded, protector, 0) > 0);
+        Assert.IsTrue(QuicPackets.SealLong(new byte[256], QuicPacketKind.Handshake, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 9, crowded, protector, 0) > 0);
         Assert.IsTrue(QuicPackets.SealShort(new byte[128], new byte[20], 1, Payload, protector) > 0);
         Assert.IsTrue(QuicPackets.SealShort(new byte[64], ReadOnlySpan<byte>.Empty, 1, Payload, protector) > 0);
     }

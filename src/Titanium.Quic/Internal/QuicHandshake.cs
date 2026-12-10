@@ -106,10 +106,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool _disposed;
 
-    private int _recvInitial;
-
-    private int _recvHandshake;
-
     private int _sentInitial;
 
     private int _sentHandshake;
@@ -756,7 +752,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 return;
             }
 
-            if (!TryLocate(datagram, out QuicPacketKind kind, out int packetLength, out int packetNumberOffset, out int sourceOffset, out int sourceLength, out int tokenOffset, out int tokenLength))
+            if (!TryLocate(datagram, out PacketLocation located))
             {
                 if (_ids.MatchesReset(datagram))
                 {
@@ -765,6 +761,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
                 return;
             }
+
+            QuicPacketKind kind = located.Kind;
+            int packetLength = located.PacketLength;
+            int packetNumberOffset = located.PacketNumberOffset;
+            int sourceOffset = located.SourceOffset;
+            int sourceLength = located.SourceLength;
+            int tokenOffset = located.TokenOffset;
+            int tokenLength = located.TokenLength;
 
             // The packet is opened straight from the caller's datagram: only its header is copied, and the plaintext goes to a buffer this core owns.
             byte[] plain = OpenPlain(packetLength);
@@ -891,24 +895,41 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool TryLocate(
-        ReadOnlySpan<byte> datagram,
-        out QuicPacketKind kind,
-        out int packetLength,
-        out int packetNumberOffset,
-        out int sourceOffset,
-        out int sourceLength,
-        out int tokenOffset,
-        out int tokenLength)
+    private readonly struct PacketLocation
     {
-        kind = default;
-        packetLength = 0;
-        packetNumberOffset = 0;
-        sourceOffset = 0;
-        sourceLength = 0;
-        tokenOffset = 0;
-        tokenLength = 0;
+        internal readonly QuicPacketKind Kind;
+        internal readonly int PacketLength;
+        internal readonly int PacketNumberOffset;
+        internal readonly int SourceOffset;
+        internal readonly int SourceLength;
+        internal readonly int TokenOffset;
+        internal readonly int TokenLength;
+
+        internal PacketLocation(QuicPacketKind kind, int packetLength, int packetNumberOffset, int sourceOffset, int sourceLength, int tokenOffset, int tokenLength)
+        {
+            Kind = kind;
+            PacketLength = packetLength;
+            PacketNumberOffset = packetNumberOffset;
+            SourceOffset = sourceOffset;
+            SourceLength = sourceLength;
+            TokenOffset = tokenOffset;
+            TokenLength = tokenLength;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryLocate(ReadOnlySpan<byte> datagram, out PacketLocation located)
+    {
+        located = default;
+        QuicPacketKind kind = default;
+        int packetLength = 0;
+        int packetNumberOffset = 0;
+        int sourceOffset = 0;
+        int sourceLength = 0;
+        int tokenOffset = 0;
+        int tokenLength = 0;
+        PacketLocation Capture() => new(kind, packetLength, packetNumberOffset, sourceOffset, sourceLength, tokenOffset, tokenLength);
+
         if ((datagram[0] & 0x40) == 0)
         {
             return false;
@@ -925,7 +946,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
             kind = QuicPacketKind.OneRtt;
             packetNumberOffset = 1 + owned.Length;
             packetLength = datagram.Length;
-            return packetLength > packetNumberOffset;
+            if (packetLength <= packetNumberOffset)
+            {
+                return false;
+            }
+
+            located = Capture();
+            return true;
         }
 
         if (datagram.Length < 7)
@@ -997,7 +1024,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         at += lengthUsed;
         packetNumberOffset = at;
         packetLength = at + (int)bodyLength;
-        return packetLength <= datagram.Length;
+        if (packetLength > datagram.Length)
+        {
+            return false;
+        }
+
+        located = Capture();
+        return true;
     }
 
     private ulong _openError;
@@ -1010,12 +1043,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte firstByte = 0;
         if (kind == QuicPacketKind.OneRtt && _keys is { Ready: true })
         {
-            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, out packetNumber, out plaintextLength, out firstByte, _now, _loss.CurrentProbeTimeout(), out _openError))
+            if (!_keys.TryReceive(packet, packetNumberOffset, Largest(kind), plaintext, _now, _loss.CurrentProbeTimeout(), out QuicKeyUpdate.ReceiveOpen opened))
             {
+                _openError = opened.Error;
                 packetNumber = 0;
                 plaintextLength = 0;
                 return false;
             }
+
+            packetNumber = opened.PacketNumber;
+            plaintextLength = opened.PlaintextLength;
+            firstByte = opened.FirstByte;
 
             _applicationSend = _keys.Send;
             _applicationRecv = _keys.Recv;
@@ -1351,15 +1389,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return true;
         }
 
-        if (kind == QuicPacketKind.Initial)
-        {
-            _recvInitial += ready.Length;
-        }
-        else
-        {
-            _recvHandshake += ready.Length;
-        }
-
         var output = new TlsOutput();
         _engine.AdvanceDatagram(ready, output);
         if (_engine.State == TlsEngineState.Closed)
@@ -1633,12 +1662,38 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        SealAndStage(kind, protector, payload.AsSpan(0, length), kind == QuicPacketKind.Initial ? 1200 : 0, probe: true, countCongestion: countCongestion);
+        SealAndStage(kind, protector, payload.AsSpan(0, length), kind == QuicPacketKind.Initial ? 1200 : 0, new SealExtras(probe: true, countCongestion: countCongestion));
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false)
+    private readonly struct SealExtras
     {
+        internal readonly bool Probe;
+        internal readonly PathInfo? Path;
+        internal readonly bool Pmtu;
+        internal readonly bool CountCongestion;
+        internal readonly bool Riding;
+
+        internal SealExtras(bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false)
+        {
+            Probe = probe;
+            Path = path;
+            Pmtu = pmtu;
+            CountCongestion = countCongestion;
+            Riding = riding;
+        }
+    }
+
+    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram)
+        => SealAndStage(kind, protector, payload, minimumDatagram, new SealExtras(countCongestion: true));
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SealAndStage(QuicPacketKind kind, QuicPacketProtector protector, ReadOnlySpan<byte> payload, int minimumDatagram, SealExtras extras)
+    {
+        bool probe = extras.Probe;
+        PathInfo? path = extras.Path;
+        bool pmtu = extras.Pmtu;
+        bool countCongestion = extras.CountCongestion;
+        bool riding = extras.Riding;
         // An in-order acknowledgement waits for the delay or for a packet to ride in. Every 1-RTT packet is that ride,
         // including a finish or a keepalive, so the peer is not held for MaxAckDelay while a packet is already going out.
         // A path-MTU probe stays the size it was built at. A payload that already starts with an ACK is left alone.
@@ -1660,7 +1715,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 {
                     ack[..ackLength].CopyTo(rented);
                     payload.CopyTo(rented.AsSpan(ackLength));
-                    int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, probe, path, pmtu: false, countCongestion, riding: true);
+                    int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(probe, path, false, countCongestion, true));
                     if (ridden > 0)
                     {
                         AcknowledgementSent(QuicPacketKind.OneRtt);
@@ -1738,7 +1793,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Span<byte> sealDest = shared ? packet.AsSpan(flightAt) : packet;
             int written = kind == QuicPacketKind.OneRtt
                 ? QuicPackets.SealShort(sealDest, DestinationId(), number, payload, protector, keyPhase)
-                : QuicPackets.SealLong(sealDest, kind, DestinationId(), _localId, number, payload, protector, minimumDatagram, _initialToken);
+                : QuicPackets.SealLong(sealDest, kind, new QuicPackets.LongHeaderIds(DestinationId(), _localId, _initialToken), number, payload, protector, minimumDatagram);
             if (written == 0)
             {
                 if (shared)
@@ -1756,7 +1811,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             // Application packets keep their retransmission copy in a pooled buffer. Initial and Handshake copies stay exact arrays: the client keeps its first Initial flight.
             byte[] copy = QuicPayloadCopies.Copy(payload, kind == QuicPacketKind.OneRtt, out bool copyPooled);
-            if (!TryStageSealed(path ?? _path, packet, written, kind, number, copy, payload.Length, copyPooled, probe, pmtu, exempt: !countCongestion, flightAt, shared))
+            var staged = new QuicConnectionCore.SealedPacket
+            {
+                Kind = kind,
+                Number = number,
+                Payload = copy,
+                PayloadLength = payload.Length,
+                PayloadPooled = copyPooled,
+                Probe = probe,
+                Pmtu = pmtu,
+                Exempt = !countCongestion,
+                Offset = flightAt,
+                Shared = shared,
+            };
+            if (!TryStageSealed(path ?? _path, packet, written, in staged))
             {
                 QuicPayloadCopies.Release(copy, payload.Length, copyPooled);
                 if (shared)
@@ -2195,21 +2263,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
-    internal void RetireConnectionId(ulong sequence)
-    {
-        if (_applicationSend is null)
-        {
-            return;
-        }
-
-        Span<byte> frame = stackalloc byte[16];
-        var written = new QuicFrame { Kind = QuicFrameKind.RetireConnectionId, Sequence = sequence };
-        int count = QuicFrameWriter.Write(in written, default, frame);
-        if (count > 0)
-        {
-            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0);
-        }
-    }
+    internal void RetireConnectionId(ulong sequence) => StageRetire(sequence);
 
     internal void SendPathChallenge(in PathInfo path)
     {
@@ -2233,7 +2287,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int overhead = 1 + DestinationId().Length + 2 + 16;
         byte[] body = new byte[Math.Max(count, 1200 - overhead)];
         frame[..count].CopyTo(body);
-        SealAndStage(QuicPacketKind.OneRtt, _applicationSend, body, 1200, probe: true, path);
+        SealAndStage(QuicPacketKind.OneRtt, _applicationSend, body, 1200, new SealExtras(probe: true, path: path));
     }
 
     private void RememberLocalLimits(ReadOnlySpan<byte> encoded, bool fromServer)
@@ -2277,7 +2331,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         byte[] body = new byte[size - overhead];
         body[0] = 0x01;
         ulong number = _pnApplication;
-        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, body, 0, probe: true, pmtu: true) == 0)
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, body, 0, new SealExtras(probe: true, pmtu: true)) == 0)
         {
             _mtu.Cancel();
             return false;
@@ -2313,23 +2367,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
     {
         if (_probeNumber is ulong number)
         {
-            bool acked = false;
-            bool lost = false;
-            foreach (ulong item in _loss.AckedPmtu)
-            {
-                if (item == number)
-                {
-                    acked = true;
-                }
-            }
-
-            foreach (ulong item in _loss.LostPmtu)
-            {
-                if (item == number)
-                {
-                    lost = true;
-                }
-            }
+            bool acked = _loss.AckedPmtu.Contains(number);
+            bool lost = _loss.LostPmtu.Contains(number);
 
             if (acked)
             {
@@ -2359,7 +2398,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int count = QuicFrameWriter.Write(in ping, default, frame);
         if (count > 0)
         {
-            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame, 0, probe: true);
+            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame, 0, new SealExtras(probe: true));
         }
     }
 
@@ -2387,7 +2426,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         };
         Span<byte> frame = stackalloc byte[32];
         int count = QuicFrameWriter.Write(in reset, default, frame);
-        if (count > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true) > 0)
+        if (count > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, new SealExtras(probe: true)) > 0)
         {
             _flow.NoteLocalSendClosed(streamId);
             EmitPendingMaxStreams();
@@ -2411,7 +2450,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         int count = QuicFrameWriter.Write(in stop, default, frame);
         if (count > 0)
         {
-            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, probe: true);
+            SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..count], 0, new SealExtras(probe: true));
         }
     }
 
@@ -2561,7 +2600,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 dirty = count;
             }
 
-            if (count == 0 || SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, count), 0, probe: true) == 0)
+            if (count == 0 || SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame.AsSpan(0, count), 0, new SealExtras(probe: true)) == 0)
             {
                 ReturnUnsent(ready, 0, at);
                 return false;
@@ -3067,7 +3106,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
         int written = WriteApplicationAck(frame);
-        if (written > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, countCongestion: false) > 0)
+        if (written > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, new SealExtras(countCongestion: false)) > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
         }
@@ -3111,7 +3150,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (written > 0)
         {
-            SealAndStage(kind, protector, frame[..written], 0, countCongestion: false);
+            SealAndStage(kind, protector, frame[..written], 0, new SealExtras(countCongestion: false));
             AcknowledgementSent(kind);
         }
 
@@ -3175,7 +3214,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _loss.DiscardInitial();
         if (_initialFlight is not null && _initialSend is not null)
         {
-            SealAndStage(QuicPacketKind.Initial, _initialSend, _initialFlight, 1200, probe: true);
+            SealAndStage(QuicPacketKind.Initial, _initialSend, _initialFlight, 1200, new SealExtras(probe: true));
         }
     }
 

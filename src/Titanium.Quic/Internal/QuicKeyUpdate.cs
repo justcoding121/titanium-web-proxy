@@ -178,27 +178,43 @@ internal sealed class QuicKeyUpdate : IDisposable
         _sealed++;
     }
 
+    internal readonly struct ReceiveOpen
+    {
+        internal readonly ulong PacketNumber;
+        internal readonly int PlaintextLength;
+        internal readonly byte FirstByte;
+        internal readonly ulong Error;
+
+        internal ReceiveOpen(ulong packetNumber, int plaintextLength, byte firstByte, ulong error)
+        {
+            PacketNumber = packetNumber;
+            PlaintextLength = plaintextLength;
+            FirstByte = firstByte;
+            Error = error;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryReceive(
         ReadOnlySpan<byte> packet,
         int packetNumberOffset,
         ulong? largest,
         Span<byte> plaintext,
-        out ulong packetNumber,
-        out int plaintextLength,
-        out byte firstByte,
         DateTimeOffset now,
         TimeSpan probeTimeout,
-        out ulong error)
+        out ReceiveOpen opened)
     {
-        error = 0;
-        packetNumber = 0;
-        plaintextLength = 0;
-        firstByte = 0;
+        opened = default;
+        ulong error = 0;
+        ulong packetNumber = 0;
+        int plaintextLength = 0;
+        byte firstByte = 0;
+        ReceiveOpen Snap() => new(packetNumber, plaintextLength, firstByte, error);
         DiscardPrevious(now);
         if (_recv!.OpenFrom(packet, packetNumberOffset, largest, out packetNumber, plaintext, out plaintextLength, out firstByte))
         {
             NoteCurrentReceive(packetNumber, now, probeTimeout);
+            opened = Snap();
             return true;
         }
 
@@ -207,6 +223,7 @@ internal sealed class QuicKeyUpdate : IDisposable
         if (!_recv.ReadShortHeader(packet, packetNumberOffset, largest, header, out int headerLength, out packetNumber, out bool phase))
         {
             packetNumber = 0;
+            opened = Snap();
             return false;
         }
 
@@ -224,6 +241,7 @@ internal sealed class QuicKeyUpdate : IDisposable
             NoteAuthenticationFailure(out error);
             packetNumber = 0;
             plaintextLength = 0;
+            opened = Snap();
             return false;
         }
 
@@ -234,13 +252,16 @@ internal sealed class QuicKeyUpdate : IDisposable
             {
                 error = KeyUpdateError;
                 plaintextLength = 0;
+                opened = Snap();
                 return false;
             }
 
+            opened = Snap();
             return true;
         }
 
         PromoteNext(packetNumber, now, probeTimeout);
+        opened = Snap();
         return true;
     }
 

@@ -966,7 +966,6 @@ internal static class LinuxEpollEngine
         internal void Succeed()
         {
             int version = _capturedVersion;
-            bool fire = false;
             lock (_gate)
             {
                 if (version != _version || _state != 0)
@@ -975,19 +974,14 @@ internal static class LinuxEpollEngine
                 }
 
                 _state = 1;
-                fire = true;
             }
 
-            if (fire)
-            {
-                _core.SetResult(true);
-            }
+            _core.SetResult(true);
         }
 
         internal void Fail(Exception error)
         {
             int version = _capturedVersion;
-            bool fire = false;
             lock (_gate)
             {
                 if (version != _version || _state != 0)
@@ -996,13 +990,9 @@ internal static class LinuxEpollEngine
                 }
 
                 _state = 2;
-                fire = true;
             }
 
-            if (fire)
-            {
-                _core.SetException(error);
-            }
+            _core.SetException(error);
         }
 
         internal void Cancel()
@@ -1270,12 +1260,10 @@ internal static class LinuxEpollEngine
         {
             int stride = LinuxEpollNative.EventStride;
             byte[] buffer = GC.AllocateUninitializedArray<byte>(LinuxEpollNative.WaitSlots * stride, pinned: true);
-            // Assign the field as well as taking a fixed pointer. The pointer alone keeps the array
-            // put, but nothing keeps it alive: the JIT may treat the local as dead once the pointer is
-            // formed, and a reclaimed pinned object is handed back out by the GC while epoll_wait is
-            // still writing into it. That corrupts the managed heap and crashes the GC.
-            _eventBuffer = buffer;
-            fixed (byte* pointer = buffer)
+            // The field is a heap root for the pinned array. epoll_wait holds only a raw pointer, which
+            // the GC cannot see, so the array must stay reachable for the whole reactor loop.
+            byte[] rooted = _eventBuffer = buffer;
+            fixed (byte* pointer = rooted)
             while (Volatile.Read(ref _stop) == 0)
             {
                 int count = LinuxEpollNative.EpollWait(_epoll, pointer, LinuxEpollNative.WaitSlots, -1);
@@ -1303,6 +1291,8 @@ internal static class LinuxEpollEngine
                     }
                 }
             }
+
+            GC.KeepAlive(_eventBuffer);
         }
 
         private void Dispatch(ulong token, uint events)

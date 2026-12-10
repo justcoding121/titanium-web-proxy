@@ -79,16 +79,32 @@ internal static class Http3Client
         }
     }
 
-    internal static async Task<HttpResponseMessage> ExchangeAsync(
-        ManagedQuicConnection connection,
-        HttpRequestMessage request,
-        Uri uri,
-        Func<Task> release,
-        QpackContext qpack,
-        ManagedQuicStream encoder,
-        DecompressionMethods decompression,
-        CancellationToken cancellationToken)
+    internal readonly struct Http3Exchange
     {
+        internal ManagedQuicConnection Connection { get; init; }
+
+        internal HttpRequestMessage Request { get; init; }
+
+        internal Uri Uri { get; init; }
+
+        internal Func<Task> Release { get; init; }
+
+        internal QpackContext Qpack { get; init; }
+
+        internal ManagedQuicStream Encoder { get; init; }
+
+        internal DecompressionMethods Decompression { get; init; }
+    }
+
+    internal static async Task<HttpResponseMessage> ExchangeAsync(Http3Exchange exchange, CancellationToken cancellationToken)
+    {
+        ManagedQuicConnection connection = exchange.Connection;
+        HttpRequestMessage request = exchange.Request;
+        Uri uri = exchange.Uri;
+        Func<Task> release = exchange.Release;
+        QpackContext qpack = exchange.Qpack;
+        ManagedQuicStream encoder = exchange.Encoder;
+        DecompressionMethods decompression = exchange.Decompression;
         ManagedQuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
         await WriteRequestAsync(stream, request, uri, qpack, encoder, decompression, cancellationToken).ConfigureAwait(false);
         await stream.CompleteWritesAsync(cancellationToken).ConfigureAwait(false);
@@ -416,7 +432,7 @@ internal static class Http3Client
                 continue;
             }
 
-            List<(string Name, string Value)> fields = QpackDecoder.Decode(frame.Payload, qpack, cancellationToken);
+            List<(string Name, string Value)> fields = await QpackDecoder.DecodeAsync(frame.Payload, qpack, cancellationToken).ConfigureAwait(false);
             response.StatusCode = (HttpStatusCode)RequireStatus(fields);
             Stream body = new Http3ResponseBody(stream, response, release, qpack);
             body = Decompress(body, fields, decompression);
@@ -806,7 +822,7 @@ internal static class Http3Client
 
                 if (frame.Value.Type == Http3FrameType.Headers)
                 {
-                    AddFields(_response.TrailingHeaders, null, QpackDecoder.Decode(frame.Value.Payload, _qpack, cancellationToken));
+                    AddFields(_response.TrailingHeaders, null, await QpackDecoder.DecodeAsync(frame.Value.Payload, _qpack, cancellationToken).ConfigureAwait(false));
                     continue;
                 }
 

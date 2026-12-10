@@ -942,13 +942,27 @@ public sealed class ManagedQuicStream : Stream
 
     /// <summary>
     /// Installs the bytes the connection copied for this stream (either waking a parked small read or staging one slab for an
-    /// active small-read stream with no pull in flight), inside the caller's connection gate. When <paramref name="coreDrained"/>
-    /// is true, records that the core receive ring holds no further bytes at the new generation so the following read can park
+    /// active small-read stream with no pull in flight), inside the caller's connection gate. When the facts say the core is
+    /// drained, records that the core receive ring holds no further bytes at the new generation so the following read can park
     /// without taking the gate.
     /// </summary>
-    internal bool FinishPrePull(
-        byte[]? slab, int count, bool readClosed, bool coreDrained, bool peerReset, long peerResetError, out bool consumed, out ReadOp? woken)
+    internal readonly struct PrePullFacts
     {
+        internal bool ReadClosed { get; init; }
+
+        internal bool CoreDrained { get; init; }
+
+        internal bool PeerReset { get; init; }
+
+        internal long PeerResetError { get; init; }
+    }
+
+    internal bool FinishPrePull(byte[]? slab, int count, PrePullFacts facts, out bool consumed, out ReadOp? woken)
+    {
+        bool readClosed = facts.ReadClosed;
+        bool coreDrained = facts.CoreDrained;
+        bool peerReset = facts.PeerReset;
+        long peerResetError = facts.PeerResetError;
         consumed = false;
         woken = null;
         lock (_readGate)

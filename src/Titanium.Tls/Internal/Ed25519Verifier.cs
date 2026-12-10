@@ -28,13 +28,24 @@ internal static class Ed25519Verifier
         Curve25519Field y = Curve25519Field.FromUInt64(4) * Curve25519Field.FromUInt64(5).Invert();
         Span<byte> encoded = stackalloc byte[PublicKeyLength];
         y.ToBytes(encoded);
-        if (!TryDecode(encoded, out Point basePoint))
+        BasePoint = DecodeBasePoint(encoded);
+    }
+
+    /// <summary>Decodes a candidate base point. A point that is not on the curve fails the type initializer's check.</summary>
+    internal static void EnsureDecodedBasePoint(ReadOnlySpan<byte> encoded) => _ = DecodeBasePoint(encoded);
+
+    private static Point DecodeBasePoint(ReadOnlySpan<byte> encoded)
+    {
+        if (!TryDecode(encoded, out Point point))
         {
-            throw new InvalidOperationException("The Ed25519 base point did not decode.");
+            ThrowRejectedBasePoint();
         }
 
-        BasePoint = basePoint;
+        return point;
     }
+
+    private static void ThrowRejectedBasePoint() =>
+        throw new InvalidOperationException("The Ed25519 base point did not decode.");
 
     internal static bool Verify(
         ReadOnlySpan<byte> publicKey,

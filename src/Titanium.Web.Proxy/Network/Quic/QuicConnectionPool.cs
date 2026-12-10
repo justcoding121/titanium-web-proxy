@@ -142,9 +142,21 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
             if (TryPick(entry, out var shared)) return shared;
 
             return await DialAsync(
-                entry, connectHost, effectiveSniHost, port, upStreamEndPoint, upStreamProxy, cacheKey,
-                remoteCertificateValidationCallback, cancellationToken, failFastHandshake, capabilityKey,
-                tlsMaterial);
+                new DialRequest
+                {
+                    Entry = entry,
+                    ConnectHost = connectHost,
+                    EffectiveSniHost = effectiveSniHost,
+                    Port = port,
+                    UpStreamEndPoint = upStreamEndPoint,
+                    UpStreamProxy = upStreamProxy,
+                    CacheKey = cacheKey,
+                    RemoteCertificateValidationCallback = remoteCertificateValidationCallback,
+                    FailFastHandshake = failFastHandshake,
+                    CapabilityKey = capabilityKey,
+                    TlsMaterial = tlsMaterial,
+                },
+                cancellationToken);
         }
         finally
         {
@@ -152,20 +164,44 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
         }
     }
 
-    private async ValueTask<QuicServerConnection> DialAsync(
-        OriginEntry entry,
-        string connectHost,
-        string effectiveSniHost,
-        int port,
-        IPEndPoint? upStreamEndPoint,
-        IExternalProxy? upStreamProxy,
-        string cacheKey,
-        RemoteCertificateValidationCallback? remoteCertificateValidationCallback,
-        CancellationToken cancellationToken,
-        bool failFastHandshake,
-        string? capabilityKey,
-        UpstreamTlsMaterial? tlsMaterial)
+    private readonly struct DialRequest
     {
+        internal OriginEntry Entry { get; init; }
+
+        internal string ConnectHost { get; init; }
+
+        internal string EffectiveSniHost { get; init; }
+
+        internal int Port { get; init; }
+
+        internal IPEndPoint? UpStreamEndPoint { get; init; }
+
+        internal IExternalProxy? UpStreamProxy { get; init; }
+
+        internal string CacheKey { get; init; }
+
+        internal RemoteCertificateValidationCallback? RemoteCertificateValidationCallback { get; init; }
+
+        internal bool FailFastHandshake { get; init; }
+
+        internal string? CapabilityKey { get; init; }
+
+        internal UpstreamTlsMaterial? TlsMaterial { get; init; }
+    }
+
+    private async ValueTask<QuicServerConnection> DialAsync(DialRequest request, CancellationToken cancellationToken)
+    {
+        OriginEntry entry = request.Entry;
+        string connectHost = request.ConnectHost;
+        string effectiveSniHost = request.EffectiveSniHost;
+        int port = request.Port;
+        IPEndPoint? upStreamEndPoint = request.UpStreamEndPoint;
+        IExternalProxy? upStreamProxy = request.UpStreamProxy;
+        string cacheKey = request.CacheKey;
+        RemoteCertificateValidationCallback? remoteCertificateValidationCallback = request.RemoteCertificateValidationCallback;
+        bool failFastHandshake = request.FailFastHandshake;
+        string? capabilityKey = request.CapabilityKey;
+        UpstreamTlsMaterial? tlsMaterial = request.TlsMaterial;
         QuicServerConnection? spare = null;
         QuicServerConnection? discard = null;
         try

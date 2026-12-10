@@ -131,7 +131,7 @@ internal sealed class TlsOutput
 
         if (_segmentCount == _segments.Length)
         {
-            throw new TlsProtocolViolation("The engine produced more datagram segments than the stub buffer holds.");
+            throw new InvalidOperationException("The engine produced more datagram segments than the stub buffer holds.");
         }
 
         _segments[_segmentCount++] = new TlsSegment { Level = level, Offset = start, Length = bytes.Length };
@@ -148,7 +148,7 @@ internal sealed class TlsOutput
     {
         if (length > MaxBytes)
         {
-            throw new TlsProtocolViolation("The engine produced more output than the stub buffer holds.");
+            throw new InvalidOperationException("The engine produced more output than the stub buffer holds.");
         }
 
         if (_bytes.Length >= length)
@@ -180,7 +180,7 @@ internal sealed class TlsOutput
     {
         if (_eventCount == _events.Length)
         {
-            throw new TlsProtocolViolation("The engine produced more events than the stub buffer holds.");
+            throw new InvalidOperationException("The engine produced more events than the stub buffer holds.");
         }
 
         _events[_eventCount++] = new TlsEvent { Kind = kind, Alert = alert };

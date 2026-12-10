@@ -1,6 +1,7 @@
 #pragma warning disable CA1416 // QuicException is the BCL name. This pool does not start the platform QUIC stack.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Quic;
 using System.Net.Http;
 using System.Threading;
@@ -77,13 +78,16 @@ internal sealed class Http3Pool : IDisposable
             try
             {
                 return await Http3Client.ExchangeAsync(
-                    entry.Connection,
-                    request,
-                    uri,
-                    () => ReleaseAsync(entry, flight),
-                    entry.Qpack,
-                    entry.Encoder,
-                    handler.AutomaticDecompression,
+                    new Http3Client.Http3Exchange
+                    {
+                        Connection = entry.Connection,
+                        Request = request,
+                        Uri = uri,
+                        Release = () => ReleaseAsync(entry, flight),
+                        Qpack = entry.Qpack,
+                        Encoder = entry.Encoder,
+                        Decompression = handler.AutomaticDecompression,
+                    },
                     cancellationToken).ConfigureAwait(false);
             }
             catch (QuicException ex) when (IsStreamLimit(ex) && retries++ < 1)
@@ -389,13 +393,7 @@ internal sealed class Http3Pool : IDisposable
 
     private void Remove(Entry entry)
     {
-        foreach (List<Entry> list in _byAuthority.Values)
-        {
-            if (list.Remove(entry))
-            {
-                return;
-            }
-        }
+        _ = _byAuthority.Values.Any(list => list.Remove(entry));
     }
 
     private static bool IsStreamLimit(QuicException exception) =>

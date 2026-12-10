@@ -95,7 +95,7 @@ public sealed class QuicLossTests
         int framed = QuicFrameWriter.Write(in ack, ranges, frame);
         using var send = QuicPacketProtector.FromInitial(ServerId, client: false);
         byte[] packet = new byte[1500];
-        int written = QuicPackets.SealLong(packet, QuicPacketKind.Initial, ClientId, ServerId, 0, frame.AsSpan(0, framed), send, 1200);
+        int written = QuicPackets.SealLong(packet, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(ClientId, ServerId, default), 0, frame.AsSpan(0, framed), send, 1200);
         Assert.IsTrue(written > 0);
         client.HandleDatagram(Now, packet.AsSpan(0, written), Path);
         Assert.IsTrue(client.IsClosed);
