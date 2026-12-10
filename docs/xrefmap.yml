@@ -5695,6 +5695,36 @@ references:
   commentId: F:Titanium.Web.Proxy.Http3.MacHttp3NativeMismatchKind.WrongArchitectureUnderRosetta
   fullName: Titanium.Web.Proxy.Http3.MacHttp3NativeMismatchKind.WrongArchitectureUnderRosetta
   nameWithType: MacHttp3NativeMismatchKind.WrongArchitectureUnderRosetta
+- uid: Titanium.Web.Proxy.LinuxTransportMode
+  name: LinuxTransportMode
+  href: api/Titanium.Web.Proxy.LinuxTransportMode.html
+  commentId: T:Titanium.Web.Proxy.LinuxTransportMode
+  fullName: Titanium.Web.Proxy.LinuxTransportMode
+  nameWithType: LinuxTransportMode
+- uid: Titanium.Web.Proxy.LinuxTransportMode.Auto
+  name: Auto
+  href: api/Titanium.Web.Proxy.LinuxTransportMode.html#Titanium_Web_Proxy_LinuxTransportMode_Auto
+  commentId: F:Titanium.Web.Proxy.LinuxTransportMode.Auto
+  fullName: Titanium.Web.Proxy.LinuxTransportMode.Auto
+  nameWithType: LinuxTransportMode.Auto
+- uid: Titanium.Web.Proxy.LinuxTransportMode.Epoll
+  name: Epoll
+  href: api/Titanium.Web.Proxy.LinuxTransportMode.html#Titanium_Web_Proxy_LinuxTransportMode_Epoll
+  commentId: F:Titanium.Web.Proxy.LinuxTransportMode.Epoll
+  fullName: Titanium.Web.Proxy.LinuxTransportMode.Epoll
+  nameWithType: LinuxTransportMode.Epoll
+- uid: Titanium.Web.Proxy.LinuxTransportMode.IoUring
+  name: IoUring
+  href: api/Titanium.Web.Proxy.LinuxTransportMode.html#Titanium_Web_Proxy_LinuxTransportMode_IoUring
+  commentId: F:Titanium.Web.Proxy.LinuxTransportMode.IoUring
+  fullName: Titanium.Web.Proxy.LinuxTransportMode.IoUring
+  nameWithType: LinuxTransportMode.IoUring
+- uid: Titanium.Web.Proxy.LinuxTransportMode.NetworkStream
+  name: NetworkStream
+  href: api/Titanium.Web.Proxy.LinuxTransportMode.html#Titanium_Web_Proxy_LinuxTransportMode_NetworkStream
+  commentId: F:Titanium.Web.Proxy.LinuxTransportMode.NetworkStream
+  fullName: Titanium.Web.Proxy.LinuxTransportMode.NetworkStream
+  nameWithType: LinuxTransportMode.NetworkStream
 - uid: Titanium.Web.Proxy.Logging
   name: Titanium.Web.Proxy.Logging
   href: api/Titanium.Web.Proxy.Logging.html
@@ -10439,6 +10469,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginHttp2ConnectionsPerAuthority
   nameWithType: ProxyResourceLimits.MaxOriginHttp2ConnectionsPerAuthority
+- uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+  name: MaxOriginQuicConnectionsPerAuthority
+  href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_MaxOriginQuicConnectionsPerAuthority
+  commentId: P:Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+  fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+  nameWithType: ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+- uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority*
+  name: MaxOriginQuicConnectionsPerAuthority
+  href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_MaxOriginQuicConnectionsPerAuthority_
+  commentId: Overload:Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
+  nameWithType: ProxyResourceLimits.MaxOriginQuicConnectionsPerAuthority
 - uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.MaxPeerInitiatedIncompleteStreamResets
   name: MaxPeerInitiatedIncompleteStreamResets
   href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_MaxPeerInitiatedIncompleteStreamResets
@@ -10648,6 +10691,31 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginHttp2ConnectionsPerAuthority
   nameWithType: ProxyResourceLimits.WithMaxOriginHttp2ConnectionsPerAuthority
+- uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(System.Int32)
+  name: WithMaxOriginQuicConnectionsPerAuthority(int)
+  href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_WithMaxOriginQuicConnectionsPerAuthority_System_Int32_
+  commentId: M:Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(System.Int32)
+  name.vb: WithMaxOriginQuicConnectionsPerAuthority(Integer)
+  fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int)
+  fullName.vb: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(Integer)
+  nameWithType: ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int)
+  nameWithType.vb: ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(Integer)
+- uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(System.Nullable{System.Int32},Titanium.Web.Proxy.Options.ProxyResourceLimits)
+  name: WithMaxOriginQuicConnectionsPerAuthority(int?, ProxyResourceLimits)
+  href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_WithMaxOriginQuicConnectionsPerAuthority_System_Nullable_System_Int32__Titanium_Web_Proxy_Options_ProxyResourceLimits_
+  commentId: M:Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(System.Nullable{System.Int32},Titanium.Web.Proxy.Options.ProxyResourceLimits)
+  name.vb: WithMaxOriginQuicConnectionsPerAuthority(Integer?, ProxyResourceLimits)
+  fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int?, Titanium.Web.Proxy.Options.ProxyResourceLimits)
+  fullName.vb: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(Integer?, Titanium.Web.Proxy.Options.ProxyResourceLimits)
+  nameWithType: ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(int?, ProxyResourceLimits)
+  nameWithType.vb: ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority(Integer?, ProxyResourceLimits)
+- uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority*
+  name: WithMaxOriginQuicConnectionsPerAuthority
+  href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_WithMaxOriginQuicConnectionsPerAuthority_
+  commentId: Overload:Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority
+  nameWithType: ProxyResourceLimits.WithMaxOriginQuicConnectionsPerAuthority
 - uid: Titanium.Web.Proxy.Options.ProxyResourceLimits.WithTrailerHeaderBounds(System.Int32,System.Int32)
   name: WithTrailerHeaderBounds(int, int)
   href: api/Titanium.Web.Proxy.Options.ProxyResourceLimits.html#Titanium_Web_Proxy_Options_ProxyResourceLimits_WithTrailerHeaderBounds_System_Int32_System_Int32_
@@ -11206,6 +11274,19 @@ references:
   commentId: E:Titanium.Web.Proxy.ProxyServer.AfterResponse
   fullName: Titanium.Web.Proxy.ProxyServer.AfterResponse
   nameWithType: ProxyServer.AfterResponse
+- uid: Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips
+  name: AllowManagedStackUnderFips
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_AllowManagedStackUnderFips
+  commentId: P:Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips
+  fullName: Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips
+  nameWithType: ProxyServer.AllowManagedStackUnderFips
+- uid: Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips*
+  name: AllowManagedStackUnderFips
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_AllowManagedStackUnderFips_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.AllowManagedStackUnderFips
+  nameWithType: ProxyServer.AllowManagedStackUnderFips
 - uid: Titanium.Web.Proxy.ProxyServer.ApplyLoggingConfiguration
   name: ApplyLoggingConfiguration()
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ApplyLoggingConfiguration
@@ -11379,6 +11460,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.ClientHeaderTimeoutSeconds
   nameWithType: ProxyServer.ClientHeaderTimeoutSeconds
+- uid: Titanium.Web.Proxy.ProxyServer.ClientNoDelay
+  name: ClientNoDelay
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ClientNoDelay
+  commentId: P:Titanium.Web.Proxy.ProxyServer.ClientNoDelay
+  fullName: Titanium.Web.Proxy.ProxyServer.ClientNoDelay
+  nameWithType: ProxyServer.ClientNoDelay
+- uid: Titanium.Web.Proxy.ProxyServer.ClientNoDelay*
+  name: ClientNoDelay
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ClientNoDelay_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.ClientNoDelay
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.ClientNoDelay
+  nameWithType: ProxyServer.ClientNoDelay
 - uid: Titanium.Web.Proxy.ProxyServer.CloseTcpListeners
   name: CloseTcpListeners()
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_CloseTcpListeners
@@ -11987,6 +12081,45 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.IgnoreServerCertificateErrors
   nameWithType: ProxyServer.IgnoreServerCertificateErrors
+- uid: Titanium.Web.Proxy.ProxyServer.IoUringBuffers
+  name: IoUringBuffers
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_IoUringBuffers
+  commentId: P:Titanium.Web.Proxy.ProxyServer.IoUringBuffers
+  fullName: Titanium.Web.Proxy.ProxyServer.IoUringBuffers
+  nameWithType: ProxyServer.IoUringBuffers
+- uid: Titanium.Web.Proxy.ProxyServer.IoUringBuffers*
+  name: IoUringBuffers
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_IoUringBuffers_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.IoUringBuffers
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.IoUringBuffers
+  nameWithType: ProxyServer.IoUringBuffers
+- uid: Titanium.Web.Proxy.ProxyServer.IoUringShards
+  name: IoUringShards
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_IoUringShards
+  commentId: P:Titanium.Web.Proxy.ProxyServer.IoUringShards
+  fullName: Titanium.Web.Proxy.ProxyServer.IoUringShards
+  nameWithType: ProxyServer.IoUringShards
+- uid: Titanium.Web.Proxy.ProxyServer.IoUringShards*
+  name: IoUringShards
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_IoUringShards_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.IoUringShards
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.IoUringShards
+  nameWithType: ProxyServer.IoUringShards
+- uid: Titanium.Web.Proxy.ProxyServer.LinuxTransport
+  name: LinuxTransport
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_LinuxTransport
+  commentId: P:Titanium.Web.Proxy.ProxyServer.LinuxTransport
+  fullName: Titanium.Web.Proxy.ProxyServer.LinuxTransport
+  nameWithType: ProxyServer.LinuxTransport
+- uid: Titanium.Web.Proxy.ProxyServer.LinuxTransport*
+  name: LinuxTransport
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_LinuxTransport_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.LinuxTransport
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.LinuxTransport
+  nameWithType: ProxyServer.LinuxTransport
 - uid: Titanium.Web.Proxy.ProxyServer.ListenerBackLog
   name: ListenerBackLog
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ListenerBackLog
@@ -12206,6 +12339,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.OriginHttpVersionPolicy
   nameWithType: ProxyServer.OriginHttpVersionPolicy
+- uid: Titanium.Web.Proxy.ProxyServer.OriginNoDelay
+  name: OriginNoDelay
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_OriginNoDelay
+  commentId: P:Titanium.Web.Proxy.ProxyServer.OriginNoDelay
+  fullName: Titanium.Web.Proxy.ProxyServer.OriginNoDelay
+  nameWithType: ProxyServer.OriginNoDelay
+- uid: Titanium.Web.Proxy.ProxyServer.OriginNoDelay*
+  name: OriginNoDelay
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_OriginNoDelay_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.OriginNoDelay
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.OriginNoDelay
+  nameWithType: ProxyServer.OriginNoDelay
 - uid: Titanium.Web.Proxy.ProxyServer.OverloadLevel
   name: OverloadLevel
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_OverloadLevel
@@ -12962,6 +13108,45 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.ProxyServer.UpstreamProxyConfigurationScript
   nameWithType: ProxyServer.UpstreamProxyConfigurationScript
+- uid: Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls
+  name: UseChromeFingerprintForManagedTls
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseChromeFingerprintForManagedTls
+  commentId: P:Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls
+  fullName: Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls
+  nameWithType: ProxyServer.UseChromeFingerprintForManagedTls
+- uid: Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls*
+  name: UseChromeFingerprintForManagedTls
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseChromeFingerprintForManagedTls_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.UseChromeFingerprintForManagedTls
+  nameWithType: ProxyServer.UseChromeFingerprintForManagedTls
+- uid: Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack
+  name: UseManagedQuicStack
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseManagedQuicStack
+  commentId: P:Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack
+  fullName: Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack
+  nameWithType: ProxyServer.UseManagedQuicStack
+- uid: Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack*
+  name: UseManagedQuicStack
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseManagedQuicStack_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.UseManagedQuicStack
+  nameWithType: ProxyServer.UseManagedQuicStack
+- uid: Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack
+  name: UseManagedTlsStack
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseManagedTlsStack
+  commentId: P:Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack
+  fullName: Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack
+  nameWithType: ProxyServer.UseManagedTlsStack
+- uid: Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack*
+  name: UseManagedTlsStack
+  href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseManagedTlsStack_
+  commentId: Overload:Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.ProxyServer.UseManagedTlsStack
+  nameWithType: ProxyServer.UseManagedTlsStack
 - uid: Titanium.Web.Proxy.ProxyServer.ViaHeaderPseudonym
   name: ViaHeaderPseudonym
   href: api/Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ViaHeaderPseudonym
