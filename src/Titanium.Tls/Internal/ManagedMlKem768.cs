@@ -121,11 +121,11 @@ internal sealed class ManagedMlKem768 : IMlKem768
         ReadOnlySpan<byte> expectedHash = decapsulationKey.Slice((K * PolyBytes12) + EncapsulationKeyLength, 32);
         Span<byte> hash = stackalloc byte[32];
         _keccak.Sha3_256(encryptionKey, hash);
-        // Both checks run. The hash and the modulus are properties of the public encapsulation
-        // key; failing either one aborts before the secret polynomial is touched.
-        bool hashMatches = CryptographicOperations.FixedTimeEquals(hash, expectedHash);
-        bool modulusOk = ModulusCheck(encryptionKey);
-        if (!hashMatches | !modulusOk)
+        // Both checks always run before the secret polynomial is touched. An int
+        // accumulator keeps that constant-time: boolean || would skip the modulus check.
+        int diff = CryptographicOperations.FixedTimeEquals(hash, expectedHash) ? 0 : 1;
+        diff |= ModulusCheck(encryptionKey) ? 0 : 1;
+        if (diff != 0)
         {
             CryptographicOperations.ZeroMemory(hash);
             return false;

@@ -6,16 +6,35 @@ namespace Titanium.Tls;
 
 internal sealed class TlsResumptionTicket
 {
-    internal TlsResumptionTicket(byte[] ticket, uint lifetimeSeconds, uint ageAdd, byte[] nonce, byte[] psk, ushort cipherSuite, long issuedUnixSeconds, uint maxEarlyData = 0)
+    internal readonly struct TicketMaterial
     {
-        Ticket = ticket;
-        LifetimeSeconds = lifetimeSeconds;
-        AgeAdd = ageAdd;
-        Nonce = nonce;
-        Psk = psk;
-        CipherSuite = cipherSuite;
-        IssuedUnixSeconds = issuedUnixSeconds;
-        MaxEarlyData = maxEarlyData;
+        internal byte[] Ticket { get; init; }
+
+        internal uint Lifetime { get; init; }
+
+        internal uint AgeAdd { get; init; }
+
+        internal byte[] Nonce { get; init; }
+
+        internal byte[] Psk { get; init; }
+
+        internal ushort Cipher { get; init; }
+
+        internal long IssuedUnixSeconds { get; init; }
+
+        internal uint MaxEarlyData { get; init; }
+    }
+
+    internal TlsResumptionTicket(TicketMaterial material)
+    {
+        Ticket = material.Ticket;
+        LifetimeSeconds = material.Lifetime;
+        AgeAdd = material.AgeAdd;
+        Nonce = material.Nonce;
+        Psk = material.Psk;
+        CipherSuite = material.Cipher;
+        IssuedUnixSeconds = material.IssuedUnixSeconds;
+        MaxEarlyData = material.MaxEarlyData;
     }
 
     internal byte[] Ticket { get; }

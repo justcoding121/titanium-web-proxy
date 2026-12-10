@@ -186,7 +186,7 @@ internal sealed class HandshakeReassembler
 
         if (bodyDestination.Length < declared)
         {
-            throw new TlsProtocolViolation("The destination is shorter than the handshake body.");
+            throw new InvalidOperationException("The destination is shorter than the handshake body.");
         }
 
         type = (HandshakeType)_buffer[0];

@@ -189,7 +189,7 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
             handle = socket.SafeHandle;
             handle.DangerousAddRef(ref added);
             IntPtr raw = socket.Handle;
-            for (int attempt = 0; ; attempt++)
+            for (int attempt = 0; attempt <= 4; attempt++)
             {
                 int fromLength = rawAddress.Length;
                 int result;
@@ -213,11 +213,13 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
                     return false;
                 }
 
-                if (error != Interrupted || attempt >= 4)
+                if (error != Interrupted)
                 {
                     return false;
                 }
             }
+
+            return false;
         }
         finally
         {
@@ -248,7 +250,7 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
             handle = socket.SafeHandle;
             handle.DangerousAddRef(ref added);
             IntPtr raw = socket.Handle;
-            for (int attempt = 0; ; attempt++)
+            for (int attempt = 0; attempt <= 4; attempt++)
             {
                 int result;
                 fixed (byte* payload = datagram)
@@ -270,11 +272,13 @@ internal static unsafe partial class WindowsUdp // NOSONAR S6640 -- recvfrom and
                     return false;
                 }
 
-                if (error != Interrupted || attempt >= 4)
+                if (error != Interrupted)
                 {
                     return false;
                 }
             }
+
+            return false;
         }
         finally
         {

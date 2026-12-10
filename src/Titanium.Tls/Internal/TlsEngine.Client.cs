@@ -74,7 +74,6 @@ internal sealed partial class TlsEngine
     private byte[]? _ticketIdentity;
     private int _ticketsStored;
     private uint _ticketAgeAdd;
-    private uint _ticketLifetime;
     private long _ticketIssued;
     private ushort _shareGroup = (ushort)NamedGroup.X25519;
     private ushort _generatedGroup;
@@ -704,7 +703,17 @@ internal sealed partial class TlsEngine
 
         var psk = new byte[HashLength];
         TlsKeySchedule.ResumptionPsk(_hash, _resumptionMaster.Span, nonce, psk);
-        _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(ticket.ToArray(), lifetime, ageAdd, nonce.ToArray(), psk, _selectedCipher, Now(), maxEarly));
+        _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(new TlsResumptionTicket.TicketMaterial
+        {
+            Ticket = ticket.ToArray(),
+            Lifetime = lifetime,
+            AgeAdd = ageAdd,
+            Nonce = nonce.ToArray(),
+            Psk = psk,
+            Cipher = _selectedCipher,
+            IssuedUnixSeconds = Now(),
+            MaxEarlyData = maxEarly,
+        }));
     }
 
     private bool ClientCertificateCanBeSigned()
@@ -951,11 +960,6 @@ internal sealed partial class TlsEngine
             profile.BuildClientHello(context, flight);
         }
         catch (InvalidOperationException)
-        {
-            Fail(output, AlertInternalError);
-            return;
-        }
-        catch (TlsProtocolViolation)
         {
             Fail(output, AlertInternalError);
             return;
@@ -1337,7 +1341,6 @@ internal sealed partial class TlsEngine
         _psk = (byte[])ticket.Psk.Clone();
         _ticketIdentity = (byte[])ticket.Ticket.Clone();
         _ticketAgeAdd = ticket.AgeAdd;
-        _ticketLifetime = ticket.LifetimeSeconds;
         _ticketIssued = ticket.IssuedUnixSeconds;
         _ticketMaxEarlyData = ticket.MaxEarlyData;
     }
@@ -1844,7 +1847,7 @@ internal sealed partial class TlsEngine
     {
         if (_offeredCount == _offered.Length)
         {
-            throw new TlsProtocolViolation("The ClientHello offers more extensions than the engine records.");
+            throw new InvalidOperationException("The ClientHello offers more extensions than the engine records.");
         }
 
         if (!WriteExtension(ref writer, type, body))

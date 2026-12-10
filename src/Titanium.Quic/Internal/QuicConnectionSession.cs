@@ -536,7 +536,14 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         long resetAt = count > 0 ? newOffset : offset;
         long peerResetError = 0;
         bool peerReset = readClosed && _core.TryGetPeerReset(streamId, resetAt, out peerResetError);
-        if (!stream.FinishPrePull(spare, count, readClosed, coreDrained, peerReset, peerResetError, out bool consumed, out ManagedQuicStream.ReadOp? woken))
+        var facts = new ManagedQuicStream.PrePullFacts
+        {
+            ReadClosed = readClosed,
+            CoreDrained = coreDrained,
+            PeerReset = peerReset,
+            PeerResetError = peerResetError,
+        };
+        if (!stream.FinishPrePull(spare, count, facts, out bool consumed, out ManagedQuicStream.ReadOp? woken))
         {
             return false;
         }
@@ -1660,7 +1667,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             {
                 if (error is SocketException socket && IsNoBuffer(socket))
                 {
-                    return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, count, more, flightHeld, high, attempt: 0);
+                    return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
                 }
 
                 ReturnDrainBuffers(buffer, slices, high);
@@ -1670,7 +1677,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
             if (!send.IsCompletedSuccessfully)
             {
-                ValueTask pending = SendPumpSlow(send, slices, buffer, count, more, flightHeld, high, attempt: 0);
+                ValueTask pending = SendPumpSlow(send, slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
                 if (!wait)
                 {
                     ObserveFlush(pending);
@@ -1686,7 +1693,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
             catch (SocketException socket) when (IsNoBuffer(socket))
             {
-                return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, count, more, flightHeld, high, attempt: 0);
+                return SendPumpSlow(ValueTask.FromException<int>(socket), slices, buffer, new PumpCursor { Count = count, More = more, FlightHeld = flightHeld, High = high });
             }
             catch (Exception sendError)
             {
@@ -1706,16 +1713,24 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
-    private async ValueTask SendPumpSlow(
-        ValueTask<int> send,
-        ReadOnlyMemory<byte>[] slices,
-        byte[]? buffer,
-        int count,
-        bool more,
-        bool flightHeld,
-        int high,
-        int attempt)
+    private readonly struct PumpCursor
     {
+        internal int Count { get; init; }
+
+        internal bool More { get; init; }
+
+        internal bool FlightHeld { get; init; }
+
+        internal int High { get; init; }
+    }
+
+    private async ValueTask SendPumpSlow(ValueTask<int> send, ReadOnlyMemory<byte>[] slices, byte[]? buffer, PumpCursor cursor)
+    {
+        int count = cursor.Count;
+        bool more = cursor.More;
+        bool flightHeld = cursor.FlightHeld;
+        int high = cursor.High;
+        int attempt = 0;
         ValueTask<int> pending = send;
         try
         {
@@ -2460,7 +2475,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     {
         // The flag and the core change together under the gate. A listener that still tracks this
         // session sees the flag instead of driving a core whose keys are gone.
-        List<ManagedQuicStream.ReadOp>? wakes = null;
+        List<ManagedQuicStream.ReadOp> wakes;
         TaskCompletionSource<bool>? flushIdle = null;
         lock (_gate)
         {
@@ -2494,12 +2509,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         flushIdle?.TrySetResult(true);
 
-        if (wakes is not null)
+        for (int i = 0; i < wakes.Count; i++)
         {
-            for (int i = 0; i < wakes.Count; i++)
-            {
-                wakes[i].Wake();
-            }
+            wakes[i].Wake();
         }
 
         _stop.Cancel();
@@ -2514,7 +2526,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal async Task StopAsync()
     {
-        _stop.Cancel();
+        await _stop.CancelAsync().ConfigureAwait(false);
         DisposeTransport();
         if (_loop is not null)
         {

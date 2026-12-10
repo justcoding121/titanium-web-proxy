@@ -74,11 +74,11 @@ public sealed class QuicConnectionCoreEdgeTests
     public void AmplificationMtuAndPacingStopAtTheBoundary()
     {
         var core = new QuicConnectionCore();
-        Assert.IsFalse(core.TryStageTransmit(Path, []));
-        Assert.IsFalse(core.TryStageTransmit(Path, new byte[65536]));
+        Assert.IsFalse(TransmitStage.Send(core, Path, []));
+        Assert.IsFalse(TransmitStage.Send(core, Path, new byte[65536]));
         core.HandleDatagram(Now, new byte[100], Path);
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[301]));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[300]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[301]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[300]));
         var buffer = new byte[65535];
         Assert.AreEqual(300, core.PollTransmit(Now, buffer, out PathInfo sent));
         Assert.AreEqual(Path, sent);
@@ -88,26 +88,26 @@ public sealed class QuicConnectionCoreEdgeTests
 
         core.MarkAddressValidated(Path);
         Assert.IsTrue(core.IsPathValidated(Path));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[800]));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[100]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[800]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100]));
         Assert.AreEqual(100, core.PollTransmit(Now, new byte[150], out _));
         Assert.AreEqual(0, core.PollTransmit(Now, new byte[150], out _));
         Assert.AreEqual(301, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(800, core.PollTransmit(Now, buffer, out _));
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1201]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1201]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1201], pmtu: true));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1201], pmtu: true));
         Assert.AreEqual(1201, core.PollTransmit(Now, buffer, out _));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[65535], pmtu: true));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[65535], pmtu: true));
         Assert.AreEqual(65535, core.PollTransmit(Now, buffer, out _));
 
         for (int i = 0; i < 9; i++)
         {
-            Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
         }
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[200], track: true, number: 9, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200], track: true, number: 9, payload: [1]));
         for (int i = 0; i < 10; i++)
         {
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
@@ -116,13 +116,13 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.AreEqual(11000L, core.BytesInFlight);
 
         // An exempt packet does not touch the window, so it goes out whether or not the window holds data.
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[50], track: true, exempt: true, number: 12, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[50], track: true, exempt: true, number: 12, payload: [1]));
         long flight = core.BytesInFlight;
         Assert.AreEqual(50, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, number: 11, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, number: 11, payload: [1]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
 
         // The congestion window is the only deadline now: a blocked data packet is retried when an acknowledgement arrives or
@@ -136,7 +136,7 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.AreEqual(Now + TimeSpan.FromMilliseconds(2997), core.NextTimeout());
 
         // A probe exists to get out while the window is closed.
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[100], track: true, probe: true, number: 13, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[100], track: true, probe: true, number: 13, payload: [1]));
         Assert.AreEqual(100, core.PollTransmit(Now, buffer, out _));
 
         var migrated = new PathInfo([10, 0, 0, 4], 9, [10, 0, 0, 5], 10);
@@ -149,7 +149,7 @@ public sealed class QuicConnectionCoreEdgeTests
         core.MarkAddressValidated(unseen);
         Assert.IsTrue(core.IsPathValidated(unseen));
         var missing = new PathInfo([9], 1, [8], 2);
-        Assert.IsTrue(core.TryStageTransmit(missing, new byte[20]));
+        Assert.IsTrue(TransmitStage.Send(core, missing, new byte[20]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
     }
 
@@ -163,22 +163,22 @@ public sealed class QuicConnectionCoreEdgeTests
         // Fill the initial window, then queue data that cannot go out yet.
         for (int i = 0; i < 9; i++)
         {
-            Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
         }
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 9, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 9, payload: [1]));
         for (int i = 0; i < 10; i++)
         {
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
         }
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: [1]));
         long flight = core.BytesInFlight;
 
         // The ACK-only packet carries the higher number and still leaves. Two peers that both hold
         // data behind a closed window open each other's window only through ACKs, so an ACK that
         // waited behind that data would stall both directions.
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[40], track: true, exempt: true, number: 11, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: 11, payload: [1]));
         Assert.AreEqual(40, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(flight, core.BytesInFlight);
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
@@ -211,7 +211,7 @@ public sealed class QuicConnectionCoreEdgeTests
         Assert.IsTrue(core.HandleTimeout(Now.AddHours(1)));
         Assert.IsTrue(core.IdleTimedOut);
         Assert.IsTrue(core.IsClosed);
-        Assert.IsTrue(core.TryStageTransmit(QuicConnectionSession.PathOf(local, remote), [1, 2, 3]));
+        Assert.IsTrue(TransmitStage.Send(core, QuicConnectionSession.PathOf(local, remote), [1, 2, 3]));
         Assert.AreEqual(0, core.PollTransmit(Now.AddHours(1), buffer, out _));
 
         var loss = new QuicConnectionCore();

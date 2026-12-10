@@ -51,7 +51,7 @@ public sealed class ClientHandshakeTests
         var cache = new MemoryTlsSessionCache();
         var psk = new byte[32];
         psk.AsSpan().Fill(0x22);
-        cache.Store("localhost", "tls", new TlsResumptionTicket([7], 60, 5, [0], psk, 0x1301, 100));
+        cache.Store("localhost", "tls", SessionTestFactory.Ticket([7], 60, 5, [0], psk, 0x1301, 100));
         using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = 101 };
         var output = new TlsOutput();
         client.Advance([], out _, output);
@@ -215,7 +215,7 @@ public sealed class ClientHandshakeTests
         byte[] identity = new byte[900];
         identity[0] = 0xAB;
         var cache = new MemoryTlsSessionCache();
-        cache.Store("localhost", "tls", new TlsResumptionTicket(identity, 60, 0, [0], new byte[32], 0x1301, 1_000));
+        cache.Store("localhost", "tls", SessionTestFactory.Ticket(identity, 60, 0, [0], new byte[32], 0x1301, 1_000));
         using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = 1_000 };
         var output = new TlsOutput();
         client.Advance([], out _, output);
@@ -228,7 +228,7 @@ public sealed class ClientHandshakeTests
     public void OversizedTicketIsDroppedInsteadOfCorruptingTheHello()
     {
         var cache = new MemoryTlsSessionCache();
-        cache.Store("localhost", "tls", new TlsResumptionTicket(new byte[3000], 60, 0, [0], new byte[32], 0x1301, 1_000));
+        cache.Store("localhost", "tls", SessionTestFactory.Ticket(new byte[3000], 60, 0, [0], new byte[32], 0x1301, 1_000));
         using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = 1_000 };
         var output = new TlsOutput();
         client.Advance([], out _, output);
@@ -244,7 +244,7 @@ public sealed class ClientHandshakeTests
         var cache = new MemoryTlsSessionCache();
         for (int i = 0; i < 1000; i++)
         {
-            cache.Store("localhost", "tls", new TlsResumptionTicket([(byte)i], 60, 0, [0], new byte[32], 0x1301, 1_000));
+            cache.Store("localhost", "tls", SessionTestFactory.Ticket([(byte)i], 60, 0, [0], new byte[32], 0x1301, 1_000));
         }
 
         Assert.AreEqual(1, cache.QueuedKeys);
@@ -330,7 +330,7 @@ public sealed class ClientHandshakeTests
         identity[0] = 0xAB;
         var psk = new byte[32];
         var cache = new MemoryTlsSessionCache();
-        cache.Store("localhost", "tls", new TlsResumptionTicket(identity, 60, 0x01020304, [0], psk, 0x1301, 1_000));
+        cache.Store("localhost", "tls", SessionTestFactory.Ticket(identity, 60, 0x01020304, [0], psk, 0x1301, 1_000));
         using var client = new TlsEngine(TlsRole.Client, serverName: "localhost", cache: cache) { UnixTimeSeconds = 1_000 };
         var output = new TlsOutput();
         client.Advance([], out _, output);
@@ -572,7 +572,7 @@ public sealed class ClientHandshakeTests
     public void ExpiredTicketIsNotOffered()
     {
         var cache = new MemoryTlsSessionCache();
-        cache.Store("", "tls", new TlsResumptionTicket([9, 9], 10, 1, [0], new byte[32], 0x1301, 100));
+        cache.Store("", "tls", SessionTestFactory.Ticket([9, 9], 10, 1, [0], new byte[32], 0x1301, 100));
         using var client = new TlsEngine(TlsRole.Client, cache: cache) { UnixTimeSeconds = 1000 };
         var output = new TlsOutput();
         client.Advance([], out _, output);
@@ -585,7 +585,7 @@ public sealed class ClientHandshakeTests
         var cache = new MemoryTlsSessionCache();
         var psk = new byte[32];
         psk.AsSpan().Fill(0x22);
-        cache.Store("localhost", "tls", new TlsResumptionTicket([7, 7, 7], 60, 5, [0, 1], psk, 0x1301, 100));
+        cache.Store("localhost", "tls", SessionTestFactory.Ticket([7, 7, 7], 60, 5, [0, 1], psk, 0x1301, 100));
         byte[] script = new byte[96];
         script.AsSpan().Fill(0x31);
         using var client = new TlsEngine(TlsRole.Client, entropy: new FixedEntropy(script), serverName: "localhost", cache: cache) { UnixTimeSeconds = 101 };

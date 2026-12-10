@@ -32,7 +32,7 @@ public sealed class QuicConnectionCoreTests
     {
         var core = new QuicConnectionCore();
         core.HandleDatagram(Now, Datagram([0x01], 50), Path);
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200]));
         var buffer = new byte[2048];
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(0L, core.BytesSent(Path));
@@ -43,7 +43,7 @@ public sealed class QuicConnectionCoreTests
         Assert.AreEqual(Path, sent);
         Assert.AreEqual(1200L, core.BytesSent(Path));
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
         Assert.AreEqual(1200L, core.BytesSent(Path));
 
@@ -59,8 +59,8 @@ public sealed class QuicConnectionCoreTests
         var core = new QuicConnectionCore();
         core.HandleDatagram(Now, Datagram([0x01], 50), Path);
         core.HandleDatagram(Now, Datagram([0x01], 200), other);
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[200]));
-        Assert.IsTrue(core.TryStageTransmit(other, new byte[200]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200]));
+        Assert.IsTrue(TransmitStage.Send(core, other, new byte[200]));
         var buffer = new byte[200];
         Assert.AreEqual(200, core.PollTransmit(Now, buffer, out PathInfo sent));
         Assert.AreEqual(other, sent);

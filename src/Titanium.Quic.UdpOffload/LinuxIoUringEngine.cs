@@ -219,7 +219,7 @@ internal static class LinuxIoUringEngine
 
         private readonly System.Threading.Lock _slabGate = new();
 
-        private readonly ManualResetEventSlim _ready = new(false);
+        private readonly ManualResetEventSlim _loopReady = new(false);
 
         private readonly int[] _slabFree = new int[SendSlots];
 
@@ -341,7 +341,7 @@ internal static class LinuxIoUringEngine
                 Name = _private ? "titanium-uring-private" : "titanium-uring-" + _index.ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
             _thread.Start();
-            _ready.Wait();
+            _loopReady.Wait();
             return _ring != null;
         }
 
@@ -428,7 +428,7 @@ internal static class LinuxIoUringEngine
                 _thread.Join();
             }
 
-            _ready.Dispose();
+            _loopReady.Dispose();
         }
 
         private void Run()
@@ -449,7 +449,7 @@ internal static class LinuxIoUringEngine
             }
             finally
             {
-                _ready.Set();
+                _loopReady.Set();
             }
 
             if (_ring == null)
@@ -853,7 +853,12 @@ internal static class LinuxIoUringEngine
         public int Read(Memory<byte> buffer, CancellationToken cancellationToken)
         {
             ValueTask<int> read = ReadAsync(buffer, cancellationToken);
-            return read.IsCompletedSuccessfully ? read.Result : read.AsTask().GetAwaiter().GetResult();
+            if (read.IsCompletedSuccessfully)
+            {
+                return read.Result;
+            }
+
+            return read.AsTask().GetAwaiter().GetResult();
         }
 
         public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)

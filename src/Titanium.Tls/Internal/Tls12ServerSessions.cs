@@ -11,16 +11,35 @@ namespace Titanium.Tls;
 /// </summary>
 internal sealed class Tls12ServerSession
 {
-    internal Tls12ServerSession(
-        byte[] master,
-        byte[] clientVerify,
-        byte[] serverVerify,
-        ushort cipher,
-        bool extendedMasterSecret,
-        string? alpn,
-        string thumbprint,
-        long expiresUnixSeconds)
+    internal readonly struct Tls12SessionParts
     {
+        internal byte[] Master { get; init; }
+
+        internal byte[] ClientVerify { get; init; }
+
+        internal byte[] ServerVerify { get; init; }
+
+        internal ushort Cipher { get; init; }
+
+        internal bool ExtendedMasterSecret { get; init; }
+
+        internal string? Alpn { get; init; }
+
+        internal required string Thumbprint { get; init; }
+
+        internal long ExpiresUnixSeconds { get; init; }
+    }
+
+    internal Tls12ServerSession(Tls12SessionParts parts)
+    {
+        byte[] master = parts.Master;
+        byte[] clientVerify = parts.ClientVerify;
+        byte[] serverVerify = parts.ServerVerify;
+        ushort cipher = parts.Cipher;
+        bool extendedMasterSecret = parts.ExtendedMasterSecret;
+        string? alpn = parts.Alpn;
+        string thumbprint = parts.Thumbprint;
+        long expiresUnixSeconds = parts.ExpiresUnixSeconds;
         Master = master;
         ClientVerify = clientVerify;
         ServerVerify = serverVerify;
@@ -71,21 +90,26 @@ internal static class Tls12ServerSessions
 
     private static readonly System.Threading.Lock Gate = new();
 
+    internal readonly struct Tls12Copied
+    {
+        internal ushort Cipher { get; init; }
+
+        internal bool ExtendedMasterSecret { get; init; }
+
+        internal string? Alpn { get; init; }
+
+        internal string Thumbprint { get; init; }
+    }
+
     internal static bool TryCopy(
         ReadOnlySpan<byte> id,
         long nowUnixSeconds,
         Span<byte> master,
         Span<byte> clientVerify,
         Span<byte> serverVerify,
-        out ushort cipher,
-        out bool extendedMasterSecret,
-        out string? alpn,
-        out string thumbprint)
+        out Tls12Copied copied)
     {
-        cipher = 0;
-        extendedMasterSecret = false;
-        alpn = null;
-        thumbprint = string.Empty;
+        copied = default;
         if (master.Length != 48 || clientVerify.Length != 12 || serverVerify.Length != 12
             || !Tls12SessionId.TryRead(id, out Tls12SessionId key))
         {
@@ -109,10 +133,13 @@ internal static class Tls12ServerSessions
             stored.Master.AsSpan().CopyTo(master);
             stored.ClientVerify.AsSpan().CopyTo(clientVerify);
             stored.ServerVerify.AsSpan().CopyTo(serverVerify);
-            cipher = stored.Cipher;
-            extendedMasterSecret = stored.ExtendedMasterSecret;
-            alpn = stored.Alpn;
-            thumbprint = stored.Thumbprint;
+            copied = new Tls12Copied
+            {
+                Cipher = stored.Cipher,
+                ExtendedMasterSecret = stored.ExtendedMasterSecret,
+                Alpn = stored.Alpn,
+                Thumbprint = stored.Thumbprint,
+            };
             return true;
         }
     }

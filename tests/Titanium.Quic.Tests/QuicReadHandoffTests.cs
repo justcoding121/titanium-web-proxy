@@ -432,7 +432,7 @@ public sealed class QuicReadHandoffTests
         byte[] slab1 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab1[0] = 0xA1;
         slab1[1] = 0xB2;
-        Assert.IsTrue(stream.FinishPrePull(slab1, count: 2, readClosed: false, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed1, out ManagedQuicStream.ReadOp? woken1));
+        Assert.IsTrue(stream.FinishPrePull(slab1, 2, new ManagedQuicStream.PrePullFacts { CoreDrained = true }, out bool consumed1, out ManagedQuicStream.ReadOp? woken1));
         Assert.IsTrue(consumed1);
         Assert.IsNotNull(woken1);
         stream.AdvanceReadOffset(2);
@@ -458,7 +458,7 @@ public sealed class QuicReadHandoffTests
 
             byte[] slab2 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
             slab2[0] = 0xC3;
-            Assert.IsTrue(stream.FinishPrePull(slab2, count: 1, readClosed: true, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
+            Assert.IsTrue(stream.FinishPrePull(slab2, 1, new ManagedQuicStream.PrePullFacts { ReadClosed = true, CoreDrained = true }, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
             Assert.IsTrue(consumed2);
             Assert.IsNotNull(woken2);
             stream.AdvanceReadOffset(3);
@@ -490,7 +490,7 @@ public sealed class QuicReadHandoffTests
         ValueTask<int> firstRead = stream.ReadAsync(firstBuf, CancellationToken.None);
         byte[] slab1 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab1[0] = 0x10;
-        Assert.IsTrue(stream.FinishPrePull(slab1, count: 1, readClosed: false, coreDrained: true, peerReset: false, peerResetError: 0, out _, out ManagedQuicStream.ReadOp? woken1));
+        Assert.IsTrue(stream.FinishPrePull(slab1, 1, new ManagedQuicStream.PrePullFacts { CoreDrained = true }, out _, out ManagedQuicStream.ReadOp? woken1));
         stream.AdvanceReadOffset(1);
         woken1!.Wake();
         Assert.AreEqual(1, await firstRead);
@@ -501,7 +501,7 @@ public sealed class QuicReadHandoffTests
         byte[] slab2 = ArrayPool<byte>.Shared.Rent(ManagedQuicStream.ReadAheadBytes);
         slab2[0] = 0x20;
         slab2[1] = 0x30;
-        Assert.IsTrue(stream.FinishPrePull(slab2, count: 2, readClosed: true, coreDrained: true, peerReset: false, peerResetError: 0, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
+        Assert.IsTrue(stream.FinishPrePull(slab2, 2, new ManagedQuicStream.PrePullFacts { ReadClosed = true, CoreDrained = true }, out bool consumed2, out ManagedQuicStream.ReadOp? woken2));
         Assert.IsTrue(consumed2);
         Assert.IsNull(woken2, "no read was parked, so FinishPrePull stages the slab without waking a ReadOp");
         stream.AdvanceReadOffset(3);

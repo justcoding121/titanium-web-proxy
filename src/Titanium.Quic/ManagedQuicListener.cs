@@ -204,7 +204,7 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <returns>A task that completes when the socket is closed.</returns>
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel();
+        await _stop.CancelAsync().ConfigureAwait(false);
         _transport.Dispose();
         try
         {

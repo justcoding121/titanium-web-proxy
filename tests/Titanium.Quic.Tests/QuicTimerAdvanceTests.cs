@@ -23,7 +23,7 @@ public sealed class QuicTimerAdvanceTests
         core.MarkAddressValidated(Path);
         for (ulong number = 0; number < 2; number++)
         {
-            Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, QuicPacketKind.OneRtt, number, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, QuicPacketKind.OneRtt, number, payload: [1]));
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
         }
 
@@ -41,7 +41,7 @@ public sealed class QuicTimerAdvanceTests
         var core = new QuicConnectionCore();
         var buffer = new byte[2048];
         core.MarkAddressValidated(Path);
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, QuicPacketKind.OneRtt, number: 0, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, QuicPacketKind.OneRtt, number: 0, payload: [1]));
         Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
         DateTimeOffset due = core.NextTimeout() ?? throw new AssertFailedException("The probe timer was not armed.");
         AssertAdvances(core, due);
@@ -92,17 +92,17 @@ public sealed class QuicTimerAdvanceTests
         core.MarkAddressValidated(Path);
         for (int i = 0; i < 9; i++)
         {
-            Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
         }
 
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[200], track: true, number: 9, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[200], track: true, number: 9, payload: [1]));
         for (int i = 0; i < 10; i++)
         {
             Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
         }
 
         // The window is full. Data stays staged until an ACK opens it, so only the pacing deadline remains.
-        Assert.IsTrue(core.TryStageTransmit(Path, new byte[1200], track: true, number: 10, payload: [1]));
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: 10, payload: [1]));
         Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _));
         DateTimeOffset due = core.NextTimeout() ?? throw new AssertFailedException("The pacing deadline was not armed.");
         AssertAdvances(core, due);

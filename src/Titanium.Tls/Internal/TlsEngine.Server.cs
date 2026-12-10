@@ -866,7 +866,17 @@ internal sealed partial class TlsEngine
         var psk = new byte[TlsHkdf.HashLength(hash)];
         TlsKeySchedule.ResumptionPsk(hash, _resumptionMaster!.Span, nonce, psk);
         uint maxEarly = EnableEarlyData && EarlyDataReplay is not null && FingerprintProfile is null ? (uint)TlsEarlyData.MaxEarlyDataSize : 0;
-        byte[] plain = WriteTicket(_selectedCipher, psk, _clientHelloInfo?.ServerName, _selectedAlpn, Now(), DefaultTicketLifetime, SHA256.HashData(_selection!.Certificate.RawData), maxEarly);
+        byte[] plain = WriteTicket(new TicketPlain
+        {
+            Cipher = _selectedCipher,
+            Psk = psk,
+            ServerName = _clientHelloInfo?.ServerName,
+            Alpn = _selectedAlpn,
+            Issued = Now(),
+            Lifetime = DefaultTicketLifetime,
+            LeafHash = SHA256.HashData(_selection!.Certificate.RawData),
+            MaxEarlyData = maxEarly,
+        });
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(psk);
         byte[] identity = _selection.Tickets!.Protect(plain);
@@ -980,11 +990,12 @@ internal sealed partial class TlsEngine
 
         if (ours is not null)
         {
-            foreach (string protocol in ours)
+            for (int i = 0; i < ours.Length; i++)
             {
-                foreach (string offered in theirs)
+                string protocol = ours[i];
+                for (int j = 0; j < theirs.Length; j++)
                 {
-                    if (string.Equals(protocol, offered, StringComparison.Ordinal))
+                    if (string.Equals(protocol, theirs[j], StringComparison.Ordinal))
                     {
                         _selectedAlpn = protocol;
                         return true;
@@ -1691,8 +1702,35 @@ internal sealed partial class TlsEngine
         return message;
     }
 
-    private static byte[] WriteTicket(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash, uint maxEarly)
+    private readonly struct TicketPlain
     {
+        internal ushort Cipher { get; init; }
+
+        internal byte[] Psk { get; init; }
+
+        internal string? ServerName { get; init; }
+
+        internal string? Alpn { get; init; }
+
+        internal long Issued { get; init; }
+
+        internal uint Lifetime { get; init; }
+
+        internal byte[] LeafHash { get; init; }
+
+        internal uint MaxEarlyData { get; init; }
+    }
+
+    private static byte[] WriteTicket(TicketPlain fields)
+    {
+        ushort cipher = fields.Cipher;
+        byte[] psk = fields.Psk;
+        string? serverName = fields.ServerName;
+        string? alpn = fields.Alpn;
+        long issued = fields.Issued;
+        uint lifetime = fields.Lifetime;
+        byte[] leafHash = fields.LeafHash;
+        uint maxEarly = fields.MaxEarlyData;
         byte[] name = System.Text.Encoding.ASCII.GetBytes(serverName ?? string.Empty);
         byte[] protocol = System.Text.Encoding.ASCII.GetBytes(alpn ?? string.Empty);
         var plain = new byte[2 + 1 + psk.Length + 2 + name.Length + 1 + protocol.Length + 8 + 4 + 32 + (maxEarly == 0 ? 0 : 4)];
@@ -1765,7 +1803,17 @@ internal sealed partial class TlsEngine
             issued = (issued << 8) | part;
         }
 
-        ticket = new TicketView(cipher, psk.ToArray(), name.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(name), alpn.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(alpn), issued, lifetime, leaf.ToArray(), maxEarly);
+        ticket = new TicketView(new TicketView.TicketFields
+        {
+            Cipher = cipher,
+            Psk = psk.ToArray(),
+            ServerName = name.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(name),
+            Alpn = alpn.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(alpn),
+            Issued = issued,
+            Lifetime = lifetime,
+            LeafHash = leaf.ToArray(),
+            MaxEarlyData = maxEarly,
+        });
         return true;
     }
 
@@ -1806,8 +1854,35 @@ internal sealed partial class TlsEngine
 
     private readonly struct TicketView
     {
-        internal TicketView(ushort cipher, byte[] psk, string? serverName, string? alpn, long issued, uint lifetime, byte[] leafHash, uint maxEarlyData = 0)
-        {
+    internal readonly struct TicketFields
+    {
+        internal ushort Cipher { get; init; }
+
+        internal byte[] Psk { get; init; }
+
+        internal string? ServerName { get; init; }
+
+        internal string? Alpn { get; init; }
+
+        internal long Issued { get; init; }
+
+        internal uint Lifetime { get; init; }
+
+        internal byte[] LeafHash { get; init; }
+
+        internal uint MaxEarlyData { get; init; }
+    }
+
+    internal TicketView(TicketFields fields)
+    {
+        ushort cipher = fields.Cipher;
+        byte[] psk = fields.Psk;
+        string? serverName = fields.ServerName;
+        string? alpn = fields.Alpn;
+        long issued = fields.Issued;
+        uint lifetime = fields.Lifetime;
+        byte[] leafHash = fields.LeafHash;
+        uint maxEarlyData = fields.MaxEarlyData;
             Cipher = cipher;
             Psk = psk;
             ServerName = serverName;

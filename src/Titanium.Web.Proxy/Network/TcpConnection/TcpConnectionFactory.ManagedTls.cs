@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -149,9 +150,10 @@ internal partial class TcpConnectionFactory
 
             if (current is AggregateException aggregate)
             {
-                foreach (Exception inner in aggregate.InnerExceptions)
+                ReadOnlyCollection<Exception> inners = aggregate.InnerExceptions;
+                for (int i = 0; i < inners.Count; i++)
                 {
-                    if (IsCertificateFailure(inner))
+                    if (IsCertificateFailure(inners[i]))
                     {
                         return true;
                     }
@@ -191,9 +193,10 @@ internal partial class TcpConnectionFactory
 
             if (current is AggregateException aggregate)
             {
-                foreach (Exception inner in aggregate.InnerExceptions)
+                ReadOnlyCollection<Exception> inners = aggregate.InnerExceptions;
+                for (int i = 0; i < inners.Count; i++)
                 {
-                    if (ContainsCipherSignal(inner))
+                    if (ContainsCipherSignal(inners[i]))
                     {
                         return true;
                     }
@@ -204,17 +207,31 @@ internal partial class TcpConnectionFactory
         return false;
     }
 
+    private readonly struct ManagedClientHello
+    {
+        internal string RemoteHostName { get; init; }
+
+        internal int RemotePort { get; init; }
+
+        internal List<SslApplicationProtocol>? ApplicationProtocols { get; init; }
+
+        internal SslProtocols EnabledSslProtocols { get; init; }
+
+        internal UpstreamConnectionTiming? Timing { get; init; }
+    }
+
     private static async Task<(SslApplicationProtocol Protocol, bool UsedClientCertificate)> AuthenticateManagedClientAsync(
         ProxyServer proxyServer,
         TlsStream managed,
         SessionEventArgsBase? sessionArgs,
-        string remoteHostName,
-        int remotePort,
-        List<SslApplicationProtocol>? applicationProtocols,
-        SslProtocols enabledSslProtocols,
-        UpstreamConnectionTiming? timing,
+        ManagedClientHello hello,
         CancellationToken cancellationToken)
     {
+        string remoteHostName = hello.RemoteHostName;
+        int remotePort = hello.RemotePort;
+        List<SslApplicationProtocol>? applicationProtocols = hello.ApplicationProtocols;
+        SslProtocols enabledSslProtocols = hello.EnabledSslProtocols;
+        UpstreamConnectionTiming? timing = hello.Timing;
         var usedClientCertificate = false;
         var options = new SslClientAuthenticationOptions
         {

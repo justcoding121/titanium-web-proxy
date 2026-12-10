@@ -226,7 +226,7 @@ internal static class TemplateGuard
     {
         if (failed)
         {
-            throw new TlsProtocolViolation($"The template marks {kind} 0x{value:x4} implemented, and the engine cannot select it.");
+            throw new InvalidOperationException($"The template marks {kind} 0x{value:x4} implemented, and the engine cannot select it.");
         }
     }
 }

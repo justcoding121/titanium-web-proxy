@@ -385,8 +385,8 @@ public sealed class Tls12CryptoAndRecordTests
         using var write = TlsRecordProtector.CreateTls12(suite, Pattern(keyLength, 1), Pattern(ivLength, 2));
         using var read = TlsRecordProtector.CreateTls12(suite, Pattern(keyLength, 1), Pattern(ivLength, 2));
         byte[] huge = new byte[TlsRecordProtector.MaxPlaintext + 1];
-        TlsRecordException overflow = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
-        Assert.AreEqual(TlsRecordAlert.RecordOverflow, overflow.Alert);
+        InvalidOperationException overflow = Assert.ThrowsExactly<InvalidOperationException>(() => write.Protect(23, huge, new byte[huge.Length + 64]));
+        Assert.AreEqual(nameof(TlsRecordAlert.RecordOverflow), overflow.Message);
         Assert.AreEqual(0UL, write.Sequence);
 
         int plainLength = TlsRecordProtector.MaxPlaintext + 1;
@@ -419,8 +419,8 @@ public sealed class Tls12CryptoAndRecordTests
         RecordResult opened = read.TryUnprotect(record.AsSpan(0, written));
         Assert.IsTrue(opened.Success);
         Assert.AreEqual(ulong.MaxValue, read.Sequence);
-        TlsRecordException protect = Assert.ThrowsExactly<TlsRecordException>(() => write.Protect(23, plain, record));
-        Assert.AreEqual(TlsRecordAlert.RecordOverflow, protect.Alert);
+        InvalidOperationException protect = Assert.ThrowsExactly<InvalidOperationException>(() => write.Protect(23, plain, record));
+        Assert.AreEqual(nameof(TlsRecordAlert.RecordOverflow), protect.Message);
         Assert.AreEqual(ulong.MaxValue, write.Sequence);
         RecordResult blocked = read.TryUnprotect(record.AsSpan(0, written));
         Assert.IsFalse(blocked.Success);

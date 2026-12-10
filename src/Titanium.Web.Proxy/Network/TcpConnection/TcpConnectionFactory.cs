@@ -965,17 +965,18 @@ internal partial class TcpConnectionFactory : IDisposable
         var legacyCipherFallback = false;
         var enabledSslProtocols = sslProtocol;
 
-        // Populated once (if enabled) and shared across a TLS-downgrade retry (see the `goto retry;` below,
-        // which re-runs DNS/TCP-connect from scratch): every Mark* call just overwrites with the current
-        // instant, so the final values always reflect the attempt that actually succeeded.
+        // Populated once (if enabled) and shared across a TLS-downgrade retry, which re-runs DNS and
+        // TCP connect from scratch: every Mark* call just overwrites with the current instant, so the
+        // final values always reflect the attempt that actually succeeded.
         var timing = proxyServer.EnableRequestTimingCapture ? new UpstreamConnectionTiming(DateTime.UtcNow) : null;
         IPEndPoint? boundEndPoint = null;
 
-        // Capture before the retry label: nullable flow analysis treats sessionArgs as maybe-null
-        // across goto retry combined with later sessionArgs?. / sessionArgs != null checks.
+        // Captured before the retry loop: nullable flow analysis treats sessionArgs as maybe-null
+        // across a restarted attempt combined with later sessionArgs?. / sessionArgs != null checks.
         var sessionHttpClient = sessionArgs.HttpClient;
 
-        retry:
+        while (true)
+        {
         try
         {
             var socks = externalProxy != null && externalProxy.ProxyType != ExternalProxyType.Http;
@@ -1229,6 +1230,7 @@ internal partial class TcpConnectionFactory : IDisposable
             // and a fast failure (e.g. immediate ECONNREFUSED) advances to the next address immediately
             // rather than waiting out the rest of the stagger delay.
             Exception? lastException = null;
+            var winner = false;
             using (var raceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 var inFlight =
@@ -1289,7 +1291,8 @@ internal partial class TcpConnectionFactory : IDisposable
                             boundEndPoint = attempt.Bound;
                             await raceCts.CancelAsync();
                             AbandonLosingAttempts(inFlight);
-                            goto raceDecided; // NOSONAR S907 -- Exits both nested Happy Eyeballs loops after selecting a winner.
+                            winner = true;
+                            break;
                         }
 
                         if (attempt.Error != null)
@@ -1303,12 +1306,19 @@ internal partial class TcpConnectionFactory : IDisposable
 
                         if (timing != null) timing.FailedAddressAttempts++;
                     }
+
+                    if (winner)
+                    {
+                        break;
+                    }
                 }
 
-                await raceCts.CancelAsync();
+                if (!winner)
+                {
+                    await raceCts.CancelAsync();
+                }
             }
 
-            raceDecided:
             if (tcpServerSocket == null)
             {
                 if (sessionArgs != null && proxyServer.CustomUpStreamProxyFailureFunc != null)
@@ -1400,8 +1410,16 @@ internal partial class TcpConnectionFactory : IDisposable
                             var managed = proxyServer.CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
                             stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
                             (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
-                                proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
-                                enabledSslProtocols, timing, cancellationToken);
+                                proxyServer, managed, sessionArgs,
+                                new ManagedClientHello
+                                {
+                                    RemoteHostName = remoteHostName,
+                                    RemotePort = remotePort,
+                                    ApplicationProtocols = applicationProtocols,
+                                    EnabledSslProtocols = enabledSslProtocols,
+                                    Timing = timing,
+                                },
+                                cancellationToken);
                             usedClientCertificate |= usedManagedCertificate;
                         }
                         catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1412,7 +1430,7 @@ internal partial class TcpConnectionFactory : IDisposable
                             stream = null;
                             tcpServerSocket = null;
                             legacyCipherFallback = true;
-                            goto retry;
+                            continue;
                         }
                     }
                     else
@@ -1459,8 +1477,16 @@ internal partial class TcpConnectionFactory : IDisposable
                         var managed = proxyServer.CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
                         stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
                         (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
-                            proxyServer, managed, sessionArgs, remoteHostName, remotePort, applicationProtocols,
-                            enabledSslProtocols, timing, cancellationToken);
+                            proxyServer, managed, sessionArgs,
+                            new ManagedClientHello
+                            {
+                                RemoteHostName = remoteHostName,
+                                RemotePort = remotePort,
+                                ApplicationProtocols = applicationProtocols,
+                                EnabledSslProtocols = enabledSslProtocols,
+                                Timing = timing,
+                            },
+                            cancellationToken);
                         usedClientCertificate |= usedManagedCertificate;
                     }
                     catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1471,7 +1497,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         stream = null;
                         tcpServerSocket = null;
                         legacyCipherFallback = true;
-                        goto retry;
+                        continue;
                     }
                 }
                 else
@@ -1533,7 +1559,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
             retry = false;
             ProxyMetrics.PoolDowngraded();
-            goto retry; // NOSONAR S907 -- TLS compatibility fallback must restart the complete connection attempt.
+            continue;
         }
         catch (AuthenticationException ex) when (ex.HResult == unchecked((int)0x80131501) && retry &&
                                                  enabledSslProtocols >= SslProtocols.Tls11 && // NOSONAR S4423 - legacy fallback gate
@@ -1557,7 +1583,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
             retry = false;
             ProxyMetrics.PoolDowngraded();
-            goto retry; // NOSONAR S907 -- TLS compatibility fallback must restart the complete connection attempt.
+            continue;
         }
         catch (AuthenticationException ex) when (AlpnNegotiation.IsAlpnNegotiationFailure(ex))
         {
@@ -1580,6 +1606,9 @@ internal partial class TcpConnectionFactory : IDisposable
             if (isHttps)
                 proxyServer.TryRecordDecryptFailure(remoteHostName, ex);
             throw;
+        }
+
+            break;
         }
 
         timing?.MarkEstablished();

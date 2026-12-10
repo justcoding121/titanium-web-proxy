@@ -94,6 +94,8 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
 
     private ManualResetValueTaskSourceCore<bool> _core;
 
+    private ValueTask<UdpReceived> _pending;
+
     private ValueTaskAwaiter<UdpReceived> _awaiter;
 
     private CancellationToken _waitToken;
@@ -186,7 +188,25 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         Volatile.Write(ref _watching, 0);
         Volatile.Write(ref _dataReady, 0);
         Interlocked.Increment(ref _liveGeneration);
-        return _awaiter.GetResult();
+        // Ready is published by the completion callback before this runs. One branch consumes the task.
+        // A faulted receive throws, which is how the loop observes the socket error.
+        ValueTask<UdpReceived> pending = _pending;
+        if (!pending.IsCompleted)
+        {
+            throw new InvalidOperationException("The receive is not complete.");
+        }
+
+        return Consume(pending);
+    }
+
+    private static UdpReceived Consume(ValueTask<UdpReceived> pending)
+    {
+        if (pending.IsCompletedSuccessfully)
+        {
+            return pending.Result;
+        }
+
+        return pending.AsTask().GetAwaiter().GetResult();
     }
 
     public void Dispose()
@@ -200,7 +220,8 @@ internal sealed class QuicReceiveRace : IValueTaskSource<bool>, IDisposable
         Hook hook = (Interlocked.Increment(ref _hookToggle) & 1) == 0 ? _hookA : _hookB;
         int generation = Interlocked.Increment(ref _liveGeneration);
         Volatile.Write(ref hook.Generation, generation);
-        _awaiter = receive.GetAwaiter();
+        _pending = receive;
+        _awaiter = _pending.GetAwaiter();
         Volatile.Write(ref _watching, 1);
         // Always hook. A completed awaiter runs the callback before this returns, after its result was published.
         // Skipping the hook and reading IsCompleted lets the loop call GetResult while SetResult is still on the other thread.

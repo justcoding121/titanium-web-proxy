@@ -100,6 +100,9 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private readonly Socket _socket;
 
+    // Set before the socket is disposed so a send that races the close can see it without catching NullReferenceException.
+    private int _closed;
+
     private const int RemoteCacheSize = 8;
 
     private readonly Stack<SocketAddress> _addresses = new();
@@ -218,6 +221,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     [ThreadStatic]
     private static byte[]? t_sendRaw;
+
+    private static byte[] SendScratch() => t_sendRaw ??= GC.AllocateUninitializedArray<byte>(WindowsUdp.SockAddrLengthV6);
 
     // Windows IPv4 cut send. A run of equal-sized datagrams goes out as one send (UDP_SEND_MSG_SIZE). IPv6 does not take it.
     private readonly bool _windowsSend;
@@ -486,9 +491,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return SendPortableAsync(datagram, destination, cancellationToken);
         }
 
+        Socket socket = _socket;
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            return new ValueTask<int>(0);
+        }
+
         try
         {
-            int sent = _socket.SendTo(datagram.Span, SocketFlags.None, destination);
+            int sent = socket.SendTo(datagram.Span, SocketFlags.None, destination);
             return new ValueTask<int>(sent);
         }
         catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
@@ -499,7 +510,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         {
             return new ValueTask<int>(0);
         }
-        catch (NullReferenceException)
+        catch (Exception e) when (CloseRaced(e))
         {
             return new ValueTask<int>(0);
         }
@@ -516,7 +527,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return cached;
         }
 
-        byte[] scratch = t_sendRaw ??= GC.AllocateUninitializedArray<byte>(WindowsUdp.SockAddrLengthV6);
+        byte[] scratch = SendScratch();
         int length = WindowsUdp.WriteSockAddr(scratch, destination);
         if (length == 0)
         {
@@ -568,7 +579,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // is not on the steady path. The piece size is cleared first so this datagram goes out whole.
     private async ValueTask<int> SendSerializedAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
     {
-        if (!_send.Wait(0, cancellationToken))
+        if (!await _send.WaitAsync(0, cancellationToken).ConfigureAwait(false))
         {
             await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -595,16 +606,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             QuicPathCounters.Send(1);
         }
 
+        Socket socket = _socket;
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            return new ValueTask<int>(0);
+        }
+
         ValueTask<int> pending;
         try
         {
-            pending = _socket.SendToAsync(datagram, SocketFlags.None, destination, cancellationToken);
+            pending = socket.SendToAsync(datagram, SocketFlags.None, destination, cancellationToken);
         }
         catch (SocketException e) when (IsRefusedProbe(datagram.Length, e))
         {
             return new ValueTask<int>(0);
         }
-        catch (NullReferenceException)
+        catch (Exception e) when (CloseRaced(e))
         {
             return new ValueTask<int>(0);
         }
@@ -634,7 +651,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             // loss detection returns the size to the confirmed one.
             return 0;
         }
-        catch (NullReferenceException)
+        catch (Exception e) when (CloseRaced(e))
         {
             // A close that overlaps this send clears the socket handle inside the operation.
             return 0;
@@ -779,7 +796,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             release = false;
             return SendBatchWindowsTailAsync(datagrams, destination, held: true, index, sent, cancellationToken);
         }
-        catch (NullReferenceException)
+        catch (Exception e) when (CloseRaced(e))
         {
             return new ValueTask<int>(0);
         }
@@ -977,7 +994,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         int sent,
         CancellationToken cancellationToken)
     {
-        if (!held && !_send.Wait(0, cancellationToken))
+        if (!held && !await _send.WaitAsync(0, cancellationToken).ConfigureAwait(false))
         {
             await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -1023,7 +1040,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
             return sent;
         }
-        catch (NullReferenceException)
+        catch (Exception e) when (CloseRaced(e))
         {
             // A close that overlaps this send clears the socket handle inside the operation.
             return 0;
@@ -1416,8 +1433,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     {
         // The batch stays for the reader that ReceiveQueued already returned. Clearing it here races that reader, which is still
         // walking the datagrams, and ReleaseQueued is what gives the storage back.
+        Volatile.Write(ref _closed, 1);
         _socket.Dispose();
     }
+
+    private bool CloseRaced(Exception exception) =>
+        Volatile.Read(ref _closed) != 0 && exception is ObjectDisposedException or NullReferenceException;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private SocketAddress RentAddress()
@@ -1449,9 +1470,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private static void PreferInlineCompletions(Socket socket)
     {
+        // Socket.PreferInlineCompletions is private and has no public setter.
+#pragma warning disable S3011 // NOSONAR S3011 -- Socket.PreferInlineCompletions is private and has no public setter.
         PropertyInfo? property = InlineCompletionsProperty ??= typeof(Socket).GetProperty(
             "PreferInlineCompletions",
             BindingFlags.Instance | BindingFlags.NonPublic);
+#pragma warning restore S3011
         if (property is null || !property.CanWrite)
         {
             return;
@@ -1620,6 +1644,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         {
             _owner = owner;
             _onSocket = OnSocket;
+            _core = default;
         }
 
         internal ValueTask<UdpReceived> Start(Memory<byte> buffer, bool coalesced, CancellationToken token)
@@ -1668,6 +1693,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                         pending = _owner._socket.ReceiveFromAsync(_buffer, SocketFlags.None, address, _token);
                     }
 
+                    if (pending.IsCompletedSuccessfully)
+                    {
+                        if (Take(pending.Result, address, out received))
+                        {
+                            return true;
+                        }
+
+                        continue;
+                    }
+
                     if (!pending.IsCompleted)
                     {
                         _awaiter = pending.ConfigureAwait(false).GetAwaiter();
@@ -1675,6 +1710,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                         return false;
                     }
 
+                    // Faulted or canceled. GetResult is the one consumption and throws the same exception as before.
                     if (Take(pending.GetAwaiter().GetResult(), address, out received))
                     {
                         return true;

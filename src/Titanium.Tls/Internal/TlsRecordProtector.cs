@@ -36,17 +36,6 @@ internal readonly struct RecordResult
     internal TlsRecordAlert Alert { get; init; }
 }
 
-internal sealed class TlsRecordException : Exception
-{
-    internal TlsRecordException(TlsRecordAlert alert)
-        : base(alert.ToString())
-    {
-        Alert = alert;
-    }
-
-    internal TlsRecordAlert Alert { get; }
-}
-
 /// <summary>
 /// One direction of TLS record protection. TLS 1.3 follows RFC 8446 section 5.
 /// TLS 1.2 AEAD follows RFC 5288 and RFC 7905.
@@ -137,18 +126,7 @@ internal sealed class TlsRecordProtector : IDisposable
 
     internal bool IvIsZeroed
     {
-        get
-        {
-            foreach (byte value in _iv)
-            {
-                if (value != 0)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
+        get => !_iv.AsSpan().ContainsAnyExcept((byte)0);
     }
 
     internal int Protect(byte contentType, ReadOnlySpan<byte> plaintext, Span<byte> destination, int padding = 0)
@@ -161,14 +139,14 @@ internal sealed class TlsRecordProtector : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (padding < 0)
         {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+            throw new InvalidOperationException(nameof(TlsRecordAlert.RecordOverflow));
         }
 
         // RFC 8446 section 5.4: content plus padding stay within 2^14, and the inner plaintext adds the type byte.
         long innerLengthLong = (long)plaintext.Length + padding + 1;
         if (plaintext.Length + padding > MaxPlaintext || innerLengthLong > MaxPlaintext + 1)
         {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+            throw new InvalidOperationException(nameof(TlsRecordAlert.RecordOverflow));
         }
 
         int innerLength = (int)innerLengthLong;
@@ -207,7 +185,7 @@ internal sealed class TlsRecordProtector : IDisposable
         RecordResult result = TryUnprotect(record);
         if (!result.Success)
         {
-            throw new TlsRecordException(result.Alert);
+            throw new InvalidOperationException(result.Alert.ToString());
         }
 
         contentLength = result.ContentLength;
@@ -274,7 +252,7 @@ internal sealed class TlsRecordProtector : IDisposable
 
         if (plaintext.Length > MaxPlaintext)
         {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+            throw new InvalidOperationException(nameof(TlsRecordAlert.RecordOverflow));
         }
 
         EnsureSequence();
@@ -519,7 +497,7 @@ internal sealed class TlsRecordProtector : IDisposable
     {
         if (_sequence == ulong.MaxValue)
         {
-            throw new TlsRecordException(TlsRecordAlert.RecordOverflow);
+            throw new InvalidOperationException(nameof(TlsRecordAlert.RecordOverflow));
         }
     }
 

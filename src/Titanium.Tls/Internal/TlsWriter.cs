@@ -3,15 +3,6 @@ using System.Buffers;
 
 namespace Titanium.Tls;
 
-/// <summary>A programmer error in the codec, not a malformed peer message.</summary>
-internal sealed class TlsProtocolViolation : Exception
-{
-    internal TlsProtocolViolation(string message)
-        : base(message)
-    {
-    }
-}
-
 /// <summary>
 /// Writes TLS vectors into a caller span and back-patches length prefixes.
 /// <see cref="TryFlush"/> copies the finished bytes into an <see cref="IBufferWriter{T}"/>.
@@ -117,7 +108,7 @@ internal ref struct TlsWriter
     {
         if (width is not (1 or 2 or 3))
         {
-            throw new TlsProtocolViolation("A TLS length prefix is 1, 2, or 3 bytes.");
+            throw new InvalidOperationException("A TLS length prefix is 1, 2, or 3 bytes.");
         }
 
         position = _written;
@@ -135,13 +126,13 @@ internal ref struct TlsWriter
     {
         if (width is not (1 or 2 or 3))
         {
-            throw new TlsProtocolViolation("A TLS length prefix is 1, 2, or 3 bytes.");
+            throw new InvalidOperationException("A TLS length prefix is 1, 2, or 3 bytes.");
         }
 
         int length = _written - position - width;
         if (length < 0 || position < 0 || position + width > _buffer.Length)
         {
-            throw new TlsProtocolViolation("The length prefix is outside the bytes already written.");
+            throw new InvalidOperationException("The length prefix is outside the bytes already written.");
         }
 
         if ((width == 1 && length > byte.MaxValue) || (width == 2 && length > ushort.MaxValue) || length > 0xFFFFFF)

@@ -299,7 +299,20 @@ internal struct Curve25519Field
         Accum(ref z2, ref z2h, value._z2, small);
         Accum(ref z3, ref z3h, value._z3, small);
         Accum(ref z4, ref z4h, value._z4, small);
-        Carry(ref result, z0, z0h, z1, z1h, z2, z2h, z3, z3h, z4, z4h);
+        var limbs = new WideLimbs
+        {
+            Z0 = z0,
+            Z0h = z0h,
+            Z1 = z1,
+            Z1h = z1h,
+            Z2 = z2,
+            Z2h = z2h,
+            Z3 = z3,
+            Z3h = z3h,
+            Z4 = z4,
+            Z4h = z4h,
+        };
+        Carry(ref result, in limbs);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -397,11 +410,42 @@ internal struct Curve25519Field
         return result;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Carry(
-        ref Curve25519Field result,
-        ulong z0, ulong z0h, ulong z1, ulong z1h, ulong z2, ulong z2h, ulong z3, ulong z3h, ulong z4, ulong z4h)
+    private readonly struct WideLimbs
     {
+        internal ulong Z0 { get; init; }
+
+        internal ulong Z0h { get; init; }
+
+        internal ulong Z1 { get; init; }
+
+        internal ulong Z1h { get; init; }
+
+        internal ulong Z2 { get; init; }
+
+        internal ulong Z2h { get; init; }
+
+        internal ulong Z3 { get; init; }
+
+        internal ulong Z3h { get; init; }
+
+        internal ulong Z4 { get; init; }
+
+        internal ulong Z4h { get; init; }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Carry(ref Curve25519Field result, in WideLimbs limbs)
+    {
+        ulong z0 = limbs.Z0;
+        ulong z0h = limbs.Z0h;
+        ulong z1 = limbs.Z1;
+        ulong z1h = limbs.Z1h;
+        ulong z2 = limbs.Z2;
+        ulong z2h = limbs.Z2h;
+        ulong z3 = limbs.Z3;
+        ulong z3h = limbs.Z3h;
+        ulong z4 = limbs.Z4;
+        ulong z4h = limbs.Z4h;
         ulong carry = Shift51(z0, z0h);
         z0 &= LimbMask;
         AddCarry(ref z1, ref z1h, carry);
