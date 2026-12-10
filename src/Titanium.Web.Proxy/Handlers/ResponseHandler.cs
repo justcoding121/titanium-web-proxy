@@ -517,6 +517,10 @@ public partial class ProxyServer
         if (args.IsFastPath)
             return;
 
+        var responseHeaders = args.HttpClient.Response.Headers;
+        if (!responseHeaders.MitmRelayArmed && args.HttpClient.Response.HasRawHeaderCapture)
+            responseHeaders.ArmMitmRelayBaseline();
+
         // Staged ResponseHeaderSet/Remove from route transforms (null when unused).
         ReverseProxySessionDispatch.ApplyResponseTransforms(args);
 

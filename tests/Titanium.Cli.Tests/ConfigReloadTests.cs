@@ -384,8 +384,9 @@ public class ConfigReloadTests
             AccessLog = new AccessLogConfig { Path = logPath, SampleRate = 1 },
         }]);
         Assert.IsNotNull(writer);
+        Assert.IsNotNull(proxy.LiteAccessLogSink);
         (writer as IDisposable)?.Dispose();
-        Assert.IsTrue(proxy.EnableHttpInterception);
+        Assert.IsFalse(proxy.EnableHttpInterception);
         Assert.IsTrue(proxy.EnableRequestTimingCapture);
     }
 

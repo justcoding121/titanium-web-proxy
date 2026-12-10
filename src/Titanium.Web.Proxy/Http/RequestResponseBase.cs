@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Buffers;
+using System.Buffers.Text;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -25,6 +27,9 @@ public abstract class RequestResponseBase
     ///     with no trailers) does not pay for an empty <see cref="HeaderCollection" /> on every request/response.
     /// </summary>
     private HeaderCollection? trailingHeaders;
+    private byte[]? rawHeaderWire;
+    private int rawHeaderWireLength;
+    private bool rawHeaderWireFailed;
 
     internal Task? Http2BeforeHandlerTask;
 
@@ -438,9 +443,177 @@ public abstract class RequestResponseBase
     ///     Clears wire/body state so this instance can carry the next keep-alive message.
     ///     Does not replace <see cref="Headers"/> — the collection is reused.
     /// </summary>
+    internal bool HasRawHeaderCapture => !rawHeaderWireFailed && rawHeaderWire != null && rawHeaderWireLength >= 4;
+
+    internal void ClearRawHeaderForCapture()
+    {
+        rawHeaderWireLength = 0;
+        rawHeaderWireFailed = false;
+    }
+
+    internal void FailRawHeaderCapture() => rawHeaderWireFailed = true;
+
+    internal void AppendRawHeader(ReadOnlySpan<byte> data)
+    {
+        if (rawHeaderWireFailed || data.Length == 0)
+            return;
+
+        var next = rawHeaderWireLength + data.Length;
+        if (next > 64 * 1024)
+        {
+            rawHeaderWireFailed = true;
+            return;
+        }
+
+        if (rawHeaderWire == null || rawHeaderWire.Length < next)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(Math.Max(next, 256));
+            if (rawHeaderWire != null)
+            {
+                rawHeaderWire.AsSpan(0, rawHeaderWireLength).CopyTo(rented);
+                ArrayPool<byte>.Shared.Return(rawHeaderWire);
+            }
+
+            rawHeaderWire = rented;
+        }
+
+        data.CopyTo(rawHeaderWire.AsSpan(rawHeaderWireLength));
+        rawHeaderWireLength = next;
+    }
+
+    /// <summary>
+    ///     When the callback only edited headers, write the original header bytes with those edits
+    ///     applied. Returns false when the body was replaced or the captured bytes are incomplete.
+    /// </summary>
+    internal bool TryAppendSplicedHeaders(HeaderBuilder builder, out bool includedBody)
+    {
+        includedBody = false;
+        if (!HasRawHeaderCapture || !Headers.TryCopyWirePatch(out var patch) || StartLineDiverged())
+            return false;
+
+        byte[]? body = null;
+        if (BodyInternal != null)
+        {
+            if (!BodyIsWireEncoded || IsChunked || HasTrailingHeaders || BodyInternal.Length > 64 * 1024)
+                return false;
+            body = BodyInternal;
+        }
+
+        var bodyLength = body?.Length ?? 0;
+        var buffer = ArrayPool<byte>.Shared.Rent(rawHeaderWireLength + patch.EstimateExtra() + bodyLength + 64);
+        try
+        {
+            var written = patch.Write(
+                buffer.AsSpan(),
+                rawHeaderWire.AsSpan(0, rawHeaderWireLength),
+                rawHeaderWireLength,
+                ReadOnlySpan<byte>.Empty,
+                bodyLength,
+                0);
+            if (written < 0)
+                return false;
+
+            if (bodyLength > 0)
+            {
+                if (written + bodyLength > buffer.Length)
+                    return false;
+                body!.AsSpan().CopyTo(buffer.AsSpan(written));
+                written += bodyLength;
+                includedBody = true;
+            }
+
+            builder.WriteRaw(buffer.AsSpan(0, written));
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private bool StartLineDiverged()
+    {
+        var raw = rawHeaderWire.AsSpan(0, rawHeaderWireLength);
+        var lineEnd = raw.IndexOf((byte)'\n');
+        if (lineEnd <= 0)
+            return true;
+        if (raw[lineEnd - 1] == (byte)'\r')
+            lineEnd--;
+        var line = raw[..lineEnd];
+        if (this is Request request)
+            return !RequestLineMatches(line, request);
+        if (this is Response response)
+            return !ResponseLineMatches(line, response);
+        return true;
+    }
+
+    private static bool RequestLineMatches(ReadOnlySpan<byte> line, Request request)
+    {
+        var space = line.IndexOf((byte)' ');
+        if (space <= 0 || !AsciiEquals(line[..space], request.Method))
+            return false;
+        var rest = line[(space + 1)..];
+        var space2 = rest.IndexOf((byte)' ');
+        if (space2 <= 0 || !AsciiEquals(rest[..space2], request.RequestUriString))
+            return false;
+        return VersionMatches(rest[(space2 + 1)..], request.HttpVersion);
+    }
+
+    private static bool ResponseLineMatches(ReadOnlySpan<byte> line, Response response)
+    {
+        var space = line.IndexOf((byte)' ');
+        if (space <= 0 || !VersionMatches(line[..space], response.HttpVersion))
+            return false;
+        var rest = line[(space + 1)..];
+        var space2 = rest.IndexOf((byte)' ');
+        var code = space2 < 0 ? rest : rest[..space2];
+        if (!Utf8Parser.TryParse(code, out int status, out var consumed) || consumed != code.Length ||
+            status != response.StatusCode)
+            return false;
+        if (space2 < 0)
+            return response.StatusDescription.Length == 0;
+        return AsciiEquals(rest[(space2 + 1)..], response.StatusDescription);
+    }
+
+    private static bool VersionMatches(ReadOnlySpan<byte> token, Version version)
+    {
+        if (version.Major == 1 && version.Minor == 1)
+            return token.SequenceEqual("HTTP/1.1"u8);
+        if (version.Major == 1 && version.Minor == 0)
+            return token.SequenceEqual("HTTP/1.0"u8);
+        return false;
+    }
+
+    private static bool AsciiEquals(ReadOnlySpan<byte> bytes, string text)
+    {
+        if (bytes.Length != text.Length)
+            return false;
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            if (bytes[i] != (byte)text[i])
+                return false;
+        }
+
+        return true;
+    }
+
+    private void ReleaseRawHeader()
+    {
+        if (rawHeaderWire != null)
+        {
+            ArrayPool<byte>.Shared.Return(rawHeaderWire);
+            rawHeaderWire = null;
+        }
+
+        rawHeaderWireLength = 0;
+        rawHeaderWireFailed = false;
+    }
+
     internal void ResetWireState()
     {
+        Headers.DisarmMitmRelayBaseline();
         Headers.Clear();
+        ReleaseRawHeader();
         trailingHeaders?.Clear();
         trailingHeaders = null;
         BodyInternal = null;

@@ -244,6 +244,15 @@ public partial class ProxyServer
         var clientRequestedClose = H1TerminateClientRequestedClose(request);
         // One static bool on the success path. The sample is built only when a listener is attached.
         var metricsStart = ProxyMetrics.RequestMetricsEnabled ? Stopwatch.GetTimestamp() : 0L;
+        var accessStarted = LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
+        var accessClientIp = accessStarted == 0
+            ? null
+            : clientStream.Connection.RemoteEndPoint is IPEndPoint accessEp ? accessEp.Address.ToString() : null;
+        if (ForwardedHeaders is { } forwarded)
+        {
+            var clientAddress = clientStream.Connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+            Transforms.ForwardedHeadersApplier.Apply(request.Headers, forwarded, clientAddress, endPoint.DecryptSsl, request.Host);
+        }
         if (metricsStart != 0)
             ProxyMetrics.AddActiveRequest(1);
         request.StripHopByHopConnectionForTransparentOrigin();
@@ -354,7 +363,8 @@ public partial class ProxyServer
                     RoutePolicies.ApplyLocalCors(badGateway, routes[0], request, rp);
                 ApplyResponseHeaderContributor(badGateway);
                 await clientStream.WriteResponseAsync(badGateway, cancellationToken);
-                CompleteLite(ref metricsStart, 502, Abstractions.Diagnostics.ForwarderError.RequestBodyDestination, 0);
+                CompleteLite(ref metricsStart, 502, Abstractions.Diagnostics.ForwarderError.RequestBodyDestination, 0,
+                    accessStarted, request, accessClientIp);
                 return false;
             }
 
@@ -383,7 +393,8 @@ public partial class ProxyServer
                             HandledIsCacheHit = true,
                         }, cancellationToken, clientRequestedClose).ConfigureAwait(false);
                     CompleteLite(ref metricsStart, cacheDecision.Serve.StatusCode,
-                        LiteStatusError(cacheDecision.Serve.StatusCode), cacheDecision.Serve.Body?.Length ?? 0);
+                        LiteStatusError(cacheDecision.Serve.StatusCode), cacheDecision.Serve.Body?.Length ?? 0,
+                        accessStarted, request, accessClientIp);
                     return !clientRequestedClose;
                 }
             }
@@ -487,7 +498,7 @@ public partial class ProxyServer
             // Client Connection: close (NC) → stop accept-loop KA (origin may stay pooled).
             // A body truncated by the origin must end the client connection too.
             CompleteLite(ref metricsStart, response.StatusCode, LiteStatusError(response.StatusCode),
-                response.ContentLength);
+                response.ContentLength, accessStarted, request, accessClientIp);
             return response.KeepAlive && !clientRequestedClose && !truncatedByOrigin;
             }
             finally
@@ -507,13 +518,15 @@ public partial class ProxyServer
         {
             // The client went away. Record a cancelled sample, not a 502.
             closeConnection = true;
-            CompleteLite(ref metricsStart, 0, Abstractions.Diagnostics.ForwarderError.Other, 0);
+            CompleteLite(ref metricsStart, 0, Abstractions.Diagnostics.ForwarderError.Other, 0,
+                accessStarted, request, accessClientIp);
             throw;
         }
         catch (Exception ex)
         {
             closeConnection = true;
-            CompleteLite(ref metricsStart, 502, Routing.ReverseProxySessionDispatch.ClassifyException(ex), 0);
+            CompleteLite(ref metricsStart, 502, Routing.ReverseProxySessionDispatch.ClassifyException(ex), 0,
+                accessStarted, request, accessClientIp);
             throw;
         }
         finally
@@ -958,7 +971,15 @@ public partial class ProxyServer
         CompleteLite(ref open, status, error, bytesOut);
     }
 
-    private void CompleteLite(ref long metricsStart, int status, Abstractions.Diagnostics.ForwarderError error, long bytesOut)
+    private void CompleteLite(ref long metricsStart, int status, Abstractions.Diagnostics.ForwarderError error, long bytesOut,
+        long accessStarted = 0, Request? request = null, string? clientIp = null)
+    {
+        if (metricsStart != 0)
+            CompleteLiteMetrics(ref metricsStart, status, error, bytesOut);
+        RecordLiteAccess(request, status, accessStarted, bytesOut, clientIp);
+    }
+
+    private void CompleteLiteMetrics(ref long metricsStart, int status, Abstractions.Diagnostics.ForwarderError error, long bytesOut)
     {
         if (metricsStart == 0)
             return;
@@ -987,6 +1008,32 @@ public partial class ProxyServer
         {
             recorder.RecordDestination(cluster.Destinations[0].Id, TimeSpan.FromSeconds(seconds));
         }
+    }
+
+    private void RecordLiteAccess(Request? request, int status, long accessStarted, long bytesOut, string? clientIp)
+    {
+        var sink = LiteAccessLogSink;
+        if (sink == null || request == null)
+            return;
+
+        var routes = ReverseProxy?.Routes;
+        var route = routes is { Count: > 0 } ? routes[0] : null;
+        var elapsed = accessStarted == 0
+            ? 0d
+            : (Stopwatch.GetTimestamp() - accessStarted) * 1000d / Stopwatch.Frequency;
+        sink.Record(new Network.LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            request.Method,
+            request.RequestUriString,
+            "HTTP/1.1",
+            status,
+            elapsed,
+            0,
+            bytesOut,
+            clientIp,
+            route?.Id,
+            route?.ClusterId,
+            null));
     }
 
     private static Abstractions.Diagnostics.ForwarderError LiteStatusError(int status) => status switch

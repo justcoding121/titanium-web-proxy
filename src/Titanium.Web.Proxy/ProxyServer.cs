@@ -1616,6 +1616,8 @@ public partial class ProxyServer : IDisposable
     /// </summary>
     public event AsyncEventHandler<SessionEventArgs>? BeforeRequest; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
 
+    internal bool HasBeforeRequestSubscriber => BeforeRequest != null;
+
     /// <summary>
     ///     Intercept request body send event to server.
     ///     Subscribe to inspect or modify the request body chunk-by-chunk as it streams to the server,
@@ -1627,6 +1629,8 @@ public partial class ProxyServer : IDisposable
     ///     Intercept response event from server.
     /// </summary>
     public event AsyncEventHandler<SessionEventArgs>? BeforeResponse; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
+
+    internal bool HasBeforeResponseSubscriber => BeforeResponse != null;
 
     /// <summary>
     ///     Intercept response body send event to client.
@@ -1710,6 +1714,12 @@ public partial class ProxyServer : IDisposable
     /// <summary>Null leaves forwarded headers untouched and keeps terminate-lite eligible.</summary>
     public Abstractions.Routing.ForwardedHeadersConfig? ForwardedHeaders { get; set; }
 
+    /// <summary>
+    ///     Flat-path access log. Null (the default) records nothing and adds no per-request work.
+    ///     The session path keeps using <see cref="AfterResponse"/> and does not call this sink.
+    /// </summary>
+    public Network.ILiteAccessLogSink? LiteAccessLogSink { get; set; }
+
     private Abstractions.Routing.ResponseCompressionConfig? responseCompression;
 
     /// <summary>
@@ -1765,7 +1775,6 @@ public partial class ProxyServer : IDisposable
         || EnableDecryptFailureBypass
         || TracingEnabled
         || RequestIdHeader is not null
-        || ForwardedHeaders is not null
         || CompressionPolicy is not null
         || ReverseProxy is { HasGrpcWebRoutes: true }
         || ReverseProxy is { HasHandledPolicies: true }

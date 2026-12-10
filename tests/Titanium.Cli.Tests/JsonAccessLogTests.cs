@@ -88,7 +88,7 @@ public class JsonAccessLogTests
                 AccessLog = new AccessLogConfig { Path = "/tmp/access.ndjson", SampleRate = 1 },
             },
         };
-        Assert.IsTrue(RunCommand.ConfigNeedsSessionPath(cfg));
+        Assert.IsFalse(RunCommand.ConfigNeedsSessionPath(cfg));
     }
 
     [TestMethod]

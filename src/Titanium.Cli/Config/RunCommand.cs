@@ -703,9 +703,9 @@ internal static class RunCommand
             return null;
         }
 
-        proxy.EnableHttpInterception = true;
         proxy.EnableRequestTimingCapture = true;
         var writer = new JsonAccessLogWriter(cfg.Path, sample);
+        proxy.LiteAccessLogSink = writer.Sink;
         proxy.AfterResponse += (_, e) =>
         {
             try
@@ -2312,6 +2312,34 @@ internal static class RunCommand
         }
     }
 
+    private static bool TransformsNeedSession(IReadOnlyList<TransformConfig>? transforms)
+    {
+        if (transforms is not { Count: > 0 })
+            return false;
+
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            if (!IsFlatTransform(transforms[i].Kind))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFlatTransform(string? kind) => kind switch
+    {
+        TransformKinds.PathRemovePrefix or TransformKinds.PathPrefix or TransformKinds.PathSet
+            or TransformKinds.PathPattern or TransformKinds.PathRegexReplace
+            or TransformKinds.RequestHeaderSet or TransformKinds.RequestHeaderRemove
+            or TransformKinds.RequestHeaderAppend
+            or TransformKinds.ResponseHeaderSet or TransformKinds.ResponseHeaderRemove
+            or TransformKinds.ResponseHeaderAppend
+            or TransformKinds.QueryValueSet or TransformKinds.QueryValueAppend or TransformKinds.QueryRemove
+            or TransformKinds.HttpMethodChange or TransformKinds.RequestHostUseDestination
+            or TransformKinds.RequestHeaderOriginalHost or TransformKinds.ResponseCors => true,
+        _ => false,
+    };
+
     internal static bool ConfigNeedsSessionPath(TwpConfig config) // NOSONAR S3776 -- Session-path triggers are independent feature gates.
     {
         if (config.StaticFiles is not null && !string.IsNullOrEmpty(config.StaticFiles.Root))
@@ -2334,12 +2362,7 @@ internal static class RunCommand
             return true;
         }
 
-        if (config.Server?.AccessLog is { Path: not null and not "" })
-        {
-            return true;
-        }
-
-        if (config.Routes.Any(r => r.Transforms is { Count: > 0 } || r.Limits is not null))
+        if (config.Routes.Any(r => r.Limits is not null || TransformsNeedSession(r.Transforms)))
         {
             return true;
         }

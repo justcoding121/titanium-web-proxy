@@ -96,6 +96,7 @@ public partial class ProxyServer
                     try
                     {
                         // read the request line (cancel returns a value; deadline timeout still throws)
+                        clientStream.PrepareRequestCapture();
                         var requestLineRead =
                             await clientStream.ReadRequestLineWithResultAsync(headerDeadline.Token);
                         if (requestLineRead.Cancelled)
@@ -142,6 +143,7 @@ public partial class ProxyServer
                             if (isHttps)
                                 preparedRequest.IsHttps = true;
 
+                            clientStream.AttachHeaderCapture(preparedRequest);
                             if (!await HeaderParser.TryReadHeadersAsync(clientStream, preparedRequest.Headers,
                                     headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
                             {
@@ -149,6 +151,7 @@ public partial class ProxyServer
                                 return;
                             }
 
+                            clientStream.EndHeaderCapture();
                             headersAlreadyRead = true;
 
                             if (CanUseH1TerminateLite(endPoint, preparedRequest, Enable100ContinueBehaviour,
@@ -227,14 +230,19 @@ public partial class ProxyServer
 
                         // Read the request headers in to unique and non-unique header collections
                         // (skipped when preparedRequest already filled them above).
-                        if (!headersAlreadyRead
-                            && !await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
-                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
+                        if (!headersAlreadyRead)
                         {
-                            args.Dispose();
-                            args = null;
-                            ThrowIfHeaderDeadlineTimedOut(headerDeadline);
-                            return;
+                            clientStream.AttachHeaderCapture(args.HttpClient.Request);
+                            var headersOk = await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
+                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true));
+                            clientStream.EndHeaderCapture();
+                            if (!headersOk)
+                            {
+                                args.Dispose();
+                                args = null;
+                                ThrowIfHeaderDeadlineTimedOut(headerDeadline);
+                                return;
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is HeaderLimitsExceededException

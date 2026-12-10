@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
@@ -62,6 +63,11 @@ internal static partial class H1FlatWireRelay
         public int? ConnectPort { get; init; }
         public IExternalProxy? Upstream { get; init; }
         public H1FlatRewrite Rewrite { get; init; }
+        public string? RouteId { get; init; }
+        public string? ClusterId { get; init; }
+        public string? DestinationId { get; init; }
+        public bool UseDestinationHost { get; init; }
+        public bool ClientHttps { get; init; }
     }
 
     internal static long Exchanges;
@@ -82,8 +88,16 @@ internal static partial class H1FlatWireRelay
         if (BlockedByServerPolicy(server, endPoint, upstreamProtocol))
             return false;
 
+        if (server.ReverseProxy?.Routes is { Count: > 0 } &&
+            !Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy))
+            return false;
+
         if (endPoint is TransparentBaseProxyEndPoint { ForwardHost.Length: > 0 } transparent)
-            return connectRequest == null && ForwardTargetIsStable(server, endPoint, transparent);
+        {
+            return connectRequest == null &&
+                   (ForwardTargetIsStable(server, endPoint, transparent) ||
+                    Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy));
+        }
 
         if (connectRequest != null)
         {
@@ -213,6 +227,10 @@ internal static partial class H1FlatWireRelay
         public string? AbsolutePrefix;
         public string? ProxyAuthorization;
         public bool StripProxyHeaders;
+        public bool Dynamic;
+        public bool SelectEachRequest;
+        public string? RouteId;
+        public string? ClusterId;
     }
 
     private struct PreparedWire
@@ -278,7 +296,150 @@ internal static partial class H1FlatWireRelay
 
         lane.Destination = destination;
         lane.PoolKey = PoolKeyFor(server, transparent, destination);
+        ApplyFlatCluster(server, transparent, ref lane);
         return true;
+    }
+
+    private static void ApplyFlatCluster(ProxyServer server, TransparentBaseProxyEndPoint endPoint, ref TransparentLane lane)
+    {
+        if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out var route, out var cluster))
+            return;
+
+        lane.RouteId = route.Id;
+        lane.ClusterId = cluster.Id;
+        if (cluster.Destinations.Count == 1)
+            ApplyStaticDestination(server, endPoint, cluster.Destinations[0], ref lane);
+        else
+            lane.SelectEachRequest = true;
+
+        if (lane.SelectEachRequest || route.Transforms is { Count: > 0 } ||
+            Routing.FlatWirePlan.ForwardedIsActive(server.ForwardedHeaders))
+            lane.Dynamic = true;
+    }
+
+    private static void ApplyStaticDestination(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint endPoint,
+        Abstractions.Clusters.DestinationConfig dest,
+        ref TransparentLane lane)
+    {
+        var https = dest.UseHttps && !endPoint.ForwardCleartext;
+        var port = dest.Port == 0 ? (https ? 443 : 80) : dest.Port;
+        var prior = lane.Destination;
+        var destination = new FlatDestination
+        {
+            Host = dest.Address,
+            Port = port,
+            OriginHttps = https,
+            ConnectHost = dest.Address,
+            ConnectPort = port,
+            Upstream = prior.Upstream,
+            RouteId = lane.RouteId,
+            ClusterId = lane.ClusterId,
+            DestinationId = dest.Id,
+            UseDestinationHost = dest.UseDestinationHost && !https,
+        };
+        lane.Destination = destination;
+        lane.PoolKey = PoolKeyFor(server, endPoint, destination);
+        if (destination.UseDestinationHost || endPoint.ForwardCleartext)
+        {
+            var host = HttpHostHeader.Format(dest.Address, port);
+            lane.HostOverride = host;
+            lane.HostOverrideBytes = Encoding.ASCII.GetBytes(host);
+        }
+        else if (!string.Equals(prior.Host, dest.Address, StringComparison.OrdinalIgnoreCase))
+        {
+            lane.HostOverride = null;
+            lane.HostOverrideBytes = null;
+        }
+    }
+
+    private static bool TryFlatClusterDestination(
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        H1FlatModeKind mode,
+        ReadOnlySpan<byte> message,
+        in H1FlatRequestHead head,
+        out FlatDestination destination)
+    {
+        destination = default;
+        if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out var route, out var cluster))
+            return false;
+
+        var snapshot = server.ReverseProxy!.ClusterManager!.Snapshot;
+        Func<string, long>? active = server.ReverseProxy.LoadBalancer is Clusters.LoadBalancer balancer
+            ? balancer.Health.GetActiveRequests
+            : null;
+        var picked = Routing.ReverseProxyFastPath.SelectFlatDestination(
+            cluster, snapshot, active, ref endPoint.FlatRoundRobin);
+        if (picked == null)
+        {
+            destination = new FlatDestination { Handoff = true };
+            return true;
+        }
+
+        var https = picked.UseHttps;
+        if (endPoint is TransparentBaseProxyEndPoint { ForwardCleartext: true })
+            https = false;
+        var port = picked.Port == 0 ? (https ? 443 : 80) : picked.Port;
+        var rewrite = BaseRewrite(server, head, mode);
+        var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+        if (mode == H1FlatModeKind.Explicit)
+        {
+            rewrite.StripProxyHeaders = true;
+            ApplyUpstreamForm(upstream, picked.Address, port, https, message, head, ref rewrite);
+            if (rewrite.AbsolutePrefix == null)
+                rewrite.ToOriginForm = true;
+        }
+
+        destination = new FlatDestination
+        {
+            Host = picked.Address,
+            Port = port,
+            OriginHttps = https,
+            ConnectHost = picked.Address,
+            ConnectPort = port,
+            Upstream = upstream,
+            Rewrite = rewrite,
+            RouteId = route.Id,
+            ClusterId = cluster.Id,
+            DestinationId = picked.Id,
+            UseDestinationHost = picked.UseDestinationHost && !https,
+            ClientHttps = endPoint.DecryptSsl,
+        };
+        return true;
+    }
+
+    private static (Http.HeaderWirePatch Request, Http.HeaderWirePatch Response) BuildDestinationPatches(
+        ProxyServer server,
+        HttpClientStream client,
+        in H1FlatRequestHead head,
+        in FlatDestination destination)
+    {
+        Http.HeaderWirePatch request = default;
+        Http.HeaderWirePatch response = default;
+        var transforms = server.ReverseProxy?.Routes is { Count: 1 } routes ? routes[0].Transforms : null;
+        if (!destination.UseDestinationHost && !Routing.FlatWirePlan.ForwardedIsActive(server.ForwardedHeaders) &&
+            transforms is not { Count: > 0 })
+            return (request, response);
+
+        var host = destination.UseDestinationHost
+            ? HttpHostHeader.Format(destination.Host, destination.Port)
+            : null;
+        var address = client.Connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+        var message = client.UnreadSpan;
+        Routing.FlatWirePlan.Build(
+            transforms,
+            server.ForwardedHeaders,
+            message,
+            head,
+            host,
+            destination.UseDestinationHost,
+            address,
+            destination.ClientHttps,
+            ref request,
+            ref response);
+        return (request, response);
     }
 
     private static async Task<H1FlatLoopResult> RunFlatLoopAsync(
@@ -362,10 +523,23 @@ internal static partial class H1FlatWireRelay
                         tailLength = buffered.TailLength;
                     }
 
+                    var hop = lane.Destination;
+                    Http.HeaderWirePatch requestPatch = default;
+                    Http.HeaderWirePatch responsePatch = default;
+                    var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
+                    if (lane.Dynamic && !TryBindDynamic(
+                            server, endPoint, client, ref lane, ref hop, ref origin, ref poolKey, head,
+                            out requestPatch, out responsePatch))
+                    {
+                        await WriteStatusAsync(client.Transport, 503, cancellationToken).ConfigureAwait(false);
+                        NoteFlatExchange(server, 503, nameof(Abstractions.Diagnostics.ForwarderError.NoAvailableDestination));
+                        return H1FlatLoopResult.Closed;
+                    }
+
                     var fromPool = false;
                     if (!TryTakePooled(server, poolKey, out origin))
                     {
-                        origin = await DialOriginAsync(server, endPoint, client, lane.Destination, false, cancellationToken)
+                        origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
                             .ConfigureAwait(false);
                         if (origin == null)
                         {
@@ -375,7 +549,7 @@ internal static partial class H1FlatWireRelay
 
                         poolKey = origin.CacheKey;
                         endPoint.CachedHttp11PoolKey = origin.CacheKey;
-                        endPoint.CachedHttp11PoolIsHttps = lane.Destination.OriginHttps;
+                        endPoint.CachedHttp11PoolIsHttps = hop.OriginHttps;
                     }
                     else
                     {
@@ -383,7 +557,7 @@ internal static partial class H1FlatWireRelay
                     }
 
                     var rewrite = RewriteForLane(server, head, client.UnreadSpan.Slice(head.TargetOffset, head.TargetLength), lane);
-                    var prepared = PrepareHotRequest(scratch, client, head, rewrite, tail, tailLength, prefix, bodyLength);
+                    var prepared = PrepareHotRequest(scratch, client, head, rewrite, tail, tailLength, prefix, bodyLength, requestPatch);
                     rented = prepared.Rented;
                     origin!.MarkExchangeStarted();
                     var wrote = false;
@@ -429,7 +603,7 @@ internal static partial class H1FlatWireRelay
                     if (!ready)
                     {
                         var recovery = await CompleteOrRetryOriginSlowAsync(
-                            server, endPoint, client, origin, fromPool, head.IsIdempotent, prepared.Memory, lane.Destination, cancellationToken)
+                            server, endPoint, client, origin, fromPool, head.IsIdempotent, prepared.Memory, hop, cancellationToken)
                             .ConfigureAwait(false);
                         if (recovery.Stop)
                         {
@@ -452,20 +626,31 @@ internal static partial class H1FlatWireRelay
                     {
                         var responseLength = FastResponseLength(head, response);
                         Interlocked.Increment(ref Exchanges);
-                        await client.Transport.WriteAsync(origin.Stream.UnreadMemory.Slice(0, responseLength), cancellationToken)
-                            .ConfigureAwait(false);
+                        if (responsePatch.IsEmpty)
+                        {
+                            await client.Transport.WriteAsync(origin.Stream.UnreadMemory.Slice(0, responseLength), cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await WritePatchedResponseAsync(
+                                client.Transport, origin.Stream.UnreadMemory.Slice(0, responseLength), response.HeadLength,
+                                responseLength - response.HeadLength, responsePatch, cancellationToken).ConfigureAwait(false);
+                        }
                         origin.Stream.ConsumeUnread(responseLength);
                         var canPool = !response.CloseAfter && origin.Stream.UnreadCount == 0 && !origin.Stream.IsClosed;
                         _ = server.TcpConnectionFactory.Release(origin, !canPool);
                         origin = null;
-                        NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None));
+                        NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
+                            accessStarted, prefix + tailLength, responseLength, client, head, hop);
                         if (response.CloseAfter)
                             return H1FlatLoopResult.Closed;
                     }
                     else
                     {
-                        var stop = await FinishSlowResponseAsync(server, client, origin, response, head, cancellationToken)
-                            .ConfigureAwait(false);
+                        var stop = await FinishSlowResponseAsync(
+                            server, client, origin, response, head, cancellationToken, responsePatch,
+                            accessStarted, prefix + tailLength, hop).ConfigureAwait(false);
                         origin = null;
                         if (stop != null)
                             return stop.Value;
@@ -566,10 +751,35 @@ internal static partial class H1FlatWireRelay
         byte[]? tail,
         int tailLength,
         int prefix,
-        int bodyLength)
+        int bodyLength,
+        Http.HeaderWirePatch patch = default)
     {
         var message = client.UnreadSpan.Slice(0, prefix);
         var tailSpan = tail == null || tailLength <= 0 ? ReadOnlySpan<byte>.Empty : tail.AsSpan(0, tailLength);
+        if (!patch.IsEmpty)
+        {
+            var merged = MergeRewrite(patch, head, rewrite, message);
+            var spliceNeed = prefix + tailLength + merged.EstimateExtra() + 64;
+            var spliceBuffer = scratch;
+            byte[]? spliceRented = null;
+            if (spliceNeed > scratch.Length)
+            {
+                spliceRented = ArrayPool<byte>.Shared.Rent(spliceNeed);
+                spliceBuffer = spliceRented;
+            }
+
+            var spliceInBuffer = prefix - head.HeadLength;
+            if (spliceInBuffer < 0)
+                spliceInBuffer = 0;
+            if (spliceInBuffer > bodyLength)
+                spliceInBuffer = bodyLength;
+            var spliced = merged.Write(spliceBuffer, message, head.HeadLength, tailSpan, bodyLength, spliceInBuffer);
+            if (spliced > 0)
+                return new PreparedWire { Memory = spliceBuffer.AsMemory(0, spliced), Rented = spliceRented };
+            if (spliceRented != null)
+                ArrayPool<byte>.Shared.Return(spliceRented);
+        }
+
         var host = rewrite.HostOverrideBytes;
         if (tailSpan.IsEmpty && host != null && IsHostOnlyRewrite(head, rewrite) && head.HostValueOffset >= 0)
         {
@@ -701,7 +911,11 @@ internal static partial class H1FlatWireRelay
         TcpServerConnection? origin,
         H1FlatResponseHead response,
         H1FlatRequestHead request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Http.HeaderWirePatch responsePatch = default,
+        long accessStarted = 0,
+        long bytesIn = 0,
+        FlatDestination hop = default)
     {
         if (origin == null || response.Kind != H1FlatHeadKind.Ready)
         {
@@ -717,7 +931,7 @@ internal static partial class H1FlatWireRelay
         var status = 0;
         try
         {
-            var outcome = await ContinueResponseAsync(origin.Stream, client.Transport, response, request.IsHead, cancellationToken)
+            var outcome = await ContinueResponseAsync(origin.Stream, client.Transport, response, request.IsHead, cancellationToken, responsePatch)
                 .ConfigureAwait(false);
             failed = outcome.Kind != OriginReadKind.Ready;
             closeClient = outcome.CloseClient;
@@ -739,7 +953,8 @@ internal static partial class H1FlatWireRelay
         if (failed)
             return H1FlatLoopResult.Closed;
 
-        NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None));
+        NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None),
+            accessStarted, bytesIn, 0, client, request, hop);
         return closeClient ? H1FlatLoopResult.Closed : null;
     }
 
@@ -804,13 +1019,16 @@ internal static partial class H1FlatWireRelay
                 var tail = request.Tail == null
                     ? ReadOnlyMemory<byte>.Empty
                     : request.Tail.AsMemory(0, request.TailLength);
+                var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
+                var (requestPatch, responsePatch) = BuildDestinationPatches(server, client, request.Head, destination);
                 await WriteWireRequestAsync(
                     origin.Stream.Transport,
                     client.UnreadMemory.Slice(0, request.PrefixLength),
                     tail,
                     request.Head,
                     destination.Rewrite,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    requestPatch).ConfigureAwait(false);
 
                 var headRead = await ReadResponseHeadAsync(origin.Stream, cancellationToken).ConfigureAwait(false);
                 if (headRead.Kind == OriginReadKind.Stale && attempt == 0 && fromPool && request.Head.IsIdempotent)
@@ -832,7 +1050,7 @@ internal static partial class H1FlatWireRelay
 
                 responseStarted = true;
                 var outcome = await ContinueResponseAsync(
-                    origin.Stream, client.Transport, headRead.Head, request.Head.IsHead, cancellationToken)
+                    origin.Stream, client.Transport, headRead.Head, request.Head.IsHead, cancellationToken, responsePatch)
                     .ConfigureAwait(false);
                 var cacheKey = origin.CacheKey;
                 var pool = outcome.Kind == OriginReadKind.Ready
@@ -848,7 +1066,8 @@ internal static partial class H1FlatWireRelay
                     return new ExchangeStep { PoolKey = cacheKey, Result = H1FlatLoopResult.Closed };
                 }
 
-                NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None));
+                NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
+                    accessStarted, request.PrefixLength + request.TailLength, 0, client, request.Head, destination);
                 return new ExchangeStep
                 {
                     PoolKey = cacheKey,
@@ -1053,7 +1272,8 @@ internal static partial class H1FlatWireRelay
         Stream client,
         H1FlatResponseHead first,
         bool requestIsHead,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Http.HeaderWirePatch responsePatch = default)
     {
         Interlocked.Increment(ref Exchanges);
         var head = first;
@@ -1079,7 +1299,7 @@ internal static partial class H1FlatWireRelay
                 continue;
             }
 
-            var closeClient = await RelayFinalResponseAsync(origin, client, head, requestIsHead, cancellationToken)
+            var closeClient = await RelayFinalResponseAsync(origin, client, head, requestIsHead, cancellationToken, responsePatch)
                 .ConfigureAwait(false);
             return new OriginOutcome { Kind = OriginReadKind.Ready, Head = head, CloseClient = closeClient || head.CloseAfter };
         }
@@ -1121,19 +1341,39 @@ internal static partial class H1FlatWireRelay
         Stream client,
         H1FlatResponseHead head,
         bool requestIsHead,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Http.HeaderWirePatch responsePatch = default)
     {
         var headOnly = requestIsHead || head.StatusCode is 204 or 304 || head.ContentLength == 0;
         if (headOnly)
         {
-            await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
-                .ConfigureAwait(false);
+            if (responsePatch.IsEmpty)
+            {
+                await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await WritePatchedResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), head.HeadLength, 0, responsePatch, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             origin.ConsumeUnread(head.HeadLength);
             return false;
         }
 
         if (head.IsChunked)
+        {
+            if (!responsePatch.IsEmpty && origin.UnreadCount >= head.HeadLength)
+            {
+                await WritePatchedResponseAsync(client, origin.UnreadMemory.Slice(0, head.HeadLength), head.HeadLength, 0, responsePatch, cancellationToken)
+                    .ConfigureAwait(false);
+                origin.ConsumeUnread(head.HeadLength);
+                return !await CopyChunkedAsync(origin, client, 0, cancellationToken).ConfigureAwait(false);
+            }
+
             return !await CopyChunkedAsync(origin, client, head.HeadLength, cancellationToken).ConfigureAwait(false);
+        }
 
         if (head.ContentLength < 0)
         {
@@ -1155,8 +1395,33 @@ internal static partial class H1FlatWireRelay
         var tail = buffered.Tail == null ? ReadOnlyMemory<byte>.Empty : buffered.Tail.AsMemory(0, buffered.TailLength);
         try
         {
-            await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, buffered.PrefixLength), tail, cancellationToken)
-                .ConfigureAwait(false);
+            if (responsePatch.IsEmpty)
+            {
+                await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, buffered.PrefixLength), tail, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else if (tail.IsEmpty)
+            {
+                await WritePatchedResponseAsync(
+                    client, origin.UnreadMemory.Slice(0, buffered.PrefixLength), head.HeadLength,
+                    buffered.PrefixLength - head.HeadLength, responsePatch, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var joined = ArrayPool<byte>.Shared.Rent(buffered.PrefixLength + tail.Length);
+                try
+                {
+                    origin.UnreadSpan.Slice(0, buffered.PrefixLength).CopyTo(joined);
+                    tail.Span.CopyTo(joined.AsSpan(buffered.PrefixLength));
+                    await WritePatchedResponseAsync(
+                        client, joined.AsMemory(0, buffered.PrefixLength + tail.Length), head.HeadLength,
+                        (int)head.ContentLength, responsePatch, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(joined);
+                }
+            }
         }
         finally
         {
@@ -1375,9 +1640,12 @@ internal static partial class H1FlatWireRelay
 
     private static async ValueTask WriteStatusAsync(Stream destination, int status, CancellationToken cancellationToken)
     {
-        ReadOnlyMemory<byte> bytes = status == 400
-            ? "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray()
-            : "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+        ReadOnlyMemory<byte> bytes = status switch
+        {
+            400 => "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
+            503 => "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
+            _ => "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
+        };
         try
         {
             await destination.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
@@ -1390,26 +1658,171 @@ internal static partial class H1FlatWireRelay
 
     private static void NoteHandoff() => Interlocked.Increment(ref Handoffs);
 
-    private static void NoteFlatExchange(ProxyServer server, int status, string error)
+    private static void NoteFlatExchange(ProxyServer server, int status, string error) =>
+        NoteFlatExchange(server, status, error, 0, 0, 0, null, default, default);
+
+    private static void NoteFlatExchange(
+        ProxyServer server,
+        int status,
+        string error,
+        long startedTimestamp,
+        long bytesIn,
+        long bytesOut,
+        HttpClientStream? client,
+        in H1FlatRequestHead head,
+        in FlatDestination destination)
     {
-        if (!ProxyMetrics.RequestMetricsEnabled)
+        if (ProxyMetrics.RequestMetricsEnabled)
+        {
+            ProxyMetrics.AddActiveRequest(1);
+            ProxyMetrics.AddActiveRequest(-1);
+            var routes = server.ReverseProxy?.Routes;
+            var route = routes is { Count: > 0 } ? routes[0] : null;
+            ProxyMetrics.RecordRequest(new ProxyMetrics.RequestSample
+            {
+                Route = destination.RouteId ?? route?.Id ?? "_none",
+                Cluster = destination.ClusterId ?? route?.ClusterId ?? "_none",
+                Status = status,
+                Protocol = "h1",
+                Error = error,
+                DurationSeconds = startedTimestamp == 0
+                    ? 1d / Stopwatch.Frequency
+                    : (Stopwatch.GetTimestamp() - startedTimestamp) / (double)Stopwatch.Frequency,
+                BytesIn = bytesIn,
+                BytesOut = bytesOut,
+            });
+        }
+
+        var sink = server.LiteAccessLogSink;
+        if (sink == null || client == null)
             return;
 
-        ProxyMetrics.AddActiveRequest(1);
-        ProxyMetrics.AddActiveRequest(-1);
-        var routes = server.ReverseProxy?.Routes;
-        var route = routes is { Count: > 0 } ? routes[0] : null;
-        ProxyMetrics.RecordRequest(new ProxyMetrics.RequestSample
+        var message = client.UnreadSpan;
+        var method = head.MethodLength > 0 && head.MethodOffset + head.MethodLength <= message.Length
+            ? Encoding.ASCII.GetString(message.Slice(head.MethodOffset, head.MethodLength))
+            : string.Empty;
+        var target = head.TargetLength > 0 && head.TargetOffset + head.TargetLength <= message.Length
+            ? Encoding.ASCII.GetString(message.Slice(head.TargetOffset, head.TargetLength))
+            : "/";
+        var elapsed = startedTimestamp == 0
+            ? 0d
+            : (Stopwatch.GetTimestamp() - startedTimestamp) * 1000d / Stopwatch.Frequency;
+        var ip = client.Connection.RemoteEndPoint is IPEndPoint ep ? ep.Address.ToString() : null;
+        sink.Record(new LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            method,
+            target,
+            "HTTP/1.1",
+            status,
+            elapsed,
+            bytesIn,
+            bytesOut,
+            ip,
+            destination.RouteId,
+            destination.ClusterId,
+            destination.DestinationId));
+    }
+
+    private static async ValueTask WritePatchedResponseAsync(
+        Stream client,
+        ReadOnlyMemory<byte> message,
+        int headLength,
+        int bodyLength,
+        Http.HeaderWirePatch patch,
+        CancellationToken cancellationToken)
+    {
+        var need = message.Length + patch.EstimateExtra() + 32;
+        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(need, 64));
+        try
         {
-            Route = route?.Id ?? "_none",
-            Cluster = route?.ClusterId ?? "_none",
-            Status = status,
-            Protocol = "h1",
-            Error = error,
-            DurationSeconds = 1d / Stopwatch.Frequency,
-            BytesIn = 0,
-            BytesOut = 0,
-        });
+            if (!TrySpliceResponse(rented, message.Span, headLength, bodyLength, patch, out var written))
+            {
+                await client.WriteAsync(message, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            await client.WriteAsync(rented.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static bool TryBindDynamic(
+        ProxyServer server,
+        TransparentBaseProxyEndPoint endPoint,
+        HttpClientStream client,
+        ref TransparentLane lane,
+        ref FlatDestination hop,
+        ref TcpServerConnection? origin,
+        ref string? poolKey,
+        in H1FlatRequestHead head,
+        out Http.HeaderWirePatch requestPatch,
+        out Http.HeaderWirePatch responsePatch)
+    {
+        requestPatch = default;
+        responsePatch = default;
+        if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out var route, out var cluster))
+            return false;
+
+        var snapshot = server.ReverseProxy!.ClusterManager!.Snapshot;
+        Abstractions.Clusters.DestinationConfig? picked;
+        if (!lane.SelectEachRequest)
+        {
+            picked = cluster.Destinations[0];
+        }
+        else
+        {
+            Func<string, long>? active = server.ReverseProxy.LoadBalancer is Clusters.LoadBalancer balancer
+                ? balancer.Health.GetActiveRequests
+                : null;
+            picked = Routing.ReverseProxyFastPath.SelectFlatDestination(
+                cluster, snapshot, active, ref endPoint.FlatRoundRobin);
+        }
+
+        if (picked == null)
+            return false;
+
+        var https = picked.UseHttps && !endPoint.ForwardCleartext;
+        var port = picked.Port == 0 ? (https ? 443 : 80) : picked.Port;
+        if (origin != null && (!string.Equals(hop.Host, picked.Address, StringComparison.OrdinalIgnoreCase) ||
+                                hop.Port != port || hop.OriginHttps != https))
+        {
+            _ = server.TcpConnectionFactory.Release(origin, true);
+            origin = null;
+            poolKey = null;
+        }
+
+        hop = new FlatDestination
+        {
+            Host = picked.Address,
+            Port = port,
+            OriginHttps = https,
+            ConnectHost = picked.Address,
+            ConnectPort = port,
+            Upstream = hop.Upstream,
+            Rewrite = hop.Rewrite,
+            RouteId = route.Id,
+            ClusterId = cluster.Id,
+            DestinationId = picked.Id,
+            UseDestinationHost = picked.UseDestinationHost && !https,
+        };
+        poolKey ??= PoolKeyFor(server, endPoint, hop);
+        var hostHeader = hop.UseDestinationHost ? HttpHostHeader.Format(picked.Address, port) : null;
+        var address = client.Connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+        Routing.FlatWirePlan.Build(
+            route.Transforms,
+            server.ForwardedHeaders,
+            client.UnreadSpan,
+            head,
+            hostHeader,
+            hop.UseDestinationHost,
+            address,
+            endPoint.DecryptSsl,
+            ref requestPatch,
+            ref responsePatch);
+        return true;
     }
 
     private static bool BlockedByServerPolicy(ProxyServer server, ProxyEndPoint endPoint, UpstreamHttpProtocol? upstreamProtocol)
@@ -1468,10 +1881,12 @@ internal static partial class H1FlatWireRelay
         ReadOnlySpan<byte> message,
         H1FlatRequestHead head)
     {
-        _ = endPoint;
         _ = originIsHttps;
         if (message.Slice(head.TargetOffset, head.TargetLength).SequenceEqual("*"u8))
             return new FlatDestination { Handoff = true };
+
+        if (TryFlatClusterDestination(server, endPoint, mode, message, head, out var clustered))
+            return clustered;
 
         return mode switch
         {

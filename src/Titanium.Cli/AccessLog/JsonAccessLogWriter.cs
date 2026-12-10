@@ -2,7 +2,9 @@ using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Cli.AccessLog;
 
@@ -29,7 +31,9 @@ public sealed class JsonAccessLogWriter : IDisposable
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
     private readonly StreamWriter _writer;
     private readonly double _sampleRate;
-    private readonly System.Threading.Lock _gate = new();
+    private readonly Channel<string> _pending;
+    private readonly Task _pump;
+    private readonly LiteSink _sink;
 
     public JsonAccessLogWriter(string path, double sampleRate = 1.0)
     {
@@ -43,10 +47,20 @@ public sealed class JsonAccessLogWriter : IDisposable
             new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
         {
-            AutoFlush = true,
+            AutoFlush = false,
         };
         _sampleRate = sampleRate <= 0 ? 0 : Math.Clamp(sampleRate, 0, 1);
+        _pending = Channel.CreateBounded<string>(new BoundedChannelOptions(1024)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropOldest,
+        });
+        _sink = new LiteSink(this);
+        _pump = Task.Run(PumpAsync);
     }
+
+    /// <summary>Flat-path sink. Session completions still use <see cref="TryWrite"/>.</summary>
+    internal ILiteAccessLogSink Sink => _sink;
 
     public static string FormatRecord(AccessLogEntry entry)
     {
@@ -169,13 +183,56 @@ public sealed class JsonAccessLogWriter : IDisposable
         return _sampleRate >= 1.0 || Random.Shared.NextDouble() <= _sampleRate;
     }
 
-    private void WriteLine(string line)
+    private void WriteLine(string line) => _pending.Writer.TryWrite(line);
+
+    private async Task PumpAsync()
     {
-        lock (_gate)
+        var reader = _pending.Reader;
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
         {
-            _writer.WriteLine(line);
+            while (reader.TryRead(out var line))
+                _writer.WriteLine(line);
+            _writer.Flush();
         }
     }
 
-    public void Dispose() => _writer.Dispose();
+    public void Dispose()
+    {
+        _pending.Writer.TryComplete();
+        try
+        {
+            _pump.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch (AggregateException)
+        {
+            // The line is already flushed or the pump faulted; dispose the file either way.
+        }
+
+        _writer.Dispose();
+    }
+
+    private sealed class LiteSink : ILiteAccessLogSink
+    {
+        private readonly JsonAccessLogWriter _owner;
+
+        public LiteSink(JsonAccessLogWriter owner) => _owner = owner;
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            if (!_owner.ShouldSample())
+                return;
+
+            _owner.WriteLine(FormatRecord(new AccessLogEntry
+            {
+                Method = record.Method,
+                Url = record.Target,
+                Status = record.StatusCode,
+                DurationMs = record.DurationMs,
+                ClientIp = record.ClientIp,
+                Route = record.RouteId,
+                Cluster = record.ClusterId,
+                Destination = record.DestinationId,
+            }));
+        }
+    }
 }
