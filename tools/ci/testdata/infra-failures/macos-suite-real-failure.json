@@ -1,0 +1,35 @@
+{
+  "run_conclusion": "failure",
+  "jobs": [
+    {
+      "id": 401,
+      "name": "managed-stack / suites (macos-15)",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Set up job", "conclusion": "success" },
+        { "name": "Managed TLS suite", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 402,
+      "name": "managed-stack / managed-stack-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require every suite leg", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 403,
+      "name": "merge-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require the code jobs, or a docs-only skip", "conclusion": "failure" }
+      ]
+    }
+  ],
+  "annotations": {
+    "401": [{ "message": "Assert.AreEqual failed: expected 200, actual 500" }],
+    "402": [{ "message": "managed-stack needs success from the suites legs (got failure)" }],
+    "403": []
+  }
+}

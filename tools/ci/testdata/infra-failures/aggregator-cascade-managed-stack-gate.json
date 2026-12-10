@@ -1,0 +1,44 @@
+{
+  "run_conclusion": "failure",
+  "jobs": [
+    {
+      "id": 601,
+      "name": "ui-portable (macos-latest)",
+      "conclusion": "cancelled",
+      "steps": []
+    },
+    {
+      "id": 602,
+      "name": "managed-stack / suites (macos-15)",
+      "conclusion": "cancelled",
+      "steps": []
+    },
+    {
+      "id": 603,
+      "name": "managed-stack / managed-stack-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require every suite leg", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 604,
+      "name": "coverage",
+      "conclusion": "skipped",
+      "steps": []
+    },
+    {
+      "id": 605,
+      "name": "merge-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require the code jobs, or a docs-only skip", "conclusion": "failure" }
+      ]
+    }
+  ],
+  "annotations": {
+    "601": [{ "message": "The job was not acquired by Runner of type hosted" }],
+    "602": [{ "message": "The job was not acquired by Runner of type hosted" }],
+    "603": [{ "message": "managed-stack needs success from the suites legs (got cancelled)" }]
+  }
+}

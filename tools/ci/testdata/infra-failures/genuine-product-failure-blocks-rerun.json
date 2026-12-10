@@ -1,0 +1,48 @@
+{
+  "run_conclusion": "failure",
+  "jobs": [
+    {
+      "id": 701,
+      "name": "unit (ubuntu-latest)",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Set up job", "conclusion": "success" },
+        { "name": "Test", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 702,
+      "name": "ui-portable (macos-latest)",
+      "conclusion": "cancelled",
+      "steps": []
+    },
+    {
+      "id": 703,
+      "name": "managed-stack / suites (macos-15)",
+      "conclusion": "cancelled",
+      "steps": []
+    },
+    {
+      "id": 704,
+      "name": "managed-stack / managed-stack-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require every suite leg", "conclusion": "failure" }
+      ]
+    },
+    {
+      "id": 705,
+      "name": "merge-gate",
+      "conclusion": "failure",
+      "steps": [
+        { "name": "Require the code jobs, or a docs-only skip", "conclusion": "failure" }
+      ]
+    }
+  ],
+  "annotations": {
+    "701": [{ "message": "Assert.AreEqual failed: expected 0, actual 1" }],
+    "702": [{ "message": "The job was not acquired by Runner of type hosted" }],
+    "703": [{ "message": "The job was not acquired by Runner of type hosted" }],
+    "704": [{ "message": "managed-stack needs success from the suites legs (got cancelled)" }]
+  }
+}
