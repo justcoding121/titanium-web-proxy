@@ -33,6 +33,30 @@ internal sealed class TitaniumCliHost : IDisposable
     public static bool PlatformStackRequested =>
         string.Equals(Environment.GetEnvironmentVariable(ManagedStackEnvironmentVariable), "0", StringComparison.Ordinal);
 
+    /// <summary>
+    ///     <c>Auto</c>, <c>Epoll</c>, <c>IoUring</c>, or <c>NetworkStream</c> from <c>--linux-transport</c>.
+    ///     Library arms assign <c>ProxyServer.LinuxTransport</c>. CLI arms pass <c>--linux-transport</c>.
+    ///     Unset leaves <c>Auto</c>.
+    /// </summary>
+    public const string LinuxTransportEnvironmentVariable = "TWP_RPS_LINUX_TRANSPORT";
+
+    /// <summary>
+    ///     The probe's Linux transport override, or <see langword="null"/> when the product default applies.
+    /// </summary>
+    public static LinuxTransportMode? ResolveLinuxTransport()
+    {
+        var raw = Environment.GetEnvironmentVariable(LinuxTransportEnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (!Enum.TryParse(raw.Trim(), ignoreCase: true, out LinuxTransportMode mode))
+        {
+            throw new InvalidOperationException(
+                LinuxTransportEnvironmentVariable + " must be Auto, Epoll, IoUring, or NetworkStream.");
+        }
+
+        return mode;
+    }
+
     /// <summary>Set to <c>1</c> by <c>--tls12</c>. The proxy and the load generator then use TLS 1.2.</summary>
     public const string Tls12EnvironmentVariable = "TWP_RPS_TLS12";
 
@@ -356,6 +380,11 @@ internal sealed class TitaniumCliHost : IDisposable
             psi.ArgumentList.Add("--managed-stack=false");
         else if (ManagedStackRequested)
             psi.ArgumentList.Add("--managed-stack");
+        if (ResolveLinuxTransport() is { } linuxTransport)
+        {
+            psi.ArgumentList.Add("--linux-transport");
+            psi.ArgumentList.Add(linuxTransport.ToString());
+        }
         if (NeedsPlusDll(kind))
             psi.Environment["TITANIUM_PLUS_ALLOW_DEV_SECRET"] = "1";
 

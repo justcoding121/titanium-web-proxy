@@ -222,8 +222,10 @@ internal sealed class EnvoyHost : IDisposable
         var startInfo = new ProcessStartInfo
         {
             FileName = exe,
+            // error matches the other peers (access log off, error log only). info on a redirected
+            // stderr pipe can fill the buffer and stall the process for the rest of the ramp.
             Arguments =
-                $"-c {QuotePath(confPath)} --concurrency {Environment.ProcessorCount} --disable-hot-restart --base-id {baseId}",
+                $"-c {QuotePath(confPath)} --concurrency {Environment.ProcessorCount} --log-level error --disable-hot-restart --base-id {baseId}",
             WorkingDirectory = prefixDir,
             UseShellExecute = false,
             RedirectStandardOutput = true,
@@ -427,7 +429,11 @@ internal sealed class EnvoyHost : IDisposable
             W(6, "thresholds:");
             W(6, "- priority: DEFAULT");
             W(8, "max_connections: 256");
-            W(8, "max_pending_requests: 256");
+            // The upstream pool stays at 256, matching the other peers. The pending and request
+            // caps match the frontend budget (4096). A pending cap of 256 rejects a 512-wide ramp
+            // once every upstream connection is busy.
+            W(8, "max_pending_requests: 4096");
+            W(8, "max_requests: 4096");
             W(4, "load_assignment:");
             W(6, "cluster_name: origin");
             W(6, "endpoints:");

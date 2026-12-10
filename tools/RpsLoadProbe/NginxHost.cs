@@ -231,6 +231,29 @@ internal sealed class NginxHost : IDisposable
         return exe != null && SupportsHttp3Module(ReadConfigureArguments(exe));
     }
 
+    /// <summary>
+    /// nginx defaults <c>keepalive_requests</c> to 1000 on both the client connection and the
+    /// upstream pool. A steady-state tiny-request arm then pays a new handshake about every
+    /// thousand requests. 10000000 keeps that connection for the whole measure window.
+    /// <c>--no-keepalive</c> still opens a real handshake per request: the load generator sets
+    /// <c>Connection: close</c> and does not reuse the socket.
+    /// </summary>
+    internal static string ApplySteadyStateFairness(string conf)
+    {
+        if (conf.Contains("keepalive_requests", StringComparison.Ordinal))
+            return conf;
+
+        return conf
+            .Replace(
+                "keepalive_timeout 65;",
+                "keepalive_timeout 65;\n            keepalive_requests 10000000;\n            tcp_nodelay on;",
+                StringComparison.Ordinal)
+            .Replace(
+                "keepalive 256;",
+                "keepalive 256;\n                keepalive_requests 10000000;",
+                StringComparison.Ordinal);
+    }
+
     private static async Task<NginxHost?> TryStartAsync(Func<string, int, string> confBuilder, string listenScheme,
         string? nginxPath, string listenHost = "127.0.0.1", bool requireUdp = false)
     {
@@ -248,7 +271,7 @@ internal sealed class NginxHost : IDisposable
         Directory.CreateDirectory(Path.Combine(prefixDir, "certs"));
 
         var confPath = Path.Combine(prefixDir, "conf", "nginx.conf");
-        var conf = confBuilder(prefixDir, port);
+        var conf = ApplySteadyStateFairness(confBuilder(prefixDir, port));
         // GHA macos-15 is 3-core / 7 GiB; worker_processes auto plus a concurrent load
         // generator has wedged the VM during plain nginx-reverse-http1 (lost-communication
         // ~45m later). Cap workers on Darwin; leave auto elsewhere.

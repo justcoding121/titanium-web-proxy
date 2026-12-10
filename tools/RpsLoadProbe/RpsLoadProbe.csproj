@@ -44,6 +44,10 @@
     <Protobuf Include="Protos\echo.proto" GrpcServices="Both" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="validate-managed-vs-platform.ps1" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- Local macOS: copy MsQuic beside the apphost so Http3NativeBootstrap can reexec with DYLD. -->
   <Target Name="CopyMacHttp3Natives" AfterTargets="Build" Condition="$([MSBuild]::IsOSPlatform('OSX'))">
     <Exec Command="bash &quot;$(MSBuildThisFileDirectory)..\packaging\copy-http3-natives-osx.sh&quot; &quot;$(TargetDir)&quot;"
