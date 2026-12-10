@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -8,6 +9,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
@@ -16,6 +18,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Routing;
+using Titanium.Web.Proxy.Transforms;
 
 namespace Titanium.Web.Proxy.Network;
 
@@ -136,6 +139,7 @@ internal static partial class H1FlatWireRelay
         CancellationToken cancellationToken)
     {
         var mode = ResolveMode(endPoint, connectRequest, originIsHttps);
+        var clientCache = FlatClientCache.Capture(server, client);
         TcpServerConnection? origin = null;
         string? poolKey = null;
         string? poolHost = null;
@@ -181,7 +185,7 @@ internal static partial class H1FlatWireRelay
                 {
                     var exchanged = await ExchangeOnceAsync(
                         server, endPoint, client, request, destination, origin, poolKey, poolHost, poolPort, poolHttps,
-                        cancellationToken).ConfigureAwait(false);
+                        clientCache, cancellationToken).ConfigureAwait(false);
                     origin = exchanged.Origin;
                     poolKey = exchanged.PoolKey;
                     poolHost = destination.Host;
@@ -414,7 +418,8 @@ internal static partial class H1FlatWireRelay
         ProxyServer server,
         HttpClientStream client,
         in H1FlatRequestHead head,
-        in FlatDestination destination)
+        in FlatDestination destination,
+        FlatClientCache clientCache)
     {
         Http.HeaderWirePatch request = default;
         Http.HeaderWirePatch response = default;
@@ -428,6 +433,7 @@ internal static partial class H1FlatWireRelay
             : null;
         var address = client.Connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
         var message = client.UnreadSpan;
+        BindClientHost(clientCache, server.ForwardedHeaders, transforms, message, head, out var hostText, out var hostKnown);
         Routing.FlatWirePlan.Build(
             transforms,
             server.ForwardedHeaders,
@@ -438,7 +444,11 @@ internal static partial class H1FlatWireRelay
             address,
             destination.ClientHttps,
             ref request,
-            ref response);
+            ref response,
+            clientCache.ClientIp,
+            clientCache.TrustKnown ? clientCache.ClientTrusted : null,
+            hostText,
+            hostKnown);
         return (request, response);
     }
 
@@ -450,6 +460,7 @@ internal static partial class H1FlatWireRelay
         CancellationToken cancellationToken)
     {
         var scratch = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var clientCache = FlatClientCache.Capture(server, client);
         var poolKey = lane.PoolKey;
         TcpServerConnection? origin = null;
         try
@@ -528,7 +539,7 @@ internal static partial class H1FlatWireRelay
                     Http.HeaderWirePatch responsePatch = default;
                     var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
                     if (lane.Dynamic && !TryBindDynamic(
-                            server, endPoint, client, ref lane, ref hop, ref origin, ref poolKey, head,
+                            server, endPoint, client, ref lane, ref hop, ref origin, ref poolKey, head, clientCache,
                             out requestPatch, out responsePatch))
                     {
                         await WriteStatusAsync(client.Transport, 503, cancellationToken).ConfigureAwait(false);
@@ -642,7 +653,7 @@ internal static partial class H1FlatWireRelay
                         _ = server.TcpConnectionFactory.Release(origin, !canPool);
                         origin = null;
                         NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
-                            accessStarted, prefix + tailLength, responseLength, client, head, hop);
+                            accessStarted, prefix + tailLength, responseLength, client, head, hop, clientCache.ClientIp);
                         if (response.CloseAfter)
                             return H1FlatLoopResult.Closed;
                     }
@@ -650,7 +661,7 @@ internal static partial class H1FlatWireRelay
                     {
                         var stop = await FinishSlowResponseAsync(
                             server, client, origin, response, head, cancellationToken, responsePatch,
-                            accessStarted, prefix + tailLength, hop).ConfigureAwait(false);
+                            accessStarted, prefix + tailLength, hop, clientCache.ClientIp).ConfigureAwait(false);
                         origin = null;
                         if (stop != null)
                             return stop.Value;
@@ -915,7 +926,8 @@ internal static partial class H1FlatWireRelay
         Http.HeaderWirePatch responsePatch = default,
         long accessStarted = 0,
         long bytesIn = 0,
-        FlatDestination hop = default)
+        FlatDestination hop = default,
+        string? clientIp = null)
     {
         if (origin == null || response.Kind != H1FlatHeadKind.Ready)
         {
@@ -954,7 +966,7 @@ internal static partial class H1FlatWireRelay
             return H1FlatLoopResult.Closed;
 
         NoteFlatExchange(server, status, nameof(Abstractions.Diagnostics.ForwarderError.None),
-            accessStarted, bytesIn, 0, client, request, hop);
+            accessStarted, bytesIn, 0, client, request, hop, clientIp);
         return closeClient ? H1FlatLoopResult.Closed : null;
     }
 
@@ -985,6 +997,7 @@ internal static partial class H1FlatWireRelay
         string? poolHost,
         int poolPort,
         bool poolHttps,
+        FlatClientCache clientCache,
         CancellationToken cancellationToken)
     {
         var fromPool = false;
@@ -1020,7 +1033,7 @@ internal static partial class H1FlatWireRelay
                     ? ReadOnlyMemory<byte>.Empty
                     : request.Tail.AsMemory(0, request.TailLength);
                 var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
-                var (requestPatch, responsePatch) = BuildDestinationPatches(server, client, request.Head, destination);
+                var (requestPatch, responsePatch) = BuildDestinationPatches(server, client, request.Head, destination, clientCache);
                 await WriteWireRequestAsync(
                     origin.Stream.Transport,
                     client.UnreadMemory.Slice(0, request.PrefixLength),
@@ -1067,7 +1080,7 @@ internal static partial class H1FlatWireRelay
                 }
 
                 NoteFlatExchange(server, outcome.Head.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
-                    accessStarted, request.PrefixLength + request.TailLength, 0, client, request.Head, destination);
+                    accessStarted, request.PrefixLength + request.TailLength, 0, client, request.Head, destination, clientCache.ClientIp);
                 return new ExchangeStep
                 {
                     PoolKey = cacheKey,
@@ -1670,7 +1683,8 @@ internal static partial class H1FlatWireRelay
         long bytesOut,
         HttpClientStream? client,
         in H1FlatRequestHead head,
-        in FlatDestination destination)
+        in FlatDestination destination,
+        string? clientIp = null)
     {
         if (ProxyMetrics.RequestMetricsEnabled)
         {
@@ -1699,7 +1713,7 @@ internal static partial class H1FlatWireRelay
 
         var message = client.UnreadSpan;
         var method = head.MethodLength > 0 && head.MethodOffset + head.MethodLength <= message.Length
-            ? Encoding.ASCII.GetString(message.Slice(head.MethodOffset, head.MethodLength))
+            ? MethodToken(message.Slice(head.MethodOffset, head.MethodLength))
             : string.Empty;
         var target = head.TargetLength > 0 && head.TargetOffset + head.TargetLength <= message.Length
             ? Encoding.ASCII.GetString(message.Slice(head.TargetOffset, head.TargetLength))
@@ -1707,7 +1721,6 @@ internal static partial class H1FlatWireRelay
         var elapsed = startedTimestamp == 0
             ? 0d
             : (Stopwatch.GetTimestamp() - startedTimestamp) * 1000d / Stopwatch.Frequency;
-        var ip = client.Connection.RemoteEndPoint is IPEndPoint ep ? ep.Address.ToString() : null;
         sink.Record(new LiteAccessLogRecord(
             DateTimeOffset.UtcNow,
             method,
@@ -1717,7 +1730,7 @@ internal static partial class H1FlatWireRelay
             elapsed,
             bytesIn,
             bytesOut,
-            ip,
+            clientIp,
             destination.RouteId,
             destination.ClusterId,
             destination.DestinationId));
@@ -1758,6 +1771,7 @@ internal static partial class H1FlatWireRelay
         ref TcpServerConnection? origin,
         ref string? poolKey,
         in H1FlatRequestHead head,
+        FlatClientCache clientCache,
         out Http.HeaderWirePatch requestPatch,
         out Http.HeaderWirePatch responsePatch)
     {
@@ -1811,6 +1825,7 @@ internal static partial class H1FlatWireRelay
         poolKey ??= PoolKeyFor(server, endPoint, hop);
         var hostHeader = hop.UseDestinationHost ? HttpHostHeader.Format(picked.Address, port) : null;
         var address = client.Connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+        BindClientHost(clientCache, server.ForwardedHeaders, route.Transforms, client.UnreadSpan, head, out var hostText, out var hostKnown);
         Routing.FlatWirePlan.Build(
             route.Transforms,
             server.ForwardedHeaders,
@@ -1821,8 +1836,105 @@ internal static partial class H1FlatWireRelay
             address,
             endPoint.DecryptSsl,
             ref requestPatch,
-            ref responsePatch);
+            ref responsePatch,
+            clientCache.ClientIp,
+            clientCache.TrustKnown ? clientCache.ClientTrusted : null,
+            hostText,
+            hostKnown);
         return true;
+    }
+
+    internal static string MethodToken(ReadOnlySpan<byte> method)
+    {
+        if (method.SequenceEqual("GET"u8)) return "GET";
+        if (method.SequenceEqual("POST"u8)) return "POST";
+        if (method.SequenceEqual("HEAD"u8)) return "HEAD";
+        if (method.SequenceEqual("PUT"u8)) return "PUT";
+        if (method.SequenceEqual("DELETE"u8)) return "DELETE";
+        if (method.SequenceEqual("OPTIONS"u8)) return "OPTIONS";
+        return method.IsEmpty ? string.Empty : Encoding.ASCII.GetString(method);
+    }
+
+    internal static bool NeedsClientHost(ForwardedHeadersConfig? forwarded, IReadOnlyList<TransformConfig>? transforms)
+    {
+        if (forwarded is not null && forwarded.XForwardedHost != ForwardedHeaderAction.Off)
+            return true;
+        if (transforms is not { Count: > 0 })
+            return false;
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            if (transforms[i].Kind == TransformKinds.RequestHeaderOriginalHost)
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static void BindClientHost(
+        FlatClientCache cache,
+        ForwardedHeadersConfig? forwarded,
+        IReadOnlyList<TransformConfig>? transforms,
+        ReadOnlySpan<byte> message,
+        in H1FlatRequestHead head,
+        out string? hostText,
+        out bool hostKnown)
+    {
+        hostText = null;
+        hostKnown = false;
+        if (!NeedsClientHost(forwarded, transforms))
+            return;
+
+        hostKnown = true;
+        if (head.HostValueLength <= 0 || head.HostValueOffset < 0)
+            return;
+
+        var offset = head.HostValueOffset;
+        var length = head.HostValueLength;
+        if ((uint)offset > (uint)message.Length || offset + length > message.Length)
+            return;
+
+        hostText = cache.RememberHost(message.Slice(offset, length));
+    }
+
+    internal sealed class FlatClientCache
+    {
+        public string? ClientIp { get; private set; }
+        public bool ClientTrusted { get; private set; }
+        public bool TrustKnown { get; private set; }
+        private string? _host;
+        private byte[]? _hostBytes;
+        private int _hostLength;
+
+        internal static FlatClientCache Capture(ProxyServer server, HttpClientStream client)
+        {
+            var cache = new FlatClientCache();
+            if (client.Connection.RemoteEndPoint is not IPEndPoint remote) return cache;
+
+            var address = remote.Address;
+            cache.ClientIp = address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString();
+            if (server.ForwardedHeaders is { } forwarded && FlatWirePlan.ForwardedIsActive(forwarded))
+            {
+                cache.ClientTrusted = ForwardedHeadersApplier.IsTrusted(address, forwarded.TrustedProxies);
+                cache.TrustKnown = true;
+            }
+
+            return cache;
+        }
+
+        internal string? RememberHost(ReadOnlySpan<byte> value)
+        {
+            if (value.IsEmpty)
+                return null;
+            if (_host != null && _hostLength == value.Length && _hostBytes.AsSpan(0, _hostLength).SequenceEqual(value))
+                return _host;
+
+            _host = Encoding.Latin1.GetString(value);
+            if (_hostBytes == null || _hostBytes.Length < value.Length)
+                _hostBytes = new byte[Math.Max(value.Length, 128)];
+            value.CopyTo(_hostBytes);
+            _hostLength = value.Length;
+            return _host;
+        }
     }
 
     private static bool BlockedByServerPolicy(ProxyServer server, ProxyEndPoint endPoint, UpstreamHttpProtocol? upstreamProtocol)

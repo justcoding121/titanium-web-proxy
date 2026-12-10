@@ -11,6 +11,8 @@ namespace Titanium.Web.Proxy.Routing;
 /// <summary>Builds a header patch for flat H1 request and response splicing.</summary>
 internal static class FlatWirePlan
 {
+    private static readonly TransformEngine SharedTransformEngine = new();
+
     internal static bool TransformsAreFlat(IReadOnlyList<TransformConfig>? transforms)
     {
         if (transforms is not { Count: > 0 })
@@ -55,14 +57,24 @@ internal static class FlatWirePlan
         IPAddress? client,
         bool clientHttps,
         ref HeaderWirePatch request,
-        ref HeaderWirePatch response)
+        ref HeaderWirePatch response,
+        string? clientIpText = null,
+        bool? clientIsTrusted = null,
+        string? knownHost = null,
+        bool hostKnown = false)
     {
+        var hostText = knownHost;
+        var hostResolved = hostKnown;
         if (ForwardedIsActive(forwarded) && client is not null && forwarded is not null)
-            ApplyForwarded(forwarded, message, head, client, clientHttps, ref request);
+        {
+            ApplyForwarded(
+                forwarded, message, head, client, clientHttps, clientIpText, clientIsTrusted,
+                ref request, ref hostText, ref hostResolved);
+        }
 
         var useHost = useDestinationHost;
         if (transforms is { Count: > 0 })
-            useHost |= ApplyTransforms(transforms, message, head, ref request, ref response);
+            useHost |= ApplyTransforms(transforms, message, head, ref request, ref response, ref hostText, ref hostResolved);
 
         if (useHost && !string.IsNullOrEmpty(destinationHost))
             request.TrySet("Host", destinationHost);
@@ -74,15 +86,19 @@ internal static class FlatWirePlan
         in H1FlatRequestHead head,
         IPAddress client,
         bool clientHttps,
-        ref HeaderWirePatch request)
+        string? clientIpText,
+        bool? clientIsTrusted,
+        ref HeaderWirePatch request,
+        ref string? hostText,
+        ref bool hostResolved)
     {
-        var trusted = ForwardedHeadersApplier.IsTrusted(client, config.TrustedProxies);
-        var text = client.IsIPv4MappedToIPv6 ? client.MapToIPv4().ToString() : client.ToString();
+        var trusted = clientIsTrusted ?? ForwardedHeadersApplier.IsTrusted(client, config.TrustedProxies);
+        var text = clientIpText ?? (client.IsIPv4MappedToIPv6 ? client.MapToIPv4().ToString() : client.ToString());
         ApplyOne(ref request, message, head, "X-Forwarded-For", config.XForwardedFor, text, trusted);
         ApplyOne(ref request, message, head, "X-Forwarded-Proto", config.XForwardedProto, clientHttps ? "https" : "http", trusted);
-        var host = head.HostValueLength > 0
-            ? Latin1(message.Slice(head.HostValueOffset, head.HostValueLength))
-            : null;
+        string? host = null;
+        if (config.XForwardedHost != ForwardedHeaderAction.Off)
+            host = EnsureHost(ref hostText, ref hostResolved, message, head);
         ApplyOne(ref request, message, head, "X-Forwarded-Host", config.XForwardedHost, host, trusted);
     }
 
@@ -119,8 +135,13 @@ internal static class FlatWirePlan
         ReadOnlySpan<byte> message,
         in H1FlatRequestHead head,
         ref HeaderWirePatch request,
-        ref HeaderWirePatch response)
+        ref HeaderWirePatch response,
+        ref string? hostText,
+        ref bool hostResolved)
     {
+        if (IsStaticHeaderList(transforms))
+            return ApplyStaticHeaderTransforms(transforms, message, head, ref request, ref response, ref hostText, ref hostResolved);
+
         var target = message.Slice(head.TargetOffset, head.TargetLength);
         var path = PathOf(target);
         var method = Latin1(message.Slice(head.MethodOffset, head.MethodLength));
@@ -135,7 +156,7 @@ internal static class FlatWirePlan
                 : null,
             ExistingRequestHeader = name => FindHeader(ownedMessage, capturedHead.HeadLength, name),
         };
-        new TransformEngine().ApplyRequestTransforms(transforms, context);
+        SharedTransformEngine.ApplyRequestTransforms(transforms, context);
 
         foreach (var name in context.HeadersToRemove)
         {
@@ -167,6 +188,105 @@ internal static class FlatWirePlan
         }
 
         return context.UseDestinationHost;
+    }
+
+    private static bool IsStaticHeaderList(IReadOnlyList<TransformConfig> transforms)
+    {
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            if (!IsStaticHeaderKind(transforms[i].Kind))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsStaticHeaderKind(string? kind) => kind switch
+    {
+        TransformKinds.RequestHeaderSet or TransformKinds.RequestHeaderRemove
+            or TransformKinds.RequestHeaderAppend
+            or TransformKinds.ResponseHeaderSet or TransformKinds.ResponseHeaderRemove
+            or TransformKinds.ResponseHeaderAppend
+            or TransformKinds.RequestHostUseDestination
+            or TransformKinds.RequestHeaderOriginalHost => true,
+        _ => false,
+    };
+
+    private static bool ApplyStaticHeaderTransforms(
+        IReadOnlyList<TransformConfig> transforms,
+        ReadOnlySpan<byte> message,
+        in H1FlatRequestHead head,
+        ref HeaderWirePatch request,
+        ref HeaderWirePatch response,
+        ref string? hostText,
+        ref bool hostResolved)
+    {
+        var useDestinationHost = false;
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            var transform = transforms[i];
+            switch (transform.Kind)
+            {
+                case TransformKinds.RequestHeaderSet:
+                    if (Param(transform, "name") is { } setName && Param(transform, "value") is { } setValue)
+                        request.TrySet(setName, setValue);
+                    break;
+                case TransformKinds.RequestHeaderRemove:
+                    if (Param(transform, "name") is { } removeName)
+                        request.TryRemove(removeName);
+                    break;
+                case TransformKinds.RequestHeaderAppend:
+                    if (Param(transform, "name") is { } appendName && Param(transform, "value") is { } appendValue)
+                        request.TryAppend(appendName, appendValue);
+                    break;
+                case TransformKinds.ResponseHeaderSet:
+                    if (Param(transform, "name") is { } responseName && Param(transform, "value") is { } responseValue)
+                        response.TrySet(responseName, responseValue);
+                    break;
+                case TransformKinds.ResponseHeaderRemove:
+                    if (Param(transform, "name") is { } responseRemove)
+                        response.TryRemove(responseRemove);
+                    break;
+                case TransformKinds.ResponseHeaderAppend:
+                    if (Param(transform, "name") is { } responseAppend && Param(transform, "value") is { } responseAppendValue)
+                        response.TryAppend(responseAppend, responseAppendValue);
+                    break;
+                case TransformKinds.RequestHostUseDestination:
+                    useDestinationHost = true;
+                    break;
+                case TransformKinds.RequestHeaderOriginalHost:
+                    var original = EnsureHost(ref hostText, ref hostResolved, message, head);
+                    if (!string.IsNullOrEmpty(original))
+                        request.TrySet("X-Original-Host", original);
+                    break;
+            }
+        }
+
+        return useDestinationHost;
+    }
+
+    private static string? Param(TransformConfig transform, string name) =>
+        transform.Parameters is not null && transform.Parameters.TryGetValue(name, out var value) ? value : null;
+
+    private static string? EnsureHost(
+        ref string? hostText,
+        ref bool hostResolved,
+        ReadOnlySpan<byte> message,
+        in H1FlatRequestHead head)
+    {
+        if (hostResolved)
+            return hostText;
+
+        hostResolved = true;
+        if (head.HostValueLength <= 0 || head.HostValueOffset < 0)
+            return hostText = null;
+
+        var offset = head.HostValueOffset;
+        var length = head.HostValueLength;
+        if ((uint)offset > (uint)message.Length || offset + length > message.Length)
+            return hostText = null;
+
+        return hostText = Latin1(message.Slice(offset, length));
     }
 
     internal static string PathOf(ReadOnlySpan<byte> target)
