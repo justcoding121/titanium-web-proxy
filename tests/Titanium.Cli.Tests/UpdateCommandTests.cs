@@ -304,6 +304,13 @@ public class UpdateCommandTests
         var bash = FindBash();
         if (bash is null)
             return;
+        // Git-bash on Windows ships no unzip, so the generated script exits 1 at the extract step
+        // ("apply.sh: line 22: unzip: command not found") and this test failed on windows-latest
+        // only. That is a missing host tool, not a script defect. The content assertions above
+        // already prove the version stays literal data and the license fields are preserved;
+        // the execution half needs a real unzip, so run it only where one exists.
+        if (!HasBashTool(bash, "unzip"))
+            return;
 
         var folder = "twp-unix-inject-" + Guid.NewGuid().ToString("N");
         var root = Path.Combine(Path.GetTempPath(), folder);
@@ -398,6 +405,33 @@ public class UpdateCommandTests
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     True when <paramref name="bash" /> can resolve <paramref name="tool" />. Used to skip the
+    ///     execution half of a script test on hosts that lack a tool the generated script needs.
+    /// </summary>
+    private static bool HasBashTool(string bash, string tool)
+    {
+        try
+        {
+            using var process = new System.Diagnostics.Process();
+            process.StartInfo.FileName = bash;
+            process.StartInfo.ArgumentList.Add("-lc");
+            process.StartInfo.ArgumentList.Add("command -v " + tool);
+            process.StartInfo.RedirectStandardOutput = true;
+            process.StartInfo.RedirectStandardError = true;
+            process.StartInfo.UseShellExecute = false;
+            process.Start();
+            process.StandardOutput.ReadToEnd();
+            process.StandardError.ReadToEnd();
+            process.WaitForExit(15_000);
+            return process.ExitCode == 0;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     private static void RunBashFile(string bash, string scriptPath)
