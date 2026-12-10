@@ -517,27 +517,9 @@ internal sealed class QuicFlow
             return false;
         }
 
-        if (!_streams.ContainsKey(streamId))
+        if (!EnsureStream(streamId, end, fin, out error))
         {
-            if (IsRetired(streamId))
-            {
-                if (_retired.TryGetValue(streamId, out FinalSize retired)
-                    && (end > retired.Size || (fin && retired.Size != end)))
-                {
-                    error = FinalSizeError;
-                    return false;
-                }
-
-                return true;
-            }
-
-            if (LocallyInitiated(streamId) && !AllocatedLocally(streamId))
-            {
-                // A frame for a local id this endpoint has not claimed is a peer error. An id the fast
-                // path claimed is allocated, so it falls through and is opened below.
-                error = StreamStateError;
-                return false;
-            }
+            return error == 0;
         }
 
         // MAX_STREAMS counts streams the peer opens. A frame on a stream this endpoint already
@@ -550,6 +532,43 @@ internal sealed class QuicFlow
         }
 
         StreamFlow stream = OpenObserved(streamId);
+        return AcceptInbound(streamId, stream, offset, data, end, fin, out error);
+    }
+
+    private bool EnsureStream(ulong streamId, ulong end, bool fin, out ulong error)
+    {
+        error = 0;
+        if (_streams.ContainsKey(streamId))
+        {
+            return true;
+        }
+
+        if (IsRetired(streamId))
+        {
+            if (_retired.TryGetValue(streamId, out FinalSize retired)
+                && (end > retired.Size || (fin && retired.Size != end)))
+            {
+                error = FinalSizeError;
+                return false;
+            }
+
+            return false;
+        }
+
+        if (LocallyInitiated(streamId) && !AllocatedLocally(streamId))
+        {
+            // A frame for a local id this endpoint has not claimed is a peer error. An id the fast
+            // path claimed is allocated, so it falls through and is opened below.
+            error = StreamStateError;
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool AcceptInbound(ulong streamId, StreamFlow stream, ulong offset, ReadOnlySpan<byte> data, ulong end, bool fin, out ulong error)
+    {
+        error = 0;
         if (fin && ((stream.PeerFinished && stream.FinalSize != end) || end < stream.ReceivedEnd))
         {
             error = FinalSizeError;
@@ -981,36 +1000,8 @@ internal sealed class QuicFlow
             return;
         }
 
-        // Both directions are terminal, so the stream credit goes back now, as RFC 9000 section 4.6 describes: the peer may
-        // open another stream while this one still holds bytes the application has not read.
-        if (!stream.CreditReturned)
-        {
-            stream.CreditReturned = true;
-            if (!LocallyInitiated(streamId))
-            {
-                if ((streamId & 2) != 0)
-                {
-                    if (_localMaxUni < QuicFrameReader.MaxStreamsLimit)
-                    {
-                        _localMaxUni++;
-                    }
-                }
-                else if (_localMaxBidi < QuicFrameReader.MaxStreamsLimit)
-                {
-                    _localMaxBidi++;
-                }
-            }
-        }
-
-        // The application still owns the bytes that arrived. A stream whose receive side was ended but not read stays in the
-        // map until the reader has taken everything, so nothing is dropped out from under a read that is still coming. A
-        // reset stream delivered nothing more to read, so it does not wait.
-        if (!SendOnly(streamId) && !stream.Reset && stream.AppConsumed < stream.FinalSize)
-        {
-            return;
-        }
-
-        if (stream.Send.Pending > 0 || stream.Send.Ready > 0)
+        ReturnStreamCredit(streamId, stream);
+        if (!ReadyToRetire(streamId, stream))
         {
             return;
         }
@@ -1020,6 +1011,55 @@ internal sealed class QuicFlow
         RemoveSending(stream);
         Record(streamId, stream);
         stream.Retire();
+    }
+
+    // Both directions are terminal, so the stream credit goes back now, as RFC 9000 section 4.6 describes: the peer may
+    // open another stream while this one still holds bytes the application has not read.
+    private void ReturnStreamCredit(ulong streamId, StreamFlow stream)
+    {
+        if (stream.CreditReturned)
+        {
+            return;
+        }
+
+        stream.CreditReturned = true;
+        if (LocallyInitiated(streamId))
+        {
+            return;
+        }
+
+        if ((streamId & 2) != 0)
+        {
+            if (_localMaxUni < QuicFrameReader.MaxStreamsLimit)
+            {
+                _localMaxUni++;
+            }
+
+            return;
+        }
+
+        if (_localMaxBidi < QuicFrameReader.MaxStreamsLimit)
+        {
+            _localMaxBidi++;
+        }
+    }
+
+    // The application still owns the bytes that arrived. A stream whose receive side was ended but not read stays in the
+    // map until the reader has taken everything, so nothing is dropped out from under a read that is still coming. A
+    // reset stream delivered nothing more to read, so it does not wait.
+    private bool ReadyToRetire(ulong streamId, StreamFlow stream)
+    {
+        if (!SendOnly(streamId) && !stream.Reset && stream.AppConsumed < stream.FinalSize)
+        {
+            return false;
+        }
+
+        if (stream.Send.Pending > 0 || stream.Send.Ready > 0)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     // The final size and how the stream closed, kept after the stream itself is gone, so a duplicate frame that arrives after the
@@ -1265,6 +1305,28 @@ internal sealed class QuicFlow
         return ready;
     }
 
+    private bool CreditPending(StreamFlow stream)
+    {
+        ulong credited = (ulong)stream.Send.Credited;
+        ulong streamRoom = stream.SendLimit > credited ? stream.SendLimit - credited : 0;
+        ulong connectionRoom = _peerMaxData > _dataSent ? _peerMaxData - _dataSent : 0;
+        if (streamRoom == 0 || connectionRoom == 0)
+        {
+            return false;
+        }
+
+        ulong room = streamRoom < connectionRoom ? streamRoom : connectionRoom;
+        if ((ulong)stream.Send.Pending < room)
+        {
+            room = (ulong)stream.Send.Pending;
+        }
+
+        int take = (int)room;
+        stream.Send.Credit(take);
+        _dataSent += (ulong)take;
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Flush()
     {
@@ -1278,23 +1340,10 @@ internal sealed class QuicFlow
 
             while (stream.Send.Pending > 0)
             {
-                ulong credited = (ulong)stream.Send.Credited;
-                ulong streamRoom = stream.SendLimit > credited ? stream.SendLimit - credited : 0;
-                ulong connectionRoom = _peerMaxData > _dataSent ? _peerMaxData - _dataSent : 0;
-                if (streamRoom == 0 || connectionRoom == 0)
+                if (!CreditPending(stream))
                 {
                     break;
                 }
-
-                ulong room = streamRoom < connectionRoom ? streamRoom : connectionRoom;
-                if ((ulong)stream.Send.Pending < room)
-                {
-                    room = (ulong)stream.Send.Pending;
-                }
-
-                int take = (int)room;
-                stream.Send.Credit(take);
-                _dataSent += (ulong)take;
             }
         }
     }

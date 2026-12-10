@@ -422,35 +422,27 @@ internal sealed class QuicLossRecovery
         }
 
         TimeSpan delay = LossDelay();
-        DateTimeOffset lostBefore = now - delay;
-        DateTimeOffset? next = null;
         List<Flight> lost = _lostScratch;
+        DateTimeOffset? next = CollectLost(space, largest, now - delay, delay, lost);
+        _lossTime[space] = next;
+        if (lost.Count == 0)
+        {
+            return;
+        }
+
+        PublishLost(lost, now);
+    }
+
+    private DateTimeOffset? CollectLost(int space, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, List<Flight> lost)
+    {
+        DateTimeOffset? next = null;
         lost.Clear();
         List<Flight> flight = _flight[space];
         int write = 0;
         for (int read = 0; read < flight.Count; read++)
         {
             Flight packet = flight[read];
-            bool isLost = false;
-            if (packet.Number <= largest)
-            {
-                bool byTime = packet.Sent <= lostBefore;
-                bool byCount = largest >= packet.Number + 3;
-                if (byTime || byCount)
-                {
-                    isLost = true;
-                }
-                else
-                {
-                    DateTimeOffset due = packet.Sent + delay;
-                    if (next is null || due < next)
-                    {
-                        next = due;
-                    }
-                }
-            }
-
-            if (isLost)
+            if (MarkLost(packet, largest, lostBefore, delay, ref next))
             {
                 lost.Add(packet);
                 continue;
@@ -469,12 +461,34 @@ internal sealed class QuicLossRecovery
             flight.RemoveRange(write, flight.Count - write);
         }
 
-        _lossTime[space] = next;
-        if (lost.Count == 0)
+        return next;
+    }
+
+    private static bool MarkLost(Flight packet, ulong largest, DateTimeOffset lostBefore, TimeSpan delay, ref DateTimeOffset? next)
+    {
+        if (packet.Number > largest)
         {
-            return;
+            return false;
         }
 
+        bool byTime = packet.Sent <= lostBefore;
+        bool byCount = largest >= packet.Number + 3;
+        if (byTime || byCount)
+        {
+            return true;
+        }
+
+        DateTimeOffset due = packet.Sent + delay;
+        if (next is null || due < next)
+        {
+            next = due;
+        }
+
+        return false;
+    }
+
+    private void PublishLost(List<Flight> lost, DateTimeOffset now)
+    {
         DeclaredLost += lost.Count;
         List<Flight> congestion = _congestionScratch;
         congestion.Clear();
@@ -514,6 +528,18 @@ internal sealed class QuicLossRecovery
             return false;
         }
 
+        if (!TryCongestionSpan(lost, sample, out DateTimeOffset start, out DateTimeOffset end))
+        {
+            return false;
+        }
+
+        return NoAckInSpan(start, end);
+    }
+
+    private static bool TryCongestionSpan(List<Flight> lost, DateTimeOffset sample, out DateTimeOffset start, out DateTimeOffset end)
+    {
+        start = default;
+        end = default;
         DateTimeOffset? earliest = null;
         DateTimeOffset? latest = null;
         int count = 0;
@@ -542,8 +568,13 @@ internal sealed class QuicLossRecovery
             return false;
         }
 
-        DateTimeOffset start = earliest.GetValueOrDefault();
-        DateTimeOffset end = latest.GetValueOrDefault();
+        start = earliest.GetValueOrDefault();
+        end = latest.GetValueOrDefault();
+        return true;
+    }
+
+    private bool NoAckInSpan(DateTimeOffset start, DateTimeOffset end)
+    {
         if (end - start <= PersistentDuration())
         {
             return false;
@@ -630,6 +661,11 @@ internal sealed class QuicLossRecovery
             return;
         }
 
+        Timeout = EarliestPto();
+    }
+
+    private DateTimeOffset? EarliestPto()
+    {
         DateTimeOffset? pto = null;
         for (int i = 0; i < _flight.Length; i++)
         {
@@ -646,7 +682,7 @@ internal sealed class QuicLossRecovery
             }
         }
 
-        Timeout = pto;
+        return pto;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

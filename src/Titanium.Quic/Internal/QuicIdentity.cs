@@ -192,6 +192,17 @@ internal sealed class QuicIdentity
             _retirePriorTo = retirePriorTo;
         }
 
+        RetireSuperseded(retire);
+        if (TryMatchPeer(sequence, id, token, out error))
+        {
+            return error == 0;
+        }
+
+        return AddPeer(sequence, id, token, retire, out error);
+    }
+
+    private void RetireSuperseded(List<ulong> retire)
+    {
         for (int i = 0; i < _peers.Count; i++)
         {
             Peer peer = _peers[i];
@@ -205,7 +216,11 @@ internal sealed class QuicIdentity
             RetireReset(peer.Id);
             retire.Add(peer.Sequence);
         }
+    }
 
+    private bool TryMatchPeer(ulong sequence, ReadOnlySpan<byte> id, ReadOnlySpan<byte> token, out ulong error)
+    {
+        error = 0;
         for (int i = 0; i < _peers.Count; i++)
         {
             Peer peer = _peers[i];
@@ -218,7 +233,7 @@ internal sealed class QuicIdentity
             if (!sameId || (peer.Token is not null && !peer.Token.AsSpan().SequenceEqual(token)))
             {
                 error = QuicFrameReader.ProtocolViolation;
-                return false;
+                return true;
             }
 
             if (peer.Token is null)
@@ -230,6 +245,12 @@ internal sealed class QuicIdentity
             return true;
         }
 
+        return false;
+    }
+
+    private bool AddPeer(ulong sequence, ReadOnlySpan<byte> id, ReadOnlySpan<byte> token, List<ulong> retire, out ulong error)
+    {
+        error = 0;
         var added = new Peer
         {
             Sequence = sequence,

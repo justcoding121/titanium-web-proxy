@@ -79,42 +79,52 @@ internal static class QuicTransportParametersCodec
         int seenCount = 0;
         while (!encoded.IsEmpty)
         {
-            if (!QuicVarInt.TryDecode(encoded, out ulong id, out int idBytes)
-                || !QuicVarInt.TryDecode(encoded[idBytes..], out ulong length, out int lengthBytes)
-                || length > (ulong)(encoded.Length - idBytes - lengthBytes))
-            {
-                return Fail(out error);
-            }
-
-            int header = idBytes + lengthBytes;
-            ReadOnlySpan<byte> value = encoded.Slice(header, (int)length);
-            encoded = encoded[(header + (int)length)..];
-            if (seenCount == MaxParameters || Contains(seen[..seenCount], id))
-            {
-                return Fail(out error);
-            }
-
-            seen[seenCount++] = id;
-            if (!Apply(id, value, parameters))
+            if (!ReadParameter(ref encoded, seen, ref seenCount, parameters))
             {
                 return Fail(out error);
             }
         }
 
-        bool serverOnly = parameters.OriginalDestinationConnectionId is not null
-            || parameters.RetrySourceConnectionId is not null
-            || parameters.StatelessResetToken is not null
-            || parameters.HasPreferredAddress;
-        if (parameters.InitialSourceConnectionId is null
-            || (!fromServer && serverOnly)
-            || (fromServer && parameters.OriginalDestinationConnectionId is null)
-            || (fromServer && retryReceived && parameters.RetrySourceConnectionId is null)
-            || (fromServer && !retryReceived && parameters.RetrySourceConnectionId is not null))
+        if (RejectParameters(parameters, fromServer, retryReceived))
         {
             return Fail(out error);
         }
 
         return true;
+    }
+
+    private static bool ReadParameter(ref ReadOnlySpan<byte> encoded, scoped Span<ulong> seen, ref int seenCount, QuicTransportParameters parameters)
+    {
+        if (!QuicVarInt.TryDecode(encoded, out ulong id, out int idBytes)
+            || !QuicVarInt.TryDecode(encoded[idBytes..], out ulong length, out int lengthBytes)
+            || length > (ulong)(encoded.Length - idBytes - lengthBytes))
+        {
+            return false;
+        }
+
+        int header = idBytes + lengthBytes;
+        ReadOnlySpan<byte> value = encoded.Slice(header, (int)length);
+        encoded = encoded[(header + (int)length)..];
+        if (seenCount == MaxParameters || Contains(seen[..seenCount], id))
+        {
+            return false;
+        }
+
+        seen[seenCount++] = id;
+        return Apply(id, value, parameters);
+    }
+
+    private static bool RejectParameters(QuicTransportParameters parameters, bool fromServer, bool retryReceived)
+    {
+        bool serverOnly = parameters.OriginalDestinationConnectionId is not null
+            || parameters.RetrySourceConnectionId is not null
+            || parameters.StatelessResetToken is not null
+            || parameters.HasPreferredAddress;
+        return parameters.InitialSourceConnectionId is null
+            || (!fromServer && serverOnly)
+            || (fromServer && parameters.OriginalDestinationConnectionId is null)
+            || (fromServer && retryReceived && parameters.RetrySourceConnectionId is null)
+            || (fromServer && !retryReceived && parameters.RetrySourceConnectionId is not null);
     }
 
     internal static int Write(QuicTransportParameters parameters, Span<byte> destination)

@@ -72,38 +72,10 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.RemoteEndPoint);
         cancellationToken.ThrowIfCancellationRequested();
         QuicConnectionSession.RejectFips(options.AllowManagedStackUnderFips);
+        ValidateClientOptions(options);
         IPEndPoint remote = options.RemoteEndPoint;
-        IPEndPoint local = options.LocalEndPoint ?? new IPEndPoint(
-            remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback,
-            0);
-        string serverName = options.ClientAuthenticationOptions?.TargetHost ?? string.Empty;
-        if (serverName.Length == 0)
-        {
-            serverName = "localhost";
-        }
-
-        if (options.MaxInboundBidirectionalStreams < 0 || options.MaxInboundUnidirectionalStreams < 0
-            || (ulong)options.MaxInboundBidirectionalStreams > QuicTransportParametersCodec.MaxStreamsLimit
-            || (ulong)options.MaxInboundUnidirectionalStreams > QuicTransportParametersCodec.MaxStreamsLimit)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "A stream limit is outside the range this connection can advertise.");
-        }
-
-        if (options.IdleTimeout < TimeSpan.Zero)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "The idle timeout is negative.");
-        }
-
-        if (options.KeepAliveInterval < TimeSpan.Zero && options.KeepAliveInterval != Timeout.InfiniteTimeSpan)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "The keep-alive interval is negative.");
-        }
-
-        if (options.DefaultStreamErrorCode < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), "The stream error code is negative.");
-        }
-
+        IPEndPoint local = ClientLocalEndpoint(options, remote);
+        string serverName = ClientServerName(options);
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
         ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
         // Match the listener receive buffer. The host may clamp it. The size is not on the wire.
@@ -114,6 +86,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         {
             socketTransport.EnableReceiveOffload();
         }
+
         var core = new QuicConnectionCore();
         core.ConfigureAcknowledgementExperiment(options.AcknowledgeEveryFourthInOrderPacket, options.FingerprintProfile is not null);
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
@@ -122,23 +95,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             byte[] localId = QuicConnectionSession.NewConnectionId();
             byte[] remoteId = QuicConnectionSession.NewConnectionId();
             PathInfo path = QuicConnectionSession.PathOf(transport.LocalEndpoint, remote);
-            if (options.KeepAliveInterval > TimeSpan.Zero && options.KeepAliveInterval != Timeout.InfiniteTimeSpan)
-            {
-                core.SetKeepAlive(options.KeepAliveInterval);
-            }
-
-            session.DefaultStreamErrorCode = options.DefaultStreamErrorCode;
-            // The platform client rejects an untrusted certificate unless the caller opts in.
-            // A null callback is that default, not "accept every origin".
-            core.UseServerCertificateValidation(
-                options.ClientAuthenticationOptions?.RemoteCertificateValidationCallback
-                ?? RejectCertificateErrors);
-            core.UseRevocationMode(options.ClientAuthenticationOptions?.CertificateRevocationCheckMode ?? X509RevocationMode.NoCheck);
-            if (options.EnableEarlyData && options.EarlyDataSession is not null)
-            {
-                options.EarlyDataSession.Apply(core, options.EarlyData, options.FingerprintProfile is not null);
-            }
-
+            PrepareClient(core, session, options);
             core.StartClient(
                 path,
                 localId,
@@ -172,6 +129,69 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             await session.StopAsync().ConfigureAwait(false);
             session.Dispose();
             throw;
+        }
+    }
+
+    private static void ValidateClientOptions(ManagedQuicClientConnectionOptions options)
+    {
+        if (options.MaxInboundBidirectionalStreams < 0 || options.MaxInboundUnidirectionalStreams < 0
+            || (ulong)options.MaxInboundBidirectionalStreams > QuicTransportParametersCodec.MaxStreamsLimit
+            || (ulong)options.MaxInboundUnidirectionalStreams > QuicTransportParametersCodec.MaxStreamsLimit)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "A stream limit is outside the range this connection can advertise.");
+        }
+
+        if (options.IdleTimeout < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "The idle timeout is negative.");
+        }
+
+        if (options.KeepAliveInterval < TimeSpan.Zero && options.KeepAliveInterval != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "The keep-alive interval is negative.");
+        }
+
+        if (options.DefaultStreamErrorCode < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "The stream error code is negative.");
+        }
+    }
+
+    private static IPEndPoint ClientLocalEndpoint(ManagedQuicClientConnectionOptions options, IPEndPoint remote)
+    {
+        return options.LocalEndPoint ?? new IPEndPoint(
+            remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback,
+            0);
+    }
+
+    private static string ClientServerName(ManagedQuicClientConnectionOptions options)
+    {
+        string serverName = options.ClientAuthenticationOptions?.TargetHost ?? string.Empty;
+        if (serverName.Length == 0)
+        {
+            return "localhost";
+        }
+
+        return serverName;
+    }
+
+    private static void PrepareClient(QuicConnectionCore core, QuicConnectionSession session, ManagedQuicClientConnectionOptions options)
+    {
+        if (options.KeepAliveInterval > TimeSpan.Zero && options.KeepAliveInterval != Timeout.InfiniteTimeSpan)
+        {
+            core.SetKeepAlive(options.KeepAliveInterval);
+        }
+
+        session.DefaultStreamErrorCode = options.DefaultStreamErrorCode;
+        // The platform client rejects an untrusted certificate unless the caller opts in.
+        // A null callback is that default, not "accept every origin".
+        core.UseServerCertificateValidation(
+            options.ClientAuthenticationOptions?.RemoteCertificateValidationCallback
+            ?? RejectCertificateErrors);
+        core.UseRevocationMode(options.ClientAuthenticationOptions?.CertificateRevocationCheckMode ?? X509RevocationMode.NoCheck);
+        if (options.EnableEarlyData && options.EarlyDataSession is not null)
+        {
+            options.EarlyDataSession.Apply(core, options.EarlyData, options.FingerprintProfile is not null);
         }
     }
 
