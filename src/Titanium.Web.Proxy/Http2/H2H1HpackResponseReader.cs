@@ -134,11 +134,62 @@ internal static class H2H1HpackResponseReader
             ArrayPool<byte>.Shared.Return(read.Hpack);
     }
 
+    internal enum InlineKind : byte
+    {
+        NeedMore = 0,
+        Ok = 1,
+        Error = 2,
+        Overflow = 3,
+    }
+
+    /// <summary>
+    ///     Header scan that writes HPACK into a caller-owned buffer. No rented HPACK block.
+    /// </summary>
+    internal readonly struct InlineHead
+    {
+        public InlineKind Kind { get; init; }
+        public int StatusCode { get; init; }
+        public long ContentLength { get; init; }
+        public bool IsInterim { get; init; }
+        public bool IsChunked { get; init; }
+        public bool ConnectionClose { get; init; }
+        public int Consumed { get; init; }
+        public int HpackLength { get; init; }
+        public string? Error { get; init; }
+    }
+
+    internal static InlineHead TryParseInline(
+        ReadOnlySpan<byte> window,
+        HeaderWirePatch responsePatch,
+        byte[] destination,
+        int offset,
+        int capacity)
+    {
+        var writer = new SpanBlockWriter(destination, offset, capacity);
+        var kind = Parse(window, responsePatch, ref writer, out var consumed, out var statusCode, out var contentLength,
+            out var isInterim, out var isChunked, out var connectionClose, out var error);
+        if (writer.Overflow)
+            kind = ParseKind.Overflow;
+        return new InlineHead
+        {
+            Kind = (InlineKind)kind,
+            StatusCode = statusCode,
+            ContentLength = contentLength,
+            IsInterim = isInterim,
+            IsChunked = isChunked,
+            ConnectionClose = connectionClose,
+            Consumed = consumed,
+            HpackLength = writer.Length,
+            Error = error,
+        };
+    }
+
     private enum ParseKind : byte
     {
         NeedMore = 0,
         Ok = 1,
         Error = 2,
+        Overflow = 3,
     }
 
     private static ParseKind TryParse(
@@ -152,161 +203,207 @@ internal static class H2H1HpackResponseReader
         if (window.IsEmpty)
             return ParseKind.NeedMore;
 
-        var writer = new BlockWriter();
-        try
+        var size = Math.Max(256, window.Length + 128);
+        var buffer = ArrayPool<byte>.Shared.Rent(size);
+        while (true)
         {
-            long contentLength = -1;
-            var sawContentLength = false;
-            var isChunked = false;
-            var connectionClose = false;
-            var statusCode = 0;
-            var sawStatus = false;
-            var pos = 0;
-            var patchUsed = responsePatch.Count == 0
-                ? Array.Empty<bool>()
-                : new bool[responsePatch.Count];
-            Span<byte> lowerScratch = stackalloc byte[128];
-
-            while (true)
+            var writer = new SpanBlockWriter(buffer, 0, buffer.Length);
+            var kind = Parse(window, responsePatch, ref writer, out var parsedConsumed, out var statusCode,
+                out var contentLength, out var isInterim, out var isChunked, out var connectionClose, out var error);
+            if (kind == ParseKind.Overflow || writer.Overflow)
             {
-                if (!TryNextLine(window, pos, out var next, out var line, out var bareLf, out var needMore))
-                {
-                    if (bareLf)
-                    {
-                        read = Error("HTTP/1 origin response used a bare LF.");
-                        return ParseKind.Error;
-                    }
-
-                    if (needMore)
-                        return ParseKind.NeedMore;
-
-                    read = Error("HTTP/1 origin response header block was truncated.");
-                    return ParseKind.Error;
-                }
-
-                pos = next;
-                if (!sawStatus)
-                {
-                    if (line.Length == 0 || line[0] is (byte)' ' or (byte)'\t')
-                    {
-                        read = Error("HTTP/1 origin response status line was empty or folded.");
-                        return ParseKind.Error;
-                    }
-
-                    if (!TryStatus(line, out statusCode, out var statusError))
-                    {
-                        read = Error(statusError);
-                        return ParseKind.Error;
-                    }
-
-                    sawStatus = true;
-                    WriteStatus(writer, statusCode);
-                    continue;
-                }
-
-                if (line.Length == 0)
-                {
-                    WriteUnseenPatch(writer, responsePatch, patchUsed);
-                    var hpack = writer.Detach(out var hpackLength);
-                    consumed = pos;
-                    read = new HeaderRead
-                    {
-                        Ok = true,
-                        StatusCode = statusCode,
-                        IsInterim = statusCode is >= 100 and <= 199,
-                        ContentLength = contentLength,
-                        IsChunked = isChunked,
-                        ConnectionClose = connectionClose,
-                        Hpack = hpack,
-                        HpackLength = hpackLength,
-                    };
-                    return ParseKind.Ok;
-                }
-
-                if (line[0] is (byte)' ' or (byte)'\t')
-                {
-                    read = Error("HTTP/1 origin response used obsolete line folding.");
-                    return ParseKind.Error;
-                }
-
-                var colon = line.IndexOf((byte)':');
-                if (colon <= 0)
-                {
-                    read = Error("HTTP/1 origin response header line had no name.");
-                    return ParseKind.Error;
-                }
-
-                var name = Trim(line.Slice(0, colon));
-                var value = Trim(line.Slice(colon + 1));
-                if (name.IsEmpty || !IsToken(name))
-                {
-                    read = Error("HTTP/1 origin response header name is not a token.");
-                    return ParseKind.Error;
-                }
-
-                Span<byte> lowerBuf = name.Length <= lowerScratch.Length ? lowerScratch.Slice(0, name.Length) : new byte[name.Length];
-                Lower(name, lowerBuf);
-                var lower = lowerBuf.Slice(0, name.Length);
-
-                if (IsStripped(lower))
-                {
-                    if (lower.SequenceEqual("connection"u8) && ContainsToken(value, "close"u8))
-                        connectionClose = true;
-                    if (lower.SequenceEqual("transfer-encoding"u8))
-                    {
-                        if (!IsExactlyChunked(value))
-                        {
-                            read = Error("HTTP/1 origin response Transfer-Encoding is not chunked.");
-                            return ParseKind.Error;
-                        }
-
-                        if (isChunked || sawContentLength)
-                        {
-                            read = Error("HTTP/1 origin response mixed chunked encoding with another length.");
-                            return ParseKind.Error;
-                        }
-
-                        isChunked = true;
-                    }
-
-                    continue;
-                }
-
-                if (lower.SequenceEqual("te"u8))
-                {
-                    if (!IsTrailers(value))
-                    {
-                        read = Error("HTTP/1 origin response TE is not trailers.");
-                        return ParseKind.Error;
-                    }
-
-                    WriteHeader(writer, "te"u8, "trailers"u8, responsePatch, patchUsed);
-                    continue;
-                }
-
-                if (lower.SequenceEqual("content-length"u8))
-                {
-                    if (sawContentLength || isChunked || !Utf8Parser.TryParse(value, out long parsedLength, out var used) ||
-                        used != value.Length || parsedLength < 0)
-                    {
-                        read = Error("HTTP/1 origin response Content-Length is duplicated or invalid.");
-                        return ParseKind.Error;
-                    }
-
-                    sawContentLength = true;
-                    contentLength = parsedLength;
-                }
-
-                WriteHeader(writer, lower, value, responsePatch, patchUsed);
+                var bigger = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
+                ArrayPool<byte>.Shared.Return(buffer);
+                buffer = bigger;
+                continue;
             }
-        }
-        finally
-        {
-            writer?.Dispose();
+
+            if (kind != ParseKind.Ok)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                if (kind == ParseKind.Error)
+                    read = Error(error ?? "HTTP/1 origin response was not usable.");
+                return kind;
+            }
+
+            consumed = parsedConsumed;
+            read = new HeaderRead
+            {
+                Ok = true,
+                StatusCode = statusCode,
+                IsInterim = isInterim,
+                ContentLength = contentLength,
+                IsChunked = isChunked,
+                ConnectionClose = connectionClose,
+                Hpack = buffer,
+                HpackLength = writer.Length,
+            };
+            return ParseKind.Ok;
         }
     }
 
-    private static void WriteUnseenPatch(BlockWriter writer, HeaderWirePatch patch, bool[] used)
+    private static ParseKind Parse(
+        ReadOnlySpan<byte> window,
+        HeaderWirePatch responsePatch,
+        ref SpanBlockWriter writer,
+        out int consumed,
+        out int statusCode,
+        out long contentLength,
+        out bool isInterim,
+        out bool isChunked,
+        out bool connectionClose,
+        out string? error)
+    {
+        consumed = 0;
+        statusCode = 0;
+        contentLength = -1;
+        isInterim = false;
+        isChunked = false;
+        connectionClose = false;
+        error = null;
+        if (window.IsEmpty)
+            return ParseKind.NeedMore;
+
+        var sawContentLength = false;
+        var sawStatus = false;
+        var pos = 0;
+        var patchUsed = responsePatch.Count == 0
+            ? Array.Empty<bool>()
+            : new bool[responsePatch.Count];
+        Span<byte> lowerScratch = stackalloc byte[128];
+
+        while (true)
+        {
+            if (!TryNextLine(window, pos, out var next, out var line, out var bareLf, out var needMore))
+            {
+                if (bareLf)
+                {
+                    error = "HTTP/1 origin response used a bare LF.";
+                    return ParseKind.Error;
+                }
+
+                if (needMore)
+                    return ParseKind.NeedMore;
+
+                error = "HTTP/1 origin response header block was truncated.";
+                return ParseKind.Error;
+            }
+
+            pos = next;
+            if (!sawStatus)
+            {
+                if (line.Length == 0 || line[0] is (byte)' ' or (byte)'\t')
+                {
+                    error = "HTTP/1 origin response status line was empty or folded.";
+                    return ParseKind.Error;
+                }
+
+                if (!TryStatus(line, out statusCode, out var statusError))
+                {
+                    error = statusError;
+                    return ParseKind.Error;
+                }
+
+                sawStatus = true;
+                WriteStatus(ref writer, statusCode);
+                if (writer.Overflow)
+                    return ParseKind.Overflow;
+                continue;
+            }
+
+            if (line.Length == 0)
+            {
+                WriteUnseenPatch(ref writer, responsePatch, patchUsed);
+                if (writer.Overflow)
+                    return ParseKind.Overflow;
+                consumed = pos;
+                isInterim = statusCode is >= 100 and <= 199;
+                return ParseKind.Ok;
+            }
+
+            if (line[0] is (byte)' ' or (byte)'\t')
+            {
+                error = "HTTP/1 origin response used obsolete line folding.";
+                return ParseKind.Error;
+            }
+
+            var colon = line.IndexOf((byte)':');
+            if (colon <= 0)
+            {
+                error = "HTTP/1 origin response header line had no name.";
+                return ParseKind.Error;
+            }
+
+            var name = Trim(line.Slice(0, colon));
+            var value = Trim(line.Slice(colon + 1));
+            if (name.IsEmpty || !IsToken(name))
+            {
+                error = "HTTP/1 origin response header name is not a token.";
+                return ParseKind.Error;
+            }
+
+            Span<byte> lowerBuf = name.Length <= lowerScratch.Length ? lowerScratch.Slice(0, name.Length) : new byte[name.Length];
+            Lower(name, lowerBuf);
+            var lower = lowerBuf.Slice(0, name.Length);
+
+            if (IsStripped(lower))
+            {
+                if (lower.SequenceEqual("connection"u8) && ContainsToken(value, "close"u8))
+                    connectionClose = true;
+                if (lower.SequenceEqual("transfer-encoding"u8))
+                {
+                    if (!IsExactlyChunked(value))
+                    {
+                        error = "HTTP/1 origin response Transfer-Encoding is not chunked.";
+                        return ParseKind.Error;
+                    }
+
+                    if (isChunked || sawContentLength)
+                    {
+                        error = "HTTP/1 origin response mixed chunked encoding with another length.";
+                        return ParseKind.Error;
+                    }
+
+                    isChunked = true;
+                }
+
+                continue;
+            }
+
+            if (lower.SequenceEqual("te"u8))
+            {
+                if (!IsTrailers(value))
+                {
+                    error = "HTTP/1 origin response TE is not trailers.";
+                    return ParseKind.Error;
+                }
+
+                WriteHeader(ref writer, "te"u8, "trailers"u8, responsePatch, patchUsed);
+                if (writer.Overflow)
+                    return ParseKind.Overflow;
+                continue;
+            }
+
+            if (lower.SequenceEqual("content-length"u8))
+            {
+                if (sawContentLength || isChunked || !Utf8Parser.TryParse(value, out long parsedLength, out var used) ||
+                    used != value.Length || parsedLength < 0)
+                {
+                    error = "HTTP/1 origin response Content-Length is duplicated or invalid.";
+                    return ParseKind.Error;
+                }
+
+                sawContentLength = true;
+                contentLength = parsedLength;
+            }
+
+            WriteHeader(ref writer, lower, value, responsePatch, patchUsed);
+            if (writer.Overflow)
+                return ParseKind.Overflow;
+        }
+    }
+
+    private static void WriteUnseenPatch(ref SpanBlockWriter writer, HeaderWirePatch patch, bool[] used)
     {
         for (var i = 0; i < patch.Count && i < used.Length; i++)
         {
@@ -317,14 +414,14 @@ internal static class H2H1HpackResponseReader
                 continue;
             if (op.Kind is not (HeaderWireOpKind.Set or HeaderWireOpKind.Append))
                 continue;
-            WriteAsciiHeader(writer, op.Name, op.Value);
+            WriteAsciiHeader(ref writer, op.Name, op.Value);
         }
     }
 
     private static void WriteHeader(
-        BlockWriter writer,
-        ReadOnlySpan<byte> lowerName,
-        ReadOnlySpan<byte> value,
+        ref SpanBlockWriter writer,
+        scoped ReadOnlySpan<byte> lowerName,
+        scoped ReadOnlySpan<byte> value,
         HeaderWirePatch patch,
         bool[] used)
     {
@@ -340,20 +437,20 @@ internal static class H2H1HpackResponseReader
             if (op.Kind == HeaderWireOpKind.Set)
             {
                 if (!string.IsNullOrEmpty(op.Value))
-                    WriteAsciiHeader(writer, op.Name, op.Value);
+                    WriteAsciiHeader(ref writer, op.Name, op.Value);
                 return;
             }
 
-            WriteRawHeader(writer, lowerName, value);
+            WriteRawHeader(ref writer, lowerName, value);
             if (op.Kind == HeaderWireOpKind.Append && !string.IsNullOrEmpty(op.Value))
-                WriteAsciiHeader(writer, op.Name, op.Value);
+                WriteAsciiHeader(ref writer, op.Name, op.Value);
             return;
         }
 
-        WriteRawHeader(writer, lowerName, value);
+        WriteRawHeader(ref writer, lowerName, value);
     }
 
-    private static void WriteAsciiHeader(BlockWriter writer, string name, string value)
+    private static void WriteAsciiHeader(ref SpanBlockWriter writer, string name, string value)
     {
         Span<byte> nameBuf = name.Length <= 128 ? stackalloc byte[name.Length] : new byte[name.Length];
         for (var i = 0; i < name.Length; i++)
@@ -366,10 +463,10 @@ internal static class H2H1HpackResponseReader
         for (var i = 0; i < value.Length; i++)
             valueBuf[i] = (byte)value[i];
 
-        WriteRawHeader(writer, nameBuf.Slice(0, name.Length), valueBuf.Slice(0, value.Length));
+        WriteRawHeader(ref writer, nameBuf.Slice(0, name.Length), valueBuf.Slice(0, value.Length));
     }
 
-    private static void WriteRawHeader(BlockWriter writer, ReadOnlySpan<byte> lowerName, ReadOnlySpan<byte> value)
+    private static void WriteRawHeader(ref SpanBlockWriter writer, scoped ReadOnlySpan<byte> lowerName, scoped ReadOnlySpan<byte> value)
     {
         var nameIndex = StaticNameIndex(lowerName);
         if (nameIndex > 0)
@@ -378,7 +475,7 @@ internal static class H2H1HpackResponseReader
             writer.WriteLiteral(lowerName, value);
     }
 
-    private static void WriteStatus(BlockWriter writer, int statusCode)
+    private static void WriteStatus(ref SpanBlockWriter writer, int statusCode)
     {
         var indexed = statusCode switch
         {
@@ -619,43 +716,42 @@ internal static class H2H1HpackResponseReader
 
     private static HeaderRead Error(string message) => new() { FramingError = true, Error = message };
 
-    private sealed class BlockWriter : IDisposable
+    private ref struct SpanBlockWriter
     {
-        private byte[]? _buffer;
+        private readonly byte[] _buffer;
+        private readonly int _offset;
+        private readonly int _capacity;
         private int _length;
+
+        public SpanBlockWriter(byte[] buffer, int offset, int capacity)
+        {
+            _buffer = buffer;
+            _offset = offset;
+            _capacity = capacity < 0 ? 0 : capacity;
+            _length = 0;
+            Overflow = false;
+        }
+
+        public bool Overflow { get; private set; }
+
+        public int Length => _length;
 
         public void WriteIndexed(int index) => WriteInteger(0x80, 7, index);
 
-        public void WriteLiteral(int nameIndex, ReadOnlySpan<byte> value)
+        public void WriteLiteral(int nameIndex, scoped ReadOnlySpan<byte> value)
         {
             WriteInteger(0x00, 4, nameIndex);
             WriteString(value);
         }
 
-        public void WriteLiteral(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
+        public void WriteLiteral(scoped ReadOnlySpan<byte> name, scoped ReadOnlySpan<byte> value)
         {
             WriteInteger(0x00, 4, 0);
             WriteString(name);
             WriteString(value);
         }
 
-        public byte[] Detach(out int length)
-        {
-            length = _length;
-            var buffer = _buffer ?? ArrayPool<byte>.Shared.Rent(0);
-            _buffer = null;
-            _length = 0;
-            return buffer;
-        }
-
-        public void Dispose()
-        {
-            if (_buffer != null)
-                ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = null;
-        }
-
-        private void WriteString(ReadOnlySpan<byte> value)
+        private void WriteString(scoped ReadOnlySpan<byte> value)
         {
             WriteInteger(0x00, 7, value.Length);
             Write(value);
@@ -681,31 +777,32 @@ internal static class H2H1HpackResponseReader
             WriteByte((byte)value);
         }
 
-        private void Write(ReadOnlySpan<byte> value)
+        private void Write(scoped ReadOnlySpan<byte> value)
         {
-            Ensure(value.Length);
-            value.CopyTo(_buffer.AsSpan(_length));
+            if (Overflow || value.IsEmpty)
+                return;
+            if (value.Length > _capacity - _length)
+            {
+                Overflow = true;
+                return;
+            }
+
+            value.CopyTo(_buffer.AsSpan(_offset + _length));
             _length += value.Length;
         }
 
         private void WriteByte(byte value)
         {
-            Ensure(1);
-            _buffer![_length++] = value;
-        }
-
-        private void Ensure(int count)
-        {
-            if (_buffer != null && _buffer.Length - _length >= count)
+            if (Overflow)
                 return;
-            var next = ArrayPool<byte>.Shared.Rent(Math.Max(256, _length + count));
-            if (_buffer != null)
+            if (_length >= _capacity)
             {
-                _buffer.AsSpan(0, _length).CopyTo(next);
-                ArrayPool<byte>.Shared.Return(_buffer);
+                Overflow = true;
+                return;
             }
 
-            _buffer = next;
+            _buffer[_offset + _length] = value;
+            _length++;
         }
     }
 }

@@ -41,6 +41,17 @@ internal static class H1H2SessionlessFastPath
     internal sealed class RelayState
     {
         internal int RoundRobin;
+        internal readonly List<(int Code, HeaderCollection Headers)> Interims = new();
+        internal readonly Func<int, HeaderCollection, CancellationToken, Task> On1xx;
+
+        internal RelayState()
+        {
+            On1xx = (code, headers, _) =>
+            {
+                Interims.Add((code, headers));
+                return Task.CompletedTask;
+            };
+        }
     }
 
     internal static bool ConnectionEligible(ProxyServer server, ProxyEndPoint endPoint)
@@ -100,7 +111,6 @@ internal static class H1H2SessionlessFastPath
         RelayState state,
         CancellationToken cancellationToken)
     {
-        _ = state;
         if (!await ReadHeadAsync(client, cancellationToken).ConfigureAwait(false))
             return client.UnreadCount == 0 ? H1H2FastResult.Closed : H1H2FastResult.Fallback;
 
@@ -136,7 +146,7 @@ internal static class H1H2SessionlessFastPath
 
         try
         {
-            var sent = await SendAsync(server, logger, client, endPoint, request, target, head.IsIdempotent, cancellationToken)
+            var sent = await SendAsync(server, logger, client, endPoint, request, target, head.IsIdempotent, state, cancellationToken)
                 .ConfigureAwait(false);
             await WriteClientAsync(client, head, sent.Exchange, responsePatch, sent.Interims, cancellationToken)
                 .ConfigureAwait(false);
@@ -453,28 +463,24 @@ internal static class H1H2SessionlessFastPath
         Request request,
         Target target,
         bool idempotent,
+        RelayState state,
         CancellationToken cancellationToken)
     {
-        var interims = new List<(int Code, HeaderCollection Headers)>();
-        Func<int, HeaderCollection, CancellationToken, Task> on1xx = (code, headers, _) =>
-        {
-            interims.Add((code, headers));
-            return Task.CompletedTask;
-        };
+        state.Interims.Clear();
         var key = PoolKey(server, endPoint, target);
         var origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
         try
         {
-            var exchange = await origin.SendAsync(request, on1xx, cancellationToken).ConfigureAwait(false);
-            return new Sent { Exchange = exchange, Interims = interims };
+            var exchange = await origin.SendAsync(request, state.On1xx, cancellationToken).ConfigureAwait(false);
+            return new Sent { Exchange = exchange, Interims = state.Interims };
         }
         catch (Exception ex) when (idempotent && IsRetryable(ex, origin))
         {
-            interims.Clear();
+            state.Interims.Clear();
             server.Http2OriginConnectionPool.Invalidate(key, origin);
             origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
-            var exchange = await origin.SendAsync(request, on1xx, cancellationToken).ConfigureAwait(false);
-            return new Sent { Exchange = exchange, Interims = interims };
+            var exchange = await origin.SendAsync(request, state.On1xx, cancellationToken).ConfigureAwait(false);
+            return new Sent { Exchange = exchange, Interims = state.Interims };
         }
     }
 

@@ -225,6 +225,38 @@ public class H2H1SessionlessFastPathTests
     }
 
     [TestMethod]
+    [Timeout(180_000)]
+    public async Task FastPath_MultiplexedKeepAliveRecycle_HasZeroErrors()
+    {
+        await using var origin = new Origin { RecycleEvery = 50 };
+        await using var started = await StartAsync(origin.Port);
+        var before = H2H1SessionlessFastPath.FastRequests;
+        const int connections = 16;
+        const int perConnection = 200;
+        Errors = 0;
+        FirstError = null;
+        var tasks = new Task[connections];
+        for (var connection = 0; connection < connections; connection++)
+        {
+            var port = started.Port;
+            tasks[connection] = Task.Run(async () =>
+            {
+                using var client = CreateMultiplexClient(90);
+                var url = "https://127.0.0.1:" + port + "/keep";
+                var batch = new Task[perConnection];
+                for (var i = 0; i < perConnection; i++)
+                    batch[i] = ExchangeAsync(client, url);
+
+                await Task.WhenAll(batch);
+            });
+        }
+
+        await Task.WhenAll(tasks);
+        Assert.AreEqual(0, Errors, FirstError);
+        Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task FastPath_ResetDoesNotCorruptSibling_AndSlowWindowHoldsTheBody()
     {
@@ -361,13 +393,39 @@ public class H2H1SessionlessFastPathTests
         return message;
     }
 
-    private static HttpClient CreateClient() =>
+    private static HttpClient CreateClient() => CreateMultiplexClient();
+
+    private static async Task ExchangeAsync(HttpClient client, string url)
+    {
+        try
+        {
+            using var response = await client.SendAsync(H2(HttpMethod.Get, url));
+            var body = await response.Content.ReadAsStringAsync();
+            if (response.StatusCode != HttpStatusCode.OK || body != "GET" || response.Version != HttpVersion.Version20)
+            {
+                Interlocked.Increment(ref Errors);
+                Interlocked.CompareExchange(ref FirstError, (int)response.StatusCode + " " + body, null);
+            }
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref Errors);
+            Interlocked.CompareExchange(ref FirstError, ex.GetType().Name + ": " + ex.Message, null);
+        }
+    }
+
+    private static int Errors;
+    private static string? FirstError;
+
+    private static HttpClient CreateMultiplexClient(int timeoutSeconds = 20) =>
         new(new SocketsHttpHandler
         {
+            MaxConnectionsPerServer = 1,
+            EnableMultipleHttp2Connections = false,
             SslOptions = { RemoteCertificateValidationCallback = (_, certificate, _, _) => certificate is not null },
         })
         {
-            Timeout = TimeSpan.FromSeconds(20),
+            Timeout = TimeSpan.FromSeconds(timeoutSeconds),
             DefaultRequestVersion = HttpVersion.Version20,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
@@ -488,6 +546,7 @@ public class H2H1SessionlessFastPathTests
         public Func<string, byte[]> Reply { get; set; } = static _ =>
             Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         public int DropNext;
+        public int RecycleEvery;
 
         public Origin()
         {
@@ -538,6 +597,7 @@ public class H2H1SessionlessFastPathTests
             var stream = client.GetStream();
             var buffer = new byte[256 * 1024];
             var filled = 0;
+            var served = 0;
             while (!_stop.IsCancellationRequested)
             {
                 var end = HeaderEnd(buffer, filled);
@@ -571,7 +631,9 @@ public class H2H1SessionlessFastPathTests
 
                 var response = Reply(request);
                 await stream.WriteAsync(response);
-                if (response.AsSpan().IndexOf("Connection: close"u8) >= 0)
+                served++;
+                if (response.AsSpan().IndexOf("Connection: close"u8) >= 0
+                    || (RecycleEvery > 0 && served % RecycleEvery == 0))
                     return;
                 var used = headerLength + bodyLength;
                 Buffer.BlockCopy(buffer, used, buffer, 0, filled - used);

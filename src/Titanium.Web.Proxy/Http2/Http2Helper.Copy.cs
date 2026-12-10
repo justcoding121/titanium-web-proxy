@@ -1306,12 +1306,11 @@ namespace Titanium.Web.Proxy.Http2
                         }
 
                         var sessionlessLength = length - sessionlessOffset - padLength;
-                        var sessionlessFragment = new byte[sessionlessLength];
-                        Buffer.BlockCopy(buffer, sessionlessOffset, sessionlessFragment, 0, sessionlessLength);
                         var sessionlessTask = TryStartSessionlessH2H1(
                             connectionState, input, output, isClient, cancellationToken, hpack, remoteSettings,
                             maxDecodedHeaderListBytes, logger, syntheticStreams, sessionFactory,
-                            onBeforeRequestResponse, enableRfc8441, streamId, sessionlessFragment, endStreamFlag,
+                            onBeforeRequestResponse, enableRfc8441, streamId,
+                            buffer.AsSpan(sessionlessOffset, sessionlessLength), endStreamFlag,
                             existingStreamState);
                         if (sessionlessTask != null)
                         {
@@ -1582,9 +1581,13 @@ namespace Titanium.Web.Proxy.Http2
                     }
                     // sendPacket remains true
                 }
-                else if (isClient && syntheticStreams.ContainsKey(streamId)
+                else if (isClient
                          && type != Http2FrameType.WindowUpdate
-                         && type != Http2FrameType.RstStream)
+                         && type != Http2FrameType.RstStream
+                         && (syntheticStreams.ContainsKey(streamId)
+                             || (connectionState.SessionlessH2H1 is { Eligible: true }
+                                 && connectionState.Streams.TryGetValue(streamId, out var sessionlessLive)
+                                 && sessionlessLive.IsSessionlessH2H1)))
                 {
                     // This stream was answered with a synthetic / external-bridge response; never forward
                     // its request frames upstream. WINDOW_UPDATE and RST_STREAM must still fall through:
@@ -2784,6 +2787,7 @@ namespace Titanium.Web.Proxy.Http2
                     var resetBeforeOriginHeaders = false;
                     if (connectionState.TryTakeStream(streamId, out var resetStream))
                     {
+                        resetStream.IsReset = true;
                         resetBeforeOriginHeaders = isClient
                             && (resetStream.SessionArgs?.HttpClient.Request is
                                     { Http2HeadersDeferred: true, Http2HeadersQueued: false }
@@ -2932,10 +2936,15 @@ namespace Titanium.Web.Proxy.Http2
 
                 if (endStream && rr == null)
                 {
+                    // A session-less round trip can finish and leave the registry before this frame
+                    // iteration reaches the guard (localhost origin, multiplexed load). A missing stream
+                    // on that connection is already complete, not a frame without a request.
+                    var tracked = connectionState.Streams.TryGetValue(streamId, out var endStreamState);
                     var allowedEndStream = existingStreamState?.IsCompressedRelay == true
                         || existingStreamState?.IsSessionlessH2H1 == true
-                        || (connectionState.Streams.TryGetValue(streamId, out var endStreamState)
-                            && (endStreamState.IsCompressedRelay || endStreamState.IsSessionlessH2H1));
+                        || (tracked && endStreamState != null
+                            && (endStreamState.IsCompressedRelay || endStreamState.IsSessionlessH2H1))
+                        || (!tracked && connectionState.SessionlessH2H1 is { Eligible: true });
                     if (!allowedEndStream)
                         throw new InvalidOperationException(
                             "An HTTP/2 end-stream frame has no request or response.");
