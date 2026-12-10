@@ -539,7 +539,7 @@ public class RunCommandTests
 
     /// <summary>
     /// Pins the CLI hot path: request timing stays off unless LeastTime load balancing asks for it.
-    /// Access-log timing is applied later by TryStartAccessLog, not here.
+    /// An access log uses the flat-path timestamp and does not enable full timing capture.
     /// </summary>
     [TestMethod]
     public void ConfigureProxyFlags_LeavesTimingCaptureOff_UnlessLeastTime()

@@ -654,18 +654,22 @@ Titanium.Web.Proxy.Network.LiteAccessLogRecord.ClientIp.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.ClientIp.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.ClusterId.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.ClusterId.init -> void
-Titanium.Web.Proxy.Network.LiteAccessLogRecord.Deconstruct(out System.DateTimeOffset Timestamp, out string! Method, out string! Target, out string! Protocol, out int StatusCode, out double DurationMs, out long BytesIn, out long BytesOut, out string? ClientIp, out string? RouteId, out string? ClusterId, out string? DestinationId) -> void
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.Deconstruct(out System.DateTimeOffset Timestamp, out string! Method, out string! Target, out string! Protocol, out int StatusCode, out double DurationMs, out long BytesIn, out long BytesOut, out string? ClientIp, out string? RouteId, out string? ClusterId, out string? DestinationId, out string? Error, out string? RequestId, out string? TraceId) -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.DestinationId.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.DestinationId.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.DurationMs.get -> double
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.DurationMs.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Equals(Titanium.Web.Proxy.Network.LiteAccessLogRecord other) -> bool
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.Error.get -> string?
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.Error.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.LiteAccessLogRecord() -> void
-Titanium.Web.Proxy.Network.LiteAccessLogRecord.LiteAccessLogRecord(System.DateTimeOffset Timestamp, string! Method, string! Target, string! Protocol, int StatusCode, double DurationMs, long BytesIn, long BytesOut, string? ClientIp, string? RouteId, string? ClusterId, string? DestinationId) -> void
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.LiteAccessLogRecord(System.DateTimeOffset Timestamp, string! Method, string! Target, string! Protocol, int StatusCode, double DurationMs, long BytesIn, long BytesOut, string? ClientIp, string? RouteId, string? ClusterId, string? DestinationId, string? Error = null, string? RequestId = null, string? TraceId = null) -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Method.get -> string!
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Method.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Protocol.get -> string!
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Protocol.init -> void
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.RequestId.get -> string?
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.RequestId.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.RouteId.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.RouteId.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.StatusCode.get -> int
@@ -674,5 +678,7 @@ Titanium.Web.Proxy.Network.LiteAccessLogRecord.Target.get -> string!
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Target.init -> void
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Timestamp.get -> System.DateTimeOffset
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.Timestamp.init -> void
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.get -> string?
+Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.init -> void
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.get -> Titanium.Web.Proxy.Network.ILiteAccessLogSink?
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.set -> void

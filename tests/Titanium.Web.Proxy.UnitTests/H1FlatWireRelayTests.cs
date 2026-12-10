@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.IO;
 using System.Net;
+using System.Reflection;
+using System.Text.Json;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -20,6 +22,8 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Streams;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -1022,6 +1026,250 @@ public class H1FlatWireRelayTests
         Assert.AreEqual(200, (await RoundTrip(started.Port, "GET /two HTTP/1.1\r\nHost: app.test\r\n\r\n")).Status);
         Assert.AreEqual(1, first.GetCount);
         Assert.AreEqual(1, second.GetCount);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task EmptyForwardHost_RoundRobinAccessLog_StaysOnFlatRelayAndSessionLogsOnce()
+    {
+        await using var first = await Origin.Start();
+        await using var second = await Origin.Start();
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = first.Port },
+                    new DestinationConfig { Id = "b", Address = "127.0.0.1", Port = second.Port },
+                ],
+            },
+        ]);
+
+        var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+        Assert.IsTrue(string.IsNullOrEmpty(endpoint.ForwardHost));
+        proxy.ForwardedHeaders = new ForwardedHeadersConfig
+        {
+            XForwardedFor = ForwardedHeaderAction.Append,
+            XForwardedProto = ForwardedHeaderAction.Set,
+        };
+        proxy.ReverseProxy = new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+        {
+            Routes =
+            [
+                new RouteConfig
+                {
+                    Id = "all",
+                    ClusterId = "c",
+                    Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                    Transforms =
+                    [
+                        new TransformConfig
+                        {
+                            Kind = TransformKinds.RequestHeaderSet,
+                            Parameters = new Dictionary<string, string> { ["name"] = "X-Route", ["value"] = "flat" },
+                        },
+                    ],
+                },
+            ],
+            ClusterManager = manager,
+            LoadBalancer = new LoadBalancer(),
+        };
+        var logs = new LockedLog();
+        proxy.LiteAccessLogSink = logs;
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            Assert.IsFalse(HasAfterResponseSubscriber(proxy));
+            Assert.IsFalse(proxy.NeedsHttpInterception(endpoint));
+            H1FlatWireRelay.ResetCounters();
+
+            var one = await RoundTrip(endpoint.Port, "GET /one HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            var two = await RoundTrip(endpoint.Port, "GET /two HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            Assert.AreEqual(200, one.Status);
+            Assert.AreEqual(200, two.Status);
+            Assert.IsTrue(H1FlatWireRelay.Exchanges >= 2, "flat exchanges " + H1FlatWireRelay.Exchanges);
+            Assert.AreEqual(1, first.GetCount);
+            Assert.AreEqual(1, second.GetCount);
+            StringAssert.Contains(first.LastRequestText + second.LastRequestText, "X-Route: flat");
+            StringAssert.Contains(first.LastRequestText + second.LastRequestText, "X-Forwarded-For:");
+
+            var flatLogged = DateTime.UtcNow.AddSeconds(2);
+            while (logs.Count < 2 && DateTime.UtcNow < flatLogged)
+                await Task.Delay(20);
+            Assert.AreEqual(2, logs.Count, logs.Describe());
+            var jsonl = string.Join('\n', logs.Snapshot().ConvertAll(FormatAccessJson));
+            var lines = jsonl.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            Assert.AreEqual(2, lines.Length);
+            var destinations = new HashSet<string>();
+            foreach (var line in lines)
+            {
+                using var doc = JsonDocument.Parse(line);
+                Assert.AreEqual("GET", doc.RootElement.GetProperty("method").GetString());
+                Assert.AreEqual(200, doc.RootElement.GetProperty("status").GetInt32());
+                Assert.AreEqual("all", doc.RootElement.GetProperty("route").GetString());
+                Assert.AreEqual("c", doc.RootElement.GetProperty("cluster").GetString());
+                destinations.Add(doc.RootElement.GetProperty("destination").GetString()!);
+            }
+
+            Assert.IsTrue(destinations.Contains("a") && destinations.Contains("b"));
+
+            var flatExchanges = H1FlatWireRelay.Exchanges;
+            proxy.RequestIdHeader = "X-Request-Id";
+            Assert.IsTrue(proxy.NeedsHttpInterception(endpoint));
+            await using (var stream = await Connect(endpoint.Port))
+            {
+                await stream.WriteAsync("GET /session HTTP/1.1\r\nHost: app.test\r\nConnection: keep-alive\r\n\r\nGET /again HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"u8.ToArray());
+                var firstSession = await ReadHttpResponse(stream);
+                var secondSession = await ReadHttpResponse(stream);
+                Assert.AreEqual(200, firstSession.Status);
+                Assert.AreEqual(200, secondSession.Status);
+            }
+
+            Assert.AreEqual(flatExchanges, H1FlatWireRelay.Exchanges);
+            var sessionLogged = DateTime.UtcNow.AddSeconds(2);
+            while (logs.Count < 4 && DateTime.UtcNow < sessionLogged)
+                await Task.Delay(20);
+            var snapshot = logs.Snapshot();
+            Assert.AreEqual(4, snapshot.Count, logs.Describe());
+            Assert.AreEqual("/session", snapshot[2].Target);
+            Assert.AreEqual("/again", snapshot[3].Target);
+            Assert.IsFalse(string.IsNullOrEmpty(snapshot[2].RequestId));
+            Assert.AreNotEqual(snapshot[2].RequestId, snapshot[3].RequestId);
+            Assert.IsTrue(snapshot[2].DestinationId is "a" or "b");
+            using (var sessionJson = JsonDocument.Parse(FormatAccessJson(snapshot[2])))
+            {
+                Assert.AreEqual(snapshot[2].RequestId, sessionJson.RootElement.GetProperty("requestId").GetString());
+                Assert.AreEqual(JsonValueKind.Null, sessionJson.RootElement.GetProperty("error").ValueKind);
+            }
+
+            var beforeHook = logs.Count;
+            proxy.AfterResponse += (_, _) => Task.CompletedTask;
+            var hooked = await RoundTrip(endpoint.Port, "GET /hook HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            Assert.AreEqual(200, hooked.Status);
+            var hookLogged = DateTime.UtcNow.AddSeconds(2);
+            while (logs.Count < beforeHook + 1 && DateTime.UtcNow < hookLogged)
+                await Task.Delay(20);
+            var afterHook = logs.Snapshot();
+            Assert.AreEqual(beforeHook + 1, afterHook.Count, logs.Describe());
+            Assert.AreEqual("/hook", afterHook[^1].Target);
+        }
+        finally
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void FlatEligibility_RejectsConnectOnTransparent_AndSessionLogSurvivesClosedClient()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(proxy, endpoint, new ConnectRequest(default), null));
+
+        var logs = new LockedLog();
+        proxy.LiteAccessLogSink = logs;
+        using var session = Support.TestSessions.Create(proxy);
+        session.ResetForKeepAlive(null, null);
+        session.HttpClient.Request.Method = "GET";
+        session.HttpClient.Request.RequestUriString = "/x";
+        session.HttpClient.Request.HttpVersion = new Version(1, 0);
+        session.HttpClient.Response.StatusCode = 204;
+        session.MatchedRoute = new RouteConfig
+        {
+            Id = "all",
+            ClusterId = "c",
+            Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+        };
+        session.UpstreamDestinationId = "d1";
+        proxy.RecordSessionAccessLog(session);
+        Assert.AreEqual(1, logs.Count);
+        Assert.AreEqual("HTTP/1.0", logs.Snapshot()[0].Protocol);
+        Assert.AreEqual("all", logs.Snapshot()[0].RouteId);
+
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var closed = new TcpClientConnection(proxy, socket);
+        socket.Dispose();
+        using var cts = new CancellationTokenSource();
+        var stream = new HttpClientStream(proxy, closed, Stream.Null, proxy.BufferPool, cts.Token);
+        using var dropped = new SessionEventArgs(proxy, endpoint, stream, null, cts);
+        dropped.HttpClient.Request.Method = "GET";
+        dropped.HttpClient.Request.RequestUriString = "/closed";
+        dropped.HttpClient.Response.StatusCode = 204;
+        proxy.RecordSessionAccessLog(dropped);
+        Assert.AreEqual(2, logs.Count);
+        Assert.IsNull(logs.Snapshot()[1].ClientIp);
+        closed.Dispose();
+    }
+
+    private sealed class LockedLog : ILiteAccessLogSink
+    {
+        private readonly List<LiteAccessLogRecord> _records = new();
+
+        public int Count
+        {
+            get { lock (_records) return _records.Count; }
+        }
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            lock (_records) _records.Add(record);
+        }
+
+        public List<LiteAccessLogRecord> Snapshot()
+        {
+            lock (_records) return new List<LiteAccessLogRecord>(_records);
+        }
+
+        public string Describe()
+        {
+            var copy = Snapshot();
+            return string.Join(" | ", copy.ConvertAll(static r => r.Method + " " + r.Target + " " + r.StatusCode + " " + r.DestinationId));
+        }
+    }
+
+    private static bool HasAfterResponseSubscriber(ProxyServer proxy)
+    {
+        var field = typeof(ProxyServer).GetField(
+            "AfterResponse",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        return field?.GetValue(proxy) is not null;
+    }
+
+    private static string FormatAccessJson(LiteAccessLogRecord record)
+    {
+        using var buffer = new MemoryStream();
+        using (var json = new Utf8JsonWriter(buffer))
+        {
+            json.WriteStartObject();
+            json.WriteString("method", record.Method);
+            json.WriteString("url", record.Target);
+            json.WriteNumber("status", record.StatusCode);
+            json.WriteString("route", record.RouteId);
+            json.WriteString("cluster", record.ClusterId);
+            json.WriteString("destination", record.DestinationId);
+            if (record.Error is null)
+                json.WriteNull("error");
+            else
+                json.WriteString("error", record.Error);
+            if (record.RequestId is null)
+                json.WriteNull("requestId");
+            else
+                json.WriteString("requestId", record.RequestId);
+            if (record.TraceId is null)
+                json.WriteNull("traceId");
+            else
+                json.WriteString("traceId", record.TraceId);
+            json.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
     [TestMethod]

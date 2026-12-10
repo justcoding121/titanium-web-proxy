@@ -1060,7 +1060,10 @@ internal static class H2H1SessionlessFastPath
             clientIp,
             routeId,
             clusterId,
-            destId));
+            destId,
+            error == "None" ? null : error,
+            null,
+            null));
     }
 }
 

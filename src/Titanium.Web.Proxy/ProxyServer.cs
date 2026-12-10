@@ -1715,8 +1715,9 @@ public partial class ProxyServer : IDisposable
     public Abstractions.Routing.ForwardedHeadersConfig? ForwardedHeaders { get; set; }
 
     /// <summary>
-    ///     Flat-path access log. Null (the default) records nothing and adds no per-request work.
-    ///     The session path keeps using <see cref="AfterResponse"/> and does not call this sink.
+    ///     Access log for flat relays and for session completion. Null (the default) records nothing
+    ///     and adds no per-request work. Subscribing <see cref="AfterResponse"/> is not required and
+    ///     would turn <see cref="NeedsHttpInterception"/> on.
     /// </summary>
     public Network.ILiteAccessLogSink? LiteAccessLogSink { get; set; }
 

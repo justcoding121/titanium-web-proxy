@@ -102,6 +102,7 @@ public class SessionEventArgs : SessionEventArgsBase
         Extras?.Reset();
         Extras = null;
         Deadlines.Reset();
+        StampLiteAccess();
         UserData = connectArgs?.UserData;
         HttpClient.ResetForKeepAlive();
     }

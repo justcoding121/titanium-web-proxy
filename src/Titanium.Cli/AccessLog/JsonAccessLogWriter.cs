@@ -70,7 +70,7 @@ public sealed class JsonAccessLogWriter : IDisposable
         _pump = Task.Run(PumpAsync);
     }
 
-    /// <summary>Flat-path sink. Session completions still use <see cref="TryWrite"/>.</summary>
+    /// <summary>Sink used by flat relays and by session completion. One record, one line.</summary>
     internal ILiteAccessLogSink Sink => _sink;
 
     public static string FormatRecord(AccessLogEntry entry)
@@ -288,6 +288,9 @@ public sealed class JsonAccessLogWriter : IDisposable
                 Route = record.RouteId,
                 Cluster = record.ClusterId,
                 Destination = record.DestinationId,
+                Error = record.Error,
+                RequestId = record.RequestId,
+                TraceId = record.TraceId,
             }, record.Timestamp);
         }
     }

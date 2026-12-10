@@ -468,8 +468,8 @@ internal static class RunCommand
                 readiness,
                 metricsExposition,
                 () => AdminHost.BuildVersionInfo(configHash, plusActive));
-            // Subscribe before accept. A request that lands in the gap after Start() is served on the
-            // fast path, which never raises AfterResponse, so the access file stays empty.
+            // Attach the sink before accept. Flat relays and session completion both write it, and
+            // neither path subscribes AfterResponse (that would disable the flat relay).
             accessLog = TryStartAccessLog(proxy, loaded.Config.Server);
             try
             {
@@ -703,22 +703,10 @@ internal static class RunCommand
             return null;
         }
 
-        proxy.EnableRequestTimingCapture = true;
+        // Flat relays time the exchange with a timestamp. Full request-timing capture stays off
+        // unless LeastTime load balancing asks for it.
         var writer = new JsonAccessLogWriter(cfg.Path, sample);
         proxy.LiteAccessLogSink = writer.Sink;
-        proxy.AfterResponse += (_, e) =>
-        {
-            try
-            {
-                writer.TryWrite(e);
-            }
-            catch
-            {
-                // Access log is best-effort.
-            }
-
-            return Task.CompletedTask;
-        };
         AsyncConsole.WriteLine($"Access log: {cfg.Path} (sample={sample:0.###})");
         return writer;
     }
@@ -2342,6 +2330,7 @@ internal static class RunCommand
 
     internal static bool ConfigNeedsSessionPath(TwpConfig config) // NOSONAR S3776 -- Session-path triggers are independent feature gates.
     {
+        // Intentionally ignores server.accessLog: that sink stays on the flat path.
         if (config.StaticFiles is not null && !string.IsNullOrEmpty(config.StaticFiles.Root))
         {
             return true;
