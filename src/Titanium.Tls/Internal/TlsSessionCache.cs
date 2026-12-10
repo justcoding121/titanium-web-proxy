@@ -65,7 +65,7 @@ internal sealed class MemoryTlsSessionCache : ITlsSessionCache
 
     private readonly Dictionary<string, TlsResumptionTicket> _items = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
 
     public bool TryGet(string serverName, string profileName, long nowUnixSeconds, out TlsResumptionTicket ticket)
     {

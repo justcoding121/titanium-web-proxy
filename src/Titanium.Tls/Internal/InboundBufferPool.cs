@@ -20,7 +20,7 @@ internal static class InboundBufferPool
     private static byte[]? ThreadBuffer;
 
     private static readonly Stack<byte[]> Free = new();
-    private static readonly object Gate = new();
+    private static readonly System.Threading.Lock Gate = new();
 
     internal static byte[] Rent()
     {

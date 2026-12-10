@@ -91,7 +91,7 @@ internal struct Curve25519Field
         q = (reduced._z2 + q) >> LimbBits;
         q = (reduced._z3 + q) >> LimbBits;
         q = (reduced._z4 + q) >> LimbBits;
-        reduced._z0 += (ulong)(19 * q);
+        reduced._z0 += 19 * q;
         ulong carryOut = reduced._z0 >> LimbBits;
         reduced._z0 &= LimbMask;
         reduced._z1 += carryOut;

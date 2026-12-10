@@ -39,6 +39,8 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
     /// <summary>Maximum datagrams in one direct send.</summary>
     private const int DirectBatch = 64;
 
+    private const string TransportName = "IoUringUdpTransport";
+
     private readonly Socket _socket;
 
     private readonly SafeSocketHandle _handle;
@@ -49,7 +51,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
 
     private readonly ConcurrentQueue<Held> _ready = new();
 
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
 
     private readonly ManualResetEventSlim _started = new(false);
 
@@ -194,7 +196,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         {
             if (_stop != 0)
             {
-                return ValueTask.FromException<LinuxIoUringDatagram>(new ObjectDisposedException("IoUringUdpTransport"));
+                return ValueTask.FromException<LinuxIoUringDatagram>(new ObjectDisposedException(TransportName));
             }
 
             if (TryTake(buffer.Span, out LinuxIoUringDatagram immediate))
@@ -225,7 +227,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
 
         if (Volatile.Read(ref _stop) != 0)
         {
-            return ValueTask.FromException<int>(new ObjectDisposedException("IoUringUdpTransport"));
+            return ValueTask.FromException<int>(new ObjectDisposedException(TransportName));
         }
 
         // Send on this thread when no send is queued on the ring.
@@ -245,7 +247,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
             }
             catch (ObjectDisposedException)
             {
-                return ValueTask.FromException<int>(new ObjectDisposedException("IoUringUdpTransport"));
+                return ValueTask.FromException<int>(new ObjectDisposedException(TransportName));
             }
             finally
             {
@@ -368,7 +370,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         ObjectDisposedException.ThrowIf(ring == null, this);
 
         Held held = _checked[index];
-        return new ReadOnlySpan<byte>(ring!.BufferAddress(held.Bid) + held.Offset, held.Length);
+        return new ReadOnlySpan<byte>(ring.BufferAddress(held.Bid) + held.Offset, held.Length);
     }
 
     internal IPEndPoint QueuedRemote(int index)
@@ -689,7 +691,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         }
     }
 
-    private bool TrySlice(byte* buffer, out int offset, out int length, out int segment, out IPEndPoint? remote)
+    private static bool TrySlice(byte* buffer, out int offset, out int length, out int segment, out IPEndPoint? remote)
     {
         offset = PayloadOffset;
         segment = 0;
@@ -1004,7 +1006,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
 
     private void Abandon()
     {
-        Exception closed = _fault ?? new ObjectDisposedException("IoUringUdpTransport");
+        Exception closed = _fault ?? new ObjectDisposedException(TransportName);
         while (_out.TryDequeue(out Outbound? queued))
         {
             if (queued != null && _batches.TryRemove(queued.Id, out _))

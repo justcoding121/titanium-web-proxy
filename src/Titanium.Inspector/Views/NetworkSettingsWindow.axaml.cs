@@ -105,7 +105,7 @@ public partial class NetworkSettingsWindow : Window
         LoadStackChoice(s.UseManagedStack);
     }
 
-    private bool StackChoiceForced() =>
+    private static bool StackChoiceForced() =>
         InterceptionService.FipsEnabled()
         || InterceptionService.ManagedStackKilledByEnvironment();
 

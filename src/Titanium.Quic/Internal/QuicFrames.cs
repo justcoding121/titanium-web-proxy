@@ -161,7 +161,7 @@ internal ref struct QuicFrameReader
         if (!ReadBody(type, ranges, ref decoded))
         {
             frame = default;
-            return Error == 0 ? Fail(FrameEncodingError) : false;
+            return Error == 0 && Fail(FrameEncodingError);
         }
 
         if (!Allowed(decoded, _packet))
@@ -482,7 +482,7 @@ internal ref struct QuicFrameReader
             case QuicFrameKind.Crypto:
                 return !zero;
             case QuicFrameKind.ConnectionClose:
-                return frame.ApplicationClose ? early : true;
+                return !frame.ApplicationClose || early;
             case QuicFrameKind.NewToken:
             case QuicFrameKind.PathResponse:
             case QuicFrameKind.HandshakeDone:

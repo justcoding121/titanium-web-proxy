@@ -13,12 +13,12 @@ internal sealed class HuffmanEncoder
     /// <summary>Compresses one string literal.</summary>
     /// <param name="output">The output stream for the compressed data.</param>
     /// <param name="data">The string literal to encode.</param>
-    public void Encode(BinaryWriter output, ByteString data) =>
+    public static void Encode(BinaryWriter output, ByteString data) =>
         Titanium.Http3.HuffmanEncoder.Instance.Encode(output, data.Span);
 
     /// <summary>Returns the number of bytes required to Huffman-encode the input.</summary>
     /// <param name="data">The string literal to encode.</param>
     /// <returns>The encoded length in bytes.</returns>
-    public int GetEncodedLength(ByteString data) =>
+    public static int GetEncodedLength(ByteString data) =>
         Titanium.Http3.HuffmanEncoder.Instance.GetEncodedLength(data.Span);
 }

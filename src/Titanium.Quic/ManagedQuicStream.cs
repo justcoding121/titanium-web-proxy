@@ -17,9 +17,11 @@ namespace Titanium.Quic;
 #pragma warning disable RS0026
 public sealed class ManagedQuicStream : Stream
 {
+    private const string StreamAborted = "The stream was aborted.";
+
     private readonly QuicConnectionSession _session;
 
-    private readonly object _readGate = new();
+    private readonly System.Threading.Lock _readGate = new();
 
     // Every Notify moves the generation on. A reader reads the generation before it looks at the buffered bytes, and parks only if the
     // generation is still the same, so a Notify that lands between the look and the park is never missed.
@@ -241,14 +243,14 @@ public sealed class ManagedQuicStream : Stream
             // reports that abort. Treating it as a finished completion would drop the bytes and return success.
             _abortError = peerStop;
             Volatile.Write(ref _writeAborted, 1);
-            throw new QuicException(QuicError.OperationAborted, peerStop, "The stream was aborted.");
+            throw new QuicException(QuicError.OperationAborted, peerStop, StreamAborted);
         }
 
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
         {
             if (!completeWrites)
             {
-                throw new QuicException(QuicError.OperationAborted, _abortError, "The stream was aborted.");
+                throw new QuicException(QuicError.OperationAborted, _abortError, StreamAborted);
             }
 
             // A completion after the send side already ended has nothing left to do, which is what CompleteWritesAsync does.
@@ -357,7 +359,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         _abortError = errorCode;
-        FailPending(new QuicException(QuicError.OperationAborted, errorCode, "The stream was aborted."));
+        FailPending(new QuicException(QuicError.OperationAborted, errorCode, StreamAborted));
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
             // Publish the abort before taking the read gate. A handoff already inside the gate, or one that
@@ -426,7 +428,7 @@ public sealed class ManagedQuicStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
-            FailPending(new QuicException(QuicError.OperationAborted, _abortError, "The stream was aborted."));
+            FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
             ReleaseReadAhead();
             // QuicStream.DisposeAsync ends a send side the app did not abort with FIN. RESET is Abort. A reader
             // waiting on that FIN must see end-of-stream. Abort and Dispose share one terminal frame: sending both
@@ -1470,7 +1472,7 @@ public sealed class ManagedQuicStream : Stream
 
                     if (owner.IsReadAborted)
                     {
-                        error = new QuicException(QuicError.OperationAborted, owner.AbortError, "The stream was aborted.");
+                        error = new QuicException(QuicError.OperationAborted, owner.AbortError, StreamAborted);
                         return StepResult.Done;
                     }
 
@@ -1486,7 +1488,7 @@ public sealed class ManagedQuicStream : Stream
                     // taking the connection gate. When the slab is empty and the core ring was already drained at this
                     // generation, the read parks directly without taking the connection gate.
                     if (owner.TryServeFromReadAhead(
-                        _buffer.Span, owner._session.FastClosed, out int buffered, out bool drained, out int generation, out bool willPark))
+                        _buffer.Span, owner._session.FastClosed, out int buffered, out _, out int generation, out bool willPark))
                     {
                         if (buffered > 0)
                         {
@@ -1743,7 +1745,7 @@ public sealed class ManagedQuicStream : Stream
     private long AbortError => _abortError;
 
     private QuicException ReadAbortException() =>
-        new(QuicError.OperationAborted, _abortError, "The stream was aborted.");
+        new(QuicError.OperationAborted, _abortError, StreamAborted);
 
     private void Release(ReadOp operation) => Interlocked.CompareExchange(ref _spare, operation, null);
 }

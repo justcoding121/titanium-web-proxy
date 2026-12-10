@@ -49,7 +49,7 @@ internal static class Tls12Prf
         {
             label.CopyTo(labelSeed);
             seed.CopyTo(labelSeed[label.Length..]);
-            // A(1) = HMAC(secret, A(0)) and A(0) is label || seed.
+            // The first block mixes the secret with the label and the seed.
             Hmac(hash, secret, labelSeed, a);
             int written = 0;
             while (written < output.Length)

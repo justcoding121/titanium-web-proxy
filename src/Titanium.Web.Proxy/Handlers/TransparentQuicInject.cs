@@ -12,7 +12,7 @@ public partial class ProxyServer
 {
     private readonly Dictionary<string, ManagedQuicListener> _transparentQuic = new(StringComparer.Ordinal);
 
-    private readonly object _transparentQuicGate = new();
+    private readonly System.Threading.Lock _transparentQuicGate = new();
 
     /// <summary>
     /// Feeds one redirected datagram to an injected listener. The local address is the origin the client addressed.

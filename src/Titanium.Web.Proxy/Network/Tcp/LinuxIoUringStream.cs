@@ -20,7 +20,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
 
     private readonly Func<Socket, LinuxIoUringEngine.Registration?> _bind;
 
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
 
     private LinuxIoUringEngine.Registration? _registration;
 
@@ -106,10 +106,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
             return 0;
         }
 
-        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
-        {
-            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
-        }
+        ObjectDisposedException.ThrowIf(!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback), typeof(LinuxIoUringStream));
 
         if (fallback != null)
         {
@@ -135,10 +132,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
             return;
         }
 
-        if (!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback))
-        {
-            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
-        }
+        ObjectDisposedException.ThrowIf(!TryBind(out LinuxIoUringEngine.Registration? registration, out Stream? fallback), typeof(LinuxIoUringStream));
 
         if (fallback != null)
         {
@@ -349,6 +343,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
         }
         catch (ObjectDisposedException)
         {
+            // Dispose is idempotent when the socket is already closed.
         }
     }
 
@@ -404,10 +399,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
 
     private void ThrowIfDisposed()
     {
-        if (Volatile.Read(ref _mode) == 3)
-        {
-            throw new ObjectDisposedException(nameof(LinuxIoUringStream));
-        }
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _mode) == 3, typeof(LinuxIoUringStream));
     }
 
     private static void Validate(byte[] buffer, int offset, int count)

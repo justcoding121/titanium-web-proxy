@@ -748,9 +748,9 @@ internal static class RunCommand
         CliConfigEditor? configEditor = null,
         SemaphoreSlim? configEditGate = null,
         Dictionary<ListenerKey, (ListenerConfig Config, ProxyEndPoint Endpoint)>? runningListeners = null,
-        CancellationToken stoppingToken = default,
         bool? managedStackOverride = null,
-        LinuxTransportMode? linuxTransportOverride = null)
+        LinuxTransportMode? linuxTransportOverride = null,
+        CancellationToken stoppingToken = default)
     {
         if (configEditGate is not null)
         {
@@ -2435,18 +2435,20 @@ internal static class RunCommand
     internal static bool? ParseManagedStack(string[] args)
     {
         bool? value = null;
-        for (var i = 0; i < args.Length; i++)
+        var i = 0;
+        while (i < args.Length)
         {
             if (args[i].Equals("--managed-stack", StringComparison.OrdinalIgnoreCase))
             {
                 if (i + 1 < args.Length && TryParseManagedStackValue(args[i + 1], out var next))
                 {
                     value = next;
-                    i++;
+                    i += 2;
                 }
                 else
                 {
                     value = true;
+                    i++;
                 }
 
                 continue;
@@ -2462,6 +2464,8 @@ internal static class RunCommand
 
                 value = parsed;
             }
+
+            i++;
         }
 
         return value;
@@ -2500,7 +2504,8 @@ internal static class RunCommand
     internal static LinuxTransportMode? ParseLinuxTransport(string[] args)
     {
         LinuxTransportMode? value = null;
-        for (var i = 0; i < args.Length; i++)
+        var i = 0;
+        while (i < args.Length)
         {
             if (args[i].Equals("--linux-transport", StringComparison.OrdinalIgnoreCase))
             {
@@ -2510,7 +2515,7 @@ internal static class RunCommand
                 }
 
                 value = next;
-                i++;
+                i += 2;
                 continue;
             }
 
@@ -2524,6 +2529,8 @@ internal static class RunCommand
 
                 value = parsed;
             }
+
+            i++;
         }
 
         return value;

@@ -33,13 +33,13 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
     }
 
     /// <inheritdoc />
-    public override string Name => "Chrome";
+    public string Name => "Chrome";
 
     /// <inheritdoc />
-    public override string Version => "158.0.8127.89";
+    public string Version => "158.0.8127.89";
 
     /// <inheritdoc />
-    public override TlsFingerprintFidelity Fidelity
+    public TlsFingerprintFidelity Fidelity
     {
         get
         {
@@ -58,7 +58,7 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
     }
 
     /// <inheritdoc />
-    public override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
+    public void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
     {
         ClientHelloBuilder.Write(Create(Fidelity), context, _entropy, destination);
     }

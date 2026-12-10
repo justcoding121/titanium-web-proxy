@@ -129,7 +129,7 @@ internal sealed partial class TlsEngine
         }
     }
 
-    private void WriteClientHello(TlsOutput output, bool helloRetry)
+    private void WriteClientHello(TlsOutput output)
     {
         if (!OffersTls13 && !OffersTls12)
         {
@@ -487,7 +487,7 @@ internal sealed partial class TlsEngine
         _transcript!.Retarget(retryHash);
         _transcript.ReplaceWithMessageHash();
         _transcript.Append(message);
-        WriteClientHello(output, helloRetry: true);
+        WriteClientHello(output);
         if (State == TlsEngineState.Closed)
         {
             return;
@@ -707,20 +707,6 @@ internal sealed partial class TlsEngine
         _cache.Store(_serverName ?? string.Empty, ProfileName, new TlsResumptionTicket(ticket.ToArray(), lifetime, ageAdd, nonce.ToArray(), psk, _selectedCipher, Now(), maxEarly));
     }
 
-    private void OnSimple(HandshakeType type, int bodyLength, TlsOutput output, Func<byte[], HandshakeAlert?> validate, TlsEngineState next)
-    {
-        byte[] message = Message(type, bodyLength);
-        HandshakeAlert? alert = validate(message);
-        if (alert is HandshakeAlert value && value != default)
-        {
-            Fail(output, (byte)value);
-            return;
-        }
-
-        _transcript!.Append(message);
-        State = next;
-    }
-
     private bool ClientCertificateCanBeSigned()
     {
         if (_certificateAllowsP256 && CanSignP256(LocalCertificate!))
@@ -875,7 +861,19 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        int from = EarlyDataAccepted ? _earlySent : (_replayEarlyAtApplication ? 0 : _earlyPlaintext.Length);
+        int from;
+        if (EarlyDataAccepted)
+        {
+            from = _earlySent;
+        }
+        else if (_replayEarlyAtApplication)
+        {
+            from = 0;
+        }
+        else
+        {
+            from = _earlyPlaintext.Length;
+        }
         if (from >= _earlyPlaintext.Length)
         {
             return;
@@ -992,10 +990,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (_shareGroup != (ushort)NamedGroup.X25519)
-        {
-            _shareGroup = (ushort)NamedGroup.X25519;
-        }
+        _shareGroup = (ushort)NamedGroup.X25519;
 
         EnsureShare();
         byte[] x25519 = new byte[_publicLength];
@@ -1286,7 +1281,7 @@ internal sealed partial class TlsEngine
         body[offset++] = (byte)age;
         body[offset++] = 0;
         body[offset++] = (byte)(1 + 32);
-        body[offset++] = 32;
+        body[offset] = 32;
         return WriteOffered(ref writer, ExtensionType.PreSharedKey, body);
     }
 

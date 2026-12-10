@@ -18,7 +18,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
     private readonly int _bufferLength;
     private readonly uint _bufferMask;
     private readonly ushort _group;
-    private readonly object _bufferGate = new();
+    private readonly System.Threading.Lock _bufferGate = new();
     private byte* _sq;
     private byte* _cq;
     private byte* _sqes;
@@ -33,7 +33,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
     private int _cqHeadOffset;
     private int _cqTailOffset;
     private int _cqesOffset;
-    private int _descriptor = -1;
+    private int _descriptor;
     private int _eventDescriptor = -1;
     private uint _pendingTail;
     private uint _publishedTail;
@@ -50,7 +50,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private int _timeoutArmed;
 
-    private int _extArg = 1;
+    private readonly int _extArg = 1;
 
     private int _pollUnsupported;
 

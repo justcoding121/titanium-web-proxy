@@ -288,9 +288,15 @@ internal sealed partial class TlsEngine
 
     internal bool TryCopyTrafficSecret(bool application, bool client, Span<byte> destination)
     {
-        SecretBuffer? source = application
-            ? client ? _clientApplication : _serverApplication
-            : client ? _clientHandshakeSecret : _serverHandshakeSecret;
+        SecretBuffer? source;
+        if (application)
+        {
+            source = client ? _clientApplication : _serverApplication;
+        }
+        else
+        {
+            source = client ? _clientHandshakeSecret : _serverHandshakeSecret;
+        }
         if (source is null || destination.Length < source.Length)
         {
             return false;
@@ -406,9 +412,15 @@ internal sealed partial class TlsEngine
 
     private void RotateTraffic(bool read)
     {
-        SecretBuffer current = read
-            ? (_role == TlsRole.Client ? _serverApplication! : _clientApplication!)
-            : (_role == TlsRole.Client ? _clientApplication! : _serverApplication!);
+        SecretBuffer current;
+        if (read)
+        {
+            current = _role == TlsRole.Client ? _serverApplication! : _clientApplication!;
+        }
+        else
+        {
+            current = _role == TlsRole.Client ? _clientApplication! : _serverApplication!;
+        }
         HashAlgorithmName hash = _selectedCipher == 0 ? HashAlgorithmName.SHA256 : HashOf(_selectedCipher);
         int hashLength = TlsHkdf.HashLength(hash);
         Span<byte> next = stackalloc byte[48];

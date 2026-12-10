@@ -16,7 +16,7 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport
 {
     private readonly Socket _socket;
     private readonly bool _ownsSocket;
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
     private LinuxEpollEngine.Registration? _registration;
     private Stream? _fallback;
     private int _mode;
@@ -87,10 +87,7 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport
             return 0;
         }
 
-        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
-        {
-            throw new ObjectDisposedException(nameof(LinuxEpollStream));
-        }
+        ObjectDisposedException.ThrowIf(!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback), typeof(LinuxEpollStream));
 
         if (fallback != null)
         {
@@ -113,10 +110,7 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport
             return;
         }
 
-        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
-        {
-            throw new ObjectDisposedException(nameof(LinuxEpollStream));
-        }
+        ObjectDisposedException.ThrowIf(!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback), typeof(LinuxEpollStream));
 
         if (fallback != null)
         {
@@ -334,15 +328,13 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport
         }
         catch (ObjectDisposedException)
         {
+            // Dispose is idempotent when the socket is already closed.
         }
     }
 
     private void ThrowIfDisposed()
     {
-        if (Volatile.Read(ref _mode) == 3)
-        {
-            throw new ObjectDisposedException(nameof(LinuxEpollStream));
-        }
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _mode) == 3, typeof(LinuxEpollStream));
     }
 
     private static void Validate(byte[] buffer, int offset, int count)

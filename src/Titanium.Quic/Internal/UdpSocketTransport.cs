@@ -114,7 +114,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // The peer a connection just heard from. The next datagram is almost always the same IPv4 source, so that one is compared without the cache lock.
     private IPEndPoint? _lastV4;
 
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
 
     private readonly SemaphoreSlim _send = new(1, 1);
 
@@ -421,7 +421,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
     }
 
-    private readonly object _groGate = new();
+    private readonly System.Threading.Lock _groGate = new();
 
     private readonly byte[] _peek = new byte[1];
 
@@ -794,9 +794,16 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private SocketAddress SendAddress(IPEndPoint destination)
     {
-        SocketAddress address = _sendAddress is { } kept && kept.Family == destination.AddressFamily
-            ? kept
-            : _sendAddress = new SocketAddress(destination.AddressFamily);
+        SocketAddress address;
+        if (_sendAddress is { } kept && kept.Family == destination.AddressFamily)
+        {
+            address = kept;
+        }
+        else
+        {
+            address = new SocketAddress(destination.AddressFamily);
+            _sendAddress = address;
+        }
         Write(address, destination);
         return address;
     }
@@ -852,7 +859,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     {
         int maximum = _family == AddressFamily.InterNetworkV6 ? WindowsUdp.MaximumSendBytesV6 : WindowsUdp.MaximumSendBytes;
         run = _cutSendUsable ? CutRun(items, index, maximum) : 1;
-        block = run == 1 ? items[index] : Join(items.Slice(index, run), maximum);
+        block = run == 1 ? items[index] : Join(items.Slice(index, run));
         if (run > 1)
         {
             int width = items[index].Length;
@@ -928,7 +935,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     }
 
     // The bytes of the datagrams as one block. A batch from the session sits back to back in one buffer and is used in place. Anything else is copied.
-    private ReadOnlyMemory<byte> Join(ReadOnlySpan<ReadOnlyMemory<byte>> items, int maximum)
+    private ReadOnlyMemory<byte> Join(ReadOnlySpan<ReadOnlyMemory<byte>> items)
     {
         if (MemoryMarshal.TryGetArray(items[0], out ArraySegment<byte> first) && first.Array is not null)
         {
@@ -1242,9 +1249,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 }
                 catch (SocketException)
                 {
+                    // Restoring blocking mode can fail after the socket is reset.
                 }
                 catch (ObjectDisposedException)
                 {
+                    // The socket is already closed. Blocking mode is irrelevant.
                 }
             }
         }
@@ -1473,9 +1482,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
         catch (SocketException)
         {
+            // SO_REUSEPORT is optional. The socket still binds.
         }
         catch (NotSupportedException)
         {
+            // This platform has no SO_REUSEPORT.
         }
     }
 
@@ -1710,7 +1721,6 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             catch (Exception exception)
             {
                 error = exception;
-                done = true;
             }
 
             // The address goes back before the reader runs, because the reader's continuation can post the next receive on this thread.
@@ -1868,7 +1878,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                     }
                 }
 
-                _address!.Size = _address.Buffer.Length;
+                _address.Size = _address.Buffer.Length;
                 int read;
                 try
                 {

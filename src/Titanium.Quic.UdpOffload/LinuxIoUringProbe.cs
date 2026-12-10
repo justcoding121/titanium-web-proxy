@@ -13,7 +13,7 @@ namespace Titanium.Quic.UdpOffload;
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "The io_uring probe maps a ring the kernel owns. The mapping is released before the probe returns.")]
 internal static unsafe class LinuxIoUringProbe // NOSONAR S6640 -- probe maps a kernel ring and unmaps it before returning.
 {
-    private static readonly object Gate = new();
+    private static readonly System.Threading.Lock Gate = new();
 
     private static int _tcpState;
 

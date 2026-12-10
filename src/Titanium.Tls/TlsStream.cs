@@ -260,6 +260,7 @@ public sealed class TlsStream : Stream
     /// <returns>This method does not return.</returns>
     public Task NegotiateClientCertificateAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         throw new NotSupportedException("Post-handshake client authentication is not supported.");
     }
 
@@ -328,7 +329,7 @@ public sealed class TlsStream : Stream
                 PumpOneSync();
             }
 
-            if (_engine!.PlaintextAvailable == 0)
+            if (_engine.PlaintextAvailable == 0)
             {
                 return 0;
             }
@@ -496,7 +497,7 @@ public sealed class TlsStream : Stream
                 }
             }
 
-            if (buffer.Length == 0 || _engine!.PlaintextAvailable == 0)
+            if (buffer.Length == 0 || _engine.PlaintextAvailable == 0)
             {
                 return 0;
             }
@@ -1531,42 +1532,6 @@ public sealed class TlsStream : Stream
         }
     }
 
-    private async Task PullAsync(CancellationToken cancellationToken)
-    {
-        ThrowIfBroken();
-        while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
-        {
-            if (_inboundUsed >= _inboundCount)
-            {
-                await FillAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            _pull.Clear();
-            _engine.Advance(Unconsumed(), out int consumed, _pull);
-            _inboundUsed += consumed;
-            if (_pull.Bytes.Length > 0)
-            {
-                await _inner.WriteAsync(_pull.WrittenMemory, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (_engine.HasDeferredAlert)
-            {
-                await SealDeferredAlertAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            NoteReadEvents(_pull);
-            if (_engine.KeyUpdateResponseNeeded)
-            {
-                await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed)
-            {
-                await FillAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
-
     private void WaitForRecordSync()
     {
         if (_engine!.PlaintextAvailable > 0 || _readClosed)
@@ -1575,16 +1540,6 @@ public sealed class TlsStream : Stream
         }
 
         PullSync();
-    }
-
-    private async Task WaitForRecordAsync(CancellationToken cancellationToken)
-    {
-        if (_engine!.PlaintextAvailable > 0 || _readClosed)
-        {
-            return;
-        }
-
-        await PullAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private void NoteReadEvents(TlsOutput output)

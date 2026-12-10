@@ -89,6 +89,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
             }
             catch (SocketException)
             {
+                // SO_REUSEPORT is optional. The socket still binds.
             }
 
             if (receiveBufferBytes > 0)
@@ -99,6 +100,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
                 }
                 catch (SocketException)
                 {
+                    // The requested receive buffer is optional. The socket default remains.
                 }
             }
 
@@ -186,6 +188,7 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
         }
         catch (ObjectDisposedException)
         {
+            // Dispose is idempotent when the socket is already closed.
         }
     }
 }

@@ -84,7 +84,6 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     private readonly ConcurrentDictionary<string, AlpnEntry> _alpn = new();
     private readonly AltSvcCache _alt = new();
     private SslClientAuthenticationOptions _sslOptions = new();
-    private bool _followRedirects = true;
     private int _disposeOnce;
 
     /// <summary>Creates a handler. The inner handler's connect callback owns the managed TLS stream.</summary>
@@ -160,11 +159,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     /// A relative Location is resolved against the request path.
     /// With redirects off, an unseekable HTTPS HTTP/1.1 POST uses chunked transfer encoding and leaves Content-Length off.
     /// </summary>
-    public bool AllowAutoRedirect
-    {
-        get => _followRedirects;
-        set => _followRedirects = value;
-    }
+    public bool AllowAutoRedirect { get; set; } = true;
 
     /// <summary>Gets or sets how many redirects this handler follows, including an HTTP/3 chain.</summary>
     public int MaxAutomaticRedirections
@@ -364,7 +359,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(request);
         RequireFips();
-        if (_followRedirects && request.Content is not null)
+        if (AllowAutoRedirect && request.Content is not null)
         {
             return SendAfterBufferAsync(request, cancellationToken);
         }
@@ -411,7 +406,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         }
 
         direct.RequestMessage = request;
-        if (!_followRedirects || request.RequestUri is null || !IsRedirect(direct.StatusCode))
+        if (!AllowAutoRedirect || request.RequestUri is null || !IsRedirect(direct.StatusCode))
         {
             NoteAltSvc(request, direct);
             return direct;
@@ -470,6 +465,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
             }
             catch (Http3ConnectException) when (viaAlt || request.VersionPolicy == HttpVersionPolicy.RequestVersionOrLower)
             {
+                // HTTP/3 was optional. Fall through to the TCP adapter.
             }
         }
 
@@ -481,7 +477,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         HttpResponseMessage response,
         CancellationToken cancellationToken)
     {
-        if (!_followRedirects || original.RequestUri is null)
+        if (!AllowAutoRedirect || original.RequestUri is null)
         {
             return response;
         }

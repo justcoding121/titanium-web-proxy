@@ -6,6 +6,7 @@ namespace Titanium.Tls;
 
 internal static class ClientHelloBuilder
 {
+    private const string ShortBuffer = "The ClientHello buffer is short.";
     internal static void Write(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, IBufferWriter<byte> destination)
     {
         ArgumentNullException.ThrowIfNull(template);
@@ -376,7 +377,19 @@ internal static class ClientHelloBuilder
                 key = RequiredShare(context, slot);
             }
 
-            ushort group = slot.Grease ? (template.KeyShareGreaseMatchesGroup ? grease.Group : grease.ExtensionFirst) : slot.Group;
+            ushort group;
+            if (!slot.Grease)
+            {
+                group = slot.Group;
+            }
+            else if (template.KeyShareGreaseMatchesGroup)
+            {
+                group = grease.Group;
+            }
+            else
+            {
+                group = grease.ExtensionFirst;
+            }
             var entry = new byte[4 + key.Length];
             entry[0] = (byte)(group >> 8);
             entry[1] = (byte)group;
@@ -491,17 +504,17 @@ internal static class ClientHelloBuilder
         TlsWriter writer = TlsWriter.Over(buffer);
         if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out int lengthAt))
         {
-            throw new TlsProtocolViolation("The ClientHello buffer is short.");
+            throw new TlsProtocolViolation(ShortBuffer);
         }
 
         if (!writer.TryWriteUInt16(template.LegacyVersion) || !writer.TryWrite(pins.Random ??= EntropyDraw.Bytes(entropy, 32)))
         {
-            throw new TlsProtocolViolation("The ClientHello buffer is short.");
+            throw new TlsProtocolViolation(ShortBuffer);
         }
 
         if (!writer.TryWriteVector8(pins.SessionId ??= EntropyDraw.Bytes(entropy, template.SessionIdLength)))
         {
-            throw new TlsProtocolViolation("The ClientHello buffer is short.");
+            throw new TlsProtocolViolation(ShortBuffer);
         }
 
         int cipherCount = IncludedCount(template.Ciphers, template.Fidelity);
@@ -521,19 +534,19 @@ internal static class ClientHelloBuilder
 
         if (!writer.TryWriteVector16(ciphers) || !writer.TryWriteVector8([0]))
         {
-            throw new TlsProtocolViolation("The ClientHello buffer is short.");
+            throw new TlsProtocolViolation(ShortBuffer);
         }
 
         if (!writer.TryReserveLength(2, out int extensionsAt))
         {
-            throw new TlsProtocolViolation("The ClientHello buffer is short.");
+            throw new TlsProtocolViolation(ShortBuffer);
         }
 
         foreach (RenderedExtension extension in rendered)
         {
             if (!writer.TryWriteUInt16(extension.Type) || !writer.TryWriteVector16(extension.Body))
             {
-                throw new TlsProtocolViolation("The ClientHello buffer is short.");
+                throw new TlsProtocolViolation(ShortBuffer);
             }
         }
 

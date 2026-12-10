@@ -10,7 +10,7 @@ internal static class SecretBufferPool
     internal const int SlabLength = 48;
 
     private static readonly Stack<byte[]> Free = new();
-    private static readonly object Gate = new();
+    private static readonly System.Threading.Lock Gate = new();
 
     internal static byte[] Rent()
     {

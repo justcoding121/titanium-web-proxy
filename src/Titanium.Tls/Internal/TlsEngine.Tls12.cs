@@ -746,7 +746,7 @@ internal sealed partial class TlsEngine
         point.CopyTo(parameters.Slice(4, point.Length));
         int parameterLength = 4 + point.Length;
         ushort scheme = 0;
-        byte[] signature = [];
+        byte[] signature;
         byte signAlert = AlertHandshakeFailure;
         if (_loggedRandom is null || !TrySignTls12(leaf, _loggedRandom, random, parameters[..parameterLength], out scheme, out signature, out signAlert))
         {
@@ -1044,9 +1044,19 @@ internal sealed partial class TlsEngine
             return false;
         }
 
-        HashAlgorithmName rsaHash = scheme is 0x0804 or 0x0401
-            ? HashAlgorithmName.SHA256
-            : scheme is 0x0805 or 0x0501 ? HashAlgorithmName.SHA384 : HashAlgorithmName.SHA512;
+        HashAlgorithmName rsaHash;
+        if (scheme is 0x0804 or 0x0401)
+        {
+            rsaHash = HashAlgorithmName.SHA256;
+        }
+        else if (scheme is 0x0805 or 0x0501)
+        {
+            rsaHash = HashAlgorithmName.SHA384;
+        }
+        else
+        {
+            rsaHash = HashAlgorithmName.SHA512;
+        }
         RSASignaturePadding padding = scheme is 0x0804 or 0x0805 or 0x0806 ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
         signature = rsa.SignData(signedContent, rsaHash, padding);
         alert = 0;
@@ -1227,14 +1237,12 @@ internal sealed partial class TlsEngine
                 return false;
             }
 
-            if (alpn is not null)
-            {
-                if (!TryExtension(hello.Extensions, ExtensionType.ApplicationLayerProtocolNegotiation, out ReadOnlySpan<byte> alpnBody)
+            if (alpn is not null
+                && (!TryExtension(hello.Extensions, ExtensionType.ApplicationLayerProtocolNegotiation, out ReadOnlySpan<byte> alpnBody)
                     || !TryReadAlpn(alpnBody, out string[] offered)
-                    || !OffersProtocol(offered, alpn))
-                {
-                    return false;
-                }
+                    || !OffersProtocol(offered, alpn)))
+            {
+                return false;
             }
 
             _selectedCipher = cipher;

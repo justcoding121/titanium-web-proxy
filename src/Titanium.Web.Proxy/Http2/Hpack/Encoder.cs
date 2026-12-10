@@ -220,11 +220,11 @@ namespace Titanium.Web.Proxy.Http2.Hpack
         /// <param name="stringData">String data.</param>
         private static void EncodeStringLiteral(BinaryWriter output, ByteString stringData)
         {
-            int huffmanLength = HuffmanEncoder.Instance.GetEncodedLength(stringData);
+            int huffmanLength = HuffmanEncoder.GetEncodedLength(stringData);
             if (huffmanLength < stringData.Length)
             {
                 EncodeInteger(output, 0x80, 7, huffmanLength);
-                HuffmanEncoder.Instance.Encode(output, stringData);
+                HuffmanEncoder.Encode(output, stringData);
             }
             else
             {

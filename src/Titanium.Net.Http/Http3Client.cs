@@ -221,15 +221,19 @@ internal static class Http3Client
         }
         catch (OperationCanceledException)
         {
+            // The accept loop ends when the caller cancels.
         }
         catch (QuicException)
         {
+            // A reset connection ends the accept loop.
         }
         catch (ObjectDisposedException)
         {
+            // Dispose closes the connection under this loop.
         }
         catch (IOException)
         {
+            // A broken stream ends the accept loop.
         }
     }
 
@@ -274,6 +278,7 @@ internal static class Http3Client
         byte[] buffer = new byte[8192];
         while (await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
         {
+            // The payload is discarded. Reading it advances the peer flow-control window.
         }
     }
 
@@ -285,18 +290,23 @@ internal static class Http3Client
         }
         catch (OperationCanceledException)
         {
+            // Background stream work ends when the connection is cancelled.
         }
         catch (QuicException)
         {
+            // A reset connection ends this background task.
         }
         catch (ObjectDisposedException)
         {
+            // Dispose closes the connection under this task.
         }
         catch (IOException)
         {
+            // A broken stream ends this background task.
         }
         catch (Http3ConnectionException)
         {
+            // A peer HTTP/3 error ends this background task.
         }
     }
 

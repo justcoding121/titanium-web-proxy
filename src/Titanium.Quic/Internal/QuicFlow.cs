@@ -1328,21 +1328,44 @@ internal sealed class QuicFlow
 
     private bool TryAllocate(bool unidirectional, bool local, out ulong id)
     {
-        ulong next = unidirectional
-            ? (local ? _nextLocalUni : _nextRemoteUni)
-            : (local ? _nextLocalBidi : _nextRemoteBidi);
-        ulong limit = unidirectional
-            ? (local ? _peerMaxUni : _localMaxUni)
-            : (local ? _peerMaxBidi : _localMaxBidi);
+        ulong next;
+        ulong limit;
+        if (unidirectional)
+        {
+            next = local ? _nextLocalUni : _nextRemoteUni;
+            limit = local ? _peerMaxUni : _localMaxUni;
+        }
+        else
+        {
+            next = local ? _nextLocalBidi : _nextRemoteBidi;
+            limit = local ? _peerMaxBidi : _localMaxBidi;
+        }
         if (next >= limit)
         {
             id = 0;
             return false;
         }
 
-        int low = unidirectional
-            ? (local ? (_client ? 2 : 3) : (_client ? 3 : 2))
-            : (local ? (_client ? 0 : 1) : (_client ? 1 : 0));
+        int low;
+        if (unidirectional)
+        {
+            if (local)
+            {
+                low = _client ? 2 : 3;
+            }
+            else
+            {
+                low = _client ? 3 : 2;
+            }
+        }
+        else if (local)
+        {
+            low = _client ? 0 : 1;
+        }
+        else
+        {
+            low = _client ? 1 : 0;
+        }
         id = (next << 2) | (uint)low;
         Open(id);
         if (unidirectional)
@@ -1386,9 +1409,15 @@ internal sealed class QuicFlow
         int low = (int)(streamId & 3);
         bool uni = low >= 2;
         ulong sequence = streamId >> 2;
-        ulong limit = uni
-            ? (peer ? _peerMaxUni : _localMaxUni)
-            : (peer ? _peerMaxBidi : _localMaxBidi);
+        ulong limit;
+        if (uni)
+        {
+            limit = peer ? _peerMaxUni : _localMaxUni;
+        }
+        else
+        {
+            limit = peer ? _peerMaxBidi : _localMaxBidi;
+        }
         return sequence < limit;
     }
 

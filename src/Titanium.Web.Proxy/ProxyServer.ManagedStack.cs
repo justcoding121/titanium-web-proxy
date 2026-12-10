@@ -9,6 +9,8 @@ namespace Titanium.Web.Proxy;
 
 public partial class ProxyServer
 {
+    private const string RunningChangeSuffix = " cannot be changed while the proxy is running.";
+
     private bool _useManagedTlsStack = true;
 
     private bool _useManagedQuicStack = true;
@@ -103,7 +105,7 @@ public partial class ProxyServer
         {
             if (ProxyRunning && value != _linuxTransport)
             {
-                throw new InvalidOperationException(nameof(LinuxTransport) + " cannot be changed while the proxy is running.");
+                throw new InvalidOperationException(nameof(LinuxTransport) + RunningChangeSuffix);
             }
 
             _linuxTransport = value;
@@ -129,7 +131,7 @@ public partial class ProxyServer
 
             if (ProxyRunning && value != _ioUringShards)
             {
-                throw new InvalidOperationException(nameof(IoUringShards) + " cannot be changed while the proxy is running.");
+                throw new InvalidOperationException(nameof(IoUringShards) + RunningChangeSuffix);
             }
 
             _ioUringShards = value;
@@ -156,7 +158,7 @@ public partial class ProxyServer
 
             if (ProxyRunning && value != _ioUringBuffers)
             {
-                throw new InvalidOperationException(nameof(IoUringBuffers) + " cannot be changed while the proxy is running.");
+                throw new InvalidOperationException(nameof(IoUringBuffers) + RunningChangeSuffix);
             }
 
             _ioUringBuffers = value;
@@ -229,7 +231,7 @@ public partial class ProxyServer
     {
         if (ProxyRunning && value != field)
         {
-            throw new System.InvalidOperationException(name + " cannot be changed while the proxy is running.");
+            throw new System.InvalidOperationException(name + RunningChangeSuffix);
         }
 
         field = value;

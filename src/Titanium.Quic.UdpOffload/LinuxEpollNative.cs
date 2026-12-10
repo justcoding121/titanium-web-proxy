@@ -105,15 +105,15 @@ internal static unsafe partial class LinuxEpollNative // NOSONAR S6640 -- kernel
         return BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(slot, 4));
     }
 
-    internal static ulong ReadData(byte* slot)
-    {
-        return BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(slot + DataOffset, 8));
-    }
-
     /// <summary>Span form of <see cref="ReadEvents(byte*)" />; one <c>epoll_event</c> record at the declared offset.</summary>
     internal static uint ReadEvents(ReadOnlySpan<byte> slot)
     {
         return BinaryPrimitives.ReadUInt32LittleEndian(slot);
+    }
+
+    internal static ulong ReadData(byte* slot)
+    {
+        return BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(slot + DataOffset, 8));
     }
 
     /// <summary>Span form of <see cref="ReadData(byte*)" />; one <c>epoll_event</c> record at the declared offset.</summary>

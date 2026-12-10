@@ -11,5 +11,5 @@ internal sealed class HuffmanDecoder
     /// <summary>Decompresses one Huffman-coded string literal.</summary>
     /// <param name="buf">The compressed bytes.</param>
     /// <returns>The decoded bytes.</returns>
-    public ReadOnlyMemory<byte> Decode(byte[] buf) => Titanium.Http3.HuffmanDecoder.Instance.Decode(buf);
+    public static ReadOnlyMemory<byte> Decode(byte[] buf) => Titanium.Http3.HuffmanDecoder.Instance.Decode(buf);
 }

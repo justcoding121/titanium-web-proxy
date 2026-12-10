@@ -8,7 +8,7 @@ namespace Titanium.Quic.UdpOffload;
 /// <summary>Batch send and receive. The portable socket path remains when this is off.</summary>
 internal static class UdpOffloadBatch
 {
-    private static readonly object Gate = new();
+    private static readonly System.Threading.Lock Gate = new();
 
     // Read once. The send and receive paths used to query the environment on every datagram.
     private static readonly bool OffloadSwitchOff =
@@ -204,6 +204,12 @@ internal static class UdpOffloadBatch
         return LinuxUdp.Receive(socket, buffer, counts);
     }
 
+    /// <summary>Stores the datagrams the socket already holds, up to <paramref name="limit"/>. Each keeps its own source address. Returns 0 when none are queued.</summary>
+    internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
+    {
+        return OperatingSystem.IsLinux() ? LinuxUdp.Receive(socket, batch, limit) : 0;
+    }
+
     /// <summary>True when the batch read is available for this family: Linux, the offload is not switched off, and the probe accepted it.</summary>
     internal static bool ReceiveEnabled(AddressFamily family)
     {
@@ -261,12 +267,6 @@ internal static class UdpOffloadBatch
 
     // A fixed set of slots, not a ConcurrentStack, because a stack allocates a node for every push and a batch goes back after each read.
     private static readonly LinuxUdp.ReceiveBatch?[] Pool = new LinuxUdp.ReceiveBatch?[32];
-
-    /// <summary>Stores the datagrams the socket already holds, up to <paramref name="limit"/>. Each keeps its own source address. Returns 0 when none are queued.</summary>
-    internal static int TryReceive(Socket socket, LinuxUdp.ReceiveBatch batch, int limit)
-    {
-        return OperatingSystem.IsLinux() ? LinuxUdp.Receive(socket, batch, limit) : 0;
-    }
 
     /// <summary>True when the kernel takes <c>UDP_GRO</c> and the probe saw a coalescing read cut its datagrams correctly.</summary>
     internal static bool GroSupported => IsEnabled && (_gro || _gro6) && OperatingSystem.IsLinux();
@@ -453,6 +453,7 @@ internal static class UdpOffloadBatch
         }
         catch (SocketException)
         {
+            // This address family has no offload. The probe flags stay false.
         }
     }
 }

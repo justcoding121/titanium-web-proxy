@@ -152,7 +152,7 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
         DateTime connectStartedAt,
         CancellationToken cancellationToken)
     {
-        IPEndPoint resolved = await ResolveRemoteAsync(clientOptions.RemoteEndPoint!, cancellationToken).ConfigureAwait(false);
+        IPEndPoint resolved = await ResolveRemoteAsync(clientOptions.RemoteEndPoint, cancellationToken).ConfigureAwait(false);
         var translated = new QuicClientConnectionOptions
         {
             RemoteEndPoint = resolved,
