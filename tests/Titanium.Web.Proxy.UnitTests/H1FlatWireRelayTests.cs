@@ -11,6 +11,9 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Abstractions.Clusters;
+using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Helpers;
@@ -836,6 +839,223 @@ public class H1FlatWireRelayTests
 
     private static H1FlatRequestHead Scan(string raw) =>
         H1FlatWireRelay.TryScanRequestHead(Encoding.ASCII.GetBytes(raw));
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FlatCluster_SplicesForwardedHeadersTransformsAndLogs()
+    {
+        await using var origin = await Origin.Start();
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Destinations = [new DestinationConfig { Id = "d1", Address = "127.0.0.1", Port = origin.Port, UseDestinationHost = true }],
+            },
+        ]);
+        using var started = StartTransparent(origin.Port);
+        var proxy = started.Server;
+        proxy.ForwardedHeaders = new ForwardedHeadersConfig
+        {
+            XForwardedFor = ForwardedHeaderAction.Append,
+            XForwardedProto = ForwardedHeaderAction.Set,
+            XForwardedHost = ForwardedHeaderAction.Set,
+            TrustedProxies = ["127.0.0.0/8"],
+        };
+        proxy.ReverseProxy = new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+        {
+            Routes =
+            [
+                new RouteConfig
+                {
+                    Id = "all",
+                    ClusterId = "c",
+                    Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                    Transforms =
+                    [
+                        new TransformConfig
+                        {
+                            Kind = TransformKinds.RequestHeaderSet,
+                            Parameters = new Dictionary<string, string> { ["name"] = "X-Route", ["value"] = "flat" },
+                        },
+                        new TransformConfig
+                        {
+                            Kind = TransformKinds.ResponseHeaderSet,
+                            Parameters = new Dictionary<string, string> { ["name"] = "X-Out", ["value"] = "yes" },
+                        },
+                    ],
+                },
+            ],
+            ClusterManager = manager,
+            LoadBalancer = new LoadBalancer(),
+        };
+        var logs = new List<LiteAccessLogRecord>();
+        proxy.LiteAccessLogSink = new CollectingSink(logs);
+
+        await using (var stream = await Connect(started.Port))
+        {
+            await stream.WriteAsync("GET /ping HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.4\r\n\r\n"u8.ToArray());
+            var scratch = new byte[1024];
+            var read = await stream.ReadAsync(scratch);
+            var text = Encoding.ASCII.GetString(scratch, 0, read);
+            StringAssert.Contains(text, "HTTP/1.1 200");
+            StringAssert.Contains(text, "X-Out: yes");
+        }
+
+        StringAssert.Contains(origin.LastRequestText, "X-Route: flat");
+        StringAssert.Contains(origin.LastRequestText, "X-Forwarded-For: 198.51.100.4, 127.0.0.1");
+        var logged = DateTime.UtcNow.AddSeconds(2);
+        while (logs.Count == 0 && DateTime.UtcNow < logged)
+            await Task.Delay(20);
+        Assert.IsTrue(logs.Count >= 1);
+        Assert.AreEqual(200, logs[0].StatusCode);
+        Assert.AreEqual("all", logs[0].RouteId);
+
+        var chunked = await RoundTrip(started.Port, "GET /chunked HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        Assert.AreEqual(200, chunked.Status);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ExplicitCluster_RoundRobinAcrossTwoOrigins()
+    {
+        await using var first = await Origin.Start();
+        await using var second = await Origin.Start();
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = first.Port },
+                    new DestinationConfig { Id = "b", Address = "127.0.0.1", Port = second.Port },
+                ],
+            },
+        ]);
+        using var started = StartExplicit();
+        started.Server.ReverseProxy = new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+        {
+            Routes =
+            [
+                new RouteConfig
+                {
+                    Id = "all",
+                    ClusterId = "c",
+                    Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                },
+            ],
+            ClusterManager = manager,
+            LoadBalancer = new LoadBalancer(),
+        };
+
+        Assert.AreEqual(200, (await RoundTrip(started.Port, "GET /one HTTP/1.1\r\nHost: app.test\r\n\r\n")).Status);
+        Assert.AreEqual(200, (await RoundTrip(started.Port, "GET /two HTTP/1.1\r\nHost: app.test\r\n\r\n")).Status);
+        Assert.AreEqual(1, first.GetCount);
+        Assert.AreEqual(1, second.GetCount);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task HeaderOnlyCallbacks_SpliceOntoTheSessionPath()
+    {
+        await using var origin = await Origin.Start();
+        using var started = StartExplicit();
+        started.Server.BeforeRequest += (_, args) =>
+        {
+            args.HttpClient.Request.Headers.SetOrAddHeaderValue("X-Edit", "1");
+            return Task.CompletedTask;
+        };
+        started.Server.BeforeResponse += (_, args) =>
+        {
+            args.HttpClient.Response.Headers.SetOrAddHeaderValue("X-Resp", "1");
+            return Task.CompletedTask;
+        };
+
+        var raw = $"GET http://127.0.0.1:{origin.Port}/edited HTTP/1.1\r\nHost: 127.0.0.1:{origin.Port}\r\n\r\n";
+        await using var stream = await Connect(started.Port);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(raw));
+        var buffered = new MemoryStream();
+        var scratch = new byte[1024];
+        var read = await stream.ReadAsync(scratch);
+        buffered.Write(scratch, 0, read);
+        var text = Encoding.ASCII.GetString(buffered.GetBuffer(), 0, (int)buffered.Length);
+        StringAssert.Contains(origin.LastRequestText, "X-Edit: 1");
+        StringAssert.Contains(text, "X-Resp: 1");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TerminateLite_LogsAndAppliesForwardedHeadersWhenFlatIsBlocked()
+    {
+        await using var origin = await Origin.Start();
+        using var started = StartTransparent(origin.Port);
+        started.Server.ResponseHeaderContributor = static _ => { };
+        started.Server.ForwardedHeaders = new ForwardedHeadersConfig { XForwardedFor = ForwardedHeaderAction.Set };
+        var logs = new List<LiteAccessLogRecord>();
+        started.Server.LiteAccessLogSink = new CollectingSink(logs);
+
+        var response = await RoundTrip(started.Port, "GET /ping HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        Assert.AreEqual(200, response.Status);
+        StringAssert.Contains(origin.LastRequestText, "X-Forwarded-For: 127.0.0.1");
+        var logged = DateTime.UtcNow.AddSeconds(2);
+        while (logs.Count == 0 && DateTime.UtcNow < logged)
+            await Task.Delay(20);
+        Assert.IsTrue(logs.Count >= 1);
+        Assert.AreEqual("GET", logs[0].Method);
+        Assert.AreEqual(200, logs[0].StatusCode);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FlatCluster_AllUnhealthy_Returns503()
+    {
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = 9 },
+                    new DestinationConfig { Id = "b", Address = "127.0.0.1", Port = 9 },
+                ],
+            },
+        ]);
+        manager.SetDestinationState("a", DestinationState.Unhealthy);
+        manager.SetDestinationState("b", DestinationState.Maintenance);
+        using var started = StartTransparent(9);
+        started.Server.ReverseProxy = new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+        {
+            Routes =
+            [
+                new RouteConfig
+                {
+                    Id = "all",
+                    ClusterId = "c",
+                    Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                },
+            ],
+            ClusterManager = manager,
+            LoadBalancer = new LoadBalancer(),
+        };
+
+        var response = await RoundTrip(started.Port, "GET /ping HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        Assert.AreEqual(503, response.Status);
+    }
+
+    private sealed class CollectingSink : ILiteAccessLogSink
+    {
+        private readonly List<LiteAccessLogRecord> _records;
+
+        public CollectingSink(List<LiteAccessLogRecord> records) => _records = records;
+
+        public void Record(in LiteAccessLogRecord record) => _records.Add(record);
+    }
 
     private static void AssertFallback(string raw) =>
         Assert.AreEqual(H1FlatHeadKind.Fallback, Scan(raw).Kind, raw);

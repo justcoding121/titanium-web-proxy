@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
@@ -364,6 +368,412 @@ namespace Titanium.Web.Proxy.UnitTests
             for (var i = 0; i < 40; i++)
                 randomSeen.Add(ReverseProxyFastPath.SelectFlatDestination(random, empty, null, ref counter)!.Id);
             Assert.IsTrue(randomSeen.Contains("a") && randomSeen.Contains("b"));
+        }
+
+        [TestMethod]
+        public async Task WireWriter_MergesRewriteAndResponseSplice()
+        {
+            var raw = "GET http://proxy/old HTTP/1.0\r\nHost: proxy\r\nConnection: close, x-hop\r\nX-Hop: 1\r\nProxy-Connection: keep-alive\r\n\r\n";
+            var bytes = Encoding.ASCII.GetBytes(raw);
+            var head = H1FlatWireRelay.TryScanRequestHead(bytes);
+            var patch = new HeaderWirePatch();
+            patch.TrySet("X-Route", "1");
+            var rewrite = new H1FlatRewrite
+            {
+                ToOriginForm = true,
+                HostOverride = "origin.test",
+                StripConnection = true,
+                StripProxyHeaders = true,
+                ForceHttp11 = true,
+                AddKeepAlive = true,
+                StripHopByHop = true,
+            };
+            using var buffer = new MemoryStream();
+            await H1FlatWireRelay.WriteWireRequestAsync(buffer, bytes, ReadOnlyMemory<byte>.Empty, head, rewrite, CancellationToken.None, patch);
+            var text = Encoding.ASCII.GetString(buffer.ToArray());
+            StringAssert.Contains(text, "GET /old HTTP/1.1\r\n");
+            StringAssert.Contains(text, "Host: origin.test\r\n");
+            StringAssert.Contains(text, "X-Route: 1\r\n");
+            Assert.IsFalse(text.Contains("Proxy-Connection", StringComparison.OrdinalIgnoreCase));
+
+            var response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n");
+            var responsePatch = new HeaderWirePatch();
+            responsePatch.TryAppend("X-A", "2");
+            var dest = new byte[256];
+            Assert.IsTrue(H1FlatWireRelay.TrySpliceResponse(dest, response, response.Length, 0, responsePatch, out var written));
+            StringAssert.Contains(Encoding.ASCII.GetString(dest, 0, written), "X-A: 1, 2");
+
+            Assert.IsTrue(FlatWirePlan.TransformsAreFlat([new TransformConfig { Kind = TransformKinds.PathSet }]));
+            Assert.IsFalse(FlatWirePlan.TransformsAreFlat([new TransformConfig { Kind = "RequestHeadersAllowed" }]));
+            Assert.IsTrue(FlatWirePlan.IsFlatKind(TransformKinds.ResponseCors));
+            Assert.IsFalse(FlatWirePlan.IsFlatKind("nope"));
+
+            var absolute = "GET http://app.test/a?x=1 HTTP/1.1\r\nHost: app.test\r\n\r\n";
+            var (requestPatch, _) = Plan(absolute, [new TransformConfig
+            {
+                Kind = TransformKinds.PathRemovePrefix,
+                Parameters = new Dictionary<string, string> { ["prefix"] = "/a" },
+            }]);
+            StringAssert.Contains(Write(absolute, requestPatch), "GET /?x=1 HTTP/1.1\r\n");
+
+            var headers = new HeaderCollection();
+            headers.AddHeader("X-A", "1");
+            headers.ArmMitmRelayBaseline();
+            headers.AddHeader("X-New", "n");
+            headers.SetOrAddHeaderValue("X-New", "changed");
+            headers.RemoveHeader("X-New");
+            headers.AddHeader("X-A", "2");
+            var request = new Request { Method = "GET", RequestUriString = "/ping", HttpVersion = HttpHeader.Version11 };
+            request.Headers.AddHeader("Host", "h");
+            request.AppendRawHeader(Encoding.ASCII.GetBytes("GET /ping HTTP/1.1\r\nHost: h\r\n\r\n"));
+            request.Headers.ArmMitmRelayBaseline();
+            request.ResetForKeepAlive();
+            var responseMessage = new Response { HttpVersion = HttpHeader.Version11, StatusCode = 200, StatusDescription = "OK" };
+            responseMessage.Headers.AddHeader("X-A", "1");
+            responseMessage.AppendRawHeader(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n"));
+            responseMessage.Headers.ArmMitmRelayBaseline();
+            responseMessage.Headers.SetOrAddHeaderValue("X-A", "2");
+            responseMessage.Body = Encoding.ASCII.GetBytes("ok");
+            responseMessage.BodyIsWireEncoded = true;
+            var builder = HeaderBuilder.Rent();
+            try
+            {
+                Assert.IsTrue(responseMessage.TryAppendSplicedHeaders(builder, out var included));
+                Assert.IsTrue(included);
+            }
+            finally
+            {
+                HeaderBuilder.Return(builder);
+            }
+
+            var dropped = new HeaderWirePatch();
+            dropped.TrySet("X-A", "1");
+            dropped.Drop("X-A");
+            Assert.IsFalse(dropped.Contains("X-A"));
+            Assert.IsFalse(new HeaderWirePatch().TrySet("", "x"));
+        }
+
+        [TestMethod]
+        public async Task FlatDispatch_RejectsSessionFeaturesAndSpliceFallsBack()
+        {
+            var dest = new DestinationConfig { Id = "a", Address = "10.0.0.1", Port = 80 };
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [] }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], Retry = new RetryConfig { Attempts = 1 } }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], Queue = new QueueConfig() }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], SlowStartSeconds = 1 }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], SessionAffinity = new SessionAffinityConfig() }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], HashKey = new HashKeyConfig() }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], ZoneAware = new ZoneAwareConfig() }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], LoadBalancingPolicy = "custom" }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig
+            {
+                Id = "c",
+                Destinations = [dest],
+                HttpClient = new ClusterHttpClientConfig { AcceptAnyServerCertificate = true },
+            }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig
+            {
+                Id = "c",
+                Destinations = [dest],
+                HealthCheck = new HealthCheckConfig { Passive = new PassiveHealthConfig { Enabled = true } },
+            }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], AffinityCookie = "pin" }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig { Id = "c", Destinations = [dest], AffinityHeader = "X-Pin" }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.LeastTime,
+                Destinations = [dest, new DestinationConfig { Id = "b", Address = "10.0.0.2", Port = 80 }],
+            }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig
+            {
+                Id = "c",
+                Destinations = [new DestinationConfig { Id = "a", Address = "10.0.0.1", Port = 80, MaxConcurrentRequests = 1 }],
+            }));
+            Assert.IsFalse(await Dispatchable(new ClusterConfig
+            {
+                Id = "c",
+                Destinations = [new DestinationConfig { Id = "a", Address = "10.0.0.1", Port = 80, Priority = 2, Backup = true }],
+            }));
+            Assert.IsFalse(ReverseProxyFastPath.IsFlatDispatchable(null));
+
+            var random = new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.Random,
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "10.0.0.1", Port = 80, Weight = 0 },
+                    new DestinationConfig { Id = "b", Address = "10.0.0.2", Port = 80, Weight = 0 },
+                ],
+            };
+            var counter = 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < 16; i++)
+                seen.Add(ReverseProxyFastPath.SelectFlatDestination(random, ImmutableClusterSnapshot.Empty, null, ref counter)!.Id);
+            Assert.IsTrue(seen.Count >= 1);
+            var unsupported = new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.PowerOfTwoChoices,
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "10.0.0.1", Port = 80 },
+                    new DestinationConfig { Id = "b", Address = "10.0.0.2", Port = 80 },
+                ],
+            };
+            Assert.IsNull(ReverseProxyFastPath.SelectFlatDestination(unsupported, ImmutableClusterSnapshot.Empty, null, ref counter));
+            var bothSick = new ImmutableClusterSnapshot(
+                new Dictionary<string, ClusterConfig>(),
+                new Dictionary<string, DestinationState>
+                {
+                    ["a"] = DestinationState.Unhealthy,
+                    ["b"] = DestinationState.Draining,
+                });
+            Assert.IsNull(ReverseProxyFastPath.SelectFlatDestination(unsupported, bothSick, null, ref counter));
+
+            var raw = "HTTP/1.1 200 OK\r\nX-A: 1\r\nX-B: 2\r\n\r\n";
+            var (_, responsePatch) = Plan(raw, [
+                new TransformConfig { Kind = TransformKinds.ResponseHeaderRemove, Parameters = new Dictionary<string, string> { ["name"] = "X-A" } },
+                new TransformConfig { Kind = TransformKinds.ResponseHeaderAppend, Parameters = new Dictionary<string, string> { ["name"] = "X-B", ["value"] = "more" } },
+                new TransformConfig { Kind = TransformKinds.QueryValueSet, Parameters = new Dictionary<string, string> { ["name"] = "q", ["value"] = "1" } },
+                new TransformConfig { Kind = TransformKinds.HttpMethodChange, Parameters = new Dictionary<string, string> { ["to"] = "HEAD" } },
+            ]);
+            Assert.IsTrue(responsePatch.Contains("X-A") || responsePatch.Count > 0);
+
+            var request = new Request { Method = "POST", RequestUriString = "/ping", HttpVersion = HttpHeader.Version11 };
+            request.Headers.AddHeader("Host", "h");
+            request.AppendRawHeader("GET /ping HTTP/1.1\r\nHost: h\r\n\r\n"u8);
+            request.Headers.ArmMitmRelayBaseline();
+            var builder = HeaderBuilder.Rent();
+            try
+            {
+                Assert.IsFalse(request.TryAppendSplicedHeaders(builder, out _));
+                request.Method = "GET";
+                request.FailRawHeaderCapture();
+                Assert.IsFalse(request.TryAppendSplicedHeaders(builder, out _));
+            }
+            finally
+            {
+                HeaderBuilder.Return(builder);
+            }
+
+            var grown = new Request();
+            grown.AppendRawHeader(ReadOnlySpan<byte>.Empty);
+            grown.AppendRawHeader(new byte[70 * 1024]);
+            Assert.IsFalse(grown.HasRawHeaderCapture);
+
+            var headers = new HeaderCollection();
+            for (var i = 0; i < 9; i++)
+                headers.AddHeader("X-" + i.ToString(), "a");
+            headers.ArmMitmRelayBaseline();
+            for (var i = 0; i < 9; i++)
+                headers.SetOrAddHeaderValue("X-" + i.ToString(), "b");
+            Assert.IsFalse(headers.TryCopyWirePatch(out _));
+        }
+
+        [TestMethod]
+        public async Task PatchEdges_FailurePathsCollapseAndHeaderLog()
+        {
+            var kept = new HeaderWirePatch();
+            for (var i = 0; i < 8; i++)
+                Assert.IsTrue(kept.TrySet("H" + i.ToString(), "v"));
+            kept.Drop("missing");
+            Assert.AreEqual(8, kept.Count);
+
+            var overflow = new HeaderWirePatch();
+            for (var i = 0; i < 9; i++)
+                overflow.TrySet("H" + i.ToString(), "v");
+            overflow.Drop("H0");
+            overflow.TrySet("H1", "replaced");
+            Assert.IsTrue(overflow.Overflow);
+
+            var collapsed = new HeaderWirePatch();
+            Assert.IsTrue(collapsed.TryRemove("X-A"));
+            Assert.IsTrue(collapsed.TryAppend("X-A", "b"));
+            var joined = new HeaderWirePatch();
+            Assert.IsTrue(joined.TryAppend("X-B", ""));
+            Assert.IsTrue(joined.TryAppend("X-B", "b"));
+
+            var raw = "GET /old HTTP/1.0\r\nHost: h\r\nX-A:  1 \t\r\nX-A:\r\n\r\n"u8.ToArray();
+            Assert.AreEqual(-1, kept.Write(Span<byte>.Empty, raw, -1, default, 0, 0));
+            Assert.IsTrue(kept.Write(Span<byte>.Empty, "GET / HTTP/1.1"u8, 14, default, 0, 0) < 0);
+
+            var simple = new HeaderWirePatch();
+            simple.TrySet("X-\u0100", "v");
+            var tiny = new byte[8];
+            Assert.IsTrue(simple.Write(tiny, raw, raw.Length, default, 0, 0) < 0);
+            simple.MethodOverride = "POST";
+            simple.TargetOverride = "/n";
+            simple.VersionOverride = "HTTP/1.1";
+            Assert.IsTrue(simple.EstimateExtra() > 64);
+            Assert.IsTrue(simple.Write(tiny, "NOTASPACE"u8, 9, default, 0, 0) < 0);
+
+            var withBody = "GET / HTTP/1.1\r\nHost: h\r\n\r\nBODY"u8.ToArray();
+            var bodyPatch = new HeaderWirePatch();
+            bodyPatch.TrySet("X-Z", "z");
+            var dest = new byte[512];
+            Assert.IsTrue(bodyPatch.Write(dest, withBody, withBody.Length - 4, "TAIL"u8, 8, 4) > 0);
+            Assert.IsTrue(bodyPatch.Write(tiny, withBody, withBody.Length - 4, "TAIL"u8, 8, 4) < 0);
+
+            var rebuilt = new HeaderWirePatch();
+            for (var i = 0; i < 8; i++)
+                rebuilt.TryRemove("H" + i.ToString());
+            rebuilt.TryAppend("X-A", "more");
+            var outBuf = new byte[1024];
+            Assert.IsTrue(rebuilt.Write(outBuf, raw, raw.Length, default, 0, 0) > 0);
+            Assert.IsTrue(rebuilt.Write(tiny, raw, raw.Length, default, 0, 0) < 0);
+            Assert.IsTrue(rebuilt.Write(Span<byte>.Empty, "no-crlf"u8, 7, default, 0, 0) < 0);
+
+            var emptyTarget = new HeaderWirePatch { MethodOverride = "POST" };
+            var spaced = "GET  HTTP/1.1\r\n\r\n"u8.ToArray();
+            Assert.IsTrue(emptyTarget.Write(outBuf, spaced, spaced.Length, default, 0, 0) > 0);
+
+            Assert.IsNull(FlatWirePlan.FindHeader("no-crlf"u8, 7, "Host"));
+            var padded = "GET / HTTP/1.1\r\nX-A: v \r\nX-B:\r\n\r\n"u8.ToArray();
+            Assert.AreEqual("v", FlatWirePlan.FindHeader(padded, padded.Length, "X-A"));
+            Assert.AreEqual(string.Empty, FlatWirePlan.FindHeader(padded, padded.Length, "X-B"));
+            Assert.IsNull(FlatWirePlan.FindHeader(padded, padded.Length, "X-Longer-Name"));
+            Assert.IsFalse(ReverseProxyFastPath.IsFlatDispatchable(new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+            {
+                Routes = [new RouteConfig { Id = "all", ClusterId = "c", Match = new RouteMatch { Path = "/only" } }],
+            }));
+
+            var originForm = "GET /old HTTP/1.1\r\nHost: h\r\n\r\n"u8.ToArray();
+            var head = H1FlatWireRelay.TryScanRequestHead(originForm);
+            var rewrite = new H1FlatRewrite
+            {
+                AddKeepAlive = true,
+                ProxyAuthorizationValue = "Basic x",
+                AbsolutePrefix = "http://proxy.example",
+            };
+            using var buffer = new MemoryStream();
+            await H1FlatWireRelay.WriteWireRequestAsync(
+                buffer, originForm, ReadOnlyMemory<byte>.Empty, head, rewrite, CancellationToken.None, new HeaderWirePatch());
+            var forwarded = Encoding.ASCII.GetString(buffer.ToArray());
+            StringAssert.Contains(forwarded, "http://proxy.example/old");
+            StringAssert.Contains(forwarded, "Proxy-Authorization: Basic x");
+
+            var headers = new HeaderCollection();
+            headers.AddHeader("X-A", "1");
+            headers.AddHeader("X-A", "2");
+            headers.ArmMitmRelayBaseline();
+            Assert.IsTrue(headers.RemoveHeader("X-A"));
+            headers.AddHeader("Host", "h");
+            headers.ArmMitmRelayBaseline();
+            headers.AddHeader("X-New", "n");
+            Assert.IsTrue(headers.RemoveHeader("X-New"));
+            headers.AddHeader("Host", "again");
+            var many = new HeaderCollection();
+            for (var i = 0; i < 9; i++)
+                many.AddHeader("H" + i.ToString(), "v");
+            many.ArmMitmRelayBaseline();
+            for (var i = 0; i < 9; i++)
+                many.RemoveHeader("H" + i.ToString());
+            many.DisarmMitmRelayBaseline();
+
+            var response = new Response
+            {
+                HttpVersion = HttpHeader.Version10,
+                StatusCode = 204,
+                StatusDescription = string.Empty,
+            };
+            response.Headers.AddHeader("X-A", "1");
+            response.AppendRawHeader("HTTP/1.0 204\r\nX-A: 1\r\n\r\n"u8);
+            response.Headers.ArmMitmRelayBaseline();
+            response.Headers.SetOrAddHeaderValue("X-A", "2");
+            var builder = HeaderBuilder.Rent();
+            try
+            {
+                Assert.IsTrue(response.TryAppendSplicedHeaders(builder, out _));
+            }
+            finally
+            {
+                HeaderBuilder.Return(builder);
+            }
+
+            var mismatched = new Request { Method = "GOT", RequestUriString = "/ping", HttpVersion = HttpHeader.Version11 };
+            mismatched.Headers.AddHeader("X-A", "1");
+            mismatched.AppendRawHeader("GET /ping HTTP/1.1\r\nX-A: 1\r\n\r\n"u8);
+            mismatched.Headers.ArmMitmRelayBaseline();
+            mismatched.Headers.SetOrAddHeaderValue("X-A", "2");
+            var second = HeaderBuilder.Rent();
+            try
+            {
+                Assert.IsFalse(mismatched.TryAppendSplicedHeaders(second, out _));
+                mismatched.Method = "GEP";
+                Assert.IsFalse(mismatched.TryAppendSplicedHeaders(second, out _));
+                mismatched.Method = "GET";
+                mismatched.RequestUriString = "/other";
+                Assert.IsFalse(mismatched.TryAppendSplicedHeaders(second, out _));
+                mismatched.RequestUriString = "/ping";
+                mismatched.HttpVersion = new Version(2, 0);
+                Assert.IsFalse(mismatched.TryAppendSplicedHeaders(second, out _));
+            }
+            finally
+            {
+                HeaderBuilder.Return(second);
+            }
+
+            var grown = new Request();
+            grown.AppendRawHeader("GET / HTTP/1.1\r\n"u8);
+            grown.AppendRawHeader("Host: h\r\n\r\n"u8);
+            var bare = new Request { Method = "GET", RequestUriString = "/", HttpVersion = HttpHeader.Version11 };
+            bare.Headers.AddHeader("X-A", "1");
+            bare.AppendRawHeader("GET / HTTP/1.1"u8);
+            bare.Headers.ArmMitmRelayBaseline();
+            bare.Headers.SetOrAddHeaderValue("X-A", "2");
+            var third = HeaderBuilder.Rent();
+            try
+            {
+                Assert.IsFalse(bare.TryAppendSplicedHeaders(third, out _));
+            }
+            finally
+            {
+                HeaderBuilder.Return(third);
+            }
+
+            var record = new LiteAccessLogRecord(
+                DateTimeOffset.UtcNow, "GET", "/ping", "HTTP/1.1", 204, 1.5, 20, 40, "127.0.0.1", "all", "c", "d1");
+            Assert.AreEqual(204, record.StatusCode);
+            Assert.AreEqual("HTTP/1.1", record.Protocol);
+            Assert.AreEqual(20, record.BytesIn);
+            Assert.AreEqual(40, record.BytesOut);
+            Assert.IsTrue(record.Timestamp <= DateTimeOffset.UtcNow);
+        }
+
+        [TestMethod]
+        public void RemainingEdges_DuplicateAddDecodeResetAndGrow()
+        {
+            var headers = new HeaderCollection();
+            headers.AddHeader("Host", "a");
+            headers.ArmMitmRelayBaseline();
+            headers.AddHeader("Host", "b");
+            headers.ResetForDecodeScratch();
+
+            var grown = new Request();
+            grown.AppendRawHeader(new byte[200]);
+            grown.AppendRawHeader(new byte[200]);
+            Assert.IsTrue(grown.HasRawHeaderCapture);
+        }
+
+        private static async Task<bool> Dispatchable(ClusterConfig cluster)
+        {
+            var manager = new ClusterManager();
+            await manager.ApplyAsync([cluster]);
+            return ReverseProxyFastPath.IsFlatDispatchable(new Titanium.Web.Proxy.Abstractions.ReverseProxyOptions
+            {
+                Routes =
+                [
+                    new RouteConfig
+                    {
+                        Id = "all",
+                        ClusterId = cluster.Id,
+                        Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                    },
+                ],
+                ClusterManager = manager,
+            });
         }
 
         private static string Splice(string raw, Func<HeaderWirePatch, HeaderWirePatch> edit) =>
