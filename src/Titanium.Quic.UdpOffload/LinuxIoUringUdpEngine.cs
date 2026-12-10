@@ -491,33 +491,8 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
             }
 
             Reap();
-            if (!queued && !Pending())
+            if (WaitIdle(queued))
             {
-                // The wake poll is submitted before the stop check, so a later eventfd write completes a poll that is already
-                // in the kernel. A count-0 IORING_OP_TIMEOUT in this enter does not return when that poll completes.
-                _ring.EnsureWake();
-                if (_ring.PendingSubmissions > 0)
-                {
-                    _ = _ring.Submit(0, false);
-                }
-
-                Volatile.Write(ref _asleep, 1);
-                if (Pending() || Volatile.Read(ref _stop) != 0)
-                {
-                    Volatile.Write(ref _asleep, 0);
-                    continue;
-                }
-
-                int entered = _ring.Submit(1, true);
-                // -ETIME leaves the multishot level poll armed. Disarming it queues a duplicate wake every second.
-                // -EINVAL means this enter was rejected, so a poll it was supposed to publish is not in the kernel.
-                if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
-                {
-                    _ring.DisarmWake();
-                }
-
-                Volatile.Write(ref _asleep, 0);
-                Reap();
                 continue;
             }
 
@@ -526,6 +501,41 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
                 _ = _ring.Submit(0, false);
             }
         }
+    }
+
+    private bool WaitIdle(bool queued)
+    {
+        if (queued || Pending())
+        {
+            return false;
+        }
+
+        // The wake poll is submitted before the stop check, so a later eventfd write completes a poll that is already
+        // in the kernel. A count-0 IORING_OP_TIMEOUT in this enter does not return when that poll completes.
+        _ring!.EnsureWake();
+        if (_ring.PendingSubmissions > 0)
+        {
+            _ = _ring.Submit(0, false);
+        }
+
+        Volatile.Write(ref _asleep, 1);
+        if (Pending() || Volatile.Read(ref _stop) != 0)
+        {
+            Volatile.Write(ref _asleep, 0);
+            return true;
+        }
+
+        int entered = _ring.Submit(1, true);
+        // -ETIME leaves the multishot level poll armed. Disarming it queues a duplicate wake every second.
+        // -EINVAL means this enter was rejected, so a poll it was supposed to publish is not in the kernel.
+        if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
+        {
+            _ring.DisarmWake();
+        }
+
+        Volatile.Write(ref _asleep, 0);
+        Reap();
+        return true;
     }
 
     private bool Pending()
@@ -614,37 +624,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
                     continue;
                 }
 
-                bool more = (flags & LinuxIoUringNative.CqeMore) != 0;
-                if (!more)
-                {
-                    Volatile.Write(ref _recvArmed, 0);
-                    Volatile.Write(ref _needRearm, 1);
-                }
-
-                if (result == -LinuxIoUringNative.Enobufs)
-                {
-                    Volatile.Write(ref _needRearm, 1);
-                    continue;
-                }
-
-                if (result < 0 || (flags & LinuxIoUringNative.CqeBuffer) == 0)
-                {
-                    if (result < 0 && result != -LinuxIoUringNative.Ecanceled)
-                    {
-                        FailWait(result);
-                    }
-
-                    continue;
-                }
-
-                ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
-                if (!TrySlice(ring.BufferAddress(bid), out int offset, out int length, out int segment, out IPEndPoint? remote) || remote == null || length <= 0)
-                {
-                    ring.Recycle(bid);
-                    continue;
-                }
-
-                AcceptSlices(bid, offset, length, segment, remote);
+                AcceptRecv(ring, result, flags);
             }
 
             finishedWait = _finishedWait;
@@ -658,6 +638,41 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         {
             Wake();
         }
+    }
+
+    private void AcceptRecv(IoUringRing ring, int result, uint flags)
+    {
+        bool more = (flags & LinuxIoUringNative.CqeMore) != 0;
+        if (!more)
+        {
+            Volatile.Write(ref _recvArmed, 0);
+            Volatile.Write(ref _needRearm, 1);
+        }
+
+        if (result == -LinuxIoUringNative.Enobufs)
+        {
+            Volatile.Write(ref _needRearm, 1);
+            return;
+        }
+
+        if (result < 0 || (flags & LinuxIoUringNative.CqeBuffer) == 0)
+        {
+            if (result < 0 && result != -LinuxIoUringNative.Ecanceled)
+            {
+                FailWait(result);
+            }
+
+            return;
+        }
+
+        ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
+        if (!TrySlice(ring.BufferAddress(bid), out int offset, out int length, out int segment, out IPEndPoint? remote) || remote == null || length <= 0)
+        {
+            ring.Recycle(bid);
+            return;
+        }
+
+        AcceptSlices(bid, offset, length, segment, remote);
     }
 
     private void OnSend(int batch, int index, int result)
@@ -722,21 +737,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
 
     private void AcceptSlices(ushort bid, int offset, int length, int segment, IPEndPoint remote)
     {
-        int pieces = 1;
-        if (segment > 0 && segment < length)
-        {
-            pieces = length / segment;
-            if (length % segment != 0)
-            {
-                pieces++;
-            }
-
-            int[]? refs = _segmentRefs;
-            if (refs != null && bid < refs.Length)
-            {
-                refs[bid] = pieces;
-            }
-        }
+        int pieces = SliceCount(bid, length, segment);
 
         bool deliverFirst = _waiter != null && _ready.IsEmpty;
         int cursor = 0;
@@ -761,6 +762,28 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         {
             CompleteWait(datagram);
         }
+    }
+
+    private int SliceCount(ushort bid, int length, int segment)
+    {
+        if (segment <= 0 || segment >= length)
+        {
+            return 1;
+        }
+
+        int pieces = length / segment;
+        if (length % segment != 0)
+        {
+            pieces++;
+        }
+
+        int[]? refs = _segmentRefs;
+        if (refs != null && bid < refs.Length)
+        {
+            refs[bid] = pieces;
+        }
+
+        return pieces;
     }
 
     private void NoteBulk(int length)

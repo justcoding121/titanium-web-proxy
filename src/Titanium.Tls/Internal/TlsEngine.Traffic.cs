@@ -120,60 +120,8 @@ internal sealed partial class TlsEngine
             return DirectRecordKind.Control;
         }
 
-        if (result.ContentType == 23 && result.ContentLength == 0)
+        if (TryDirectControl(record, result, cipherLength, total, output, ref consumed))
         {
-            _emptyRecords++;
-            WipeProtected(record, cipherLength);
-            consumed = total;
-            if (_emptyRecords > MaxEmptyRecords)
-            {
-                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
-            }
-
-            return DirectRecordKind.Control;
-        }
-
-        _emptyRecords = 0;
-        if (result.ContentType == 21)
-        {
-            if (result.ContentLength != 2)
-            {
-                WipeProtected(record, cipherLength);
-                consumed = total;
-                Fail(output, (byte)HandshakeAlert.DecodeError);
-                return DirectRecordKind.Control;
-            }
-
-            byte description = record[result.ContentOffset + 1];
-            WipeProtected(record, cipherLength);
-            consumed = total;
-            NoteCloseNotify(description, output);
-            return DirectRecordKind.Control;
-        }
-
-        if (result.ContentType == 22)
-        {
-            bool ok = AppendHandshake(record.Slice(result.ContentOffset, result.ContentLength), output) && DrainHandshake(output);
-            WipeProtected(record, cipherLength);
-            consumed = total;
-            if (_stashLength == 0 && _pendingHandshake == 0)
-            {
-                ReleaseHandshakeBuffers();
-            }
-
-            if (!ok)
-            {
-                return DirectRecordKind.Control;
-            }
-
-            return DirectRecordKind.Control;
-        }
-
-        if (result.ContentType != 23)
-        {
-            WipeProtected(record, cipherLength);
-            consumed = total;
-            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
             return DirectRecordKind.Control;
         }
 
@@ -194,6 +142,67 @@ internal sealed partial class TlsEngine
         WipeProtected(record, cipherLength);
         consumed = total;
         return DirectRecordKind.Application;
+    }
+
+    private bool TryDirectControl(Span<byte> record, RecordResult result, int cipherLength, int total, TlsOutput output, ref int consumed)
+    {
+        if (result.ContentType == 23 && result.ContentLength == 0)
+        {
+            _emptyRecords++;
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            if (_emptyRecords > MaxEmptyRecords)
+            {
+                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            }
+
+            return true;
+        }
+
+        _emptyRecords = 0;
+        if (result.ContentType == 21)
+        {
+            if (result.ContentLength != 2)
+            {
+                WipeProtected(record, cipherLength);
+                consumed = total;
+                Fail(output, (byte)HandshakeAlert.DecodeError);
+                return true;
+            }
+
+            byte description = record[result.ContentOffset + 1];
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            NoteCloseNotify(description, output);
+            return true;
+        }
+
+        if (result.ContentType == 22)
+        {
+            DirectHandshake(record, result, cipherLength, total, output, ref consumed);
+            return true;
+        }
+
+        if (result.ContentType != 23)
+        {
+            WipeProtected(record, cipherLength);
+            consumed = total;
+            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void DirectHandshake(Span<byte> record, RecordResult result, int cipherLength, int total, TlsOutput output, ref int consumed)
+    {
+        _ = AppendHandshake(record.Slice(result.ContentOffset, result.ContentLength), output) && DrainHandshake(output);
+        WipeProtected(record, cipherLength);
+        consumed = total;
+        if (_stashLength == 0 && _pendingHandshake == 0)
+        {
+            ReleaseHandshakeBuffers();
+        }
     }
 
     private static void WipeProtected(Span<byte> record, int cipherLength)

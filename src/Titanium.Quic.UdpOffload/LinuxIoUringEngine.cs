@@ -481,33 +481,8 @@ internal static class LinuxIoUringEngine
             {
                 bool queued = Drain();
                 bool completed = Reap();
-                if (!queued && !completed && !Pending())
+                if (WaitIdle(queued, completed))
                 {
-                    // Submit the wake poll before noticing stop. Dispose only writes the eventfd; it cannot touch this submission queue.
-                    // A count-0 timeout SQE in the same enter waits out its full second after that write.
-                    _ring.EnsureWake();
-                    if (_ring.PendingSubmissions > 0)
-                    {
-                        _ = _ring.Submit(0, false);
-                    }
-
-                    Volatile.Write(ref _asleep, 1);
-                    if (Pending() || Volatile.Read(ref _stop) != 0)
-                    {
-                        Volatile.Write(ref _asleep, 0);
-                        continue;
-                    }
-
-                    int entered = _ring.Submit(1, true);
-                    // -ETIME means the one-second wait expired. The multishot level poll is still in the kernel;
-                    // clearing the flag here submits a fresh wake poll every second until the queue overflows.
-                    if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
-                    {
-                        _ring.DisarmWake();
-                    }
-
-                    Volatile.Write(ref _asleep, 0);
-                    _ = Reap();
                     continue;
                 }
 
@@ -522,6 +497,41 @@ internal static class LinuxIoUringEngine
             }
         }
 
+        private bool WaitIdle(bool queued, bool completed)
+        {
+            if (queued || completed || Pending())
+            {
+                return false;
+            }
+
+            // Submit the wake poll before noticing stop. Dispose only writes the eventfd; it cannot touch this submission queue.
+            // A count-0 timeout SQE in the same enter waits out its full second after that write.
+            _ring!.EnsureWake();
+            if (_ring.PendingSubmissions > 0)
+            {
+                _ = _ring.Submit(0, false);
+            }
+
+            Volatile.Write(ref _asleep, 1);
+            if (Pending() || Volatile.Read(ref _stop) != 0)
+            {
+                Volatile.Write(ref _asleep, 0);
+                return true;
+            }
+
+            int entered = _ring.Submit(1, true);
+            // -ETIME means the one-second wait expired. The multishot level poll is still in the kernel;
+            // clearing the flag here submits a fresh wake poll every second until the queue overflows.
+            if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
+            {
+                _ring.DisarmWake();
+            }
+
+            Volatile.Write(ref _asleep, 0);
+            _ = Reap();
+            return true;
+        }
+
         private bool Pending()
         {
             return !_arms.IsEmpty || !_sends.IsEmpty || !_again.IsEmpty || !_cancels.IsEmpty || !_starved.IsEmpty || Volatile.Read(ref _needRearm) != 0;
@@ -529,16 +539,30 @@ internal static class LinuxIoUringEngine
 
         private bool Drain()
         {
-            bool any = false;
             IoUringRing ring = _ring!;
-            if (Interlocked.Exchange(ref _needRearm, 0) == 1)
+            DrainStarved();
+            bool any = DrainArms(ring);
+            any |= DrainSends(ring);
+            any |= DrainCancels(ring);
+            return any;
+        }
+
+        private void DrainStarved()
+        {
+            if (Interlocked.Exchange(ref _needRearm, 0) != 1)
             {
-                while (_starved.TryDequeue(out Registration? starved))
-                {
-                    _arms.Enqueue(starved);
-                }
+                return;
             }
 
+            while (_starved.TryDequeue(out Registration? starved))
+            {
+                _arms.Enqueue(starved);
+            }
+        }
+
+        private bool DrainArms(IoUringRing ring)
+        {
+            bool any = false;
             int guard = 0;
             while (guard++ < 256 && _arms.TryDequeue(out Registration? registration))
             {
@@ -565,7 +589,13 @@ internal static class LinuxIoUringEngine
                     true);
             }
 
-            guard = 0;
+            return any;
+        }
+
+        private bool DrainSends(IoUringRing ring)
+        {
+            bool any = false;
+            int guard = 0;
             while (guard++ < 256 && (_sends.TryDequeue(out Ticket? ticket) || _again.TryDequeue(out ticket)))
             {
                 any = true;
@@ -590,7 +620,13 @@ internal static class LinuxIoUringEngine
                     LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, ticket.Generation, ticket.Id));
             }
 
-            guard = 0;
+            return any;
+        }
+
+        private bool DrainCancels(IoUringRing ring)
+        {
+            bool any = false;
+            int guard = 0;
             while (guard++ < 64 && _cancels.TryDequeue(out ulong target))
             {
                 any = true;
@@ -639,28 +675,33 @@ internal static class LinuxIoUringEngine
                     continue;
                 }
 
-                Registration? registration = null;
-                if ((uint)id < (uint)_slots.Length)
-                {
-                    registration = _slots[id];
-                }
-
-                bool buffered = (flags & LinuxIoUringNative.CqeBuffer) != 0 && result > 0;
-                ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
-                if (registration == null || registration.Generation != generation)
-                {
-                    if (buffered)
-                    {
-                        ring.Recycle(bid);
-                    }
-
-                    continue;
-                }
-
-                registration.OnRecv(result, flags, buffered ? bid : (ushort)0, buffered);
+                AcceptRecv(ring, id, generation, result, flags);
             }
 
             return any;
+        }
+
+        private void AcceptRecv(IoUringRing ring, int id, int generation, int result, uint flags)
+        {
+            Registration? registration = null;
+            if ((uint)id < (uint)_slots.Length)
+            {
+                registration = _slots[id];
+            }
+
+            bool buffered = (flags & LinuxIoUringNative.CqeBuffer) != 0 && result > 0;
+            ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
+            if (registration == null || registration.Generation != generation)
+            {
+                if (buffered)
+                {
+                    ring.Recycle(bid);
+                }
+
+                return;
+            }
+
+            registration.OnRecv(result, flags, buffered ? bid : (ushort)0, buffered);
         }
 
         private void OnSend(int id, int generation, int result)

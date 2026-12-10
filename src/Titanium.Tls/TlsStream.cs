@@ -308,19 +308,9 @@ public sealed class TlsStream : Stream
 
                 if (TryConsumeBuffered(buffer, out int produced, out bool control))
                 {
-                    if (control)
+                    if (TryFinishConsumed(buffer, produced, control, out int done))
                     {
-                        ApplyDirectControlSync();
-                    }
-
-                    if (produced > 0)
-                    {
-                        return produced;
-                    }
-
-                    if (_engine.PlaintextAvailable > 0)
-                    {
-                        return _engine.ReadPlaintext(buffer);
+                        return done;
                     }
 
                     continue;
@@ -343,6 +333,29 @@ public sealed class TlsStream : Stream
         }
     }
 
+    private bool TryFinishConsumed(Span<byte> buffer, int produced, bool control, out int done)
+    {
+        if (control)
+        {
+            ApplyDirectControlSync();
+        }
+
+        if (produced > 0)
+        {
+            done = produced;
+            return true;
+        }
+
+        if (_engine!.PlaintextAvailable > 0)
+        {
+            done = _engine.ReadPlaintext(buffer);
+            return true;
+        }
+
+        done = 0;
+        return false;
+    }
+
     /// <inheritdoc />
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
@@ -358,34 +371,15 @@ public sealed class TlsStream : Stream
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 while (_engine!.PlaintextAvailable > 0 || !NeedsMoreSocketBytes())
                 {
-                    if (_readClosed || _engine.State == TlsEngineState.Closed)
-                    {
-                        return new ValueTask<int>(_engine.PlaintextAvailable > 0 ? _engine.ReadPlaintext(buffer.Span) : 0);
-                    }
-
-                    if (_engine.PlaintextAvailable > 0)
-                    {
-                        return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
-                    }
-
-                    if (!TryConsumeBuffered(buffer.Span, out int produced, out bool control))
-                    {
-                        break;
-                    }
-
-                    if (control)
-                    {
-                        ApplyDirectControlSync();
-                    }
-
-                    if (produced > 0)
+                    BufferedRead step = TakeBuffered(buffer.Span, out int produced);
+                    if (step == BufferedRead.Done)
                     {
                         return new ValueTask<int>(produced);
                     }
 
-                    if (_engine.PlaintextAvailable > 0)
+                    if (step == BufferedRead.Break)
                     {
-                        return new ValueTask<int>(_engine.ReadPlaintext(buffer.Span));
+                        break;
                     }
                 }
             }
@@ -397,6 +391,52 @@ public sealed class TlsStream : Stream
         }
 
         return ReadAsyncSlow(buffer, cancellationToken);
+    }
+
+    private enum BufferedRead
+    {
+        Continue,
+        Break,
+        Done,
+    }
+
+    private BufferedRead TakeBuffered(Span<byte> buffer, out int produced)
+    {
+        TlsEngine engine = _engine!;
+        if (_readClosed || engine.State == TlsEngineState.Closed)
+        {
+            produced = engine.PlaintextAvailable > 0 ? engine.ReadPlaintext(buffer) : 0;
+            return BufferedRead.Done;
+        }
+
+        if (engine.PlaintextAvailable > 0)
+        {
+            produced = engine.ReadPlaintext(buffer);
+            return BufferedRead.Done;
+        }
+
+        if (!TryConsumeBuffered(buffer, out produced, out bool control))
+        {
+            return BufferedRead.Break;
+        }
+
+        if (control)
+        {
+            ApplyDirectControlSync();
+        }
+
+        if (produced > 0)
+        {
+            return BufferedRead.Done;
+        }
+
+        if (engine.PlaintextAvailable > 0)
+        {
+            produced = engine.ReadPlaintext(buffer);
+            return BufferedRead.Done;
+        }
+
+        return BufferedRead.Continue;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

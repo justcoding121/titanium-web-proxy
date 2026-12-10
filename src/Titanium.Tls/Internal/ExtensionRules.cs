@@ -39,22 +39,32 @@ internal static class ExtensionRules
             }
 
             seen[count++] = type;
-            if (message == HandshakeMessageKind.ClientHello && sawPreSharedKey)
+            if (!NoteExtension(message, type, ref sawPreSharedKey, ref alert))
             {
-                alert = HandshakeAlert.IllegalParameter;
                 return false;
             }
+        }
 
-            if (type == ExtensionType.PreSharedKey)
-            {
-                sawPreSharedKey = true;
-            }
+        return true;
+    }
 
-            if (ExtensionType.IsKnown(type) && !IsAllowed(message, type))
-            {
-                alert = HandshakeAlert.IllegalParameter;
-                return false;
-            }
+    private static bool NoteExtension(HandshakeMessageKind message, ushort type, ref bool sawPreSharedKey, ref HandshakeAlert alert)
+    {
+        if (message == HandshakeMessageKind.ClientHello && sawPreSharedKey)
+        {
+            alert = HandshakeAlert.IllegalParameter;
+            return false;
+        }
+
+        if (type == ExtensionType.PreSharedKey)
+        {
+            sawPreSharedKey = true;
+        }
+
+        if (ExtensionType.IsKnown(type) && !IsAllowed(message, type))
+        {
+            alert = HandshakeAlert.IllegalParameter;
+            return false;
         }
 
         return true;

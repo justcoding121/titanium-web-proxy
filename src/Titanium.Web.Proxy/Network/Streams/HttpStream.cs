@@ -430,18 +430,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             try
             {
                 var readBytes = await BaseStream.ReadAsync(buffer, cancellationToken);
-                if (readBytes > 0)
-                {
-                    if (System.Runtime.InteropServices.MemoryMarshal.TryGetArray(
-                            (ReadOnlyMemory<byte>)buffer.Slice(0, readBytes), out var segment))
-                        OnDataRead(segment.Array!, segment.Offset, segment.Count);
-                }
-                else
-                {
-                    IsClosed = true;
-                    closedWrite = true;
-                }
-
+                NoteDirectRead(buffer, readBytes);
                 return readBytes;
             }
             catch (OperationCanceledException)
@@ -462,6 +451,21 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
         await FillBufferAsync(cancellationToken);
         return ReadFromBuffer(buffer.Span);
+    }
+
+    private void NoteDirectRead(Memory<byte> buffer, int readBytes)
+    {
+        if (readBytes > 0)
+        {
+            if (System.Runtime.InteropServices.MemoryMarshal.TryGetArray(
+                    (ReadOnlyMemory<byte>)buffer.Slice(0, readBytes), out var segment))
+                OnDataRead(segment.Array!, segment.Offset, segment.Count);
+        }
+        else
+        {
+            IsClosed = true;
+            closedWrite = true;
+        }
     }
 
     /// <summary>

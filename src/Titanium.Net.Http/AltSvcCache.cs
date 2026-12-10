@@ -41,9 +41,15 @@ internal sealed class AltSvcCache
     internal void Note(Uri uri, string header, DateTimeOffset now)
     {
         string key = Key(uri);
-        bool clear = false;
-        int? port = null;
-        int maxAge = DefaultMaxAgeSeconds;
+        ParseAltSvc(header, uri.IdnHost, out bool clear, out int? port, out int maxAge);
+        StoreAltSvc(key, clear, port, maxAge, now);
+    }
+
+    private static void ParseAltSvc(string header, string host, out bool clear, out int? port, out int maxAge)
+    {
+        clear = false;
+        port = null;
+        maxAge = DefaultMaxAgeSeconds;
         ReadOnlySpan<char> rest = header.AsSpan().Trim();
         while (!rest.IsEmpty)
         {
@@ -57,14 +63,17 @@ internal sealed class AltSvcCache
                 continue;
             }
 
-            if (TryH3(token, uri.IdnHost, out int advertised, out int age))
+            if (TryH3(token, host, out int advertised, out int age))
             {
                 clear = false;
                 port = advertised;
                 maxAge = age;
             }
         }
+    }
 
+    private void StoreAltSvc(string key, bool clear, int? port, int maxAge, DateTimeOffset now)
+    {
         lock (_entries)
         {
             if (port is int chosen && maxAge > 0)

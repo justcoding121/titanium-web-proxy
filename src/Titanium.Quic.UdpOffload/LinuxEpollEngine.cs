@@ -567,26 +567,12 @@ internal static class LinuxEpollEngine
                     continue;
                 }
 
-                int err = -n;
-                if (err == LinuxEpollNative.EIntr)
+                if (ContinueAfterWriteError(-n, epoch, ref park, out Exception? error))
                 {
                     continue;
                 }
 
-                if (err == LinuxEpollNative.EAgain)
-                {
-                    _writable = false;
-                    if (_writeEpoch != epoch)
-                    {
-                        _writable = true;
-                        continue;
-                    }
-
-                    park = true;
-                    return null;
-                }
-
-                return Io(WriteDataTo, err);
+                return error;
             }
 
             return null;
@@ -627,29 +613,42 @@ internal static class LinuxEpollEngine
                     continue;
                 }
 
-                int err = -n;
-                if (err == LinuxEpollNative.EIntr)
+                if (ContinueAfterWriteError(-n, epoch, ref park, out Exception? error))
                 {
                     continue;
                 }
 
-                if (err == LinuxEpollNative.EAgain)
-                {
-                    _writable = false;
-                    if (_writeEpoch != epoch)
-                    {
-                        _writable = true;
-                        continue;
-                    }
-
-                    park = true;
-                    return null;
-                }
-
-                return Io(WriteDataTo, err);
+                return error;
             }
 
             return null;
+        }
+
+        private bool ContinueAfterWriteError(int err, int epoch, ref bool park, out Exception? error)
+        {
+            if (err == LinuxEpollNative.EIntr)
+            {
+                error = null;
+                return true;
+            }
+
+            if (err == LinuxEpollNative.EAgain)
+            {
+                _writable = false;
+                if (_writeEpoch != epoch)
+                {
+                    _writable = true;
+                    error = null;
+                    return true;
+                }
+
+                park = true;
+                error = null;
+                return false;
+            }
+
+            error = Io(WriteDataTo, err);
+            return false;
         }
 
         private ValueTask Park(bool read, int epoch, CancellationToken cancellationToken)

@@ -2754,6 +2754,26 @@ public static class TwpConfigValidator
             errors.Add($"server.originHttpVersionPolicy '{server.OriginHttpVersionPolicy}' is unknown.");
         }
 
+        ValidateServerTransport(server, errors);
+        ValidateDecryptBypass(server, errors);
+        ValidateForwardedHeaders(server.ForwardedHeaders, errors);
+        ValidateTls(server.Tls, errors);
+        ValidateTimeouts(server.Timeouts, errors);
+        ValidatePooling(server.Pooling, errors);
+        ValidateLimits(server.Limits, errors);
+        ValidatePolicyModes(server.PolicyModes, errors);
+        ValidateUpstream(server.Upstream, errors);
+        ValidateCertificateManager(server.CertificateManager, errors);
+        ValidateAccessLog(server.AccessLog, errors);
+        ValidateMetrics(server.Metrics, errors);
+        ValidateTelemetry(server.Telemetry, errors);
+        ValidateAdmin(server.Admin, errors);
+        ValidateResponseCompression(server.ResponseCompression, errors);
+        ValidateRequestDecompression(server.RequestDecompression, errors);
+    }
+
+    private static void ValidateServerTransport(ServerConfig server, List<string> errors)
+    {
         if (!string.IsNullOrWhiteSpace(server.LinuxTransport)
             && (!Enum.TryParse<LinuxTransportMode>(server.LinuxTransport.Trim(), ignoreCase: true, out LinuxTransportMode linuxTransport)
                 || !Enum.IsDefined(linuxTransport)))
@@ -2780,28 +2800,16 @@ public static class TwpConfigValidator
 
         if (!string.IsNullOrWhiteSpace(server.DnsServerEndPoint) && !TryParseIpEndPoint(server.DnsServerEndPoint))
             errors.Add($"server.dnsServerEndPoint '{server.DnsServerEndPoint}' is not a host:port address.");
+    }
 
+    private static void ValidateDecryptBypass(ServerConfig server, List<string> errors)
+    {
         if (server.DecryptFailureBypassTtlMinutes is <= 0)
             errors.Add("server.decryptFailureBypassTtlMinutes must be positive.");
         if (server.DecryptFailureBypassMaxEntries is <= 0)
             errors.Add("server.decryptFailureBypassMaxEntries must be positive.");
         if (server.DecryptFailureBypassThreshold is <= 0)
             errors.Add("server.decryptFailureBypassThreshold must be positive.");
-
-        ValidateForwardedHeaders(server.ForwardedHeaders, errors);
-        ValidateTls(server.Tls, errors);
-        ValidateTimeouts(server.Timeouts, errors);
-        ValidatePooling(server.Pooling, errors);
-        ValidateLimits(server.Limits, errors);
-        ValidatePolicyModes(server.PolicyModes, errors);
-        ValidateUpstream(server.Upstream, errors);
-        ValidateCertificateManager(server.CertificateManager, errors);
-        ValidateAccessLog(server.AccessLog, errors);
-        ValidateMetrics(server.Metrics, errors);
-        ValidateTelemetry(server.Telemetry, errors);
-        ValidateAdmin(server.Admin, errors);
-        ValidateResponseCompression(server.ResponseCompression, errors);
-        ValidateRequestDecompression(server.RequestDecompression, errors);
     }
 
     private static readonly string[] OtlpProtocolNames = ["grpc", "http"];

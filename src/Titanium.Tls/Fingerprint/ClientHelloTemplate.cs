@@ -211,7 +211,12 @@ internal static class TemplateGuard
             Reject(scheme.Implemented && (scheme.Grease || !EngineCapabilities.Signature(scheme.Value)), "signature", scheme.Value);
         }
 
-        foreach (ExtensionSpec extension in template.Extensions)
+        CheckExtensions(template.Extensions);
+    }
+
+    private static void CheckExtensions(ExtensionSpec[] extensions)
+    {
+        foreach (ExtensionSpec extension in extensions)
         {
             if (extension.Kind is ExtensionKind.GreaseEmpty or ExtensionKind.GreaseOneByte)
             {

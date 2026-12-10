@@ -494,21 +494,7 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
             {
                 var start = entry.RrIndex % live;
                 if (start < 0) start = 0;
-                for (var n = 0; n < live; n++)
-                {
-                    var index = start + n;
-                    if (index >= live) index -= live;
-                    var member = entry.Members[index];
-                    if (member.InFlightStreams >= soft || member.ApproachesPeerStreamLimit)
-                        continue;
-                    if (!member.TryAcquireStream())
-                        continue;
-
-                    entry.RrIndex = index + 1 == live ? 0 : index + 1;
-                    connection = member;
-                    picked = true;
-                    break;
-                }
+                picked = TryPickMember(entry, live, start, soft, out connection);
 
                 if (!picked && live >= maxConns)
                     picked = TryAcquireLeastLoaded(entry, ref doomed, out connection);
@@ -517,6 +503,27 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
 
         AbandonClosed(entry, doomed);
         return picked;
+    }
+
+    private static bool TryPickMember(OriginEntry entry, int live, int start, int soft, out QuicServerConnection connection)
+    {
+        for (var n = 0; n < live; n++)
+        {
+            var index = start + n;
+            if (index >= live) index -= live;
+            var member = entry.Members[index];
+            if (member.InFlightStreams >= soft || member.ApproachesPeerStreamLimit)
+                continue;
+            if (!member.TryAcquireStream())
+                continue;
+
+            entry.RrIndex = index + 1 == live ? 0 : index + 1;
+            connection = member;
+            return true;
+        }
+
+        connection = null!;
+        return false;
     }
 
     private QuicServerConnection Publish(OriginEntry entry, QuicServerConnection created, string sniHost, int port,
@@ -762,25 +769,31 @@ internal sealed class QuicConnectionPool : IAsyncDisposable
                     newest = entry.Members[i];
             }
 
-            foreach (var member in idle)
+            RetireIdle(entry, idle, retiring, newest, startedAboveOne);
+        }
+    }
+
+    private static void RetireIdle(OriginEntry entry, List<QuicServerConnection> idle, List<QuicServerConnection> retiring,
+        QuicServerConnection newest, bool startedAboveOne)
+    {
+        foreach (var member in idle)
+        {
+            if (!entry.Members.Contains(member)) continue;
+            if (entry.Members.Count > 1)
             {
-                if (!entry.Members.Contains(member)) continue;
-                if (entry.Members.Count > 1)
-                {
-                    // Keep the single newest warm connection; retire the other idle members.
-                    if (ReferenceEquals(member, newest)) continue;
-                    entry.Members.Remove(member);
-                    retiring.Add(member);
-                    continue;
-                }
-
-                // N -> 1 already happened in this pass. The survivor waits for a later sweep.
-                if (startedAboveOne) break;
-
+                // Keep the single newest warm connection; retire the other idle members.
+                if (ReferenceEquals(member, newest)) continue;
                 entry.Members.Remove(member);
                 retiring.Add(member);
-                break;
+                continue;
             }
+
+            // N -> 1 already happened in this pass. The survivor waits for a later sweep.
+            if (startedAboveOne) break;
+
+            entry.Members.Remove(member);
+            retiring.Add(member);
+            break;
         }
     }
 

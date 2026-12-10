@@ -907,41 +907,68 @@ internal sealed partial class TlsEngine : IDisposable
             }
 
             _pendingHandshake -= HandshakeFraming.HeaderLength + bodyLength;
-            if (_pendingHandshake < 0)
+            ClampPendingHandshake();
+            HandshakeDrain step = DispatchHandshake(type, bodyLength, output);
+            if (step == HandshakeDrain.ReturnFalse)
             {
-                _pendingHandshake = 0;
-            }
-
-            if (State == TlsEngineState.Connected && _negotiatedVersion == 0x0303 && type is HandshakeType.HelloRequest or HandshakeType.ClientHello)
-            {
-                Fail(output, AlertNoRenegotiation);
                 return false;
             }
 
-            if (!Accepts(type))
+            if (step == HandshakeDrain.ReturnTrue)
             {
-                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
-                return false;
-            }
-
-            Enter(type, bodyLength, output);
-            if (_endOfRecord)
-            {
-                _endOfRecord = false;
-                if (State != TlsEngineState.Closed && _handshake.Pending > 0)
-                {
-                    Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
-                    return false;
-                }
-            }
-
-            if (State == TlsEngineState.Closed || _paused)
-            {
-                return State != TlsEngineState.Closed;
+                return true;
             }
         }
 
         return State != TlsEngineState.Closed;
+    }
+
+    private void ClampPendingHandshake()
+    {
+        if (_pendingHandshake < 0)
+        {
+            _pendingHandshake = 0;
+        }
+    }
+
+    private enum HandshakeDrain
+    {
+        Continue,
+        ReturnFalse,
+        ReturnTrue,
+    }
+
+    private HandshakeDrain DispatchHandshake(HandshakeType type, int bodyLength, TlsOutput output)
+    {
+        if (State == TlsEngineState.Connected && _negotiatedVersion == 0x0303 && type is HandshakeType.HelloRequest or HandshakeType.ClientHello)
+        {
+            Fail(output, AlertNoRenegotiation);
+            return HandshakeDrain.ReturnFalse;
+        }
+
+        if (!Accepts(type))
+        {
+            Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+            return HandshakeDrain.ReturnFalse;
+        }
+
+        Enter(type, bodyLength, output);
+        if (_endOfRecord)
+        {
+            _endOfRecord = false;
+            if (State != TlsEngineState.Closed && _handshake.Pending > 0)
+            {
+                Fail(output, (byte)TlsRecordAlert.UnexpectedMessage);
+                return HandshakeDrain.ReturnFalse;
+            }
+        }
+
+        if (State == TlsEngineState.Closed || _paused)
+        {
+            return State != TlsEngineState.Closed ? HandshakeDrain.ReturnTrue : HandshakeDrain.ReturnFalse;
+        }
+
+        return HandshakeDrain.Continue;
     }
 
     private bool Accepts(HandshakeType type)

@@ -98,46 +98,52 @@ internal static class TlsCertificateVerifier
                 };
             }
 
-            using RSA? key = certificate.GetRSAPublicKey();
-            if (key is null || key.KeySize < MinimumRsaBits)
-            {
-                return false;
-            }
-
-            bool pssKey = string.Equals(certificate.PublicKey.Oid.Value, RsaPss, StringComparison.Ordinal);
-            HashAlgorithmName hash;
-            if (scheme is 0x0804 or 0x0401)
-            {
-                hash = HashAlgorithmName.SHA256;
-            }
-            else if (scheme is 0x0805 or 0x0501)
-            {
-                hash = HashAlgorithmName.SHA384;
-            }
-            else
-            {
-                hash = HashAlgorithmName.SHA512;
-            }
-            if (scheme is 0x0804 or 0x0805 or 0x0806)
-            {
-                if (pssKey)
-                {
-                    return false;
-                }
-
-                return key.VerifyData(content, signature, hash, RSASignaturePadding.Pss);
-            }
-
-            if (pssKey)
-            {
-                return false;
-            }
-
-            return key.VerifyData(content, signature, hash, RSASignaturePadding.Pkcs1);
+            return VerifyTls12Rsa(certificate, scheme, content, signature);
         }
         catch (CryptographicException)
         {
             return false;
         }
+    }
+
+    private static bool VerifyTls12Rsa(X509Certificate2 certificate, ushort scheme, ReadOnlySpan<byte> content, ReadOnlySpan<byte> signature)
+    {
+        using RSA? key = certificate.GetRSAPublicKey();
+        if (key is null || key.KeySize < MinimumRsaBits)
+        {
+            return false;
+        }
+
+        bool pssKey = string.Equals(certificate.PublicKey.Oid.Value, RsaPss, StringComparison.Ordinal);
+        HashAlgorithmName hash;
+        if (scheme is 0x0804 or 0x0401)
+        {
+            hash = HashAlgorithmName.SHA256;
+        }
+        else if (scheme is 0x0805 or 0x0501)
+        {
+            hash = HashAlgorithmName.SHA384;
+        }
+        else
+        {
+            hash = HashAlgorithmName.SHA512;
+        }
+
+        if (scheme is 0x0804 or 0x0805 or 0x0806)
+        {
+            if (pssKey)
+            {
+                return false;
+            }
+
+            return key.VerifyData(content, signature, hash, RSASignaturePadding.Pss);
+        }
+
+        if (pssKey)
+        {
+            return false;
+        }
+
+        return key.VerifyData(content, signature, hash, RSASignaturePadding.Pkcs1);
     }
 }
