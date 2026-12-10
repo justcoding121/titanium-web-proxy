@@ -122,7 +122,7 @@ public sealed class QuicAckDelayTests
         }
     }
 
-    // The experiment tests below turn AcknowledgeEveryFourthInOrderPacket on; the tests above and every other test in this class run with it off.
+    // The tests below turn AcknowledgeEveryFourthInOrderPacket on. The tests above leave it off.
     [TestMethod]
     public void ThreeInOrderPacketsAreHeldAndTheFourthIsAcknowledgedAtOnce()
     {

@@ -116,9 +116,31 @@ public sealed class ProxyResourceLimits
     /// <summary>
     ///     Maximum number of concurrent origin HTTP/2 connections the proxy may open for one
     ///     authority (host+port+scheme) when multiplexing streams from a single client connection
-    ///     (SocketsHttpHandler <c>EnableMultipleHttp2Connections</c> analog). Always at least 1.
+    ///     (SocketsHttpHandler <c>EnableMultipleHttp2Connections</c> analog). The pool stays on one
+    ///     connection under low concurrency and opens another only as live connections pass their
+    ///     soft cap, up to this limit. Default 4, matching
+    ///     <see cref="MaxOriginQuicConnectionsPerAuthority" />. The MITM relay stays on one connection.
+    ///     Always at least 1.
     /// </summary>
     public int MaxOriginHttp2ConnectionsPerAuthority { get; private init; }
+
+    /// <summary>
+    ///     Maximum number of concurrent origin QUIC connections the proxy may open for one authority.
+    ///     The pool starts on a single connection and dials another only when every live connection is
+    ///     past its soft stream cap or the peer's bidirectional stream credit is exhausted. <c>1</c>
+    ///     keeps every request on one connection. Always at least 1. Default 4.
+    /// </summary>
+    public int MaxOriginQuicConnectionsPerAuthority { get; private init; }
+
+    /// <summary>
+    ///     <see langword="true" /> after <see cref="WithMaxOriginQuicConnectionsPerAuthority(int)" />
+    ///     or a config value. When <see langword="false" />, the QUIC pool may honor
+    ///     <see cref="MaxOriginQuicConnectionsEnvVar" />.
+    /// </summary>
+    internal bool OriginQuicConnectionCapExplicit { get; private init; }
+
+    /// <summary>Process-wide cap used by load probes when the limit was not set explicitly.</summary>
+    internal const string MaxOriginQuicConnectionsEnvVar = "TITANIUM_MAX_QUIC_CONNS_PER_ORIGIN";
 
     /// <summary>
     ///     Maximum number of generated leaf certificates held in the in-memory certificate cache.
@@ -269,9 +291,15 @@ public sealed class ProxyResourceLimits
             MaxOpenHeaderBlockDuration = maxOpenHeaderBlockDuration,
             ConnectionPoolingEnabled = connectionPoolingEnabled,
             MaxCachedConnectionsPerHost = maxCachedConnectionsPerHost,
-            // One shared HTTP/2 connection per origin authority until its stream capacity fills; the pool
-            // seeds from a retained connection only when empty. More legs measured slower.
-            MaxOriginHttp2ConnectionsPerAuthority = 1,
+            // Adaptive HTTP/2 fan-out, matching MaxOriginQuicConnectionsPerAuthority.
+            // One connection while concurrency is under the soft cap; up to four when every live
+            // connection is past that cap. The MITM relay stays on one connection. Set to 1 for
+            // single-connection runs.
+            MaxOriginHttp2ConnectionsPerAuthority = 4,
+            // Adaptive QUIC fan-out. One connection at low concurrency; up to four when every live
+            // connection is past its soft cap. Set to 1 for single-connection parity runs.
+            MaxOriginQuicConnectionsPerAuthority = 4,
+            OriginQuicConnectionCapExplicit = false,
             MaxCertificateCacheEntries = maxCertificateCacheEntries,
             MaxHttp3FramePayloadBytes = 4 * 1024 * 1024,
             MaxDeferredOutboundBytesPerStream = (4 * 1024 * 1024) + (16 * 1024),
@@ -308,6 +336,8 @@ public sealed class ProxyResourceLimits
             ConnectionPoolingEnabled = ConnectionPoolingEnabled,
             MaxCachedConnectionsPerHost = MaxCachedConnectionsPerHost,
             MaxOriginHttp2ConnectionsPerAuthority = MaxOriginHttp2ConnectionsPerAuthority,
+            MaxOriginQuicConnectionsPerAuthority = MaxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = OriginQuicConnectionCapExplicit,
             MaxCertificateCacheEntries = MaxCertificateCacheEntries,
             MaxCertificateDiskCacheEntries = MaxCertificateDiskCacheEntries,
             MaxHttp3FramePayloadBytes = MaxHttp3FramePayloadBytes,
@@ -345,6 +375,8 @@ public sealed class ProxyResourceLimits
             ConnectionPoolingEnabled = ConnectionPoolingEnabled,
             MaxCachedConnectionsPerHost = MaxCachedConnectionsPerHost,
             MaxOriginHttp2ConnectionsPerAuthority = maxOriginHttp2ConnectionsPerAuthority,
+            MaxOriginQuicConnectionsPerAuthority = MaxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = OriginQuicConnectionCapExplicit,
             MaxCertificateCacheEntries = MaxCertificateCacheEntries,
             MaxCertificateDiskCacheEntries = MaxCertificateDiskCacheEntries,
             MaxHttp3FramePayloadBytes = MaxHttp3FramePayloadBytes,
@@ -358,6 +390,58 @@ public sealed class ProxyResourceLimits
             MaxWinAuthTokenBytes = MaxWinAuthTokenBytes,
             Http2WindowUpdateTimeoutSeconds = Http2WindowUpdateTimeoutSeconds
         };
+    }
+
+    /// <summary>
+    ///     Returns a copy with <see cref="MaxOriginQuicConnectionsPerAuthority" /> replaced.
+    ///     The copy is explicit: <see cref="MaxOriginQuicConnectionsEnvVar" /> does not override it.
+    /// </summary>
+    public ProxyResourceLimits WithMaxOriginQuicConnectionsPerAuthority(int maxOriginQuicConnectionsPerAuthority)
+    {
+        RequirePositive(maxOriginQuicConnectionsPerAuthority, nameof(maxOriginQuicConnectionsPerAuthority));
+        return Copy(new HatchOverrides
+        {
+            MaxOriginQuicConnectionsPerAuthority = maxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = true
+        });
+    }
+
+    /// <summary>
+    ///     Config overlay. A non-null <paramref name="configured" /> value is explicit. Null keeps
+    ///     <paramref name="previous" />'s cap and whether that cap was set explicitly, so an unset
+    ///     config key still lets <see cref="MaxOriginQuicConnectionsEnvVar" /> apply.
+    /// </summary>
+    public ProxyResourceLimits WithMaxOriginQuicConnectionsPerAuthority(int? configured, ProxyResourceLimits previous)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        if (configured is int value)
+            return WithMaxOriginQuicConnectionsPerAuthority(value);
+
+        return Copy(new HatchOverrides
+        {
+            MaxOriginQuicConnectionsPerAuthority = previous.MaxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = previous.OriginQuicConnectionCapExplicit
+        });
+    }
+
+    /// <summary>
+    ///     The cap the QUIC pool enforces. An explicit value wins. Otherwise
+    ///     <see cref="MaxOriginQuicConnectionsEnvVar" /> wins when it is an integer &gt;= 1.
+    /// </summary>
+    internal int EffectiveMaxOriginQuicConnectionsPerAuthority()
+    {
+        if (!OriginQuicConnectionCapExplicit
+            && int.TryParse(
+                Environment.GetEnvironmentVariable(MaxOriginQuicConnectionsEnvVar),
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var fromEnv)
+            && fromEnv >= 1)
+        {
+            return fromEnv;
+        }
+
+        return MaxOriginQuicConnectionsPerAuthority;
     }
 
     /// <summary>
@@ -396,6 +480,8 @@ public sealed class ProxyResourceLimits
             ConnectionPoolingEnabled = ConnectionPoolingEnabled,
             MaxCachedConnectionsPerHost = MaxCachedConnectionsPerHost,
             MaxOriginHttp2ConnectionsPerAuthority = MaxOriginHttp2ConnectionsPerAuthority,
+            MaxOriginQuicConnectionsPerAuthority = MaxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = OriginQuicConnectionCapExplicit,
             MaxCertificateCacheEntries = maxCertificateCacheEntries,
             MaxCertificateDiskCacheEntries = maxCertificateDiskCacheEntries,
             MaxHttp3FramePayloadBytes = MaxHttp3FramePayloadBytes,
@@ -485,6 +571,8 @@ public sealed class ProxyResourceLimits
         internal int? MaxUpstreamProxyAuthenticationAttempts { get; init; }
         internal int? MaxWinAuthTokenBytes { get; init; }
         internal int? Http2WindowUpdateTimeoutSeconds { get; init; }
+        internal int? MaxOriginQuicConnectionsPerAuthority { get; init; }
+        internal bool? OriginQuicConnectionCapExplicit { get; init; }
     }
 
     private ProxyResourceLimits Copy(HatchOverrides over = default) =>
@@ -504,6 +592,8 @@ public sealed class ProxyResourceLimits
             ConnectionPoolingEnabled = ConnectionPoolingEnabled,
             MaxCachedConnectionsPerHost = MaxCachedConnectionsPerHost,
             MaxOriginHttp2ConnectionsPerAuthority = MaxOriginHttp2ConnectionsPerAuthority,
+            MaxOriginQuicConnectionsPerAuthority = over.MaxOriginQuicConnectionsPerAuthority ?? MaxOriginQuicConnectionsPerAuthority,
+            OriginQuicConnectionCapExplicit = over.OriginQuicConnectionCapExplicit ?? OriginQuicConnectionCapExplicit,
             MaxCertificateCacheEntries = MaxCertificateCacheEntries,
             MaxCertificateDiskCacheEntries = MaxCertificateDiskCacheEntries,
             MaxHttp3FramePayloadBytes = over.MaxHttp3FramePayloadBytes ?? MaxHttp3FramePayloadBytes,

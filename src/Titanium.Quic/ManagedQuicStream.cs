@@ -57,6 +57,13 @@ public sealed class ManagedQuicStream : Stream
     // The peer sent the end of the stream. A read after this returns zero without taking the connection gate.
     private int _readAheadClosed;
 
+    // The peer reset the stream. The next read that has no bytes left throws, instead of looking like a clean end.
+    private int _peerReset;
+
+    private long _peerResetError;
+
+    private const string PeerResetMessage = "The stream was aborted by the peer.";
+
     // The connection is gone. A parked read with no slab left returns zero without taking the connection gate.
     private int _connClosed;
 
@@ -64,6 +71,13 @@ public sealed class ManagedQuicStream : Stream
     // held, so the connection may hand bytes directly under its existing gate. _pulling prevents any ReadOp.Pull from racing
     // an unparked pre-pull.
     private int _hasParkedSmall;
+
+    // 1 while one bulk read (destination at least a slab) is parked with nothing else in flight. Separate from the small
+    // flag: a bulk handoff copies into the caller's buffer and must not take the small-read path.
+    private int _hasParkedBulk;
+
+    // 1 while this stream sits on a drain's deferred bulk list, so a later batch of the same drain does not add it twice.
+    private int _bulkDeferred;
 
     private bool _sawSmallRead;
 
@@ -78,6 +92,9 @@ public sealed class ManagedQuicStream : Stream
     private ulong _written;
 
     private bool _writesCompleted;
+
+    // 1 once Abort or Dispose has taken responsibility for the terminal send frame.
+    private int _sendClosed;
 
     private int _readAborted;
 
@@ -218,6 +235,15 @@ public sealed class ManagedQuicStream : Stream
     public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, bool completeWrites, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_session.TryGetPeerStop((ulong)Id, out long peerStop))
+        {
+            // STOP_SENDING already closed this send side. A later write, including one that also ends the stream,
+            // reports that abort. Treating it as a finished completion would drop the bytes and return success.
+            _abortError = peerStop;
+            Volatile.Write(ref _writeAborted, 1);
+            throw new QuicException(QuicError.OperationAborted, peerStop, "The stream was aborted.");
+        }
+
         if (_writesCompleted || Volatile.Read(ref _writeAborted) != 0)
         {
             if (!completeWrites)
@@ -271,6 +297,13 @@ public sealed class ManagedQuicStream : Stream
         QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
 #endif
         return default;
+    }
+
+    /// <summary>Sends bytes already accepted into the connection buffer. A coalesced write stays queued until this runs.</summary>
+    internal ValueTask FlushBufferedAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return _session.FlushAsync();
     }
 
     /// <summary>Sends the end of the stream.</summary>
@@ -327,18 +360,61 @@ public sealed class ManagedQuicStream : Stream
         FailPending(new QuicException(QuicError.OperationAborted, errorCode, "The stream was aborted."));
         if (direction is QuicAbortDirection.Read or QuicAbortDirection.Both)
         {
-            // Mark aborted before releasing the slab so a concurrent pre-pull cannot install another slab after release.
+            // Publish the abort before taking the read gate. A handoff already inside the gate, or one that
+            // runs while StopSending waits, observes the flag and must not complete the parked read with
+            // bytes or a clean end. The flag stays set for every later read.
             Volatile.Write(ref _readAborted, 1);
-            ReleaseReadAhead();
+            ReadOp? parked;
+            List<ReadOp>? parkedMore;
+            byte[]? slab;
+            lock (_readGate)
+            {
+                _generation++;
+                parked = _parked;
+                parkedMore = _parkedMore;
+                _parked = null;
+                _parkedMore = null;
+                slab = _readAhead;
+                _readAhead = null;
+                _readAheadStart = 0;
+                _readAheadEnd = 0;
+                Volatile.Write(ref _hasParkedSmall, 0);
+                Volatile.Write(ref _hasParkedBulk, 0);
+            }
+
+            if (slab is not null)
+            {
+                ArrayPool<byte>.Shared.Return(slab);
+            }
+
+            // Fail the reads that were still parked before STOP_SENDING is staged. The peer's RESET_STREAM
+            // can otherwise be handed off as bytes or a zero-length end while this call is still flushing.
+            QuicException abort = ReadAbortException();
+            parked?.FailFromDelivery(abort);
+            if (parkedMore is not null)
+            {
+                for (int i = 0; i < parkedMore.Count; i++)
+                {
+                    parkedMore[i].FailFromDelivery(abort);
+                }
+            }
+
             _session.StopSending((ulong)Id, errorCode);
-            Notify();
         }
 
-        if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both && !_writesCompleted)
+        if (direction is QuicAbortDirection.Write or QuicAbortDirection.Both)
         {
             Volatile.Write(ref _writeAborted, 1);
-            _writesCompleted = true;
-            _session.Reset((ulong)Id, errorCode, _written);
+            // Abort and Dispose both run on this stream. One of them sends the terminal frame.
+            if (!_writesCompleted && Interlocked.Exchange(ref _sendClosed, 1) == 0)
+            {
+                _writesCompleted = true;
+                _session.Reset((ulong)Id, errorCode, _written);
+            }
+            else
+            {
+                _writesCompleted = true;
+            }
         }
 
         _session.ScheduleFlush();
@@ -352,9 +428,24 @@ public sealed class ManagedQuicStream : Stream
             _disposed = true;
             FailPending(new QuicException(QuicError.OperationAborted, _abortError, "The stream was aborted."));
             ReleaseReadAhead();
-            if (!_writesCompleted)
+            // QuicStream.DisposeAsync ends a send side the app did not abort with FIN. RESET is Abort. A reader
+            // waiting on that FIN must see end-of-stream. Abort and Dispose share one terminal frame: sending both
+            // is a final-size error and the peer closes the connection. A session the listener already disposed has
+            // released its keys; building a packet then throws and used to skip the HTTP/3 connection-count drop.
+            if (!_writesCompleted && !_session.IsDisposed && Interlocked.Exchange(ref _sendClosed, 1) == 0)
             {
-                _session.Reset((ulong)Id, _session.DefaultStreamErrorCode, _written);
+                _writesCompleted = true;
+                if (Volatile.Read(ref _writeAborted) != 0)
+                {
+                    _session.Reset((ulong)Id, _abortError, _written);
+                }
+                else
+                {
+                    // Stage the FIN only. The connection already drains a staged packet on its next wake, which is how
+                    // Abort's RESET leaves as well. Flushing here sends one datagram per disposed stream and pulls
+                    // those apart from the writes the actor had packed.
+                    _session.Finish((ulong)Id);
+                }
             }
 
             // The stream is done. It leaves the connection's notify list so a long-lived connection does not walk every
@@ -419,7 +510,28 @@ public sealed class ManagedQuicStream : Stream
     }
 
     /// <summary>Records that the peer sent the end of the stream, so a later read is answered without the connection gate.</summary>
-    private void MarkReadClosed() => Volatile.Write(ref _readAheadClosed, 1);
+    private void MarkReadClosed()
+    {
+        if (Volatile.Read(ref _peerReset) != 0)
+        {
+            return;
+        }
+
+        // A reset is not a FIN. Remembering it as a clean close made the next read return zero.
+        if (_session.TryGetPeerReset((ulong)Id, _offset, out long error))
+        {
+            _peerResetError = error;
+            Volatile.Write(ref _peerReset, 1);
+            return;
+        }
+
+        Volatile.Write(ref _readAheadClosed, 1);
+    }
+
+    private bool PeerResetPending => Volatile.Read(ref _peerReset) != 0;
+
+    private QuicException PeerResetException() =>
+        new(QuicError.OperationAborted, _peerResetError, PeerResetMessage);
 
     /// <summary>
     /// Records that the connection closed and detaches the reads parked here, so their owner wakes them without the
@@ -439,6 +551,7 @@ public sealed class ManagedQuicStream : Stream
             _parked = null;
             _parkedMore = null;
             Volatile.Write(ref _hasParkedSmall, 0);
+            Volatile.Write(ref _hasParkedBulk, 0);
         }
 
         if (first is not null)
@@ -461,9 +574,20 @@ public sealed class ManagedQuicStream : Stream
         && Volatile.Read(ref _readAborted) == 0 && !_disposed && Volatile.Read(ref _connClosed) == 0
         && (_parked is not null ? _parked.Destination.Length < ReadAheadBytes : _sawSmallRead);
 
+    // True only under _readGate. A bulk handoff copies into the parked destination and never rents a slab.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void UpdateCanPrePullLocked() =>
+    private bool CanBulkHandoffLocked() =>
+        _parked is not null && _parkedMore is null && _readAhead is null && _pulling == 0
+        && Volatile.Read(ref _readAborted) == 0 && !_disposed && Volatile.Read(ref _connClosed) == 0
+        && !_parked.Token.IsCancellationRequested
+        && _parked.Destination.Length >= ReadAheadBytes;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void UpdateCanPrePullLocked()
+    {
         Volatile.Write(ref _hasParkedSmall, CanPrePullLocked() ? 1 : 0);
+        Volatile.Write(ref _hasParkedBulk, CanBulkHandoffLocked() ? 1 : 0);
+    }
 
     // Serves a read from the slab this stream already pulled. True means the read is answered here, either with bytes or with
     // the end of the stream, and no connection gate was taken. False means nothing is buffered and the read checks coreDrained
@@ -482,10 +606,23 @@ public sealed class ManagedQuicStream : Stream
         {
             _sawSmallRead = small;
             slab = _readAhead;
+            if (Volatile.Read(ref _readAborted) != 0)
+            {
+                // Checked under the same gate Abort uses to detach a parked read. A FIN or a reset that arrived
+                // with the abort must not complete this read as zero bytes.
+                throw ReadAbortException();
+            }
+
             if (slab is null)
             {
                 // Nothing buffered. The end of the stream, and a connection that is gone, are answered without the
                 // connection gate; anything else parks if the core ring was already drained at this generation, or pulls.
+                // A peer reset is not that end: the read that finds it throws the application error.
+                if (Volatile.Read(ref _peerReset) != 0)
+                {
+                    throw PeerResetException();
+                }
+
                 if (Volatile.Read(ref _readAheadClosed) != 0 || Volatile.Read(ref _connClosed) != 0)
                 {
                     return true;
@@ -497,6 +634,7 @@ public sealed class ManagedQuicStream : Stream
                 {
                     _pulling++;
                     Volatile.Write(ref _hasParkedSmall, 0);
+                    Volatile.Write(ref _hasParkedBulk, 0);
                 }
                 else
                 {
@@ -561,6 +699,7 @@ public sealed class ManagedQuicStream : Stream
             }
 
             Volatile.Write(ref _hasParkedSmall, 0);
+            Volatile.Write(ref _hasParkedBulk, 0);
         }
 
         if (displaced is not null)
@@ -592,6 +731,7 @@ public sealed class ManagedQuicStream : Stream
             _readAheadStart = 0;
             _readAheadEnd = 0;
             Volatile.Write(ref _hasParkedSmall, 0);
+            Volatile.Write(ref _hasParkedBulk, 0);
         }
 
         if (slab is not null)
@@ -606,7 +746,7 @@ public sealed class ManagedQuicStream : Stream
     {
         lock (_readGate)
         {
-            if (generation != _generation || operation.Token.IsCancellationRequested)
+            if (generation != _generation || operation.Token.IsCancellationRequested || Volatile.Read(ref _readAborted) != 0)
             {
                 return false;
             }
@@ -659,6 +799,120 @@ public sealed class ManagedQuicStream : Stream
     /// </summary>
     internal bool MayTakePrePulledRead => Volatile.Read(ref _hasParkedSmall) != 0;
 
+    /// <summary>
+    /// True when one bulk read is parked and a handoff can copy straight into its buffer. The small-read flag is a
+    /// different load, so a stream doing small reads never takes this path.
+    /// </summary>
+    internal bool MayTakeBulkHandoff => Volatile.Read(ref _hasParkedBulk) != 0;
+
+    internal bool TryMarkBulkDeferred() => Interlocked.CompareExchange(ref _bulkDeferred, 1, 0) == 0;
+
+    internal void ClearBulkDeferred() => Interlocked.Exchange(ref _bulkDeferred, 0);
+
+    /// <summary>
+    /// True when the parked bulk destination can take every byte the ring already holds. Caller holds the connection gate.
+    /// </summary>
+    internal bool BulkDestinationFull()
+    {
+        lock (_readGate)
+        {
+            if (!CanBulkHandoffLocked())
+            {
+                return false;
+            }
+
+            int available = _session.AvailableDeliveredHeld((ulong)Id, _offset);
+            return available >= _parked!.Destination.Length;
+        }
+    }
+
+    /// <summary>
+    /// Copies delivered bytes into the parked bulk read. Caller holds the connection gate. False means the read is no
+    /// longer a bulk handoff and the caller notifies instead. True with a null <paramref name="completed"/> leaves the
+    /// read parked (nothing delivered and the stream is still open). True with a read operation detaches it; the caller
+    /// completes that operation after the gate drops and does not wake it.
+    /// </summary>
+    internal bool TryBulkHandoff(out ReadOp? completed, out int count, out bool extended)
+    {
+        completed = null;
+        count = 0;
+        extended = false;
+        ReadOp parked;
+        long newOffset = 0;
+        bool readClosed;
+        lock (_readGate)
+        {
+            if (!CanBulkHandoffLocked())
+            {
+                UpdateCanPrePullLocked();
+                return false;
+            }
+
+            parked = _parked!;
+            Span<byte> destination = parked.Destination.Span;
+            long offset = _offset;
+            ulong streamId = (ulong)Id;
+            count = _session.CopyDeliveredHeld(streamId, offset, destination);
+            readClosed = _session.IsStreamReadClosedHeld(streamId, count > 0 ? offset + count : offset);
+            bool connectionClosed = _session.IsClosedHeld;
+            if (count == 0 && !readClosed && !connectionClosed)
+            {
+                _drainedGeneration = _generation;
+                UpdateCanPrePullLocked();
+                return true;
+            }
+
+            if (count > 0)
+            {
+                newOffset = offset + count;
+                _offset = newOffset;
+            }
+
+            if (readClosed)
+            {
+                long at = count > 0 ? newOffset : offset;
+                if (_session.TryGetPeerResetHeld(streamId, at, out long resetError))
+                {
+                    _peerResetError = resetError;
+                    Volatile.Write(ref _peerReset, 1);
+                    if (count == 0)
+                    {
+                        parked.ArmPeerReset(new QuicException(QuicError.OperationAborted, resetError, PeerResetMessage));
+                    }
+                }
+                else
+                {
+                    Volatile.Write(ref _readAheadClosed, 1);
+                }
+            }
+
+            if (Volatile.Read(ref _readAborted) != 0)
+            {
+                // Abort won while this copy held the gate. The read reports the abort. Count stays so the
+                // window credit for bytes already taken from the ring is still extended below.
+                parked.ArmPeerReset(ReadAbortException());
+            }
+
+            _parked = null;
+            _generation++;
+            if (count < destination.Length)
+            {
+                // The ring gave less than the caller asked for, so the next ReadExactly iteration parks with no gate.
+                _drainedGeneration = _generation;
+            }
+
+            UpdateCanPrePullLocked();
+        }
+
+        if (count > 0)
+        {
+            extended = _session.ExtendReadWindowHeld((ulong)Id, newOffset);
+        }
+
+        completed = parked;
+        return true;
+    }
+
     /// <summary>The receive offset this stream has handed to the application, in bytes. Read with the connection gate held.</summary>
     internal long ReadOffset => _offset;
 
@@ -691,7 +945,7 @@ public sealed class ManagedQuicStream : Stream
     /// without taking the gate.
     /// </summary>
     internal bool FinishPrePull(
-        byte[]? slab, int count, bool readClosed, bool coreDrained, out bool consumed, out ReadOp? woken)
+        byte[]? slab, int count, bool readClosed, bool coreDrained, bool peerReset, long peerResetError, out bool consumed, out ReadOp? woken)
     {
         consumed = false;
         woken = null;
@@ -726,7 +980,15 @@ public sealed class ManagedQuicStream : Stream
 
             if (readClosed)
             {
-                Volatile.Write(ref _readAheadClosed, 1);
+                if (peerReset)
+                {
+                    _peerResetError = peerResetError;
+                    Volatile.Write(ref _peerReset, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref _readAheadClosed, 1);
+                }
             }
 
             woken = _parked;
@@ -976,7 +1238,27 @@ public sealed class ManagedQuicStream : Stream
         return true;
     }
 
-    internal void FailPending(Exception error)
+    internal void FailPending(Exception error) => CompletePendingFailure(error, defer: false);
+
+    /// <summary>
+    /// Same mutual exclusion as <see cref="FailPending"/>, but the completion is recorded for the caller to run after
+    /// the connection gate drops. Only the ingest path uses this. Dispose and abort still complete inline.
+    /// </summary>
+    internal void FailPendingDeferred(Exception error) => CompletePendingFailure(error, defer: true);
+
+    internal void CompleteCapturedWrite(Exception? error)
+    {
+        if (error is null)
+        {
+            _writeWait?.Succeed();
+        }
+        else
+        {
+            _writeWait?.Fail(error);
+        }
+    }
+
+    private void CompletePendingFailure(Exception error, bool defer)
     {
         int state = Interlocked.Exchange(ref _largeState, 0);
         if (state == 0)
@@ -986,7 +1268,14 @@ public sealed class ManagedQuicStream : Stream
 
         _large = default;
         ClearWriteRegistration();
-        _writeWait?.Fail(error);
+        if (defer)
+        {
+            _session.CaptureWriteSignal(this, error);
+        }
+        else
+        {
+            _writeWait?.Fail(error);
+        }
     }
 
     private void FinishOwnedLarge(Exception? error)
@@ -998,14 +1287,8 @@ public sealed class ManagedQuicStream : Stream
 
         _large = default;
         ClearWriteRegistration();
-        if (error is null)
-        {
-            _writeWait?.Succeed();
-        }
-        else
-        {
-            _writeWait?.Fail(error);
-        }
+        // The compare-exchange above won against cancel and dispose. The result itself runs after the gate drops.
+        _session.CaptureWriteSignal(this, error);
     }
 
     private void ClearWriteRegistration()
@@ -1104,9 +1387,22 @@ public sealed class ManagedQuicStream : Stream
 
         internal Memory<byte> Destination => _buffer;
 
-        internal void CompleteFromDelivery(int count) => Finish(count, null, asynchronous: true);
+        private Exception? _deliveryError;
 
-        internal void FailFromDelivery(Exception error) => Finish(0, error, asynchronous: true);
+        // Version of _core that already published a result. -1 until the first publish. A second Finish for the
+        // same read (abort versus a handoff) must not call SetResult after SetException.
+        private short _postedVersion = -1;
+
+        internal void ArmPeerReset(Exception error) => _deliveryError = error;
+
+        internal void CompleteFromDelivery(int count)
+        {
+            Exception? error = _deliveryError;
+            _deliveryError = null;
+            Finish(count, error);
+        }
+
+        internal void FailFromDelivery(Exception error) => Finish(0, error);
 
         internal ValueTask<int> Start(Memory<byte> buffer, CancellationToken token)
         {
@@ -1121,6 +1417,11 @@ public sealed class ManagedQuicStream : Stream
 
             Unregister();
             _owner.Release(this);
+            if (error is null && _owner.IsReadAborted)
+            {
+                error = _owner.ReadAbortException();
+            }
+
             return error is null ? new ValueTask<int>(result) : ValueTask.FromException<int>(error);
         }
 
@@ -1138,7 +1439,7 @@ public sealed class ManagedQuicStream : Stream
 
             if (Step(out int result, out Exception? error) == StepResult.Done)
             {
-                Finish(result, error, asynchronous: false);
+                Finish(result, error);
             }
         }
 
@@ -1147,7 +1448,7 @@ public sealed class ManagedQuicStream : Stream
             if (_owner.Unpark(this))
             {
                 // Run on the pool: a cancel runs in the thread that cancelled, and the reader's code must not run there.
-                Finish(0, new OperationCanceledException(Token), asynchronous: true);
+                Finish(0, new OperationCanceledException(Token));
             }
         }
 
@@ -1267,7 +1568,7 @@ public sealed class ManagedQuicStream : Stream
                     return StepResult.Done;
                 }
 
-                return EndOrPark(generation, readClosed, connectionClosed);
+                return EndOrPark(generation, readClosed, connectionClosed, out error);
             }
 
             byte[] slab = ArrayPool<byte>.Shared.Rent(ReadAheadBytes);
@@ -1313,7 +1614,7 @@ public sealed class ManagedQuicStream : Stream
                 }
 
                 ArrayPool<byte>.Shared.Return(slab);
-                return EndOrPark(generation, readClosed, connectionClosed);
+                return EndOrPark(generation, readClosed, connectionClosed, out error);
             }
             catch
             {
@@ -1324,13 +1625,23 @@ public sealed class ManagedQuicStream : Stream
         }
 
         // Nothing was delivered: report the end of the stream, or wait for the next Notify.
-        private StepResult EndOrPark(int generation, bool readClosed, bool connectionClosed)
+        private StepResult EndOrPark(int generation, bool readClosed, bool connectionClosed, out Exception? error)
         {
+            error = null;
             if (readClosed || connectionClosed)
             {
                 if (readClosed)
                 {
                     _owner.MarkReadClosed();
+                }
+
+                if (_owner.IsReadAborted)
+                {
+                    error = _owner.ReadAbortException();
+                }
+                else if (_owner.PeerResetPending)
+                {
+                    error = _owner.PeerResetException();
                 }
 
                 return StepResult.Done;
@@ -1371,17 +1682,38 @@ public sealed class ManagedQuicStream : Stream
             }
         }
 
-        private void Finish(int result, Exception? error, bool asynchronous)
+        private void Finish(int result, Exception? error)
         {
             Unregister();
-            _core.RunContinuationsAsynchronously = asynchronous;
-            if (error is null)
+            // A direct handoff publishes on the receive thread and does not return through Step. Abort may have
+            // already won, or may win while this result is still unpublished. A successful byte count or a clean
+            // end is not delivered once the local read abort is visible. Cancel stays a cancellation.
+            // The result is published under the same gate Abort uses to detach the read. A continuation that ran
+            // inline could re-enter that gate, so it is always queued even when the caller is already on the pool.
+            lock (_owner._readGate)
             {
-                _core.SetResult(result);
-            }
-            else
-            {
-                _core.SetException(error);
+                short version = _core.Version;
+                if (_postedVersion == version)
+                {
+                    return;
+                }
+
+                if (error is not OperationCanceledException && _owner.IsReadAborted)
+                {
+                    error = _owner.ReadAbortException();
+                    result = 0;
+                }
+
+                _postedVersion = version;
+                _core.RunContinuationsAsynchronously = true;
+                if (error is null)
+                {
+                    _core.SetResult(result);
+                }
+                else
+                {
+                    _core.SetException(error);
+                }
             }
         }
 
@@ -1404,9 +1736,14 @@ public sealed class ManagedQuicStream : Stream
             => _core.OnCompleted(continuation, state, token, flags);
     }
 
+    internal bool PeerStoppedSending => _session.TryGetPeerStop((ulong)Id, out _);
+
     private bool IsReadAborted => Volatile.Read(ref _readAborted) != 0;
 
     private long AbortError => _abortError;
+
+    private QuicException ReadAbortException() =>
+        new(QuicError.OperationAborted, _abortError, "The stream was aborted.");
 
     private void Release(ReadOp operation) => Interlocked.CompareExchange(ref _spare, operation, null);
 }

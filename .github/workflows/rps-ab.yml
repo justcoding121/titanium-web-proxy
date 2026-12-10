@@ -12,8 +12,9 @@
 #     -f mode=compare-ceiling -f arm_contains=twp-reverse-http1 -f pairs=5
 #
 # baseline_probe_args / candidate_probe_args reach one side only, and are appended after probe_args so
-# they win. Same-ref A/B of a default-off switch uses them: put the switch on the candidate side and
-# leave the baseline side empty (e.g. candidate_probe_args=--managed-stack).
+# they win. The probe default is the managed stack (Titanium.Tls and Titanium.Quic). A platform
+# spotcheck puts --platform-stack on one side (SslStream and MsQuic, same pool caps) and leaves the
+# other side on that default. Publish the pair as a Platform/Managed ratio.
 #
 # Only product code (everything outside tools/RpsLoadProbe) differs between the two sides.
 # Peers (nginx / HAProxy / Envoy) are not installed here; keep arm_contains on Titanium (twp-) or bare- arms.

@@ -34,7 +34,8 @@ public static class Program
         {
             TargetHost = "localhost",
             EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13,
-            RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            RemoteCertificateValidationCallback = (_, presented, _, errors) =>
+                AcceptLoopbackCertificate(presented, errors, certificate),
         });
         await Task.WhenAll(serverAuth, clientAuth).ConfigureAwait(false);
         byte[] payload = [0x6F, 0x6B];
@@ -73,6 +74,15 @@ public static class Program
     }
 
     private static TlsStreamOptions Options() => new() { AllowManagedStackUnderFips = true };
+
+    /// <summary>
+    /// Accepts the system verdict, or the self-signed certificate this sample just created for loopback.
+    /// Any other certificate is rejected.
+    /// </summary>
+    private static bool AcceptLoopbackCertificate(X509Certificate? presented, SslPolicyErrors errors, X509Certificate2 expected) =>
+        errors == SslPolicyErrors.None
+        || (presented != null
+            && string.Equals(presented.GetCertHashString(), expected.GetCertHashString(), StringComparison.OrdinalIgnoreCase));
 
     private static X509Certificate2 Certificate()
     {

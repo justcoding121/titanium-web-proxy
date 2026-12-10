@@ -5,7 +5,8 @@ using System.Runtime.InteropServices;
 
 namespace Titanium.Quic.UdpOffload;
 
-internal static unsafe partial class LinuxUdp
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "recvmmsg and sendmmsg take kernel vectors. Each length stays inside the rented batch.")]
+internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and sendmmsg vectors stay inside the rented batch.
 {
     internal const int SolUdp = 17;
 
@@ -91,21 +92,12 @@ internal static unsafe partial class LinuxUdp
 
         ReadOnlySpan<ReadOnlyMemory<byte>> items = datagrams.Span;
         int total = 0;
-        int width = items[0].Length;
-
-        // The kernel cuts one segmented send into pieces of the segment size and lets only the last piece be shorter.
-        bool segmentable = width > 0;
         for (int i = 0; i < count; i++)
         {
             int length = items[i].Length;
             if (length == 0)
             {
                 return false;
-            }
-
-            if (i < count - 1 ? length != width : length > width)
-            {
-                segmentable = false;
             }
 
             total += length;
@@ -130,35 +122,47 @@ internal static unsafe partial class LinuxUdp
         fixed (byte* raw = storage)
         {
             SockAddr name = address;
-            if (segment && segmentable && count > 1)
+            if (segment && count > 1 && BatchHasRun(items))
             {
-                // A segmented send carries at most 64 pieces and 65,507 bytes, so a long flight of full packets goes out as a few of them.
-                // A flight that the kernel refuses part way reports what it sent, and the caller sends the rest one at a time.
-                int perCall = Math.Min(MaxSendBatch, MaxSegmentedBytes / width);
-                int done = 0;
-                int doneBytes = 0;
-                while (perCall >= 2 && count - done >= 2)
+                // Equal-sized datagrams leave as one segmented send, including one shorter piece at the end of a run.
+                // A batch whose sizes change in the middle is several of those runs, not one datagram per packet.
+                int index = 0;
+                int sentBytes = 0;
+                while (index < count)
                 {
-                    int take = Math.Min(perCall, count - done);
-                    int chunk = 0;
-                    for (int i = 0; i < take; i++)
+                    int run = EqualRun(items, index);
+                    if (run >= 2)
                     {
-                        chunk += items[done + i].Length;
+                        int chunk = 0;
+                        for (int n = 0; n < run; n++)
+                        {
+                            chunk += items[index + n].Length;
+                        }
+
+                        if (!SendSegment(descriptor, raw + sentBytes, chunk, items[index].Length, &name, nameLength))
+                        {
+                            break;
+                        }
+
+                        index += run;
+                        sentBytes += chunk;
+                        continue;
                     }
 
-                    if (!SendSegment(descriptor, raw + doneBytes, chunk, width, &name, nameLength))
+                    int one = items[index].Length;
+                    if (!SendOne(descriptor, raw + sentBytes, one, &name, nameLength))
                     {
                         break;
                     }
 
-                    done += take;
-                    doneBytes += chunk;
+                    index++;
+                    sentBytes += one;
                 }
 
-                if (done > 0)
+                if (index > 0)
                 {
-                    datagramsSent = done;
-                    bytes = doneBytes;
+                    datagramsSent = index;
+                    bytes = sentBytes;
                     return true;
                 }
             }
@@ -192,6 +196,63 @@ internal static unsafe partial class LinuxUdp
             datagramsSent = sent;
             return true;
         }
+    }
+
+    private static bool BatchHasRun(ReadOnlySpan<ReadOnlyMemory<byte>> items)
+    {
+        for (int i = 0; i < items.Length; i++)
+        {
+            if (EqualRun(items, i) >= 2)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Equal sizes, then at most one shorter piece when that piece is not the start of its own equal run.
+    private static int EqualRun(ReadOnlySpan<ReadOnlyMemory<byte>> items, int start)
+    {
+        int width = items[start].Length;
+        if (width <= 0)
+        {
+            return 1;
+        }
+
+        int perCall = Math.Min(MaxSendBatch, MaxSegmentedBytes / width);
+        int run = 1;
+        int total = width;
+        int next = start + 1;
+        while (next < items.Length && run < perCall && items[next].Length == width && total + width <= MaxSegmentedBytes)
+        {
+            total += width;
+            run++;
+            next++;
+        }
+
+        if (next < items.Length && run < MaxSendBatch)
+        {
+            int shorter = items[next].Length;
+            bool ownRun = next + 1 < items.Length && items[next + 1].Length == shorter;
+            if (shorter > 0 && shorter < width && !ownRun && total + shorter <= MaxSegmentedBytes)
+            {
+                run++;
+            }
+        }
+
+        return run;
+    }
+
+    private static unsafe bool SendOne(int descriptor, byte* raw, int length, SockAddr* name, int nameLength) // NOSONAR S6640 -- one sendmmsg vector; length is the caller byte count.
+    {
+        IoVector vector = new() { Base = (IntPtr)raw, Length = (nuint)length };
+        MMsgHdr header = default;
+        header.Header.Name = (IntPtr)name;
+        header.Header.NameLength = (uint)nameLength;
+        header.Header.Iov = (IntPtr)(&vector);
+        header.Header.IovLength = 1;
+        return SendMany(descriptor, &header, 1, 0) == 1;
     }
 
     private static bool SendSegment(int descriptor, byte* raw, int total, int width, SockAddr* name, int nameLength)
@@ -320,7 +381,7 @@ internal static unsafe partial class LinuxUdp
 
         internal ReceiveBatch()
         {
-            unsafe
+            unsafe // NOSONAR S6640 -- pinned recvmsg vectors stay inside this batch.
             {
                 byte* raw = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _storage[0]);
                 byte* control = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref _controls[0]);
@@ -392,7 +453,7 @@ internal static unsafe partial class LinuxUdp
         /// <summary>Writes the four address bytes of the source of datagram <paramref name="index"/> from the last <see cref="Take"/> and returns its port.</summary>
         internal int TakenRemoteAddress(int index, Span<byte> address) => RemoteAddress(_takenMessage[index], address);
 
-        internal unsafe int FillCoalesced(int descriptor, int limit, int family)
+        internal unsafe int FillCoalesced(int descriptor, int limit, int family) // NOSONAR S6640 -- recvmmsg fills caller-sized message slots.
         {
             limit = Math.Min(limit, Capacity);
             int nameLength = NameLengthOf((AddressFamily)family);
@@ -434,40 +495,7 @@ internal static unsafe partial class LinuxUdp
         }
 
         // Walks the control messages of one received message for the UDP_GRO one, which carries the size of every piece but the last.
-        private static unsafe int SegmentSizeOf(byte* control, int length)
-        {
-            int at = 0;
-            while (at + CmsgHeaderBytes <= length)
-            {
-                nuint size = *(nuint*)(control + at);
-                int level = *(int*)(control + at + 8);
-                int type = *(int*)(control + at + 12);
-                if (size < CmsgHeaderBytes || at + (long)size > length)
-                {
-                    return 0;
-                }
-
-                if (level == SolUdp && type == UdpGro)
-                {
-                    int data = (int)size - CmsgHeaderBytes;
-                    if (data >= 4)
-                    {
-                        return *(int*)(control + at + CmsgHeaderBytes);
-                    }
-
-                    if (data >= 2)
-                    {
-                        return *(ushort*)(control + at + CmsgHeaderBytes);
-                    }
-
-                    return 0;
-                }
-
-                at += (int)((size + 7) & ~(nuint)7);
-            }
-
-            return 0;
-        }
+        private static unsafe int SegmentSizeOf(byte* control, int length) => GroSegmentSize(control, length); // NOSONAR S6640 -- control length is the kernel cmsg size.
 
         internal void Set(int count) => _count = count;
 
@@ -482,7 +510,7 @@ internal static unsafe partial class LinuxUdp
 
         internal IPEndPoint Remote(int index) => EndpointOf(ref _names[index]);
 
-        internal unsafe int Fill(int descriptor, int limit, int family)
+        internal unsafe int Fill(int descriptor, int limit, int family) // NOSONAR S6640 -- recvmmsg fills caller-sized message slots.
         {
             limit = Math.Min(limit, Capacity);
             int nameLength = NameLengthOf(family);
@@ -543,6 +571,45 @@ internal static unsafe partial class LinuxUdp
         }
 
         return batch.FillCoalesced(lease.Value, limit, (int)family);
+    }
+
+    /// <summary>
+    /// The <c>UDP_GRO</c> segment size in a receive control buffer, or 0 when that message is absent.
+    /// Every piece but the last has this size. <see cref="ReceiveBatch"/> and the io_uring receive path both use it.
+    /// </summary>
+    internal static unsafe int GroSegmentSize(byte* control, int length) // NOSONAR S6640 -- walks a cmsg buffer of the given length.
+    {
+        int at = 0;
+        while (at + CmsgHeaderBytes <= length)
+        {
+            nuint size = *(nuint*)(control + at);
+            int level = *(int*)(control + at + 8);
+            int type = *(int*)(control + at + 12);
+            if (size < CmsgHeaderBytes || at + (long)size > length)
+            {
+                return 0;
+            }
+
+            if (level == SolUdp && type == UdpGro)
+            {
+                int data = (int)size - CmsgHeaderBytes;
+                if (data >= 4)
+                {
+                    return *(int*)(control + at + CmsgHeaderBytes);
+                }
+
+                if (data >= 2)
+                {
+                    return *(ushort*)(control + at + CmsgHeaderBytes);
+                }
+
+                return 0;
+            }
+
+            at += (int)((size + 7) & ~(nuint)7);
+        }
+
+        return 0;
     }
 
     /// <summary>Turns on <c>UDP_GRO</c> through the base library's raw socket option. Returns false when the kernel does not take it.</summary>
@@ -653,7 +720,8 @@ internal static unsafe partial class LinuxUdp
             SafeSocketHandle handle = socket.SafeHandle;
             bool added = false;
             handle.DangerousAddRef(ref added);
-            long raw = handle.DangerousGetHandle().ToInt64();
+            // The descriptor is the socket handle. AddRef above keeps it alive until Dispose.
+            long raw = socket.Handle.ToInt64();
             int value = raw > 0 && raw <= int.MaxValue ? (int)raw : 0;
             return new DescriptorLease(handle, added, value);
         }
@@ -734,7 +802,7 @@ internal static unsafe partial class LinuxUdp
         [FieldOffset(AddressOffsetV6 + 16)]
         internal uint Scope;
 
-        internal unsafe void Four(Span<byte> destination)
+        internal unsafe void Four(Span<byte> destination) // NOSONAR S6640 -- copies the IPv4 address bytes out of this sockaddr.
         {
             fixed (SockAddr* self = &this)
             {
@@ -742,7 +810,7 @@ internal static unsafe partial class LinuxUdp
             }
         }
 
-        internal unsafe void Sixteen(Span<byte> destination)
+        internal unsafe void Sixteen(Span<byte> destination) // NOSONAR S6640 -- copies the IPv6 address bytes out of this sockaddr.
         {
             fixed (SockAddr* self = &this)
             {
@@ -750,7 +818,7 @@ internal static unsafe partial class LinuxUdp
             }
         }
 
-        internal unsafe void SetSixteen(ReadOnlySpan<byte> source)
+        internal unsafe void SetSixteen(ReadOnlySpan<byte> source) // NOSONAR S6640 -- writes the IPv6 address bytes into this sockaddr.
         {
             fixed (SockAddr* self = &this)
             {

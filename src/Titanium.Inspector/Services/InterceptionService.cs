@@ -262,11 +262,21 @@ public sealed class InterceptionService : IDisposable
     /// <summary>HTTP/3 toward servers for new connections. Applied by <see cref="ApplyHttpProtocols"/>.</summary>
     public bool PreferHttp3 { get; set; } = true;
 
-    /// <summary>Managed TLS and QUIC for the next start. Off unless the setting says otherwise.</summary>
+    /// <summary>Managed TLS and QUIC for the next start. Inspector settings default this to on.</summary>
     public bool PreferManagedStack { get; set; }
 
     /// <summary>FIPS detector. Tests replace it and restore <see cref="FipsEnvironment.IsEnabled"/>.</summary>
     internal static Func<bool> FipsEnabled { get; set; } = FipsEnvironment.IsEnabled;
+
+    /// <summary>
+    ///     True when <c>TITANIUM_MANAGED_STACK</c> is <c>0</c> or <c>false</c>. That kill switch wins over preferences.
+    /// </summary>
+    internal static bool ManagedStackKilledByEnvironment()
+    {
+        var value = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        return string.Equals(value, "0", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>Why the platform stack was kept. Null when the managed stack was applied or not requested.</summary>
     public string? ManagedStackReason { get; private set; }
@@ -534,25 +544,36 @@ public sealed class InterceptionService : IDisposable
             return;
         }
 
-        if (string.Equals(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK"), "0", StringComparison.Ordinal))
+        if (ManagedStackKilledByEnvironment())
         {
             ManagedStackReason = "TITANIUM_MANAGED_STACK=0";
+            _proxy.UseManagedTlsStack = false;
+            _proxy.UseManagedQuicStack = false;
             return;
         }
 
         if (FipsEnabled())
         {
             ManagedStackReason = "FIPS";
+            _proxy.UseManagedTlsStack = false;
+            _proxy.UseManagedQuicStack = false;
             return;
         }
 
         if (!PreferManagedStack)
         {
+            _proxy.UseManagedTlsStack = false;
+            _proxy.UseManagedQuicStack = false;
             return;
         }
 
         try
         {
+            if (string.Equals(Environment.GetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT"), "0", StringComparison.Ordinal))
+            {
+                _proxy.UseChromeFingerprintForManagedTls = false;
+            }
+
             _proxy.UseManagedTlsStack = true;
             _proxy.UseManagedQuicStack = true;
         }

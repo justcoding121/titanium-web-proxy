@@ -15,6 +15,11 @@ For pooling knobs and certificate first-visit tuning, see [Performance and pooli
 - **HTTP/2 and HTTP/3** spread that concurrency across `min(concurrency, max(4 × cores, 16))` client connections, the same connection count h2load and wrk fix with `-c`. On these 4 vCPU runners that is 8, 16, 16, and 16 connections at c = 8, 16, 32, 64.
 - **Same-protocol H2↔H2 / H3↔H3** on that shape is Titanium’s **best case**: with interception off, Titanium copies frames instead of decoding and re-encoding headers (peers do a full HTTP decode). Medals there are not the typical reverse-proxy job.
 - **Typical reverse** is H1 TLS→H1 or H2→H1 (~1.1× YARP on Win/Linux tiny GET). With **larger bodies**, see [Heavier reverse](#user-content-heavier-reverse-workloads) (@ `db08dbfe6`).
+- **Adaptive pools, same caps.** TWP origin pools adapt from 1 connection under low concurrency up to 4 for HTTP/2 and HTTP/3 (`MaxOriginHttp2ConnectionsPerAuthority` and `MaxOriginQuicConnectionsPerAuthority`). That is the same idea as YARP `EnableMultipleHttp2Connections = true` and the per-worker pools in Envoy, NGINX, and HAProxy. The load generator uses one handler per client connection. The MITM relay stays at one origin connection.
+
+## What the charts measure
+
+The managed stacks (`Titanium.Tls` and `Titanium.Quic`) are the product default. Every future RPS run, and every chart on this page, uses that default on Windows, Linux, and macOS. A platform spotcheck (`SslStream` and MsQuic) uses the probe flag `--platform-stack` with the same pool caps. Those spotchecks are a **Platform/Managed** column (platform sustain divided by managed sustain) so a platform regression is visible without doubling the full matrix. The chart renderer keeps plotting the managed TWP bars.
 
 ## How to read the tables
 
@@ -27,6 +32,7 @@ For pooling knobs and certificate first-visit tuning, see [Performance and pooli
 ## Contents
 
 - [Why this comparison is fair](#user-content-why-this-comparison-is-fair)
+- [What the charts measure](#user-content-what-the-charts-measure)
 - [How to read the tables](#user-content-how-to-read-the-tables)
 - [Measurement environment](#user-content-measurement-environment)
     - [Windows (GitHub-hosted `windows-latest`)](#user-content-windows-github-hosted-windows-latest)
@@ -885,7 +891,7 @@ One wiki row = one GHA job’s Client×Origin cell set: TWP + YARP + nginx + HAP
 
 - Reverse product signal: **TWP ÷ closest peer ≥ 0.40** (the peer among YARP, nginx, HAProxy, and Envoy whose sustain is nearest). Heavier, lossy, arch, and gRPC use the same **0.40** floor. Edition CLI/Plus ratios floor at **0.50**.
 - MITM overhead: **Lite÷Reverse ≥ 0.25** and **Full÷Reverse ≥ 0.25** (median of 3 GHA runs @ c=64). Absolute RPS moves with runner heat; ratios are the claim.
-- Do **not** enable the HTTP/2 MITM multi-origin relay pool (`MaxOriginHttp2ConnectionsPerAuthority` > 1 under interception): Tip A/B showed Lite err%~29 and RSS blow-up, which fails the Lite/Full÷Reverse floors. Multi-origin remains gate-off compressed-relay only.
+- Interception mode uses a single origin HTTP/2 connection per authority.
 - Editions: see [PERF-GATES.md](https://github.com/justcoding121/titanium-web-proxy/blob/develop/tools/RpsLoadProbe/PERF-GATES.md) and `validate-edition-gates.ps1`.
 
 ### Paste / regenerate

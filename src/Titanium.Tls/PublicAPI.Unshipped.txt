@@ -45,10 +45,14 @@ Titanium.Tls.TlsVersionNotSupportedException
 Titanium.Tls.TlsVersionNotSupportedException.TlsVersionNotSupportedException() -> void
 Titanium.Tls.ITlsKeyLogSink
 Titanium.Tls.ITlsKeyLogSink.Write(string! line) -> void
+Titanium.Tls.ISyscallTransport
 Titanium.Tls.TlsAlertException
 Titanium.Tls.TlsAlertException.Description.get -> byte
 Titanium.Tls.TlsAlertException.TlsAlertException(byte description, bool sent) -> void
 Titanium.Tls.TlsAlertException.WasSent.get -> bool
+Titanium.Tls.TlsUnsupportedCipherException
+Titanium.Tls.TlsUnsupportedCipherException.CipherSuite.get -> ushort
+Titanium.Tls.TlsUnsupportedCipherException.TlsUnsupportedCipherException(ushort cipher) -> void
 Titanium.Tls.TlsServerOptionsSelectionCallback
 virtual Titanium.Tls.TlsServerOptionsSelectionCallback.Invoke(Titanium.Tls.TlsStream! stream, System.Net.Security.SslClientHelloInfo hello, object? state, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<System.Net.Security.SslServerAuthenticationOptions!>
 Titanium.Tls.TlsStream

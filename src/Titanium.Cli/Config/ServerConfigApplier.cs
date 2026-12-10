@@ -146,6 +146,7 @@ internal static class ServerConfigApplier
         ApplyBool(server.EnableHttp2, v => proxy.EnableHttp2 = v);
         ApplyManagedStack(proxy, server);
         ApplyManagedStackFipsOverride(proxy, server);
+        ApplyLinuxTransport(proxy, server);
 
         if (server.EnableHttp3 is bool http3)
         {
@@ -204,8 +205,8 @@ internal static class ServerConfigApplier
             return;
         }
 
-        proxy.UseManagedTlsStack = server.ManagedTls ?? server.ManagedStack ?? false;
-        proxy.UseManagedQuicStack = server.ManagedQuic ?? server.ManagedStack ?? false;
+        proxy.UseManagedTlsStack = server.ManagedTls ?? server.ManagedStack ?? proxy.UseManagedTlsStack;
+        proxy.UseManagedQuicStack = server.ManagedQuic ?? server.ManagedStack ?? proxy.UseManagedQuicStack;
     }
 
     private static void ApplyManagedStackFipsOverride(ProxyServer proxy, ServerConfig server)
@@ -213,6 +214,26 @@ internal static class ServerConfigApplier
         if (server.ManagedStackFipsOverride is bool allow)
         {
             proxy.AllowManagedStackUnderFips = allow;
+        }
+    }
+
+    private static void ApplyLinuxTransport(ProxyServer proxy, ServerConfig server)
+    {
+        if (!string.IsNullOrWhiteSpace(server.LinuxTransport)
+            && Enum.TryParse(server.LinuxTransport.Trim(), ignoreCase: true, out LinuxTransportMode mode)
+            && Enum.IsDefined(mode))
+        {
+            proxy.LinuxTransport = mode;
+        }
+
+        if (server.IoUringShards is int shards)
+        {
+            proxy.IoUringShards = shards;
+        }
+
+        if (server.IoUringBuffers is int buffers)
+        {
+            proxy.IoUringBuffers = buffers;
         }
     }
 
@@ -380,6 +401,8 @@ internal static class ServerConfigApplier
 
         built = built.WithMaxOriginHttp2ConnectionsPerAuthority(
             limits.MaxOriginHttp2ConnectionsPerAuthority ?? current.MaxOriginHttp2ConnectionsPerAuthority);
+        built = built.WithMaxOriginQuicConnectionsPerAuthority(
+            limits.MaxOriginQuicConnectionsPerAuthority, current);
         built = built.WithCertificateCacheBounds(
             built.MaxCertificateCacheEntries,
             limits.MaxCertificateDiskCacheEntries ?? current.MaxCertificateDiskCacheEntries);

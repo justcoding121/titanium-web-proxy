@@ -4,15 +4,20 @@ namespace Titanium.Tls;
 
 internal enum HandshakeType : byte
 {
+    HelloRequest = 0,
     ClientHello = 1,
     ServerHello = 2,
     NewSessionTicket = 4,
     EndOfEarlyData = 5,
     EncryptedExtensions = 8,
     Certificate = 11,
+    ServerKeyExchange = 12,
     CertificateRequest = 13,
+    ServerHelloDone = 14,
     CertificateVerify = 15,
+    ClientKeyExchange = 16,
     Finished = 20,
+    CertificateStatus = 22,
     KeyUpdate = 24,
     CompressedCertificate = 25,
     MessageHash = 254,
@@ -35,6 +40,7 @@ internal enum HandshakeMessageKind
     Certificate,
     CertificateRequest,
     NewSessionTicket,
+    ServerHelloTls12,
 }
 
 /// <summary>Extension code points this stack recognizes. Unlisted values are retained and ignored.</summary>

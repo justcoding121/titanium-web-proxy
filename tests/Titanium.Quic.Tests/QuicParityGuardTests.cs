@@ -48,7 +48,7 @@ public sealed class QuicParityGuardTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         AssertEphemeral(client.LocalEndPoint.Port);
@@ -104,7 +104,7 @@ public sealed class QuicParityGuardTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         AssertEphemeral(client.LocalEndPoint.Port);
@@ -254,7 +254,7 @@ public sealed class QuicParityGuardTests
             ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
             {
                 RemoteEndPoint = listener.LocalEndPoint,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
             }, cancellationToken);
             ManagedQuicConnection server = await accepted;
             ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);

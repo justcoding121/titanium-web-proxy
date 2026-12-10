@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -20,6 +21,8 @@ namespace Titanium.Net.Http;
 internal static class Http3Client
 {
     internal const uint TableCapacity = 4096;
+
+    internal const long MaxDecompressedBytes = 64L * 1024L * 1024L;
 
     private static readonly SslApplicationProtocol H3 = new("h3");
 
@@ -83,12 +86,13 @@ internal static class Http3Client
         Func<Task> release,
         QpackContext qpack,
         ManagedQuicStream encoder,
+        DecompressionMethods decompression,
         CancellationToken cancellationToken)
     {
         ManagedQuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
-        await WriteRequestAsync(stream, request, uri, qpack, encoder, cancellationToken).ConfigureAwait(false);
+        await WriteRequestAsync(stream, request, uri, qpack, encoder, decompression, cancellationToken).ConfigureAwait(false);
         await stream.CompleteWritesAsync(cancellationToken).ConfigureAwait(false);
-        HttpResponseMessage response = await ReadResponseAsync(stream, release, qpack, cancellationToken).ConfigureAwait(false);
+        HttpResponseMessage response = await ReadResponseAsync(stream, release, qpack, decompression, cancellationToken).ConfigureAwait(false);
         response.RequestMessage = request;
         response.Version = HttpVersion.Version30;
         return response;
@@ -196,7 +200,7 @@ internal static class Http3Client
         _ = GuardAsync(WatchInsertsAsync(qpack, onInsert, cancellationToken));
         try
         {
-            for (int attempt = 0; attempt < 4; attempt++)
+            while (!cancellationToken.IsCancellationRequested)
             {
                 ManagedQuicStream stream = await connection.AcceptInboundUnidirectionalStreamAsync(cancellationToken).ConfigureAwait(false);
                 ulong? type = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
@@ -207,6 +211,11 @@ internal static class Http3Client
                 else if (type == Http3StreamType.QpackEncoder)
                 {
                     _ = GuardAsync(QpackEncoderStreamReader.ProcessAsync(stream, qpack, cancellationToken));
+                }
+                else
+                {
+                    // The QPACK decoder stream is type 0x03. Leaving any peer unidirectional stream unread fills its flow-control window.
+                    _ = GuardAsync(DrainPeerStreamAsync(stream, cancellationToken));
                 }
             }
         }
@@ -257,6 +266,14 @@ internal static class Http3Client
             {
                 await onGoAway().ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async Task DrainPeerStreamAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[8192];
+        while (await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
+        {
         }
     }
 
@@ -317,6 +334,7 @@ internal static class Http3Client
         Uri uri,
         QpackContext qpack,
         ManagedQuicStream encoder,
+        DecompressionMethods decompression,
         CancellationToken cancellationToken)
     {
         var fields = new List<(string Name, string Value)>
@@ -330,6 +348,15 @@ internal static class Http3Client
         if (request.Content is not null)
         {
             AddHeaders(fields, request.Content.Headers);
+        }
+
+        if (decompression != DecompressionMethods.None && !request.Headers.TryGetValues("Accept-Encoding", out _))
+        {
+            string accept = AcceptEncoding(decompression);
+            if (accept.Length > 0)
+            {
+                fields.Add(("accept-encoding", accept));
+            }
         }
 
         byte[] block = await EncodeRequestAsync(fields, qpack, encoder, cancellationToken).ConfigureAwait(false);
@@ -363,6 +390,7 @@ internal static class Http3Client
         ManagedQuicStream stream,
         Func<Task> release,
         QpackContext qpack,
+        DecompressionMethods decompression,
         CancellationToken cancellationToken)
     {
         var response = new HttpResponseMessage();
@@ -379,14 +407,10 @@ internal static class Http3Client
             }
 
             List<(string Name, string Value)> fields = QpackDecoder.Decode(frame.Payload, qpack, cancellationToken);
-            response.Content = new StreamContent(new Http3ResponseBody(stream, response, release, qpack));
-            foreach ((string name, string value) in fields)
-            {
-                if (string.Equals(name, ":status", StringComparison.Ordinal))
-                {
-                    response.StatusCode = (HttpStatusCode)int.Parse(value, CultureInfo.InvariantCulture);
-                }
-            }
+            response.StatusCode = (HttpStatusCode)RequireStatus(fields);
+            Stream body = new Http3ResponseBody(stream, response, release, qpack);
+            body = Decompress(body, fields, decompression);
+            response.Content = new StreamContent(body);
 
             AddFields(response.Headers, response.Content.Headers, fields);
             return response;
@@ -420,12 +444,7 @@ internal static class Http3Client
         }
 
         ulong? length = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-        if (length is null || length.Value > (ulong)Http3FrameCodec.DefaultMaxPayloadBytes)
-        {
-            throw new HttpRequestException("The HTTP/3 frame ended early.");
-        }
-
-        byte[] payload = new byte[(int)length.Value];
+        byte[] payload = new byte[(int)EnsureFrameLength(length)];
         int read = 0;
         while (read < payload.Length)
         {
@@ -508,6 +527,153 @@ internal static class Http3Client
         {
             qpack.EncoderStreamWriteLock.Release();
         }
+    }
+
+    private static string AcceptEncoding(DecompressionMethods methods)
+    {
+        string value = string.Empty;
+        if ((methods & DecompressionMethods.GZip) != 0)
+        {
+            value = "gzip";
+        }
+
+        if ((methods & DecompressionMethods.Deflate) != 0)
+        {
+            value = value.Length == 0 ? "deflate" : value + ", deflate";
+        }
+
+        if ((methods & DecompressionMethods.Brotli) != 0)
+        {
+            value = value.Length == 0 ? "br" : value + ", br";
+        }
+
+        return value;
+    }
+
+    internal static bool TryParseStatus(string value, out int status)
+    {
+        status = 0;
+        if (value.Length != 3
+            || value[0] is < '1' or > '5'
+            || !char.IsAsciiDigit(value[1])
+            || !char.IsAsciiDigit(value[2]))
+        {
+            return false;
+        }
+
+        status = ((value[0] - '0') * 100) + ((value[1] - '0') * 10) + (value[2] - '0');
+        return true;
+    }
+
+    internal static ulong EnsureFrameLength(ulong? length)
+    {
+        if (length is null)
+        {
+            throw new HttpRequestException("The HTTP/3 frame ended early.");
+        }
+
+        if (length.Value > (ulong)Http3FrameCodec.DefaultMaxPayloadBytes)
+        {
+            throw new HttpRequestException("The HTTP/3 frame is longer than the maximum payload.");
+        }
+
+        return length.Value;
+    }
+
+    internal static Stream Decompress(Stream body, List<(string Name, string Value)> fields, DecompressionMethods methods, long maxDecompressedBytes = MaxDecompressedBytes)
+    {
+        if (methods == DecompressionMethods.None)
+        {
+            return body;
+        }
+
+        int last = -1;
+        for (int i = 0; i < fields.Count; i++)
+        {
+            if (fields[i].Name.Equals("content-encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                last = i;
+            }
+        }
+
+        if (last < 0)
+        {
+            return body;
+        }
+
+        string raw = fields[last].Value;
+        int comma = raw.LastIndexOf(',');
+        string encoding = (comma < 0 ? raw : raw[(comma + 1)..]).Trim();
+        Stream? decoded = OpenDecoder(body, encoding, methods);
+        if (decoded is null)
+        {
+            return body;
+        }
+
+        if (comma < 0)
+        {
+            fields.RemoveAt(last);
+        }
+        else
+        {
+            fields[last] = (fields[last].Name, raw[..comma].Trim());
+        }
+
+        for (int i = fields.Count - 1; i >= 0; i--)
+        {
+            if (fields[i].Name.Equals("content-length", StringComparison.OrdinalIgnoreCase))
+            {
+                fields.RemoveAt(i);
+            }
+        }
+
+        return new BoundedDecompressedStream(decoded, maxDecompressedBytes);
+    }
+
+    internal static int RequireStatus(List<(string Name, string Value)> fields)
+    {
+        int? status = null;
+        foreach ((string name, string value) in fields)
+        {
+            if (!string.Equals(name, ":status", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (status is not null || !TryParseStatus(value, out int code))
+            {
+                throw new HttpRequestException("The HTTP/3 :status header is not a three-digit status code.");
+            }
+
+            status = code;
+        }
+
+        if (status is null)
+        {
+            throw new HttpRequestException("The HTTP/3 response had no :status header.");
+        }
+
+        return status.Value;
+    }
+
+    private static Stream? OpenDecoder(Stream body, string encoding, DecompressionMethods methods)
+    {
+        if (encoding.Equals("gzip", StringComparison.OrdinalIgnoreCase) && (methods & DecompressionMethods.GZip) != 0)
+        {
+            return new GZipStream(body, CompressionMode.Decompress);
+        }
+
+        if (encoding.Equals("deflate", StringComparison.OrdinalIgnoreCase) && (methods & DecompressionMethods.Deflate) != 0)
+        {
+            return new DeflateStream(body, CompressionMode.Decompress);
+        }
+
+        if (encoding.Equals("br", StringComparison.OrdinalIgnoreCase) && (methods & DecompressionMethods.Brotli) != 0)
+        {
+            return new BrotliStream(body, CompressionMode.Decompress);
+        }
+
+        return null;
     }
 
     private static void AddHeaders(List<(string Name, string Value)> fields, HttpHeaders headers)
@@ -660,6 +826,77 @@ internal static class Http3Client
             }
 
             return _release();
+        }
+    }
+
+    private sealed class BoundedDecompressedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _limit;
+        private long _total;
+
+        internal BoundedDecompressedStream(Stream inner, long limit)
+        {
+            _inner = inner;
+            _limit = limit;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Account(_inner.Read(buffer, offset, count));
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            return Account(read);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private int Account(int count)
+        {
+            if (count <= 0)
+            {
+                return count;
+            }
+
+            if (_total + count > _limit)
+            {
+                throw new HttpRequestException("The decompressed HTTP/3 response exceeds the limit.");
+            }
+
+            _total += count;
+            return count;
         }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Linq;
 using System.Security.Authentication;
+using Titanium.Tls;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -13,6 +14,9 @@ internal static class AlpnNegotiation
 {
     /// <summary>SEC_E_NO_APPLICATION_PROTOCOL — no common ALPN between client and server.</summary>
     internal const int SecENoApplicationProtocol = unchecked((int)0x80090367);
+
+    /// <summary>RFC 7301 <c>no_application_protocol</c>. The managed stack reports this on <see cref="TlsAlertException"/>.</summary>
+    private const byte NoApplicationProtocolAlert = 120;
 
     /// <summary>
     ///     Returns <see langword="true" /> when <paramref name="error" /> (or any inner exception)
@@ -33,6 +37,9 @@ internal static class AlpnNegotiation
     {
         if (e is AggregateException aggregate)
             return aggregate.InnerExceptions.Any(IsAlpnNegotiationFailure);
+
+        if (e is TlsAlertException alert && alert.Description == NoApplicationProtocolAlert)
+            return true;
 
         if (e is Win32Exception win32 && win32.NativeErrorCode == SecENoApplicationProtocol)
             return true;

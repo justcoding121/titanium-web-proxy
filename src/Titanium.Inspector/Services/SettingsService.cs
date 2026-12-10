@@ -231,10 +231,10 @@ public sealed class InspectorSettings
     public bool EnableHttp3 { get; set; } = true;
 
     /// <summary>
-    /// Use the managed TLS and QUIC stacks. Off by default, so Inspector stays on the platform stacks.
-    /// FIPS mode and <c>TITANIUM_MANAGED_STACK=0</c> force the platform stacks even when this is true.
+    /// Use the managed TLS and QUIC stacks. On by default.
+    /// FIPS mode and <c>TITANIUM_MANAGED_STACK=0</c> (or <c>false</c>) force the platform stacks even when this is true.
     /// </summary>
-    public bool UseManagedStack { get; set; }
+    public bool UseManagedStack { get; set; } = true;
 
     /// <summary><c>Default</c>, <c>Tls12</c>, or <c>Legacy</c>. Outbound to servers only.</summary>
     public string OutboundTlsPreset { get; set; } = InspectorNetworkSettings.TlsDefault;

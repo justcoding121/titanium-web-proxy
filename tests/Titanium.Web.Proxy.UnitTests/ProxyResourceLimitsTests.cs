@@ -20,12 +20,33 @@ public class ProxyResourceLimitsTests
 
         Assert.IsTrue(limits.MaxHeaderLineBytes > 0);
         Assert.AreEqual(1000, limits.MaxConcurrentStreamsPerConnection);
+        Assert.AreEqual(4, limits.MaxOriginQuicConnectionsPerAuthority);
         Assert.IsTrue(limits.ConnectionPoolingEnabled);
         Assert.IsTrue(limits.MaxCachedConnectionsPerHost > 0);
         Assert.IsNull(limits.MaxConcurrentClients, "Admission cap is opt-in under the Balanced default.");
         Assert.IsNull(limits.MaxEncodedBodyBytes, "Body budget is opt-in under the Balanced default.");
         Assert.IsTrue(limits.MaxOpenHeaderBlockFrames > 0);
         Assert.IsTrue(limits.MaxOpenHeaderBlockDuration > TimeSpan.Zero);
+    }
+
+    [TestMethod]
+    public void WithMaxOriginQuicConnectionsPerAuthority_RejectsNonPositive_AndPreservesExplicitCap()
+    {
+        var limits = ProxyResourceLimits.Default.WithMaxOriginQuicConnectionsPerAuthority(1);
+        Assert.AreEqual(1, limits.MaxOriginQuicConnectionsPerAuthority);
+        Assert.IsTrue(limits.OriginQuicConnectionCapExplicit);
+        Assert.AreEqual(1, limits.WithMaxConcurrentStreamsPerConnection(32).MaxOriginQuicConnectionsPerAuthority);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            limits.WithMaxOriginQuicConnectionsPerAuthority(0));
+
+        var overlaid = ProxyResourceLimits.Default.WithMaxOriginQuicConnectionsPerAuthority(null, limits);
+        Assert.AreEqual(1, overlaid.MaxOriginQuicConnectionsPerAuthority);
+        Assert.IsTrue(overlaid.OriginQuicConnectionCapExplicit);
+
+        var unset = ProxyResourceLimits.Default.WithMaxOriginQuicConnectionsPerAuthority(null, ProxyResourceLimits.Default);
+        Assert.AreEqual(4, unset.MaxOriginQuicConnectionsPerAuthority);
+        Assert.IsFalse(unset.OriginQuicConnectionCapExplicit);
     }
 
     [TestMethod]

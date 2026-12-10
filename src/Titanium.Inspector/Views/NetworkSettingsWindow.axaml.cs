@@ -107,7 +107,7 @@ public partial class NetworkSettingsWindow : Window
 
     private bool StackChoiceForced() =>
         InterceptionService.FipsEnabled()
-        || string.Equals(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK"), "0", StringComparison.Ordinal);
+        || InterceptionService.ManagedStackKilledByEnvironment();
 
     private void LoadStackChoice(bool managed)
     {

@@ -40,7 +40,7 @@ public sealed class ManagedQuicTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         Assert.AreEqual("localhost", serverName);
@@ -82,7 +82,7 @@ public sealed class ManagedQuicTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         ManagedQuicStream first = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -120,7 +120,7 @@ public sealed class ManagedQuicTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
 
@@ -169,7 +169,7 @@ public sealed class ManagedQuicTests
         {
             RemoteEndPoint = listener.LocalEndPoint,
             MaxInboundBidirectionalStreams = 0,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -216,7 +216,7 @@ public sealed class ManagedQuicTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);

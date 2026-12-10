@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.Logging;
+using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
@@ -8,17 +9,35 @@ namespace Titanium.Web.Proxy;
 
 public partial class ProxyServer
 {
-    private bool _useManagedTlsStack;
+    private bool _useManagedTlsStack = true;
 
-    private bool _useManagedQuicStack;
+    private bool _useManagedQuicStack = true;
 
     private bool _allowManagedStackUnderFips;
 
+    private bool _useChromeFingerprintForManagedTls = ChromeFingerprintEnabled();
+
+    private LinuxTransportMode _linuxTransport = LinuxTransportMode.Auto;
+
+    private int _ioUringShards = 4;
+
+    private int _ioUringBuffers = 256;
+
+    private bool _ioUringShardsExplicit;
+
+    private bool _ioUringBuffersExplicit;
+
     private static int _fipsOverrideWarned;
+
+    private static int _fipsFallbackWarned;
 
     /// <summary>
     ///     Gets or sets whether handshakes use the managed TLS stack.
-    ///     The default is <see langword="false" />, so the proxy keeps <c>SslStream</c>.
+    ///     The default is <see langword="true" />. Set this to <see langword="false" /> before
+    ///     <see cref="Start" /> to keep <c>SslStream</c>. <c>TITANIUM_MANAGED_STACK</c> values
+    ///     <c>0</c> and <c>false</c> force that opt-out and win over <c>TWP_MANAGED_TLS=1</c>.
+    ///     While FIPS mode is on, <see cref="Start" /> falls back to the platform stack unless
+    ///     <see cref="AllowManagedStackUnderFips" /> or <c>TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1</c> is set.
     ///     Reading this after <see cref="Start" /> is allowed.
     ///     Assigning a different value after <see cref="Start" /> throws <see cref="System.InvalidOperationException" />.
     /// </summary>
@@ -30,7 +49,11 @@ public partial class ProxyServer
 
     /// <summary>
     ///     Gets or sets whether QUIC connections use the managed QUIC stack.
-    ///     The default is <see langword="false" />, so the proxy keeps <c>System.Net.Quic</c>.
+    ///     The default is <see langword="true" />. Set this to <see langword="false" /> before
+    ///     <see cref="Start" /> to keep <c>System.Net.Quic</c>. <c>TITANIUM_MANAGED_STACK</c> values
+    ///     <c>0</c> and <c>false</c> force that opt-out and win over <c>TWP_MANAGED_TLS=1</c>.
+    ///     While FIPS mode is on, <see cref="Start" /> falls back to the platform stack unless
+    ///     <see cref="AllowManagedStackUnderFips" /> or <c>TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1</c> is set.
     ///     Reading this after <see cref="Start" /> is allowed.
     ///     Assigning a different value after <see cref="Start" /> throws <see cref="System.InvalidOperationException" />.
     /// </summary>
@@ -52,12 +75,153 @@ public partial class ProxyServer
         set => AssignManagedStack(ref _allowManagedStackUnderFips, value, nameof(AllowManagedStackUnderFips));
     }
 
+    /// <summary>
+    ///     Gets or sets whether managed outbound TLS uses the captured browser ClientHello.
+    ///     The default is <see langword="true" /> unless <c>TITANIUM_TLS_FINGERPRINT=0</c>.
+    ///     Reading this after <see cref="Start" /> is allowed.
+    ///     Assigning a different value after <see cref="Start" /> throws <see cref="System.InvalidOperationException" />.
+    /// </summary>
+    public bool UseChromeFingerprintForManagedTls
+    {
+        get => _useChromeFingerprintForManagedTls;
+        set => AssignManagedStack(ref _useChromeFingerprintForManagedTls, value, nameof(UseChromeFingerprintForManagedTls));
+    }
+
+    /// <summary>
+    ///     Gets or sets the Linux socket transport for this proxy.
+    ///     The default is <see cref="LinuxTransportMode.Auto" />.
+    ///     Auto uses <c>io_uring</c> when <c>TITANIUM_IO_URING=1</c> and the probe accepts the kernel,
+    ///     the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>, and epoll otherwise.
+    ///     Other operating systems keep the socket stream.
+    ///     Reading this after <see cref="Start" /> is allowed.
+    ///     Assigning a different value after <see cref="Start" /> throws <see cref="InvalidOperationException" />.
+    /// </summary>
+    public LinuxTransportMode LinuxTransport
+    {
+        get => _linuxTransport;
+        set
+        {
+            if (ProxyRunning && value != _linuxTransport)
+            {
+                throw new InvalidOperationException(nameof(LinuxTransport) + " cannot be changed while the proxy is running.");
+            }
+
+            _linuxTransport = value;
+        }
+    }
+
+    /// <summary>
+    ///     Gets or sets the <c>io_uring</c> reactor count. The default is 4. Values outside 1 through 16 throw
+    ///     <see cref="ArgumentOutOfRangeException" />. Until this property is assigned,
+    ///     <c>TITANIUM_IO_URING_SHARDS</c> applies when it is in range.
+    ///     Reading this after <see cref="Start" /> is allowed.
+    ///     Assigning a different value after <see cref="Start" /> throws <see cref="InvalidOperationException" />.
+    /// </summary>
+    public int IoUringShards
+    {
+        get => _ioUringShards;
+        set
+        {
+            if (value is < 1 or > 16)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "IoUringShards must be from 1 through 16.");
+            }
+
+            if (ProxyRunning && value != _ioUringShards)
+            {
+                throw new InvalidOperationException(nameof(IoUringShards) + " cannot be changed while the proxy is running.");
+            }
+
+            _ioUringShards = value;
+            _ioUringShardsExplicit = true;
+        }
+    }
+
+    /// <summary>
+    ///     Gets or sets the <c>io_uring</c> buffer count. The default is 256. Values outside 8 through 4096 throw
+    ///     <see cref="ArgumentOutOfRangeException" />. Until this property is assigned,
+    ///     <c>TITANIUM_IO_URING_BUFFERS</c> applies when it is in range.
+    ///     Reading this after <see cref="Start" /> is allowed.
+    ///     Assigning a different value after <see cref="Start" /> throws <see cref="InvalidOperationException" />.
+    /// </summary>
+    public int IoUringBuffers
+    {
+        get => _ioUringBuffers;
+        set
+        {
+            if (value is < 8 or > 4096)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "IoUringBuffers must be from 8 through 4096.");
+            }
+
+            if (ProxyRunning && value != _ioUringBuffers)
+            {
+                throw new InvalidOperationException(nameof(IoUringBuffers) + " cannot be changed while the proxy is running.");
+            }
+
+            _ioUringBuffers = value;
+            _ioUringBuffersExplicit = true;
+        }
+    }
+
+    internal int EffectiveIoUringShards() =>
+        _ioUringShardsExplicit ? _ioUringShards : ResolveIoUringCount("TITANIUM_IO_URING_SHARDS", 1, 16, _ioUringShards);
+
+    internal int EffectiveIoUringBuffers() =>
+        _ioUringBuffersExplicit ? _ioUringBuffers : ResolveIoUringCount("TITANIUM_IO_URING_BUFFERS", 8, 4096, _ioUringBuffers);
+
+    /// <summary>
+    ///     True when managed QUIC on this proxy should open the Linux <c>io_uring</c> UDP transport.
+    /// </summary>
+    internal bool ResolveQuicUseIoUring()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return false;
+        }
+
+        return _linuxTransport switch
+        {
+            LinuxTransportMode.IoUring => true,
+            LinuxTransportMode.Epoll or LinuxTransportMode.NetworkStream => false,
+            _ => LinuxIoUringProbe.IsEnvRequested(),
+        };
+    }
+
+    private static int ResolveIoUringCount(string variable, int minimum, int maximum, int fallback)
+    {
+        if (int.TryParse(Environment.GetEnvironmentVariable(variable), out int parsed) && parsed >= minimum && parsed <= maximum)
+        {
+            return parsed;
+        }
+
+        return fallback;
+    }
+
+    internal static bool ChromeFingerprintEnabled() =>
+        !string.Equals(Environment.GetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT"), "0", StringComparison.Ordinal);
+
     private void ApplyManagedStackSuiteSwitch()
     {
         if (string.Equals(Environment.GetEnvironmentVariable("TWP_MANAGED_TLS"), "1", StringComparison.Ordinal))
         {
             _useManagedTlsStack = true;
             _useManagedQuicStack = true;
+        }
+    }
+
+    /// <summary>
+    ///     <c>TITANIUM_MANAGED_STACK</c> values <c>0</c> and <c>false</c> force the platform stacks.
+    ///     Applied after <see cref="ApplyManagedStackSuiteSwitch" /> so the kill switch wins.
+    /// </summary>
+    private void ApplyManagedStackKillSwitch()
+    {
+        var value = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        if (string.Equals(value, "0", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            _useManagedTlsStack = false;
+            _useManagedQuicStack = false;
         }
     }
 
@@ -90,8 +254,19 @@ public partial class ProxyServer
     internal TlsStream CreateManagedTlsStream(System.IO.Stream inner, bool leaveInnerStreamOpen) =>
         new(inner, leaveInnerStreamOpen, ManagedTlsOptions());
 
-    internal TlsStreamOptions? ManagedTlsOptions() =>
-        _allowManagedStackUnderFips ? new TlsStreamOptions { AllowManagedStackUnderFips = true } : null;
+    internal TlsStreamOptions? ManagedTlsOptions()
+    {
+        if (!_allowManagedStackUnderFips && !_useChromeFingerprintForManagedTls)
+        {
+            return null;
+        }
+
+        return new TlsStreamOptions
+        {
+            AllowManagedStackUnderFips = _allowManagedStackUnderFips,
+            FingerprintProfile = _useChromeFingerprintForManagedTls ? TlsFingerprintProfiles.Chrome : null,
+        };
+    }
 
     private void EnsureManagedStackAllowedUnderFips()
     {
@@ -99,7 +274,17 @@ public partial class ProxyServer
             _useManagedTlsStack || _useManagedQuicStack, _allowManagedStackUnderFips);
         if (refusal is not null)
         {
-            throw new System.NotSupportedException(refusal);
+            // Library and omitted-config callers fall back. A config file that explicitly requests
+            // the managed stacks under FIPS is still rejected by TwpConfigValidator.
+            _useManagedTlsStack = false;
+            _useManagedQuicStack = false;
+            if (System.Threading.Interlocked.Exchange(ref _fipsFallbackWarned, 1) == 0)
+            {
+                logger.LogWarning(
+                    "FIPS mode is on. The managed TLS and QUIC stacks fell back to the platform stacks. Set AllowManagedStackUnderFips or TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1 to keep the managed stacks on the FIPS-approved algorithm set.");
+            }
+
+            return;
         }
 
         if ((_useManagedTlsStack || _useManagedQuicStack) && FipsEnvironment.IsEnabled()

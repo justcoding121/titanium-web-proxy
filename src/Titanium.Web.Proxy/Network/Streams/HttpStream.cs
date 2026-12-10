@@ -104,10 +104,10 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     {
         this.server = server;
 
-        if (baseStream is NetworkStream or SslStream or TlsStream)
+        if (baseStream is NetworkStream or SslStream or TlsStream or ISyscallTransport)
             IsNetworkStream = true;
 
-        SupportsBodyWriteHook = baseStream is NetworkStream or SslStream or TlsStream;
+        SupportsBodyWriteHook = baseStream is NetworkStream or SslStream or TlsStream or ISyscallTransport;
 
         BaseStream = baseStream;
         this.leaveOpen = leaveOpen;

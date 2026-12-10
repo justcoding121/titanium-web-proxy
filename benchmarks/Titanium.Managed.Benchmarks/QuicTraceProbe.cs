@@ -81,6 +81,19 @@ internal static class QuicTraceProbe
         Analyze(events, count, timeline);
     }
 
+    private static int FirstTag(TraceEvent[] events, int count, Kind kind)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (events[i].Kind == kind)
+            {
+                return events[i].Tag;
+            }
+        }
+
+        return -1;
+    }
+
     private static void Analyze(TraceEvent[] events, int count, bool timeline)
     {
         Array.Sort(events, 0, count, Comparer<TraceEvent>.Create((a, b) => a.Timestamp.CompareTo(b.Timestamp)));
@@ -99,9 +112,39 @@ internal static class QuicTraceProbe
             }
         }
 
+        // A bulk handoff completes the read without the ReadReturn site. The server port is the other end of a wake.
+        if (serverPort == 0 && clientPort != 0)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if ((events[i].Kind == Kind.RecvWake || events[i].Kind == Kind.SendBegin) && events[i].Tag != clientPort && events[i].Tag != 0)
+                {
+                    serverPort = events[i].Tag;
+                    break;
+                }
+            }
+        }
+
         if (clientPort == 0 || serverPort == 0)
         {
-            Console.WriteLine("quic-trace: no write or read was recorded.");
+            var counts = new int[22];
+            for (int i = 0; i < count; i++)
+            {
+                int kind = (int)events[i].Kind;
+                if ((uint)kind < (uint)counts.Length)
+                {
+                    counts[kind]++;
+                }
+            }
+
+            Console.WriteLine(
+                "quic-trace: no write or read was recorded."
+                + " write-begin=" + counts[(int)Kind.WriteBegin]
+                + " read-return=" + counts[(int)Kind.ReadReturn]
+                + " recv-wake=" + counts[(int)Kind.RecvWake]
+                + " send-begin=" + counts[(int)Kind.SendBegin]
+                + " first-write-tag=" + FirstTag(events, count, Kind.WriteBegin)
+                + " first-read-tag=" + FirstTag(events, count, Kind.ReadReturn));
             return;
         }
 

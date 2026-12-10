@@ -24,6 +24,7 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     private int _disposalScheduled;
     private int _firstUseClaimed;
     private int _inFlightStreams;
+    private int _creditExhausted;
     private long lastResponseTicks;
     private Func<long>? clock;
     private Http3OriginClientSession? _http3ClientSession;
@@ -187,18 +188,68 @@ internal sealed class QuicServerConnection : IAsyncDisposable
         System.Threading.CancellationToken cancellationToken)
     {
         LastAccess = DateTime.UtcNow;
-        if (_managed is not null)
+        try
         {
-            ManagedQuicStream stream = await _managed.OpenOutboundStreamAsync(
-                QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
-            return new Http3QuicStream(stream);
-        }
+            if (_managed is not null)
+            {
+                ManagedQuicStream stream = await _managed.OpenOutboundStreamAsync(
+                    QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+                return new Http3QuicStream(stream);
+            }
 
-        if (Connection is null)
-            throw new InvalidOperationException("Detached QuicServerConnection cannot open streams.");
-        QuicStream streamPlatform = await Connection.OpenOutboundStreamAsync(
-            QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
-        return new Http3QuicStream(streamPlatform);
+            if (Connection is null)
+                throw new InvalidOperationException("Detached QuicServerConnection cannot open streams.");
+            QuicStream streamPlatform = await Connection.OpenOutboundStreamAsync(
+                QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+            return new Http3QuicStream(streamPlatform);
+        }
+        catch (QuicException ex) when (IsPeerStreamCreditFailure(ex))
+        {
+            NotePeerStreamCreditExhausted();
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     Test hook. When set, <see cref="ApproachesPeerStreamLimit" /> follows this remaining
+    ///     bidirectional credit instead of the live connection.
+    /// </summary>
+    internal int? TestPeerBidiCreditRemaining { get; set; }
+
+    /// <summary>
+    ///     The peer cannot grant another bidirectional stream, or this connection was told that
+    ///     <see cref="OpenRequestStreamAsync" /> failed for that reason.
+    /// </summary>
+    internal bool ApproachesPeerStreamLimit
+    {
+        get
+        {
+            if (TestPeerBidiCreditRemaining is int test)
+                return test <= 1;
+
+            if (_managed is not null)
+            {
+                var remaining = _managed.ClientBidirectionalCreditRemaining();
+                if (remaining is > 1)
+                {
+                    Volatile.Write(ref _creditExhausted, 0);
+                    return false;
+                }
+
+                if (remaining is <= 1)
+                    return true;
+            }
+
+            return Volatile.Read(ref _creditExhausted) != 0;
+        }
+    }
+
+    internal void NotePeerStreamCreditExhausted() => Volatile.Write(ref _creditExhausted, 1);
+
+    internal static bool IsPeerStreamCreditFailure(Exception exception)
+    {
+        return exception is QuicException quic
+               && quic.Message.Contains("stream limit", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

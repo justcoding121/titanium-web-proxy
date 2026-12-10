@@ -1712,6 +1712,16 @@
         "ignoreServerCertificateErrors": {
           "type": "boolean"
         },
+        "ioUringBuffers": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 4096
+        },
+        "ioUringShards": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
         "limits": {
           "type": "object",
           "additionalProperties": false,
@@ -1785,6 +1795,9 @@
             "maxOriginHttp2ConnectionsPerAuthority": {
               "type": "integer"
             },
+            "maxOriginQuicConnectionsPerAuthority": {
+              "type": "integer"
+            },
             "maxPeerInitiatedIncompleteStreamResets": {
               "type": "integer"
             },
@@ -1804,6 +1817,15 @@
               "type": "integer"
             }
           }
+        },
+        "linuxTransport": {
+          "type": "string",
+          "enum": [
+            "Auto",
+            "Epoll",
+            "IoUring",
+            "NetworkStream"
+          ]
         },
         "localZone": {
           "type": "string"

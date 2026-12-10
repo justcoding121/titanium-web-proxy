@@ -162,7 +162,8 @@ internal static class EngineCapabilities
 {
     internal static bool Cipher(ushort value)
     {
-        return value is 0x1301 or 0x1302 or 0x1303;
+        return value is 0x1301 or 0x1302 or 0x1303
+            or 0xC02B or 0xC02F or 0xC02C or 0xC030 or 0xCCA9 or 0xCCA8;
     }
 
     internal static bool Group(ushort value)
@@ -172,12 +173,17 @@ internal static class EngineCapabilities
 
     internal static bool Version(ushort value)
     {
-        return value == 0x0304;
+        return value is 0x0304 or 0x0303;
     }
 
     internal static bool Extension(ushort value)
     {
-        return value is 0 or 10 or 13 or 16 or 21 or 27 or 41 or 43 or 45 or 51;
+        return value is 0 or 10 or 11 or 13 or 16 or 21 or 23 or 27 or 35 or 41 or 43 or 45 or 51 or 0xFF01;
+    }
+
+    internal static bool Signature(ushort value)
+    {
+        return value is 0x0403 or 0x0503 or 0x0603 or 0x0804 or 0x0805 or 0x0806 or 0x0401 or 0x0501 or 0x0601;
     }
 }
 
@@ -198,6 +204,11 @@ internal static class TemplateGuard
         foreach (AdvertisedCode version in template.Versions)
         {
             Reject(version.Implemented && (version.Grease || !EngineCapabilities.Version(version.Value)), "version", version.Value);
+        }
+
+        foreach (AdvertisedCode scheme in template.SignatureAlgorithms)
+        {
+            Reject(scheme.Implemented && (scheme.Grease || !EngineCapabilities.Signature(scheme.Value)), "signature", scheme.Value);
         }
 
         foreach (ExtensionSpec extension in template.Extensions)

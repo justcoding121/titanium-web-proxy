@@ -203,6 +203,7 @@ public partial class ProxyServer
             listenerOptions,
             (connection, clientHello, callbackToken) =>
                 GetManagedQuicServerConnectionOptionsAsync(endPoint, connection, clientHello, callbackToken));
+        managed.UseIoUring = ResolveQuicUseIoUring();
         if (endPoint.HandshakeTimeout > TimeSpan.Zero)
         {
             managed.HandshakeTimeout = endPoint.HandshakeTimeout;

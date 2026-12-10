@@ -46,7 +46,7 @@ public sealed class QuicMultiplexedWindowTests
             new ManagedQuicClientConnectionOptions
             {
                 RemoteEndPoint = listener.LocalEndPoint,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
             }, cancel.Token);
         await using ManagedQuicConnection server = await listener.AcceptConnectionAsync(cancel.Token);
 

@@ -249,6 +249,321 @@ internal static class HandshakeMessages
         return true;
     }
 
+    /// <summary>
+    /// TLS 1.2 ServerHello. The extensions vector may be omitted. Known extensions use the TLS 1.2 allow-list,
+    /// so a TLS 1.3 ServerHello that carries <c>key_share</c> does not parse here.
+    /// </summary>
+    internal static bool TryReadServerHelloV12(ReadOnlySpan<byte> message, out ServerHelloView view, out HandshakeAlert alert)
+    {
+        view = default;
+        if (!TryBody(message, HandshakeType.ServerHello, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        TlsReader reader = new(body);
+        if (!reader.TryReadUInt16(out ushort version) ||
+            !reader.TryReadBytes(32, out ReadOnlySpan<byte> random) ||
+            !reader.TryReadVector8(out ReadOnlySpan<byte> sessionId) ||
+            !reader.TryReadUInt16(out ushort cipher) ||
+            !reader.TryReadUInt8(out byte compression))
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        if (sessionId.Length > 32 || compression != 0)
+        {
+            alert = HandshakeAlert.IllegalParameter;
+            return false;
+        }
+
+        ReadOnlySpan<byte> extensions = default;
+        if (reader.Remaining > 0)
+        {
+            if (!reader.TryReadVector16(out extensions) || reader.Remaining != 0)
+            {
+                alert = HandshakeAlert.DecodeError;
+                return false;
+            }
+
+            if (!ExtensionRules.TryValidate(HandshakeMessageKind.ServerHelloTls12, extensions, out alert))
+            {
+                return false;
+            }
+        }
+
+        view = new ServerHelloView(version, random, sessionId, cipher, compression, extensions, helloRetryRequest: false);
+        return true;
+    }
+
+    internal static bool TryReadCertificateV12(ReadOnlySpan<byte> message, out ReadOnlySpan<byte> certificateList, out HandshakeAlert alert)
+    {
+        certificateList = default;
+        if (!TryBody(message, HandshakeType.Certificate, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        TlsReader reader = new(body);
+        if (!reader.TryReadVector24(out certificateList) || reader.Remaining != 0)
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        TlsReader certificates = new(certificateList);
+        int count = 0;
+        while (certificates.Remaining > 0)
+        {
+            count++;
+            if (count > MaxCertificateEntries || !certificates.TryReadVector24(out ReadOnlySpan<byte> encoded) || encoded.IsEmpty)
+            {
+                alert = HandshakeAlert.DecodeError;
+                certificateList = default;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static bool TryWriteCertificateV12(Span<byte> destination, ReadOnlySpan<byte> certificateList, out int written)
+    {
+        written = 0;
+        TlsWriter writer = TlsWriter.Over(destination);
+        if (!writer.TryWriteUInt8((byte)HandshakeType.Certificate) || !writer.TryReserveLength(3, out int lengthAt))
+        {
+            return false;
+        }
+
+        if (!writer.TryWriteVector24(certificateList) || !writer.TryPatchLength(lengthAt, 3))
+        {
+            return false;
+        }
+
+        written = writer.Written;
+        return true;
+    }
+
+    internal static bool TryReadServerKeyExchangeEcdhe(
+        ReadOnlySpan<byte> message,
+        out ushort namedCurve,
+        out ReadOnlySpan<byte> point,
+        out ushort scheme,
+        out ReadOnlySpan<byte> signature,
+        out ReadOnlySpan<byte> parameters,
+        out HandshakeAlert alert)
+    {
+        namedCurve = 0;
+        point = default;
+        scheme = 0;
+        signature = default;
+        parameters = default;
+        if (!TryBody(message, HandshakeType.ServerKeyExchange, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        TlsReader reader = new(body);
+        if (!reader.TryReadUInt8(out byte curveType))
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        if (curveType != 3)
+        {
+            alert = HandshakeAlert.IllegalParameter;
+            return false;
+        }
+
+        if (!reader.TryReadUInt16(out namedCurve) || !reader.TryReadVector8(out point) || point.IsEmpty)
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        int parameterLength = 1 + 2 + 1 + point.Length;
+        parameters = body[..parameterLength];
+        if (!reader.TryReadUInt16(out scheme) || !reader.TryReadVector16(out signature) || reader.Remaining != 0)
+        {
+            alert = HandshakeAlert.DecodeError;
+            parameters = default;
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static bool TryWriteServerKeyExchangeEcdhe(
+        Span<byte> destination,
+        ushort namedCurve,
+        ReadOnlySpan<byte> point,
+        ushort scheme,
+        ReadOnlySpan<byte> signature,
+        out int written)
+    {
+        written = 0;
+        if (point.IsEmpty || point.Length > 255)
+        {
+            return false;
+        }
+
+        TlsWriter writer = TlsWriter.Over(destination);
+        if (!writer.TryWriteUInt8((byte)HandshakeType.ServerKeyExchange) || !writer.TryReserveLength(3, out int lengthAt))
+        {
+            return false;
+        }
+
+        if (!writer.TryWriteUInt8(3) ||
+            !writer.TryWriteUInt16(namedCurve) ||
+            !writer.TryWriteVector8(point) ||
+            !writer.TryWriteUInt16(scheme) ||
+            !writer.TryWriteVector16(signature) ||
+            !writer.TryPatchLength(lengthAt, 3))
+        {
+            return false;
+        }
+
+        written = writer.Written;
+        return true;
+    }
+
+    internal static bool TryReadClientKeyExchangeEcdhe(ReadOnlySpan<byte> message, out ReadOnlySpan<byte> point, out HandshakeAlert alert)
+    {
+        point = default;
+        if (!TryBody(message, HandshakeType.ClientKeyExchange, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        TlsReader reader = new(body);
+        if (!reader.TryReadVector8(out point) || reader.Remaining != 0 || point.IsEmpty)
+        {
+            alert = HandshakeAlert.DecodeError;
+            point = default;
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static bool TryWriteClientKeyExchangeEcdhe(Span<byte> destination, ReadOnlySpan<byte> point, out int written)
+    {
+        written = 0;
+        if (point.IsEmpty || point.Length > 255)
+        {
+            return false;
+        }
+
+        TlsWriter writer = TlsWriter.Over(destination);
+        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientKeyExchange) || !writer.TryReserveLength(3, out int lengthAt))
+        {
+            return false;
+        }
+
+        if (!writer.TryWriteVector8(point) || !writer.TryPatchLength(lengthAt, 3))
+        {
+            return false;
+        }
+
+        written = writer.Written;
+        return true;
+    }
+
+    internal static bool TryReadServerHelloDone(ReadOnlySpan<byte> message, out HandshakeAlert alert)
+    {
+        if (!TryBody(message, HandshakeType.ServerHelloDone, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        if (!body.IsEmpty)
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static bool TryWriteServerHelloDone(Span<byte> destination, out int written)
+    {
+        written = 0;
+        if (destination.Length < 4)
+        {
+            return false;
+        }
+
+        destination[0] = (byte)HandshakeType.ServerHelloDone;
+        destination[1] = 0;
+        destination[2] = 0;
+        destination[3] = 0;
+        written = 4;
+        return true;
+    }
+
+    internal static bool TryReadFinishedV12(ReadOnlySpan<byte> message, out ReadOnlySpan<byte> verifyData, out HandshakeAlert alert)
+    {
+        verifyData = default;
+        if (!TryBody(message, HandshakeType.Finished, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        if (body.Length != 12)
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        verifyData = body;
+        return true;
+    }
+
+    internal static bool TryWriteFinishedV12(Span<byte> destination, ReadOnlySpan<byte> verifyData, out int written)
+    {
+        written = 0;
+        if (verifyData.Length != 12)
+        {
+            return false;
+        }
+
+        TlsWriter writer = TlsWriter.Over(destination);
+        if (!writer.TryWriteUInt8((byte)HandshakeType.Finished) || !writer.TryReserveLength(3, out int lengthAt))
+        {
+            return false;
+        }
+
+        if (!writer.TryWrite(verifyData) || !writer.TryPatchLength(lengthAt, 3))
+        {
+            return false;
+        }
+
+        written = writer.Written;
+        return true;
+    }
+
+    internal static bool TryReadNewSessionTicketV12(ReadOnlySpan<byte> message, out uint lifetimeHint, out ReadOnlySpan<byte> ticket, out HandshakeAlert alert)
+    {
+        lifetimeHint = 0;
+        ticket = default;
+        if (!TryBody(message, HandshakeType.NewSessionTicket, out ReadOnlySpan<byte> body, out alert))
+        {
+            return false;
+        }
+
+        TlsReader reader = new(body);
+        if (!reader.TryReadUInt32(out lifetimeHint) || !reader.TryReadVector16(out ticket) || reader.Remaining != 0)
+        {
+            alert = HandshakeAlert.DecodeError;
+            return false;
+        }
+
+        return true;
+    }
+
     internal static bool TryReadEncryptedExtensions(ReadOnlySpan<byte> message, out ReadOnlySpan<byte> extensions, out HandshakeAlert alert)
     {
         extensions = default;

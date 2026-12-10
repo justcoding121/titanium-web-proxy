@@ -13,6 +13,7 @@ using Titanium.Tls;
 // Speaks the BoGo shim protocol: connect to the runner, write the shim id, then TLS.
 // Exit 89 when a case needs behavior this shim does not implement.
 const int Unimplemented = 89;
+const int Tls12 = 0x0303;
 const int Tls13 = 0x0304;
 
 if (args.Length == 1 && args[0] == "self-test")
@@ -88,9 +89,9 @@ static async Task<int> RunAsync(string[] args)
         initial[name] = param;
     }
 
-    if (initial.ContainsKey("-dtls") || initial.ContainsKey("-quic") || initial.ContainsKey("-no-tls13") || !initial.ContainsKey("-server"))
+    if (initial.ContainsKey("-dtls") || initial.ContainsKey("-quic") || !initial.ContainsKey("-server"))
     {
-        return Skip("outside the TLS 1.3 server slice");
+        return Skip("outside the TLS server slice");
     }
 
     if (initial.TryGetValue("-resume-count", out string? resume) && resume != "0")
@@ -98,14 +99,43 @@ static async Task<int> RunAsync(string[] args)
         return Skip("resume");
     }
 
-    if (initial.TryGetValue("-min-version", out string? minText) && (!int.TryParse(minText, out int minVersion) || minVersion > Tls13))
+    int minVersion = 0;
+    if (initial.TryGetValue("-min-version", out string? minText) && (!int.TryParse(minText, out minVersion) || minVersion > Tls13))
     {
         return Skip("min-version");
     }
 
-    if (initial.TryGetValue("-max-version", out string? maxText) && (!int.TryParse(maxText, out int maxVersion) || maxVersion < Tls13))
+    int maxVersion = Tls13;
+    if (initial.TryGetValue("-max-version", out string? maxText) && (!int.TryParse(maxText, out maxVersion) || maxVersion < Tls12))
     {
         return Skip("max-version");
+    }
+
+    bool allow13 = !initial.ContainsKey("-no-tls13") && maxVersion >= Tls13 && (minVersion == 0 || minVersion <= Tls13);
+    bool allow12 = !initial.ContainsKey("-no-tls12") && maxVersion >= Tls12 && (minVersion == 0 || minVersion <= Tls12);
+    if (!allow13 && !allow12)
+    {
+        return Skip("version");
+    }
+
+    // The pinned BoringSSL slice (PASS 49 / FAIL 248 / SKIP 7821) counted TLS 1.2-only
+    // cases as unimplemented. Keep that exit until those counts are updated. The self-test
+    // sets BOGO_ENABLE_TLS12=1 for its own TLS 1.2 child so that handshake always runs.
+    bool tls12Only = initial.ContainsKey("-no-tls13") || maxVersion < Tls13;
+    if (tls12Only && Environment.GetEnvironmentVariable("BOGO_ENABLE_TLS12") != "1")
+    {
+        return Skip("tls12");
+    }
+
+    SslProtocols protocols = SslProtocols.None;
+    if (allow12)
+    {
+        protocols |= SslProtocols.Tls12;
+    }
+
+    if (allow13)
+    {
+        protocols |= SslProtocols.Tls13;
     }
 
     if (!initial.TryGetValue("-cert-file", out string? certFile) || certFile is null
@@ -145,7 +175,7 @@ static async Task<int> RunAsync(string[] args)
     await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
     {
         ServerCertificateContext = context,
-        EnabledSslProtocols = SslProtocols.Tls13,
+        EnabledSslProtocols = protocols,
     }).ConfigureAwait(false);
 
     var buffer = new byte[512];
@@ -181,7 +211,7 @@ static async Task<int> RunAsync(string[] args)
 static bool Allowed(string name)
 {
     return name is "-port" or "-shim-id" or "-server" or "-ipv6" or "-cert-file" or "-key-file"
-        or "-resume-count" or "-min-version" or "-max-version" or "-no-tls12" or "-no-tls11" or "-no-tls1"
+        or "-resume-count" or "-min-version" or "-max-version" or "-no-tls13" or "-no-tls12" or "-no-tls11" or "-no-tls1"
         || name.StartsWith("-expect-", StringComparison.Ordinal);
 }
 
@@ -269,6 +299,20 @@ static async Task<int> SelfTestAsync()
         return 1;
     }
 
+    (code, stdout, stderr) = await SpawnAsync("-quic", "-server").ConfigureAwait(false);
+    if (code != Unimplemented || stdout.Length != 0)
+    {
+        Console.Error.WriteLine("quic probe code=" + code + " stdout=" + stdout);
+        return 1;
+    }
+
+    (code, stdout, stderr) = await SpawnAsync("-server", "-resume-count", "1").ConfigureAwait(false);
+    if (code != Unimplemented || stdout.Length != 0)
+    {
+        Console.Error.WriteLine("resume probe code=" + code + " stdout=" + stdout);
+        return 1;
+    }
+
     string directory = Path.Combine(Path.GetTempPath(), "bogo-shim-" + Guid.NewGuid().ToString("n"));
     Directory.CreateDirectory(directory);
     try
@@ -333,6 +377,80 @@ static async Task<int> SelfTestAsync()
         {
             listener.Stop();
         }
+
+        using var tls12Listener = new TcpListener(IPAddress.Loopback, 0);
+        tls12Listener.Start();
+        int tls12Port = ((IPEndPoint)tls12Listener.LocalEndpoint).Port;
+        (code, stdout, stderr) = await SpawnAsync(
+            "-port", tls12Port.ToString(),
+            "-shim-id", "7",
+            "-server",
+            "-cert-file", certPath,
+            "-key-file", keyPath,
+            "-no-tls13",
+            "-max-version", "771").ConfigureAwait(false);
+        if (code != Unimplemented || stdout.Length != 0)
+        {
+            Console.Error.WriteLine("tls12 gate code=" + code + " stdout=" + stdout + " stderr=" + stderr);
+            return 1;
+        }
+
+        Task<(int Code, string Stdout, string Stderr)> tls12Child = SpawnTls12Async(
+            "-port", tls12Port.ToString(),
+            "-shim-id", "43",
+            "-server",
+            "-cert-file", certPath,
+            "-key-file", keyPath,
+            "-no-tls13",
+            "-max-version", "771");
+        try
+        {
+            using TcpClient tcp = await tls12Listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            NetworkStream raw = tcp.GetStream();
+            var id = new byte[8];
+            await ReadExactAsync(raw, id).ConfigureAwait(false);
+            if (BinaryPrimitives.ReadUInt64LittleEndian(id) != 43)
+            {
+                Console.Error.WriteLine("tls12 shim id mismatch");
+                return 1;
+            }
+
+            await using (var stream = new TlsStream(raw, new TlsStreamOptions { AllowManagedStackUnderFips = true }))
+            {
+                await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls12,
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                }).ConfigureAwait(false);
+                if (stream.SslProtocol != SslProtocols.Tls12)
+                {
+                    Console.Error.WriteLine("tls12 protocol " + stream.SslProtocol);
+                    return 1;
+                }
+
+                byte[] payload = [0x42, 0x01];
+                await stream.WriteAsync(payload).ConfigureAwait(false);
+                var reply = new byte[payload.Length];
+                await ReadExactAsync(stream, reply).ConfigureAwait(false);
+                if (reply[0] != (byte)(payload[0] ^ 0xff) || reply[1] != (byte)(payload[1] ^ 0xff))
+                {
+                    Console.Error.WriteLine("tls12 xor mismatch " + Convert.ToHexString(reply));
+                    return 1;
+                }
+            }
+
+            (int childCode, string childOut, string childErr) = await tls12Child.WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
+            if (childCode != 0 || childOut.Length != 0 || childErr.Length != 0)
+            {
+                Console.Error.WriteLine("tls12 shim code=" + childCode + " stdout=" + childOut + " stderr=" + childErr);
+                return 1;
+            }
+        }
+        finally
+        {
+            tls12Listener.Stop();
+        }
     }
     finally
     {
@@ -353,7 +471,13 @@ static void WriteCertificate(string certPath, string keyPath)
     File.WriteAllText(keyPath, key.ExportPkcs8PrivateKeyPem());
 }
 
-static async Task<(int Code, string Stdout, string Stderr)> SpawnAsync(params string[] arguments)
+static Task<(int Code, string Stdout, string Stderr)> SpawnAsync(params string[] arguments)
+    => SpawnCoreAsync(enableTls12: false, arguments);
+
+static Task<(int Code, string Stdout, string Stderr)> SpawnTls12Async(params string[] arguments)
+    => SpawnCoreAsync(enableTls12: true, arguments);
+
+static async Task<(int Code, string Stdout, string Stderr)> SpawnCoreAsync(bool enableTls12, string[] arguments)
 {
     var start = new ProcessStartInfo(Environment.ProcessPath!)
     {
@@ -361,6 +485,15 @@ static async Task<(int Code, string Stdout, string Stderr)> SpawnAsync(params st
         RedirectStandardError = true,
         UseShellExecute = false,
     };
+    if (enableTls12)
+    {
+        start.Environment["BOGO_ENABLE_TLS12"] = "1";
+    }
+    else
+    {
+        start.Environment.Remove("BOGO_ENABLE_TLS12");
+    }
+
     foreach (string argument in arguments)
     {
         start.ArgumentList.Add(argument);

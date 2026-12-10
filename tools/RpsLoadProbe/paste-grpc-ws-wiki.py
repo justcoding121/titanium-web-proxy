@@ -153,6 +153,31 @@ def _effective_cpus(stats: dict[str, float], fallback: int) -> int:
 
 
 MEDAL = "\U0001F947"
+# Optional spotcheck map. None keeps every table on the managed columns only.
+PLATFORM_RATIOS: Optional[dict] = None
+_OS_ALIASES = {
+    "windows": ("windows", "windows-latest"),
+    "linux": ("linux", "ubuntu-26.04"),
+    "macos": ("macos", "macos-15"),
+}
+
+
+def format_platform_ratio(os_key: str, arm: Optional[str]) -> str:
+    if not arm or PLATFORM_RATIOS is None:
+        return "—"
+    node = None
+    for name in _OS_ALIASES.get(os_key, (os_key,)):
+        if name in PLATFORM_RATIOS:
+            node = PLATFORM_RATIOS[name]
+            break
+    if not isinstance(node, dict) or arm not in node or node[arm] is None:
+        return "—"
+    value = node[arm]
+    if isinstance(value, dict):
+        value = value.get("ratio")
+    if value is None:
+        return "—"
+    return f"{float(value):.2f}"
 
 
 def cell(
@@ -242,6 +267,9 @@ def render_table(
         )
     header = "| OS | " + " | ".join(products) + " |"
     rule = "|---|" + "|".join(["---:"] * len(products)) + "|"
+    if PLATFORM_RATIOS is not None:
+        header = header + " Platform/Managed |"
+        rule = rule + "---:|"
     lines: list[str] = []
     if include_heading:
         lines.extend([f"### {title}", ""])
@@ -272,6 +300,8 @@ def render_table(
                     medal=(winner == product),
                     cpus=3 if os_key == "macos" else 4,
                 ))
+        if PLATFORM_RATIOS is not None:
+            cells.append(format_platform_ratio(os_key, arms.get("Titanium")))
         lines.append("| " + " | ".join([os_label, *cells]) + " |")
     return "\n".join(lines)
 
@@ -356,8 +386,17 @@ def main() -> None:
     ap.add_argument("--apply", action="store_true", help="Write tables into wiki/Performance.md")
     ap.add_argument("--wiki", type=Path, default=Path("wiki/Performance.md"))
     ap.add_argument("--head-sha", default="e781b009")
+    ap.add_argument(
+        "--platform-spotcheck",
+        default="",
+        help="JSON of Platform/Managed ratios. Omit to leave tables unchanged.",
+    )
     ap.add_argument("--primary-run-id", default="", help="Actions run id for intro Source links")
     args = ap.parse_args()
+    global PLATFORM_RATIOS
+    if args.platform_spotcheck:
+        import json
+        PLATFORM_RATIOS = json.loads(Path(args.platform_spotcheck).read_text(encoding="utf-8"))
 
     def roots(ids: list[str]) -> list[Path]:
         out = []

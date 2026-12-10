@@ -121,7 +121,7 @@ public sealed class QuicStreamFinTests
         await using ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
-            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
         }, cancel.Token);
         await using ManagedQuicConnection server = await accepted;
 

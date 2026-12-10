@@ -1,5 +1,6 @@
 using System;
 using System.Net.Security;
+using System.Threading;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -85,6 +86,12 @@ internal sealed partial class TlsEngine
 
     private void HandleServer(HandshakeType type, int bodyLength, TlsOutput output)
     {
+        if (_tls12Handshake && type != HandshakeType.ClientHello)
+        {
+            HandleTls12Server(type, bodyLength, output);
+            return;
+        }
+
         if (type == HandshakeType.ClientHello)
         {
             OnClientHello(bodyLength, output);
@@ -168,7 +175,25 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!OffersVersion(hello.Extensions, 0x0304))
+        _clientOfferedProtocols = DescribeOfferedProtocols(hello);
+        if (DatagramTransport)
+        {
+            if (!OffersVersion(hello.Extensions, 0x0304))
+            {
+                Fail(output, AlertProtocolVersion);
+                return;
+            }
+        }
+        else if (OffersTls13 && OffersVersion(hello.Extensions, 0x0304))
+        {
+            _negotiatedVersion = 0x0304;
+        }
+        else if (OffersTls12 && ClientHelloOffersTls12(hello))
+        {
+            _tls12Handshake = true;
+            _negotiatedVersion = 0x0303;
+        }
+        else
         {
             Fail(output, AlertProtocolVersion);
             return;
@@ -213,6 +238,13 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        if (_tls12Handshake)
+        {
+            SendTls12ServerFlight(hello, output);
+            return;
+        }
+
+        _negotiatedVersion = 0x0304;
         if (!RequireGroups(hello.Extensions, output))
         {
             return;
@@ -450,7 +482,7 @@ internal sealed partial class TlsEngine
 
         if (certificate.CertificateList.IsEmpty)
         {
-            if (_selection?.RequireClientCertificate == true)
+            if (!MissingClientCertificateAllowed())
             {
                 Fail(output, 116);
                 return;
@@ -461,7 +493,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        TlsCertificateCheck check = TlsChainValidator.Evaluate(certificate.CertificateList, targetHost: null, _selection?.ClientTrustAnchors, serverCertificate: false);
+        TlsCertificateCheck check = TlsChainValidator.Evaluate(certificate.CertificateList, targetHost: null, _selection?.ClientTrustAnchors, serverCertificate: false, RevocationMode);
         if (!TryCopyClientLeaf(certificate.CertificateList))
         {
             check.Dispose();
@@ -490,6 +522,26 @@ internal sealed partial class TlsEngine
         State = TlsEngineState.WaitClientCertificateVerify;
     }
 
+    private bool MissingClientCertificateAllowed()
+    {
+        // SslStream asks the validation callback before treating a missing certificate as fatal.
+        // Allow mode supplies a callback that accepts null; Require mode does not.
+        RemoteCertificateValidationCallback? callback = _selection?.ClientCertificateCallback;
+        if (callback is not null)
+        {
+            try
+            {
+                return callback(null!, null!, null, SslPolicyErrors.RemoteCertificateNotAvailable);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        return _selection?.RequireClientCertificate != true;
+    }
+
     private void OnClientCertificateVerify(int bodyLength, TlsOutput output)
     {
         byte[] message = Message(HandshakeType.CertificateVerify, bodyLength);
@@ -499,7 +551,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (scheme != 0x0403 || _clientLeaf is null)
+        if (_clientLeaf is null || scheme is not (0x0403 or 0x0804))
         {
             Fail(output, 47);
             return;
@@ -1557,10 +1609,10 @@ internal sealed partial class TlsEngine
     {
         return
         [
-            13, 0, 0, 11,
+            13, 0, 0, 13,
             0,
-            0, 8,
-            0, 13, 0, 4, 0, 2, 4, 3,
+            0, 10,
+            0, 13, 0, 6, 0, 4, 4, 3, 8, 4,
         ];
     }
 
@@ -1786,110 +1838,102 @@ internal sealed partial class TlsEngine
 
 internal static class CertificateKeys
 {
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, ECDsa> EcdsaKeys = new();
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, RSA> RsaKeys = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<ECDsa>> EcdsaKeys = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, KeyLease<RSA>> RsaKeys = new();
 
     internal static ECDsa? Ecdsa(X509Certificate2 certificate)
     {
-        if (EcdsaKeys.TryGetValue(certificate, out ECDsa? cached))
-        {
-            return cached;
-        }
-
-        ECDsa? key = certificate.GetECDsaPrivateKey();
-        if (key is null)
-        {
-            return null;
-        }
-
-        key = InProcessCopy(key);
-        EcdsaKeys.Add(certificate, key);
-        return key;
+        return EcdsaKeys.GetValue(certificate, CreateEcdsa).Lease();
     }
 
     internal static RSA? Rsa(X509Certificate2 certificate)
     {
-        if (RsaKeys.TryGetValue(certificate, out RSA? cached))
+        return RsaKeys.GetValue(certificate, CreateRsa).Lease();
+    }
+
+    // A certificate private key is a provider handle, and one handle cannot sign on two threads.
+    // On macOS that handle is a keychain item (about 5.8 ms for P-256 and 18 ms for RSA 2048).
+    // On Windows it is an NCrypt key. An exportable key is imported once per thread as key material
+    // the process holds. A key that cannot be exported stays on its original handle.
+    private static KeyLease<ECDsa> CreateEcdsa(X509Certificate2 certificate)
+    {
+        ECDsa? key = certificate.GetECDsaPrivateKey();
+        if (key is null)
         {
-            return cached;
+            return KeyLease<ECDsa>.None;
         }
 
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
+        {
+            return KeyLease<ECDsa>.Shared(key);
+        }
+
+        try
+        {
+            ECParameters parameters = key.ExportParameters(includePrivateParameters: true);
+            key.Dispose();
+            return KeyLease<ECDsa>.PerThread(() => ECDsa.Create(parameters));
+        }
+        catch (CryptographicException)
+        {
+            return KeyLease<ECDsa>.Shared(key);
+        }
+    }
+
+    private static KeyLease<RSA> CreateRsa(X509Certificate2 certificate)
+    {
         RSA? key = certificate.GetRSAPrivateKey();
         if (key is null)
         {
-            return null;
+            return KeyLease<RSA>.None;
         }
 
-        key = InProcessCopy(key);
-        RsaKeys.Add(certificate, key);
-        return key;
-    }
-
-    // On macOS a key that came out of a PKCS#12 import is a keychain item, and every signature with it costs about 5.8 ms for P-256 and 18 ms for RSA 2048
-    // (the same key as plain key material signs in 0.14 ms and 1.0 ms). In a managed QUIC handshake that one signature was 6.1 ms of a 9.5 ms handshake.
-    // A key the owner allowed to be exported is copied once into key material held by the process. A key that cannot be exported (a hardware or
-    // non-exportable keychain key) stays where it is.
-    private static ECDsa InProcessCopy(ECDsa key)
-    {
-        if (!OperatingSystem.IsMacOS())
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())
         {
-            return key;
+            return KeyLease<RSA>.Shared(key);
         }
 
-        ECParameters parameters = default;
         try
         {
-            parameters = key.ExportParameters(includePrivateParameters: true);
-            ECDsa copy = ECDsa.Create(parameters);
+            RSAParameters parameters = key.ExportParameters(includePrivateParameters: true);
             key.Dispose();
-            return copy;
+            return KeyLease<RSA>.PerThread(() => RSA.Create(parameters));
         }
         catch (CryptographicException)
         {
-            return key;
-        }
-        finally
-        {
-            if (parameters.D is not null)
-            {
-                CryptographicOperations.ZeroMemory(parameters.D);
-            }
+            return KeyLease<RSA>.Shared(key);
         }
     }
 
-    private static RSA InProcessCopy(RSA key)
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "The lease lives as long as the certificate and the per-thread keys stay with the thread pool.")]
+    private sealed class KeyLease<T> where T : class, IDisposable
     {
-        if (!OperatingSystem.IsMacOS())
-        {
-            return key;
-        }
+        private readonly ThreadLocal<T>? _local;
+        private readonly T? _shared;
 
-        RSAParameters parameters = default;
-        try
+        private KeyLease(Func<T>? create, T? shared)
         {
-            parameters = key.ExportParameters(includePrivateParameters: true);
-            RSA copy = RSA.Create(parameters);
-            key.Dispose();
-            return copy;
-        }
-        catch (CryptographicException)
-        {
-            return key;
-        }
-        finally
-        {
-            ZeroPrivate(ref parameters);
-        }
-    }
-
-    private static void ZeroPrivate(ref RSAParameters parameters)
-    {
-        foreach (byte[]? part in new[] { parameters.D, parameters.P, parameters.Q, parameters.DP, parameters.DQ, parameters.InverseQ })
-        {
-            if (part is not null)
+            _shared = shared;
+            if (create is not null)
             {
-                CryptographicOperations.ZeroMemory(part);
+                _local = new ThreadLocal<T>(create);
             }
+        }
+
+        internal static KeyLease<T> None { get; } = new(null, null);
+
+        internal static KeyLease<T> Shared(T key) => new(null, key);
+
+        internal static KeyLease<T> PerThread(Func<T> create) => new(create, null);
+
+        internal T? Lease()
+        {
+            if (_shared is not null)
+            {
+                return _shared;
+            }
+
+            return _local?.Value;
         }
     }
 }

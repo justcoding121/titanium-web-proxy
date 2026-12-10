@@ -164,8 +164,22 @@ public sealed class FingerprintProfileTests
     public void ImplementedTls12CipherIsRejected()
     {
         ClientHelloTemplate template = Sample();
-        template.Ciphers[0] = new AdvertisedCode(0xC02B, implemented: true);
+        template.Ciphers[0] = new AdvertisedCode(0xC013, implemented: true);
         Assert.ThrowsException<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext(), new ArrayBufferWriter<byte>()));
+    }
+
+    [TestMethod]
+    public void ImplementedTls12AeadCipherAndSignatureAreAccepted()
+    {
+        ClientHelloTemplate template = Sample();
+        template.Ciphers[0] = new AdvertisedCode(0xC02B, implemented: true);
+        template.Versions = [new AdvertisedCode(0x0303, implemented: true)];
+        template.SignatureAlgorithms = [new AdvertisedCode(0x0401, implemented: true)];
+        byte[] hello = Build(new TemplateFingerprintProfile(template), new ClientHelloContext { KeyShares = Shares(0x001D, 32) });
+        Assert.IsTrue(hello.Length > 5);
+
+        template.SignatureAlgorithms = [new AdvertisedCode(0x0201, implemented: true)];
+        Assert.ThrowsException<TlsProtocolViolation>(() => new TemplateFingerprintProfile(template).BuildClientHello(new ClientHelloContext { KeyShares = Shares(0x001D, 32) }, new ArrayBufferWriter<byte>()));
     }
 
     [TestMethod]

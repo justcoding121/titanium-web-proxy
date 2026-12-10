@@ -229,6 +229,13 @@ internal sealed class QuicFlow
         }
 
         StreamFlow stream = Open(streamId);
+        if (stream.LocalSendClosed)
+        {
+            blocked = false;
+            SendBlocked = false;
+            return 0;
+        }
+
         int pendingBefore = stream.Send.Pending;
         stream.Send.Write(data);
         if (finish)
@@ -523,18 +530,19 @@ internal sealed class QuicFlow
 
             if (LocallyInitiated(streamId) && !AllocatedLocally(streamId))
             {
-                // A frame for a local id this endpoint has not claimed is a peer error. An id the fast open path
-                // claimed, but whose first write has not been ingested yet, is opened here so the response is not dropped.
+                // A frame for a local id this endpoint has not claimed is a peer error. An id the fast
+                // path claimed is allocated, so it falls through and is opened below.
                 error = StreamStateError;
                 return false;
             }
         }
 
-        // The stream limit counts streams the peer opens. A frame on a stream this endpoint
-        // already opened (the HTTP/3 response on the client's request stream) is not a new stream.
-        if (!_streams.ContainsKey(streamId) && !CanOpen(streamId, peer: false))
+        // MAX_STREAMS counts streams the peer opens. A frame on a stream this endpoint already
+        // opened, including one the fast path claimed before its first write was ingested, is not
+        // a new peer stream. Charging it against the local inbound limit closed the connection with
+        // STREAM_LIMIT_ERROR once the id passed that small credit.
+        if (!PeerStreamAllowed(streamId, out error))
         {
-            error = StreamLimitError;
             return false;
         }
 
@@ -744,6 +752,24 @@ internal sealed class QuicFlow
         return stream.Receive.CopyTo(offset, destination);
     }
 
+    /// <summary>Contiguous delivered bytes at <paramref name="offset"/> that a reader could copy. Does not release them.</summary>
+    internal int AvailableDelivered(ulong streamId, long offset)
+    {
+        if (offset < 0 || !_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            return 0;
+        }
+
+        long end = stream.Receive.End;
+        if (offset < stream.Receive.Base || offset >= end)
+        {
+            return 0;
+        }
+
+        long count = end - offset;
+        return count > int.MaxValue ? int.MaxValue : (int)count;
+    }
+
     internal bool IsStreamReadClosed(ulong streamId, long offset)
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < stream.Receive.End)
@@ -766,7 +792,39 @@ internal sealed class QuicFlow
         return stream.PeerFinished && (ulong)offset >= stream.FinalSize;
     }
 
-    internal bool NoteReset(ulong streamId, ulong finalSize, out ulong error)
+    /// <summary>
+    /// True when the peer reset this stream and every byte before the reset has already been copied.
+    /// <paramref name="applicationError"/> is the RESET_STREAM application error code.
+    /// </summary>
+    internal bool TryGetPeerReset(ulong streamId, long offset, out long applicationError)
+    {
+        applicationError = 0;
+        if (offset < 0)
+        {
+            return false;
+        }
+
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream))
+        {
+            if (_retired.TryGetValue(streamId, out FinalSize gone) && gone.Reset && (ulong)offset >= gone.Size)
+            {
+                applicationError = gone.ApplicationError;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (!stream.Reset || offset < stream.Receive.End)
+        {
+            return false;
+        }
+
+        applicationError = stream.ApplicationError;
+        return true;
+    }
+
+    internal bool NoteReset(ulong streamId, ulong finalSize, ulong applicationError, out ulong error)
     {
         error = 0;
         if (SendOnly(streamId))
@@ -788,6 +846,11 @@ internal sealed class QuicFlow
             return true;
         }
 
+        if (!PeerStreamAllowed(streamId, out error))
+        {
+            return false;
+        }
+
         StreamFlow stream = OpenObserved(streamId);
         if (stream.Reset)
         {
@@ -807,13 +870,16 @@ internal sealed class QuicFlow
 
         stream.Reset = true;
         stream.FinalSize = finalSize;
+        stream.ApplicationError = applicationError > long.MaxValue ? long.MaxValue : (long)applicationError;
         ResetsDelivered++;
         MarkWake(streamId);
         ConsiderRetirement(streamId, stream);
         return true;
     }
 
-    internal bool NoteStopSending(ulong streamId, out ulong error)
+    internal bool NoteStopSending(ulong streamId, out ulong error) => NoteStopSending(streamId, 0, out error);
+
+    internal bool NoteStopSending(ulong streamId, long applicationError, out ulong error)
     {
         error = 0;
         if (ReceiveOnly(streamId))
@@ -838,6 +904,11 @@ internal sealed class QuicFlow
             }
         }
 
+        if (!PeerStreamAllowed(streamId, out error))
+        {
+            return false;
+        }
+
         StreamFlow stream = OpenObserved(streamId);
         if (stream.StopSending)
         {
@@ -845,7 +916,41 @@ internal sealed class QuicFlow
         }
 
         stream.StopSending = true;
+        stream.StopError = applicationError;
         StopsDelivered++;
+        return true;
+    }
+
+    internal bool TryGetPeerStop(ulong streamId, out long applicationError)
+    {
+        applicationError = 0;
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || !stream.StopSending)
+        {
+            return false;
+        }
+
+        applicationError = stream.StopError;
+        return true;
+    }
+
+    /// <summary>
+    /// Drops anything not yet framed and closes the send side. The returned final size is every byte the
+    /// application already queued, which is the size a <c>RESET_STREAM</c> must advertise: the peer may
+    /// already have any prefix of it, and a smaller final size is a <c>FINAL_SIZE_ERROR</c>.
+    /// </summary>
+    internal bool TryAbandonSend(ulong streamId, out ulong finalSize)
+    {
+        finalSize = 0;
+        if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || stream.LocalSendClosed)
+        {
+            return false;
+        }
+
+        finalSize = (ulong)stream.Send.End;
+        stream.Send.Abandon();
+        stream.LocalSendClosed = true;
+        RemoveSending(stream);
+        ConsiderRetirement(streamId, stream);
         return true;
     }
 
@@ -920,7 +1025,7 @@ internal sealed class QuicFlow
     // lower sequence must not be treated as closed.
     private void Record(ulong streamId, StreamFlow stream)
     {
-        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit);
+        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
         _retiredOrder.Enqueue(streamId);
         ulong sequence = (streamId >> 2) + 1;
         int kind = (int)(streamId & 3);
@@ -1287,6 +1392,27 @@ internal sealed class QuicFlow
         return sequence < limit;
     }
 
+    /// <summary>
+    /// A stream the peer is opening has to sit inside the <c>MAX_STREAMS</c> credit this endpoint advertised.
+    /// A stream this endpoint opened, one it already has, or one it has retired does not.
+    /// </summary>
+    private bool PeerStreamAllowed(ulong streamId, out ulong error)
+    {
+        error = 0;
+        if (_streams.ContainsKey(streamId) || IsRetired(streamId) || LocallyInitiated(streamId))
+        {
+            return true;
+        }
+
+        if (CanOpen(streamId, peer: false))
+        {
+            return true;
+        }
+
+        error = StreamLimitError;
+        return false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private StreamFlow Open(ulong streamId)
     {
@@ -1392,7 +1518,13 @@ internal sealed class QuicFlow
 
         internal bool Reset;
 
+        /// <summary>Application error from the peer's RESET_STREAM. Zero until a reset arrives.</summary>
+        internal long ApplicationError;
+
         internal bool StopSending;
+
+        /// <summary>Application error from the peer's STOP_SENDING. Zero until that frame arrives.</summary>
+        internal long StopError;
 
         internal bool FinishRequested;
 
@@ -1440,7 +1572,7 @@ internal sealed class QuicFlow
     }
 
     /// <summary>What a retired stream left behind: the size that closed it, how it closed, and its last advertised window.</summary>
-    private readonly struct FinalSize(ulong size, bool reset, bool finished, ulong limit)
+    private readonly struct FinalSize(ulong size, bool reset, bool finished, ulong limit, long applicationError)
     {
         internal ulong Size { get; } = size;
 
@@ -1450,7 +1582,9 @@ internal sealed class QuicFlow
 
         internal ulong Limit { get; } = limit;
 
-        internal FinalSize WithLimit(ulong limit) => new(Size, Reset, Finished, limit);
+        internal long ApplicationError { get; } = applicationError;
+
+        internal FinalSize WithLimit(ulong limit) => new(Size, Reset, Finished, limit, ApplicationError);
     }
 }
 
@@ -1506,6 +1640,16 @@ internal sealed class QuicSendBuffer
 
     /// <summary>Absolute offset up to which bytes count against the peer's limits.</summary>
     internal long Credited => _credited;
+
+    /// <summary>Absolute offset one past the last byte the application queued.</summary>
+    internal long End => _end;
+
+    /// <summary>Forgets bytes that have not been framed yet so a later pass cannot send them.</summary>
+    internal void Abandon()
+    {
+        _framed = _end;
+        _credited = _end;
+    }
 
     internal int Pending => (int)(_end - _credited);
 

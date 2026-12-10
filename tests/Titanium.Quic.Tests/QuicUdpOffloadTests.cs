@@ -105,7 +105,28 @@ public sealed class QuicUdpOffloadTests
         }
 
         found.Sort(StringComparer.Ordinal);
-        CollectionAssert.AreEqual(new[] { "WSAGetLastError", "recvfrom", "recvmmsg", "sendmmsg", "sendto" }, found.ToArray());
+        // UDP batch calls, the Linux epoll reactor, and the opt-in io_uring reactor (one syscall, mmap, munmap).
+        string[] expected =
+        [
+            "WSAGetLastError",
+            "close",
+            "epoll_create1",
+            "epoll_ctl",
+            "epoll_wait",
+            "eventfd",
+            "mmap",
+            "munmap",
+            "read",
+            "recv",
+            "recvfrom",
+            "recvmmsg",
+            "send",
+            "sendmmsg",
+            "sendto",
+            "syscall",
+            "write",
+        ];
+        Assert.AreEqual(string.Join(",", expected), string.Join(",", found));
         foreach (AssemblyName referenced in assembly.GetReferencedAssemblies())
         {
             string name = referenced.Name ?? string.Empty;

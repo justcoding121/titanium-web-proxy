@@ -49,7 +49,7 @@ internal static class TlsChainValidator
     private const string ServerAuth = "1.3.6.1.5.5.7.3.1";
     private const string ClientAuth = "1.3.6.1.5.5.7.3.2";
 
-    internal static TlsCertificateCheck Evaluate(ReadOnlySpan<byte> certificateList, string? targetHost, X509Certificate2Collection? trustAnchors, bool serverCertificate)
+    internal static TlsCertificateCheck Evaluate(ReadOnlySpan<byte> certificateList, string? targetHost, X509Certificate2Collection? trustAnchors, bool serverCertificate, X509RevocationMode revocationMode = X509RevocationMode.NoCheck)
     {
         if (!TryReadCertificates(certificateList, out X509Certificate2[] certificates, out byte[]? stapled, out byte[]? timestamps))
         {
@@ -62,7 +62,7 @@ internal static class TlsChainValidator
         }
 
         var chain = new X509Chain();
-        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.RevocationMode = revocationMode;
         chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid(serverCertificate ? ServerAuth : ClientAuth));
         if (trustAnchors is not null)
@@ -77,7 +77,7 @@ internal static class TlsChainValidator
         }
 
         bool built = false;
-        CryptoExecutionPolicy.Run(CryptoExecutionPolicy.Revocation(false), () => built = chain.Build(certificates[0]));
+        CryptoExecutionPolicy.Run(CryptoExecutionPolicy.Revocation(revocationMode == X509RevocationMode.Online), () => built = chain.Build(certificates[0]));
         SslPolicyErrors errors = built ? SslPolicyErrors.None : SslPolicyErrors.RemoteCertificateChainErrors;
         if (!HostMatches(certificates[0], targetHost))
         {
@@ -85,6 +85,55 @@ internal static class TlsChainValidator
         }
 
         return new TlsCertificateCheck(errors, certificates, chain, stapled, timestamps);
+    }
+
+    internal static TlsCertificateCheck EvaluateTls12(ReadOnlySpan<byte> certificateList, string? targetHost, X509Certificate2Collection? trustAnchors, X509RevocationMode revocationMode = X509RevocationMode.NoCheck)
+    {
+        if (!TryWrapTls12List(certificateList, out byte[]? wrapped))
+        {
+            return new TlsCertificateCheck(SslPolicyErrors.RemoteCertificateChainErrors, [], null, null, null);
+        }
+
+        return Evaluate(wrapped, targetHost, trustAnchors, serverCertificate: true, revocationMode);
+    }
+
+    private static bool TryWrapTls12List(ReadOnlySpan<byte> certificateList, out byte[]? wrapped)
+    {
+        wrapped = null;
+        int size = 0;
+        int count = 0;
+        TlsReader measure = new(certificateList);
+        while (measure.Remaining > 0)
+        {
+            count++;
+            if (count > HandshakeMessages.MaxCertificateEntries || !measure.TryReadVector24(out ReadOnlySpan<byte> encoded) || encoded.IsEmpty)
+            {
+                return false;
+            }
+
+            size += 3 + encoded.Length + 2;
+        }
+
+        if (count == 0)
+        {
+            wrapped = [];
+            return true;
+        }
+
+        wrapped = new byte[size];
+        TlsReader reader = new(certificateList);
+        int offset = 0;
+        while (reader.Remaining > 0)
+        {
+            reader.TryReadVector24(out ReadOnlySpan<byte> encoded);
+            wrapped[offset] = (byte)(encoded.Length >> 16);
+            wrapped[offset + 1] = (byte)(encoded.Length >> 8);
+            wrapped[offset + 2] = (byte)encoded.Length;
+            encoded.CopyTo(wrapped.AsSpan(offset + 3));
+            offset += 3 + encoded.Length + 2;
+        }
+
+        return true;
     }
 
     private static bool HostMatches(X509Certificate2 certificate, string? targetHost)

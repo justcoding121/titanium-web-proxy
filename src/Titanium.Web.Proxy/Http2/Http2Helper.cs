@@ -270,7 +270,6 @@ namespace Titanium.Web.Proxy.Http2
             // streams may relay via the primary leg while mutated streams re-encode through
             // QueueSendHeaderTowardServer onto the same serverStream — enabling the pool would
             // dispose ServerFrameWriter and race those writes with the pool's primary Writer.
-            // Tip A/B (MITM MaxOrigin=2 + pool): Lite err%~29 / RSS blow-up — keep disabled.
             var useMultiOrigin = canCompressedRelayTopology
                 && !httpInterceptionEnabled
                 && connectionState.Http2RelayValidation == PolicyMode.Disabled

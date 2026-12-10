@@ -26,7 +26,7 @@ public sealed class TlsStream : Stream
     private readonly SingleFlightGate _writeGate = new();
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= ArrayPool<byte>.Shared.Rent(MaxRecordLength);
-    private const int MaxRecordLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxPlaintext + 1 + TlsRecordProtector.TagLength;
+    private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
     private const int RecordsPerTransportWrite = 4;
     private const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
     private readonly TlsOutput _pull = new();
@@ -77,7 +77,7 @@ public sealed class TlsStream : Stream
     {
         ArgumentNullException.ThrowIfNull(inner);
         _inner = inner;
-        _batchWrites = inner is NetworkStream;
+        _batchWrites = inner is NetworkStream or ISyscallTransport;
         _leaveInnerOpen = leaveInnerStreamOpen;
         _options = options ?? new TlsStreamOptions();
     }
@@ -97,8 +97,8 @@ public sealed class TlsStream : Stream
     /// <summary>True when a client certificate was authenticated.</summary>
     public bool IsMutuallyAuthenticated => _engine?.IsMutuallyAuthenticated == true;
 
-    /// <summary>The negotiated protocol. This stack speaks TLS 1.3 only.</summary>
-    public SslProtocols SslProtocol => _authenticated ? SslProtocols.Tls13 : SslProtocols.None;
+    /// <summary>The negotiated protocol. <see cref="SslProtocols.None"/> until the handshake finishes.</summary>
+    public SslProtocols SslProtocol => _authenticated ? _engine!.NegotiatedProtocol : SslProtocols.None;
 
     /// <summary>The negotiated cipher suite.</summary>
     public TlsCipherSuite NegotiatedCipherSuite => _authenticated ? (TlsCipherSuite)_engine!.SelectedCipher : TlsCipherSuite.TLS_AES_128_GCM_SHA256;
@@ -525,7 +525,8 @@ public sealed class TlsStream : Stream
     {
         if (read == 0)
         {
-            throw EndWithoutNotify();
+            NoteTransportEof();
+            return;
         }
 
         _inboundCount += read;
@@ -848,20 +849,25 @@ public sealed class TlsStream : Stream
         }
 
         TlsAlgorithmPolicy policy = RequirePolicy();
-        RequireTls13(options.EnabledSslProtocols);
-        if (options.CipherSuitesPolicy is not null && !AllowsAes128(options.CipherSuitesPolicy))
+        ValidateProtocols(options.EnabledSslProtocols);
+        SslProtocols protocols = EffectiveProtocols(options.EnabledSslProtocols);
+        if (options.CipherSuitesPolicy is not null && !AllowsAes128(options.CipherSuitesPolicy, protocols))
         {
-            throw new AuthenticationException("The cipher suite policy does not include TLS_AES_128_GCM_SHA256.");
+            throw new AuthenticationException(protocols == SslProtocols.Tls12
+                ? "The cipher suite policy does not include a TLS 1.2 ECDHE AEAD suite."
+                : "The cipher suite policy does not include TLS_AES_128_GCM_SHA256.");
         }
 
         _clientOptions = options;
         _engine = new TlsEngine(TlsRole.Client, serverName: options.TargetHost, entropy: _options.Entropy, cache: _options.SessionCache)
         {
             TrustAnchors = _options.TrustAnchors,
+            RevocationMode = options.CertificateRevocationCheckMode,
             LocalCertificate = FirstCertificate(options.ClientCertificates),
             ApplicationProtocols = ProtocolNames(options.ApplicationProtocols),
             OfferStatusRequest = true,
             AlgorithmPolicy = policy,
+            EnabledProtocols = protocols,
             DeferSealedAlerts = true,
             FingerprintProfile = _options.FingerprintProfile,
             EnableEarlyData = _options.EnableEarlyData && _options.FingerprintProfile is null,
@@ -890,12 +896,15 @@ public sealed class TlsStream : Stream
         }
 
         TlsAlgorithmPolicy policy = RequirePolicy();
-        RequireTls13(options.EnabledSslProtocols);
+        ValidateProtocols(options.EnabledSslProtocols);
         _serverOptions = options;
         _server = true;
         _engine = new TlsEngine(TlsRole.Server, entropy: _options.Entropy, cache: _options.SessionCache)
         {
             AlgorithmPolicy = policy,
+            EnabledProtocols = EffectiveProtocols(options.EnabledSslProtocols),
+            RevocationMode = options.CertificateRevocationCheckMode,
+            SuppressExtendedMasterSecret = _options.SuppressExtendedMasterSecret,
             DeferSealedAlerts = true,
             EnableEarlyData = _options.EnableEarlyData && _options.EarlyDataReplay is not null,
             EarlyDataReplay = _options.EarlyDataReplay,
@@ -1053,7 +1062,8 @@ public sealed class TlsStream : Stream
         int read = _inner.Read(_inbound.AsSpan(_inboundCount));
         if (read == 0)
         {
-            throw EndWithoutNotify();
+            NoteTransportEof();
+            return;
         }
 
         _inboundCount += read;
@@ -1079,7 +1089,8 @@ public sealed class TlsStream : Stream
         }
         if (read == 0)
         {
-            throw EndWithoutNotify();
+            NoteTransportEof();
+            return;
         }
 
         _inboundCount += read;
@@ -1281,8 +1292,9 @@ public sealed class TlsStream : Stream
                 if (_selectionCallback is not null)
                 {
                     string name = _engine!.ClientHello?.ServerName ?? string.Empty;
-                    SslServerAuthenticationOptions chosen = await _selectionCallback(this, new SslClientHelloInfo(name, SslProtocols.Tls13), _selectionState, cancellationToken).ConfigureAwait(false);
+                    SslServerAuthenticationOptions chosen = await _selectionCallback(this, new SslClientHelloInfo(name, _engine.ClientOfferedProtocols), _selectionState, cancellationToken).ConfigureAwait(false);
                     _serverOptions = chosen;
+                    _engine.RevocationMode = chosen.CertificateRevocationCheckMode;
                 }
 
                 TlsOutput resumed = ResumeOutput();
@@ -1349,7 +1361,20 @@ public sealed class TlsStream : Stream
 
         int written = _engine.ProtectAlert(2, _engine.LastLocalAlert, _encrypt);
         _engine.ClearDeferredAlert();
-        _inner.Write(_encrypt.AsSpan(0, written));
+        try
+        {
+            _inner.Write(_encrypt.AsSpan(0, written));
+        }
+        catch (Exception error) when (IsPeerDisconnect(error))
+        {
+            // The peer already reset the transport. A fatal alert still has to surface as the TLS
+            // failure; a broken pipe while the handshake is open is the caller's error.
+            _broken = true;
+            if (_engine.State != TlsEngineState.Closed)
+            {
+                throw;
+            }
+        }
     }
 
     private async Task WriteDeferredAlertAsync(CancellationToken cancellationToken)
@@ -1365,12 +1390,22 @@ public sealed class TlsStream : Stream
         {
             await _inner.WriteAsync(_encrypt.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
         }
+        catch (Exception error) when (IsPeerDisconnect(error))
+        {
+            _broken = true;
+            if (_engine.State != TlsEngineState.Closed)
+            {
+                throw;
+            }
+        }
         catch (OperationCanceledException)
         {
             _broken = true;
             throw;
         }
     }
+
+    private static bool IsPeerDisconnect(Exception error) => error is IOException or SocketException;
 
     private void NoteCompleted(TlsOutput output)
     {
@@ -1824,7 +1859,7 @@ public sealed class TlsStream : Stream
             foreach (TlsCipherSuite suite in policy.AllowedCipherSuites)
             {
                 ushort id = (ushort)suite;
-                if (id is 0x1301 or 0x1302 or 0x1303)
+                if (id is 0x1301 or 0x1302 or 0x1303 or 0xC02B or 0xC02F or 0xC02C or 0xC030 or 0xCCA9 or 0xCCA8)
                 {
                     ids.Add(id);
                 }
@@ -1839,14 +1874,23 @@ public sealed class TlsStream : Stream
         return ids.ToArray();
     }
 
-    private static bool AllowsAes128(CipherSuitesPolicy policy)
+    private static bool AllowsAes128(CipherSuitesPolicy policy, SslProtocols protocols)
     {
+        bool tls12Only = protocols == SslProtocols.Tls12;
         try
         {
 #pragma warning disable CA1416
             foreach (TlsCipherSuite suite in policy.AllowedCipherSuites)
             {
-                if (suite == TlsCipherSuite.TLS_AES_128_GCM_SHA256)
+                ushort id = (ushort)suite;
+                if (tls12Only)
+                {
+                    if (id is 0xC02B or 0xC02F or 0xC02C or 0xC030 or 0xCCA9 or 0xCCA8)
+                    {
+                        return true;
+                    }
+                }
+                else if (suite == TlsCipherSuite.TLS_AES_128_GCM_SHA256)
                 {
                     return true;
                 }
@@ -1861,9 +1905,20 @@ public sealed class TlsStream : Stream
         return false;
     }
 
-    private static void RequireTls13(SslProtocols protocols)
+    private static SslProtocols EffectiveProtocols(SslProtocols protocols)
     {
-        if (protocols != SslProtocols.None && (protocols & SslProtocols.Tls13) == 0)
+        return protocols == SslProtocols.None ? SslProtocols.Tls12 | SslProtocols.Tls13 : protocols;
+    }
+
+    private static void ValidateProtocols(SslProtocols protocols)
+    {
+        if (protocols == SslProtocols.None)
+        {
+            return;
+        }
+
+        const SslProtocols allowed = SslProtocols.Tls12 | SslProtocols.Tls13;
+        if ((protocols & ~allowed) != 0 || (protocols & allowed) == 0)
         {
             throw new TlsVersionNotSupportedException();
         }
@@ -1886,12 +1941,19 @@ public sealed class TlsStream : Stream
         }
     }
 
-    private IOException EndWithoutNotify()
+    private void NoteTransportEof()
     {
-        _broken = true;
-        return new IOException(_options.StrictCloseNotify
-            ? "The remote party closed the connection without a close_notify alert."
-            : "The remote party closed the connection without a close_notify alert.");
+        // An HTTP/1.1 origin often FINs the TCP connection after the response and skips
+        // close_notify. SslStream reports that as a zero-length read once the handshake is done
+        // and no partial record is buffered. A truncated record, or EOF during the handshake,
+        // is still a broken stream.
+        if (_options.StrictCloseNotify || !_authenticated || _inboundCount != _inboundUsed)
+        {
+            _broken = true;
+            throw new IOException("The remote party closed the connection without a close_notify alert.");
+        }
+
+        _readClosed = true;
     }
 
     private IOException ClosedAlert(TlsOutput output)

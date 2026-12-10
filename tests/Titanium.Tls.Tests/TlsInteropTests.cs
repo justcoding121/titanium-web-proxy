@@ -538,7 +538,7 @@ public sealed class TlsInteropTests
             RSA rsa => rsa.ExportPkcs8PrivateKey(),
             _ => throw new InvalidOperationException("Unexpected key."),
         };
-        X509Certificate2 certificate = X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
+        X509Certificate2 certificate = X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
         return new Issued(certificate, pkcs8);
     }
 

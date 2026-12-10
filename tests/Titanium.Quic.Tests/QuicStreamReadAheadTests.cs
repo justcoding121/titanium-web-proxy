@@ -1,4 +1,4 @@
-﻿#pragma warning disable CA1416 // QuicException and QuicAbortDirection are the BCL stream types. These tests do not start the platform stack.
+#pragma warning disable CA1416 // QuicException and QuicAbortDirection are the BCL stream types. These tests do not start the platform stack.
 #pragma warning disable CA2022 // Every read asserts its count, or asserts a zero return, and loops until the payload is complete.
 using System;
 using System.IO;
@@ -376,7 +376,7 @@ public sealed class QuicStreamReadAheadTests
             ManagedQuicConnection client = await ManagedQuicConnection.ConnectAsync(new ManagedQuicClientConnectionOptions
             {
                 RemoteEndPoint = listener.LocalEndPoint,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
             }, cancellationToken);
             ManagedQuicConnection server = await accepted;
             return new Pair(listener, client, server);

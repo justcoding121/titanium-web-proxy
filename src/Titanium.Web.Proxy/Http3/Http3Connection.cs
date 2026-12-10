@@ -206,8 +206,17 @@ internal sealed class Http3Connection
             await _connectionCts.CancelAsync();
             await JoinBackgroundTasksAsync();
 
-            await FinalizeAllStreamsAsync();
-            await SendGoAwayAsync();
+            // GOAWAY runs after the listener may already have disposed the session. A throw here used to
+            // escape teardown and leave Http3ClientConnectionCount stuck, so StopAsync never saw the drain.
+            try
+            {
+                await FinalizeAllStreamsAsync();
+                await SendGoAwayAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error finalizing HTTP/3 connection");
+            }
 
             if (_qpackContext != null)
                 await _qpackContext.DisposeAsync();
@@ -591,7 +600,16 @@ internal sealed class Http3Connection
         }
         finally
         {
-            await controlStream.DisposeAsync();
+            // The listener may already have disposed the session. A throw here used to escape
+            // connection teardown and leave Http3ClientConnectionCount stuck at 1.
+            try
+            {
+                await controlStream.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error disposing HTTP/3 control stream after GOAWAY");
+            }
         }
     }
 }

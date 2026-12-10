@@ -314,7 +314,7 @@ internal static class EmbeddedLoadGenerator
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 // Avoid OCSP/CRL round-trips on every new-connection TLS request (Darwin especially).
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                EnabledSslProtocols = SslProtocols.Tls13
+                EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol
             }
         };
 
@@ -586,7 +586,7 @@ internal static class Http1OverlapLoadGenerator
                 await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
                     TargetHost = host,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol,
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true
                 }, cancellationToken);
                 stream = ssl;

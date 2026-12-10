@@ -697,10 +697,13 @@ server:
   profile: Balanced   # Balanced | LegacyCompatible | PublicFacing. PublicFacing sets streams to 256, idle 60s, request 120s.
   enableHttp2: true
   enableHttp3: null
-  managedStack: null        # umbrella for the managed TLS and QUIC stacks. Default off.
-  managedTls: null          # overrides managedStack for TLS
-  managedQuic: null         # overrides managedStack for QUIC
+  managedStack: null        # umbrella for the managed TLS and QUIC stacks. Null keeps the library default (on).
+  managedTls: null          # overrides managedStack for TLS. Null inherits the umbrella, then the default.
+  managedQuic: null         # overrides managedStack for QUIC. Null inherits the umbrella, then the default.
   managedStackFipsOverride: null # allows the managed stacks while FIPS mode is on. The fingerprint will not match.
+  linuxTransport: Auto        # Auto | Epoll | IoUring | NetworkStream. Other operating systems keep the socket stream.
+  ioUringShards: null          # 1..16. Null keeps 4, or TITANIUM_IO_URING_SHARDS when that value is in range.
+  ioUringBuffers: null         # 8..4096. Null keeps 256, or TITANIUM_IO_URING_BUFFERS when that value is in range.
   enableRfc8441: false
   enableConnectTcp: false   # explicit listeners only; reverse uses listeners[].acceptConnectTcp
   enableWebTransport: false # explicit listeners only; reverse uses listeners[].acceptWebTransport
@@ -756,7 +759,8 @@ server:
     maxOpenHeaderBlockDurationSeconds: 10
     connectionPoolingEnabled: true
     maxCachedConnectionsPerHost: 128
-    maxOriginHttp2ConnectionsPerAuthority: 1
+    maxOriginHttp2ConnectionsPerAuthority: 4
+    maxOriginQuicConnectionsPerAuthority: 4
     maxCertificateCacheEntries: 1024
     maxCertificateDiskCacheEntries: null
     maxBufferedBodyBytes: 4194304
@@ -840,7 +844,9 @@ server:
   reloadListeners: false       # true reconciles listeners on reload; xDS forces on
 ```
 
-Listener-level `enableHttp2: false` still forces HTTP/2 off after `server.enableHttp2`. Listener-level `enableHttp3: false` (or `server.enableHttp3: false`) disables HTTP/3. `managedStack` turns on both managed stacks. `managedTls` and `managedQuic` override it. Omit all three to leave the library default, which is off. `titanium run --managed-stack` and `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`) override the file. The flag wins over the variable. `clusters[].httpClient.fingerprint: chrome` asks for a browser ClientHello. That needs the managed TLS stack. The proxy reports an error when the flag is off, and it refuses the handshake while the managed ClientHello is still the built-in one. While FIPS mode is on, startup refuses the managed stacks unless `managedStackFipsOverride` is true or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`. With that override the handshake uses FIPS-approved algorithms, so a browser fingerprint will not match, and the stack is not FIPS-validated.
+Listener-level `enableHttp2: false` still forces HTTP/2 off after `server.enableHttp2`. Listener-level `enableHttp3: false` (or `server.enableHttp3: false`) disables HTTP/3. `managedStack` sets both managed stacks. `managedTls` and `managedQuic` override it per protocol. Omit all three and the library default stays on. `titanium run --managed-stack` and `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`) override the file. The flag wins over the variable, and `0` or `false` forces the platform stacks. `clusters[].httpClient.fingerprint: chrome` asks for a browser ClientHello. That needs the managed TLS stack. The proxy reports an error when that flag is off, and it refuses the handshake while the managed ClientHello is still the built-in one. While FIPS mode is on, `Start` falls back to the platform stacks unless `managedStackFipsOverride` is true or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`. A config file that sets `managedStack`, `managedTls`, or `managedQuic` to true under FIPS without that override is still rejected when the file is validated. With the override the handshake uses FIPS-approved algorithms, so a browser fingerprint will not match, and the stack is not a FIPS-validated module.
+
+`linuxTransport` chooses the Linux socket transport for that proxy. `Auto` uses io_uring when `TITANIUM_IO_URING=1` and the kernel accepts it, the socket stream when `TITANIUM_LINUX_EPOLL=0`, and epoll otherwise. `IoUring` tries io_uring and uses epoll, then the socket stream, if the kernel refuses it. `titanium run --linux-transport` overrides the file. `ioUringShards` is 1 through 16 and `ioUringBuffers` is 8 through 4096. Leave them null to keep 4 and 256, or the matching `TITANIUM_IO_URING_SHARDS` and `TITANIUM_IO_URING_BUFFERS` values when those are in range. The settings freeze once the proxy has started. Other operating systems keep the socket stream.
 
 HTTP interception is not a YAML knob: the CLI turns it on automatically when the config needs the session path (transforms, static files, ACME, access logs, response compression, request decompression, or gRPC-JSON). Request timing capture is not a YAML knob either: it is enabled automatically when any cluster uses `LeastTime` (and when access logs are enabled).
 

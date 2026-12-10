@@ -1,13 +1,13 @@
 > For operators and library users. This page describes the managed TLS and QUIC stacks in this tree, and when the proxy uses them.
 
-Titanium.Tls is a TLS 1.3 implementation whose state machine is C#. Record protection, signatures, and the NIST curves use `System.Security.Cryptography`. X25519 is a managed ladder because it is not available through that API on every platform. Titanium.Quic is the QUIC library. The proxy calls either stack only when its flag is on. With both flags left at the default, authentication stays on `SslStream` and QUIC stays on the platform listener and connection types.
+Titanium.Tls is a managed TLS 1.2 and TLS 1.3 implementation whose state machine is C#. Record protection, signatures, and the NIST curves use `System.Security.Cryptography`. X25519 is a managed ladder because it is not available through that API on every platform. Titanium.Quic is the QUIC library. The proxy uses both stacks by default. Set the flags false, or set `TITANIUM_MANAGED_STACK` to `0` or `false`, to keep authentication on `SslStream` and QUIC on the platform listener and connection types.
 
 ## Defaults
 
-- A `ProxyServer` in the library leaves `UseManagedTlsStack` and `UseManagedQuicStack` false.
-- `titanium run` leaves them false unless `--managed-stack` or `TITANIUM_MANAGED_STACK` says otherwise.
-- The proxy and Gateway charts set `server.managedStack: false`.
-- Inspector has a TLS stack switch in Advanced. It defaults to the platform stacks. Choosing the managed stacks sets both flags before the proxy starts. FIPS mode, and `TITANIUM_MANAGED_STACK=0`, keep the platform stacks and show the reason. The managed option becomes the default only after the throughput comparison against the platform stack passes.
+- A `ProxyServer` in the library leaves `UseManagedTlsStack` and `UseManagedQuicStack` true.
+- `titanium run` leaves them true unless `--managed-stack=false`, `TITANIUM_MANAGED_STACK=0`, or `TITANIUM_MANAGED_STACK=false` says otherwise. The flag wins, then the variable, then the config file.
+- The proxy and Gateway charts can still set `server.managedStack: false` to opt out.
+- Inspector has a TLS stack switch in Advanced. It defaults to the managed stacks. Choosing the platform stacks sets both flags off before the proxy starts. FIPS mode, and `TITANIUM_MANAGED_STACK=0`, keep the platform stacks and show the reason.
 
 Assigning either flag after `Start` throws. Reading the flags after `Start` is allowed.
 
@@ -44,12 +44,12 @@ An accepted HTTP/3 connection on the managed listener is closed. HTTP/3 framing 
 
 ## FIPS
 
-`FipsEnvironment.IsEnabled` is true when Windows `FipsAlgorithmPolicy` is 1 or Linux `/proc/sys/crypto/fips_enabled` reads `1`. It is false on macOS. While that is true, the proxy refuses to start with the managed flags on unless `server.managedStackFipsOverride` is true or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE` is `1`. `TlsStream` and `TitaniumHttpHandler` throw `NotSupportedException` unless `AllowManagedStackUnderFips` is set or that same variable is `1`. The override forces `TlsAlgorithmPolicy.FipsApprovedOnly`. This library is not a FIPS-validated module. Fingerprint fidelity is reduced under that policy.
+`FipsEnvironment.IsEnabled` is true when Windows `FipsAlgorithmPolicy` is 1 or Linux `/proc/sys/crypto/fips_enabled` reads `1`. It is false on macOS. While that is true and neither `AllowManagedStackUnderFips` nor `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1` is set, `ProxyServer.Start` turns both managed flags off and continues on the platform stacks. A config file that explicitly sets `managedStack`, `managedTls`, or `managedQuic` to true under FIPS without that override is still rejected by validation. `TlsStream` and `TitaniumHttpHandler` throw `NotSupportedException` unless `AllowManagedStackUnderFips` is set or that same variable is `1`. The override keeps the managed stacks and forces `TlsAlgorithmPolicy.FipsApprovedOnly`. This library is not a FIPS-validated module. Fingerprint fidelity is reduced under that policy.
 
 ## Fingerprint
 
-`TlsFingerprintProfiles.Chrome` is a measured ClientHello profile. `TlsStream` stores that profile and reports `TlsStream.FingerprintFidelity`. The bytes on the wire are still the engine's short hello, not the profile. Fidelity is `Full`, `ReducedNoPostQuantum` when ML-KEM is unavailable, or `ReducedFipsPolicy` when the FIPS algorithm set is in force. `ReducedFipsPolicy` drops ChaCha20-Poly1305, X25519, and the hybrid share from the profile's offer.
+`UseChromeFingerprintForManagedTls` sends the Chrome ClientHello bytes on the wire. `Titanium.Tls` completes TLS 1.3 and the modern ECDHE-AEAD TLS 1.2 suites on that hello, and falls back to `SslStream` only when a legacy origin picks a suite this stack does not implement. `TlsStream.FingerprintFidelity` is `Full`, `ReducedNoPostQuantum` when ML-KEM is unavailable, or `ReducedFipsPolicy` when the FIPS algorithm set is in force. `ReducedFipsPolicy` drops ChaCha20-Poly1305, X25519, and the hybrid share from the profile's offer.
 
 ## Limits
 
-The managed client offers `TLS_AES_128_GCM_SHA256`, X25519 and P-256, and the signature schemes `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`, and `rsa_pss_rsae_sha384`. Under `FipsApprovedOnly` the client share is P-256 and the group offer is P-256 and P-384. The server can also select AES-256-GCM, ChaCha20-Poly1305, P-384, and X25519MLKEM768 when the peer offers them. An RSA-2048 origin completes on that hello. TLS 1.2 is rejected. Stapled OCSP and SCT bytes are copied and not checked. Online revocation stays `NoCheck` on the caller thread. Tickets resume only inside this stack.
+The managed client offers `TLS_AES_128_GCM_SHA256`, X25519 and P-256, and the signature schemes `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`, and `rsa_pss_rsae_sha384`. Under `FipsApprovedOnly` the client share is P-256 and the group offer is P-256 and P-384. The server can also select AES-256-GCM, ChaCha20-Poly1305, P-384, and X25519MLKEM768 when the peer offers them. An RSA-2048 origin completes on that hello. TLS 1.2 and TLS 1.3 are offered. TLS 1.0 and TLS 1.1 are rejected. Stapled OCSP and SCT bytes are copied and not checked. Revocation follows `CertificateRevocationCheckMode` and defaults to `NoCheck`. Tickets resume only inside this stack.

@@ -31,6 +31,8 @@ internal sealed partial class TlsEngine
     private IPrivateKeyShare? _extraShare;
     private ushort _extraGroup;
     private bool _certificateAllowsP256;
+    private bool _certificateAllowsRsaPss;
+    private bool _replyApplicationSettings;
     private IPrivateKeyShare? _share;
     private readonly byte[] _clientRandom = new byte[32];
     private readonly byte[] _legacySessionId = new byte[32];
@@ -45,6 +47,8 @@ internal sealed partial class TlsEngine
 
     internal X509Certificate2Collection? TrustAnchors { get; set; }
 
+    internal X509RevocationMode RevocationMode { get; set; } = X509RevocationMode.NoCheck;
+
     internal X509Certificate2? LocalCertificate { get; set; }
 
     internal Func<string[]?, X509Certificate2?>? ChooseLocalCertificate { get; set; }
@@ -56,6 +60,9 @@ internal sealed partial class TlsEngine
     internal TlsFingerprintProfile? FingerprintProfile { get; set; }
 
     internal bool OfferStatusRequest { get; set; }
+
+    /// <summary>Offers the ALPS application-settings extension. A server that accepts it is answered before Finished.</summary>
+    internal bool OfferApplicationSettings { get; set; }
 
     internal SslPolicyErrors ServerCertificateErrors { get; private set; }
 
@@ -115,6 +122,7 @@ internal sealed partial class TlsEngine
         _resumptionMaster?.Dispose();
         _transcript?.Dispose();
         _schedule?.Dispose();
+        ReleaseTls12Material();
         if (_psk is not null)
         {
             CryptographicOperations.ZeroMemory(_psk);
@@ -123,9 +131,19 @@ internal sealed partial class TlsEngine
 
     private void WriteClientHello(TlsOutput output, bool helloRetry)
     {
+        if (!OffersTls13 && !OffersTls12)
+        {
+            Fail(output, AlertProtocolVersion);
+            return;
+        }
+
         if (_schedule!.Stage == KeyScheduleStage.None)
         {
-            LoadTicket();
+            if (!OffersTls12)
+            {
+                LoadTicket();
+            }
+
             _schedule.InitializeEarly(_psk ?? ReadOnlySpan<byte>.Empty);
         }
 
@@ -147,7 +165,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        byte[]? hello = BuildClientHello();
+        byte[]? hello = OffersTls12 ? BuildClientHelloOfferingTls12() : BuildClientHello();
         if (hello is null && _psk is not null)
         {
             CryptographicOperations.ZeroMemory(_psk);
@@ -163,14 +181,18 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (_psk is not null)
+        if (_psk is not null && !OffersTls12)
         {
             PatchBinder(hello);
         }
 
-        _offeredCiphers = [CipherAes128GcmSha256];
+        if (!OffersTls12)
+        {
+            _offeredCiphers = [CipherAes128GcmSha256];
+        }
+
         _transcript!.Append(hello);
-        _offeringEarly = OfferingEarlyData();
+        _offeringEarly = !OffersTls12 && OfferingEarlyData();
         if (_offeringEarly)
         {
             InstallClientEarlyKeys();
@@ -201,6 +223,12 @@ internal sealed partial class TlsEngine
 
     private void HandleClient(HandshakeType type, int bodyLength, TlsOutput output)
     {
+        if (_tls12Handshake && type != HandshakeType.ServerHello)
+        {
+            HandleTls12Client(type, bodyLength, output);
+            return;
+        }
+
         if (type == HandshakeType.ServerHello)
         {
             OnServerHello(bodyLength, output);
@@ -259,6 +287,14 @@ internal sealed partial class TlsEngine
     private void OnServerHello(int bodyLength, TlsOutput output)
     {
         byte[] message = Message(HandshakeType.ServerHello, bodyLength);
+        if (OffersTls12
+            && HandshakeMessages.TryReadServerHelloV12(message, out ServerHelloView legacyHello, out _)
+            && !SelectedTls13(legacyHello))
+        {
+            OnServerHelloTls12(legacyHello, message, output);
+            return;
+        }
+
         if (!HandshakeMessages.TryReadServerHello(message, out ServerHelloView hello, out HandshakeAlert alert))
         {
             Fail(output, (byte)alert);
@@ -302,6 +338,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        _negotiatedVersion = 0x0304;
         if (!OfferedCipher(hello.CipherSuite)
             || !Suite(hello.CipherSuite, out HashAlgorithmName negotiatedHash, out TlsAeadSuite negotiatedAead, out int negotiatedKey)
             || (_hrrSeen && hello.CipherSuite != _selectedCipher))
@@ -494,7 +531,7 @@ internal sealed partial class TlsEngine
 
         _transcript!.Append(message);
         _serverCheck?.Dispose();
-        _serverCheck = TlsChainValidator.Evaluate(certificate.CertificateList, _serverName, TrustAnchors, serverCertificate: true);
+        _serverCheck = TlsChainValidator.Evaluate(certificate.CertificateList, _serverName, TrustAnchors, serverCertificate: true, RevocationMode);
         ServerCertificateErrors = _serverCheck.Errors;
         StapledOcspResponse = _serverCheck.StapledStatus;
         SignedCertificateTimestamps = _serverCheck.SignedCertificateTimestamps;
@@ -568,6 +605,15 @@ internal sealed partial class TlsEngine
             _transcript.Append(EndOfEarlyDataMessage);
         }
 
+        ReadOnlySpan<byte> clientSettings = default;
+        byte[]? settingsMessage = null;
+        if (_replyApplicationSettings)
+        {
+            settingsMessage = ClientApplicationSettingsMessage();
+            _transcript.Append(settingsMessage);
+            clientSettings = settingsMessage;
+        }
+
         ReadOnlySpan<byte> clientCertificate = default;
         ReadOnlySpan<byte> clientVerify = default;
         byte[]? certificateMessage = null;
@@ -579,7 +625,7 @@ internal sealed partial class TlsEngine
                 LocalCertificate = ChooseLocalCertificate(_acceptableIssuers);
             }
 
-            if (LocalCertificate is not null && _certificateAllowsP256 && CanSignP256(LocalCertificate))
+            if (LocalCertificate is not null && ClientCertificateCanBeSigned())
             {
                 certificateMessage = CertificateMessage(LocalCertificate.RawData);
                 _transcript.Append(certificateMessage);
@@ -598,7 +644,7 @@ internal sealed partial class TlsEngine
 
             _transcript.CurrentHash(hash);
         }
-        else if (EarlyDataAccepted && !DatagramTransport)
+        else if (settingsMessage is not null || (EarlyDataAccepted && !DatagramTransport))
         {
             _transcript.CurrentHash(hash);
         }
@@ -607,7 +653,7 @@ internal sealed partial class TlsEngine
         Mac(_hash, finishedKey[..hashLength], hash[..hashLength], expected[..hashLength]);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(finishedKey);
-        SendClientFinished(output, expected[..hashLength], clientApp[..hashLength], serverApp[..hashLength], clientCertificate, clientVerify);
+        SendClientFinished(output, expected[..hashLength], clientApp[..hashLength], serverApp[..hashLength], clientSettings, clientCertificate, clientVerify);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(clientApp);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -675,16 +721,39 @@ internal sealed partial class TlsEngine
         State = next;
     }
 
+    private bool ClientCertificateCanBeSigned()
+    {
+        if (_certificateAllowsP256 && CanSignP256(LocalCertificate!))
+        {
+            return true;
+        }
+
+        if (!_certificateAllowsRsaPss)
+        {
+            return false;
+        }
+
+        RSA? rsa = CertificateKeys.Rsa(LocalCertificate!);
+        return rsa is not null && rsa.KeySize >= 2048 && TlsAlgorithmSet.AllowsRsa(_algorithmPolicy, rsa.KeySize);
+    }
+
     private byte[] SignClientCertificate(ReadOnlySpan<byte> hash)
     {
-        ECDsa key = CertificateKeys.Ecdsa(LocalCertificate!)!;
         Span<byte> content = stackalloc byte[64 + 33 + 1 + hash.Length];
         content[..64].Fill(0x20);
         "TLS 1.3, client CertificateVerify"u8.CopyTo(content[64..]);
         content[64 + 33] = 0;
         hash.CopyTo(content[(64 + 33 + 1)..]);
-        byte[] signature = key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-        return CertificateVerifyMessage(0x0403, signature);
+        if (_certificateAllowsP256 && CanSignP256(LocalCertificate!))
+        {
+            ECDsa key = CertificateKeys.Ecdsa(LocalCertificate!)!;
+            byte[] signature = key.SignData(content, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+            return CertificateVerifyMessage(0x0403, signature);
+        }
+
+        RSA rsa = CertificateKeys.Rsa(LocalCertificate!)!;
+        byte[] rsaSignature = rsa.SignData(content, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        return CertificateVerifyMessage(0x0804, rsaSignature);
     }
 
     private static bool CanSignP256(X509Certificate2 certificate)
@@ -693,7 +762,36 @@ internal sealed partial class TlsEngine
         return key is not null && key.ExportParameters(false).Curve.Oid.Value == "1.2.840.10045.3.1.7";
     }
 
-    private void SendClientFinished(TlsOutput output, ReadOnlySpan<byte> verifyData, ReadOnlySpan<byte> clientApp, ReadOnlySpan<byte> serverApp, ReadOnlySpan<byte> clientCertificate, ReadOnlySpan<byte> clientVerify)
+    private static readonly byte[] H2ApplicationSettings =
+    [
+        0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x60, 0x00, 0x00,
+        0x00, 0x06, 0x00, 0x04, 0x00, 0x00,
+        0x7A, 0x9A, 0xE3, 0x59, 0x0A, 0x45,
+    ];
+
+    private static byte[] ClientApplicationSettingsMessage()
+    {
+        ReadOnlySpan<byte> settings = H2ApplicationSettings;
+        int extensionsLength = 4 + settings.Length;
+        int bodyLength = 2 + extensionsLength;
+        var message = new byte[4 + bodyLength];
+        message[0] = (byte)HandshakeType.EncryptedExtensions;
+        message[1] = (byte)(bodyLength >> 16);
+        message[2] = (byte)(bodyLength >> 8);
+        message[3] = (byte)bodyLength;
+        message[4] = (byte)(extensionsLength >> 8);
+        message[5] = (byte)extensionsLength;
+        message[6] = (byte)(ExtensionType.ApplicationSettings >> 8);
+        message[7] = unchecked((byte)ExtensionType.ApplicationSettings);
+        message[8] = (byte)(settings.Length >> 8);
+        message[9] = (byte)settings.Length;
+        settings.CopyTo(message.AsSpan(10));
+        return message;
+    }
+
+    private void SendClientFinished(TlsOutput output, ReadOnlySpan<byte> verifyData, ReadOnlySpan<byte> clientApp, ReadOnlySpan<byte> serverApp, ReadOnlySpan<byte> clientSettings, ReadOnlySpan<byte> clientCertificate, ReadOnlySpan<byte> clientVerify)
     {
         Span<byte> finished = stackalloc byte[4 + 48];
         finished[0] = (byte)HandshakeType.Finished;
@@ -704,6 +802,11 @@ internal sealed partial class TlsEngine
         _transcript!.Append(finished[..(4 + verifyData.Length)]);
         if (DatagramTransport)
         {
+            if (!clientSettings.IsEmpty)
+            {
+                output.AddDatagram(2, clientSettings);
+            }
+
             if (!clientCertificate.IsEmpty)
             {
                 output.AddDatagram(2, clientCertificate);
@@ -733,6 +836,11 @@ internal sealed partial class TlsEngine
         _write?.Dispose();
         _write = new TlsRecordProtector(_aead, key[.._keyLength], iv);
         output.AddBytes([20, 3, 3, 0, 1, 1]);
+        if (!clientSettings.IsEmpty)
+        {
+            ProtectHandshakeRecord(output, clientSettings);
+        }
+
         if (!clientCertificate.IsEmpty)
         {
             ProtectHandshakeRecord(output, clientCertificate);
@@ -833,7 +941,7 @@ internal sealed partial class TlsEngine
         var context = new ClientHelloContext
         {
             ServerName = _serverName,
-            ApplicationProtocols = ApplicationProtocols,
+            ApplicationProtocols = ApplicationProtocols is { Length: > 0 } ? ApplicationProtocols : [],
             KeyShares = shares,
             HelloRetryState = _profileRetry,
             AnswersHelloRetry = _hrrSeen,
@@ -1102,6 +1210,11 @@ internal sealed partial class TlsEngine
         }
 
         if (ApplicationProtocols is { Length: > 0 } offered && !WriteAlpn(ref writer, offered))
+        {
+            return null;
+        }
+
+        if (OfferApplicationSettings && !WriteOffered(ref writer, ExtensionType.ApplicationSettings, []))
         {
             return null;
         }
@@ -1420,6 +1533,21 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        if (TryExtension(extensions, ExtensionType.ApplicationSettings, out _)
+            || TryExtension(extensions, ExtensionType.ApplicationSettingsLegacy, out _))
+        {
+            // The fingerprint hello offers ALPS for h2. A server that accepts it requires the
+            // client settings in a handshake EncryptedExtensions before Finished, or it rejects
+            // the first application record.
+            if (_selectedAlpn != "h2")
+            {
+                Fail(output, AlertIllegalParameter);
+                return;
+            }
+
+            _replyApplicationSettings = true;
+        }
+
         bool acceptedEarly = TryExtension(extensions, ExtensionType.EarlyData, out ReadOnlySpan<byte> earlyIndication) && earlyIndication.IsEmpty;
         if (_offeringEarly && acceptedEarly)
         {
@@ -1479,14 +1607,16 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!TryListedScheme(schemes, 0x0403, out bool listed))
+        if (!TryListedScheme(schemes, 0x0403, out bool listedP256)
+            || !TryListedScheme(schemes, 0x0804, out bool listedRsaPss))
         {
             Fail(output, (byte)HandshakeAlert.DecodeError);
             return;
         }
 
         _certificateRequested = true;
-        _certificateAllowsP256 = listed;
+        _certificateAllowsP256 = listedP256;
+        _certificateAllowsRsaPss = listedRsaPss;
         _acceptableIssuers = ReadCertificateAuthorities(extensions);
         _transcript!.Append(message);
         State = TlsEngineState.WaitCertificate;

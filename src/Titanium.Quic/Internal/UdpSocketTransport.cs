@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -27,6 +28,15 @@ internal readonly struct UdpReceived
 }
 
 /// <summary>
+/// A transport whose queued datagrams can be taken with <see cref="IUdpPacketTransport.ReceiveQueued"/> without a waiting read.
+/// </summary>
+internal interface IBatchReceiveUdpTransport
+{
+    /// <summary>True when <see cref="IUdpPacketTransport.ReceiveQueued"/> may observe datagrams that are already buffered.</summary>
+    bool HasBufferedDatagrams { get; }
+}
+
+/// <summary>
 /// Packet socket used by the driver. A batch of datagrams uses <see cref="UdpOffloadBatch"/> when its probe accepts the call, and otherwise one send at a time.
 /// Received ECN and a portable path-MTU socket API are still gaps.
 /// </summary>
@@ -40,6 +50,9 @@ internal interface IUdpPacketTransport : IDisposable
 
     /// <summary>True when the socket already has a datagram to read.</summary>
     bool DatagramPending { get; }
+
+    /// <summary>The receive buffer the operating system granted, or zero when this transport has no socket.</summary>
+    int ReceiveBufferBytes => 0;
 
     /// <summary>Sends one datagram.</summary>
     ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken);
@@ -75,7 +88,7 @@ internal interface IUdpPacketTransport : IDisposable
 /// UDP socket. Addresses are pooled. On Windows a datagram already queued is copied with a non-blocking <c>recvfrom</c> on the calling thread.
 /// An empty queue, and every other host, waits on one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.
 /// </summary>
-internal sealed class UdpSocketTransport : IUdpPacketTransport
+internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdpTransport
 {
     internal const int RecommendedReceiveOverlap = 4;
 
@@ -120,6 +133,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     {
         local ??= new IPEndPoint(IPAddress.Loopback, 0);
         _socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+        // Linux reports a readable datagram by queueing a thread-pool item, and the awaited receive then queues another
+        // before the datagram is handled. A 64 KiB cell posted about twelve of those receives and finished about sixteen
+        // items above the platform. Completing on the poll thread removes both hops for this socket only; every other
+        // socket in the process keeps the ordinary completion. The property is internal and absent on Windows.
+        if (OperatingSystem.IsLinux())
+        {
+            PreferInlineCompletions(_socket);
+        }
+
         TryReusePort(_socket);
         if (receiveBufferBytes > 0)
         {
@@ -176,7 +198,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     private readonly bool _macSearch;
 
     /// <summary>The size of the receive buffer the operating system gave this socket, in bytes.</summary>
-    internal int ReceiveBufferBytes => _socket.ReceiveBufferSize;
+    public int ReceiveBufferBytes => _socket.ReceiveBufferSize;
 
     // Windows send: the socket is non-blocking and a send is a synchronous SendTo on both address families. WouldBlock falls back to SendToAsync.
     private readonly bool _syncSend;
@@ -286,9 +308,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     private const int BulkRun = 16;
 
-    // Any-size datagrams, not only the 1100-byte ones that arm GRO. The handshake is a handful of datagrams and stays
-    // one-at-a-time; a request/response burst crosses this during warm-up and then the client may drain with recvmmsg
-    // or a non-blocking ReceiveFrom. A drain that started on the first backlog was measured and it stalled the cell.
+    // Any-size datagrams, not only the full-size ones that arm coalescing. Handshakes stay one datagram at a time.
     private const int ClientDrainRun = 8;
 
     private bool StartCoalescing()
@@ -330,10 +350,33 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
     /// <summary>
     /// True when a coalesced read already buffered datagrams that <see cref="ReceiveQueued"/> can take with no system call. This does not probe the
     /// socket. <see cref="DatagramPending"/> on Linux also calls <c>FIONREAD</c>, and the client must not: that ioctl takes the UDP receive-queue lock
-    /// on a socket whose listener-side peer is already batching with <c>UDP_GRO</c>. A short request/response burst never starts the coalescing read, so
-    /// the client takes one datagram per pass on those legs; a queued read there was tried and measured, and it regressed, so it is left as it was.
+    /// on a socket whose peer is already batching. A short exchange stays one datagram per pass.
     /// </summary>
     internal bool LinuxBatchPending => _gro && _batch is { HasPending: true };
+
+    /// <inheritdoc />
+    public bool HasBufferedDatagrams
+    {
+        get
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                return LinuxBatchPending || ClientDrainArmed;
+            }
+
+            if (!PlainDrainArmed && !ClientDrainArmed)
+            {
+                return false;
+            }
+
+            if (ReceiveIsNonBlocking)
+            {
+                return true;
+            }
+
+            return DatagramPending;
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NoteReceived(int length)
@@ -571,6 +614,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             return pending;
         }
 
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.SendAsyncHop();
+        }
+
         return SendPortableSlowAsync(pending, datagram.Length);
     }
 
@@ -705,9 +753,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
 
     // Every datagram goes out with a synchronous SendTo when the socket has room. The async tail runs only for a contended
     // lock or a WouldBlock, and it keeps the lock the synchronous attempt already took.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Critical Bug",
+        "S2222:Locks should be released on all paths",
+        Justification = "WouldBlock hands the semaphore to SendBatchWindowsTailAsync, which releases it on every exit including cancellation and fault. Releasing here would let another send reuse the shared socket address.")]
     private ValueTask<int> SendBatchWindows(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
-        if (!_send.Wait(0, cancellationToken))
+        if (!_send.Wait(0, cancellationToken)) // NOSONAR S2222 -- SendBatchWindowsTailAsync releases the semaphore this method hands off.
         {
             return SendBatchWindowsTailAsync(datagrams, destination, held: false, index: 0, sent: 0, cancellationToken);
         }
@@ -1386,6 +1438,28 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
         }
     }
 
+    private static void PreferInlineCompletions(Socket socket)
+    {
+        PropertyInfo? property = InlineCompletionsProperty ??= typeof(Socket).GetProperty(
+            "PreferInlineCompletions",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        if (property is null || !property.CanWrite)
+        {
+            return;
+        }
+
+        try
+        {
+            property.SetValue(socket, true);
+        }
+        catch (TargetInvocationException)
+        {
+            // The runtime declined the switch. Receives stay on the thread pool, which is the path already measured.
+        }
+    }
+
+    private static PropertyInfo? InlineCompletionsProperty;
+
     private static void TryReusePort(Socket socket)
     {
         if (!OperatingSystem.IsLinux())
@@ -1548,6 +1622,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport
             if (!Pump(out UdpReceived received, out Exception? error))
             {
                 // Waiting on the socket. The completion may already be running on another thread, so nothing here touches this operation again.
+                if (QuicPathCounters.Enabled)
+                {
+                    QuicPathCounters.RecvAsyncHop();
+                }
+
                 return new ValueTask<UdpReceived>(this, version);
             }
 

@@ -7,7 +7,7 @@ The libraries are prepared in this repository as `0.1.0-preview.1`. They are not
 ## Packages
 
 - `Titanium.Net.Http` is the package an application references for `HttpClient`. `TitaniumHttpHandler` always uses the managed stacks. It has no flag.
-- `Titanium.Tls` and `Titanium.Quic` are the TLS 1.3 and QUIC v1 libraries.
+- `Titanium.Tls` offers TLS 1.2 and TLS 1.3. `Titanium.Quic` is QUIC v1.
 - `Titanium.Http3` is framing and QPACK. It does not open a socket.
 - `Titanium.Net.Compatibility` copies platform QUIC options onto the managed types. `Titanium.Net.Http` does not reference it.
 - `Titanium.Quic` also depends on `Titanium.Quic.UdpOffload`.

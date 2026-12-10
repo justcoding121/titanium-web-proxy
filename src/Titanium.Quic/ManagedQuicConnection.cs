@@ -2,6 +2,8 @@
 using System;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -10,24 +12,29 @@ namespace Titanium.Quic;
 /// <summary>A managed QUIC connection. Names follow <see cref="QuicConnection"/>.</summary>
 public sealed class ManagedQuicConnection : IAsyncDisposable
 {
-    /// <summary>
-    /// The receive buffer a client socket asks for, in bytes. The host clamps it to its own limit (<c>net.core.rmem_max</c> on Linux).
-    /// A client that answers a fast server takes a burst of datagrams per round trip, and the operating system default (208 KiB on
-    /// Linux) overflows at concurrency 64: the drops are the peer's retransmissions and the sender's congestion window suffers for
-    /// them. The same value the listener uses keeps one buffer size for both legs. This is not a wire parameter, so it changes no
-    /// fingerprint.
-    /// </summary>
+    /// <summary>The receive buffer a client socket asks for, in bytes. The host may clamp it.</summary>
     private const int ClientReceiveBufferBytes = 4 * 1024 * 1024;
 
     private readonly QuicConnectionSession _session;
 
     internal ManagedQuicConnection(QuicConnectionSession session) => _session = session;
 
+    private static bool RejectCertificateErrors(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors)
+    {
+        _ = sender;
+        _ = certificate;
+        _ = chain;
+        return errors == SslPolicyErrors.None;
+    }
+
     /// <summary>Test hook. The session behind this connection, for a test that needs to stall or inspect it.</summary>
     internal QuicConnectionSession SessionForTest => _session;
 
     /// <summary>Test hook. How many bidirectional streams the client may still open on the peer's current credit.</summary>
     internal int InitialBidirectionalStreamCreditForTest() => (int)_session.PeerBidirectionalStreamCreditForTest();
+
+    /// <summary>How many more bidirectional streams the client may open. Null until the peer advertises a limit.</summary>
+    internal long? ClientBidirectionalCreditRemaining() => _session.ClientBidirectionalCreditRemaining();
 
     /// <summary>Gets the local UDP endpoint.</summary>
     public IPEndPoint LocalEndPoint => _session.LocalEndPoint;
@@ -43,7 +50,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Test hook. The receive buffer the client socket holds, in bytes.</summary>
     internal int ReceiveBufferBytesForTest => _session.ReceiveBufferBytes;
 
-    /// <summary>Whether this connection runs the every-fourth acknowledgement experiment. False for any connection with a fingerprint profile.</summary>
+    /// <summary>Whether in-order packets are acknowledged every fourth packet. False when a fingerprint profile is set.</summary>
     internal bool AcknowledgesEveryFourthInOrderPacket => _session.AcknowledgesEveryFourthInOrderPacket;
 
     /// <summary>True when the peer accepted 0-RTT early data on this handshake.</summary>
@@ -99,15 +106,14 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
         TimeSpan budget = options.HandshakeTimeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(10) : options.HandshakeTimeout;
         ulong idleMs = options.IdleTimeout <= TimeSpan.Zero ? 0UL : (ulong)options.IdleTimeout.TotalMilliseconds;
-        // The client leg's socket gets the same receive buffer as the listener. The operating system default (208 KiB on Linux) is
-        // smaller than one round trip's worth of datagrams when a server answers at tens of thousands of requests a second, and every
-        // datagram the kernel drops is a lost packet the peer has to send again: /proc/net/snmp6 counted 9,109-17,258
-        // Udp6RcvbufErrors per run against a listener-sized socket at concurrency 64. The size is not on the wire, so it changes no
-        // fingerprint; the host clamps it to its own limit and the memory is used only while datagrams are queued.
-        var transport = new UdpSocketTransport(local, ClientReceiveBufferBytes);
+        // Match the listener receive buffer. The host may clamp it. The size is not on the wire.
+        IUdpPacketTransport transport = UdpTransports.Open(local, ClientReceiveBufferBytes, options.UseIoUring);
 
         // The connection's receive loop is the only reader of this socket.
-        transport.EnableReceiveOffload();
+        if (transport is UdpSocketTransport socketTransport)
+        {
+            socketTransport.EnableReceiveOffload();
+        }
         var core = new QuicConnectionCore();
         core.ConfigureAcknowledgementExperiment(options.AcknowledgeEveryFourthInOrderPacket, options.FingerprintProfile is not null);
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: true);
@@ -122,6 +128,12 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             }
 
             session.DefaultStreamErrorCode = options.DefaultStreamErrorCode;
+            // The platform client rejects an untrusted certificate unless the caller opts in.
+            // A null callback is that default, not "accept every origin".
+            core.UseServerCertificateValidation(
+                options.ClientAuthenticationOptions?.RemoteCertificateValidationCallback
+                ?? RejectCertificateErrors);
+            core.UseRevocationMode(options.ClientAuthenticationOptions?.CertificateRevocationCheckMode ?? X509RevocationMode.NoCheck);
             if (options.EnableEarlyData && options.EarlyDataSession is not null)
             {
                 options.EarlyDataSession.Apply(core, options.EarlyData, options.FingerprintProfile is not null);

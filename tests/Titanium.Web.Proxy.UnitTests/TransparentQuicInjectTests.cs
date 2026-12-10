@@ -12,7 +12,10 @@ public sealed class TransparentQuicInjectTests
     [TestMethod]
     public async Task TheFlagOffPathRefusesTransparentQuic()
     {
-        using var proxy = new ProxyServer(false, false, false);
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            UseManagedQuicStack = false,
+        };
         ManagedStackRequiredException ex = await Assert.ThrowsExactlyAsync<ManagedStackRequiredException>(() =>
             proxy.HandleTransparentQuicDatagramAsync(
                 new byte[1200],

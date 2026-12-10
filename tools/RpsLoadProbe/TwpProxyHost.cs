@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Security.Authentication;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
@@ -773,8 +774,8 @@ internal sealed class TwpProxyHost : IDisposable
         int? maxCachedConnections = null, int? maxConcurrentStreamsPerConnection = null)
     {
         var proxy = new ProxyServer(false, false, false);
-        // RPS TLS rows are TLS 1.3 on every OS. The product default still allows 1.2.
-        proxy.SupportedSslProtocols = SslProtocols.Tls13;
+        // RPS TLS rows are TLS 1.3 on every OS unless --tls12 / TWP_RPS_TLS12=1. The product default still allows 1.2.
+        proxy.SupportedSslProtocols = TitaniumCliHost.ProbeSslProtocol;
         // Benchmark arms model reverse-style MITM (handler header add only), not explicit-proxy Via.
         proxy.ViaHeaderPseudonym = string.Empty;
         // Saturation runs must not format or enqueue diagnostics on session threads.
@@ -856,19 +857,39 @@ internal sealed class TwpProxyHost : IDisposable
         // connections (NullOriginStream omits SETTINGS_MAX_CONCURRENT_STREAMS; Http2Helper appends this).
         if (maxConcurrentStreamsPerConnection is { } maxStreams)
             proxy.ResourceLimits = proxy.ResourceLimits.WithMaxConcurrentStreamsPerConnection(maxStreams);
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ProxyResourceLimits.MaxOriginQuicConnectionsEnvVar)))
+        {
+            Console.Error.WriteLine(
+                "rps: MaxOriginQuicConnectionsPerAuthority=" +
+                proxy.ResourceLimits.EffectiveMaxOriginQuicConnectionsPerAuthority());
+        }
         // New-connection TLS arms pay setsockopt keepalive on every accept; Kestrel does not.
         // Keep-alive reverse RPS is unaffected (connections already long-lived).
         proxy.EnableTcpKeepAlive = false;
         // New-connection TLS: skip ConcurrentDictionary session-CTS tracking (Stop still disposes).
         proxy.TrackSessionCancellations = false;
 
-        // --managed-stack (TWP_RPS_MANAGED_STACK=1) is the A/B switch for the managed TLS and QUIC
-        // stacks. Both flags are set before Start; the platform arm leaves them off (the default).
-        if (TitaniumCliHost.ManagedStackRequested)
+        // TWP_RPS_MANAGED_STACK selects the stacks before Start. "1" forces the managed stacks,
+        // "0" forces the platform stacks (SslStream and MsQuic), and unset leaves the product default.
+        var managedStack = Environment.GetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable);
+        if (managedStack == "0")
+        {
+            proxy.UseManagedTlsStack = false;
+            proxy.UseManagedQuicStack = false;
+            Console.Error.WriteLine("rps: UseManagedTlsStack=0 UseManagedQuicStack=0 (SslStream/MsQuic)");
+        }
+        else if (managedStack == "1")
         {
             proxy.UseManagedTlsStack = true;
             proxy.UseManagedQuicStack = true;
             Console.Error.WriteLine("rps: UseManagedTlsStack=1 UseManagedQuicStack=1");
+        }
+        else
+        {
+            Console.Error.WriteLine(
+                "rps: UseManagedTlsStack=" + (proxy.UseManagedTlsStack ? "1" : "0") +
+                " UseManagedQuicStack=" + (proxy.UseManagedQuicStack ? "1" : "0") +
+                " (product default)");
         }
 
         return proxy;

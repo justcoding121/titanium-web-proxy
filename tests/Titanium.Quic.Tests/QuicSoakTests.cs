@@ -271,7 +271,7 @@ public sealed class QuicSoakTests
     {
         RemoteEndPoint = remote,
         HandshakeTimeout = TimeSpan.FromSeconds(15),
-        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost" },
+        ClientAuthenticationOptions = new SslClientAuthenticationOptions { TargetHost = "localhost", RemoteCertificateValidationCallback = QuicTestCertificates.Accept },
     };
 
     private static bool Expected(Exception exception) =>

@@ -39,7 +39,8 @@ public static class Program
             ClientAuthenticationOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = "localhost",
-                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                RemoteCertificateValidationCallback = (_, presented, _, errors) =>
+                    AcceptLoopbackCertificate(presented, errors, certificate),
             },
         }).ConfigureAwait(false);
         await using ManagedQuicConnection server = await accepted.ConfigureAwait(false);
@@ -80,6 +81,15 @@ public static class Program
         await server.CloseAsync(0).ConfigureAwait(false);
         return match ? 0 : 1;
     }
+
+    /// <summary>
+    /// Accepts the system verdict, or the self-signed certificate this sample just created for loopback.
+    /// Any other certificate is rejected.
+    /// </summary>
+    private static bool AcceptLoopbackCertificate(X509Certificate? presented, SslPolicyErrors errors, X509Certificate2 expected) =>
+        errors == SslPolicyErrors.None
+        || (presented != null
+            && string.Equals(presented.GetCertHashString(), expected.GetCertHashString(), StringComparison.OrdinalIgnoreCase));
 
     private static X509Certificate2 Certificate()
     {

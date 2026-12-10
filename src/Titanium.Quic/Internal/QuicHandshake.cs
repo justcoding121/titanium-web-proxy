@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Titanium.Tls;
@@ -30,6 +31,10 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private DateTimeOffset _now;
 
     private TlsEngine? _engine;
+
+    private RemoteCertificateValidationCallback? _validateServerCertificate;
+
+    private X509RevocationMode _revocationMode = X509RevocationMode.NoCheck;
 
     private X509Certificate2? _certificate;
 
@@ -157,32 +162,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private QuicAckTracker _acksApplication = new();
 
-    // The shipping policy: in-order 1-RTT packets are acknowledged every AckEveryPackets-th ack-eliciting packet, which is two (RFC 9000
-    // section 13.2.2 and RFC 9002 section 6.2) and what a Chrome client puts on the wire.
+    // In-order 1-RTT packets are acknowledged every second ack-eliciting packet.
     private const int AckEveryPackets = 2;
 
-    // The experiment, reachable only through AcknowledgeEveryFourthInOrderPacket, which is off by default: every fourth packet. RFC 9002
-    // section 6.2 allows a receiver to wait for more than two, but the packet spacing is visible to a peer that fingerprints the transport.
-    // After a gap, or a packet that arrived late, the threshold drops back to AckEveryPackets (two) until AckRunToRestore in-order
-    // packets have passed: a sender that has just lost packets can be down to the two-packet minimum window, and a window of two or
-    // three packets would otherwise stall for the whole MaxAckDelay each round.
+    // Optional wider threshold. Off unless configured, and ignored when a fingerprint profile is set.
+    // After a gap the threshold returns to AckEveryPackets until AckRunToRestore in-order packets have passed.
     private const int AckEveryPacketsExperiment = 4;
 
     private const int AckRunToRestore = 64;
 
-    /// <summary>
-    /// Whether the 1-RTT acknowledgement threshold is the experiment: in-order ack-eliciting packets are acknowledged every fourth instead
-    /// of every second. Off by default, and with it off the behaviour is exactly the two-packet policy. Measured, fingerprint-visible,
-    /// not on by default: it is not the shipping policy. The only way to turn it on is <see cref="ConfigureAcknowledgementExperiment"/>,
-    /// which refuses it for a connection that has a fingerprint profile.
-    /// </summary>
+    /// <summary>True when in-order packets are acknowledged every fourth packet.</summary>
     internal bool AcknowledgeEveryFourthInOrderPacket { get; private set; }
 
-    /// <summary>
-    /// Applies the connection options' acknowledgement experiment. A connection with a fingerprint profile keeps the Chrome-compatible
-    /// two-packet policy whatever was asked for: the combination cannot be reached, because this is the only writer of the switch.
-    /// </summary>
-    /// <param name="requested">The experiment switch on the connection options.</param>
+    /// <summary>Applies the acknowledgement option. A fingerprint profile keeps the default policy.</summary>
+    /// <param name="requested">Whether every-fourth acknowledgement was requested.</param>
     /// <param name="fingerprintProfileConfigured">Whether the connection options carry a fingerprint profile.</param>
     internal void ConfigureAcknowledgementExperiment(bool requested, bool fingerprintProfileConfigured) =>
         AcknowledgeEveryFourthInOrderPacket = requested && !fingerprintProfileConfigured;
@@ -298,6 +291,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             EnableEarlyData = _zeroRtt,
             EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
             EarlyApplicationData = _zeroRtt ? _earlyPayload : null,
+            RevocationMode = _revocationMode,
         };
         var output = new TlsOutput();
         _engine.AdvanceDatagram([], output);
@@ -324,6 +318,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             LocalTransportParameters = transportParameters.ToArray(),
             EnableEarlyData = _zeroRtt,
             EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
+            RevocationMode = _revocationMode,
         };
     }
 
@@ -399,6 +394,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal int CopyDelivered(ulong streamId, long offset, Span<byte> destination) => _flow.CopyDelivered(streamId, offset, destination);
 
+    internal int AvailableDelivered(ulong streamId, long offset) => _flow.AvailableDelivered(streamId, offset);
+
     internal void PeekDelivery(ulong streamId, out int available, out bool fin, out bool reset) =>
         _flow.PeekDelivery(streamId, out available, out fin, out reset);
 
@@ -410,6 +407,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
     internal bool TryDequeuePeerOpened(out ulong streamId) => _flow.TryDequeuePeerOpened(out streamId);
 
     internal bool IsStreamReadClosed(ulong streamId, long offset) => _flow.IsStreamReadClosed(streamId, offset);
+
+    internal bool TryGetPeerReset(ulong streamId, long offset, out long applicationError) =>
+        _flow.TryGetPeerReset(streamId, offset, out applicationError);
+
+    internal bool TryGetPeerStop(ulong streamId, out long applicationError) =>
+        _flow.TryGetPeerStop(streamId, out applicationError);
 
     /// <summary>Takes the streams that became readable since the last drain. See `QuicFlow.DrainWake`.</summary>
     internal void DrainReadable(List<ulong> destination) => _flow.DrainWake(destination);
@@ -1157,7 +1160,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             if (frame.Kind == QuicFrameKind.ResetStream)
             {
-                if (!_flow.NoteReset(frame.StreamId, frame.Limit, out ulong error))
+                if (!_flow.NoteReset(frame.StreamId, frame.Limit, frame.ErrorCode, out ulong error))
                 {
                     MarkClosed(error, send: true);
                     return false;
@@ -1168,10 +1171,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
             if (frame.Kind == QuicFrameKind.StopSending)
             {
-                if (!_flow.NoteStopSending(frame.StreamId, out ulong error))
+                long appError = frame.ErrorCode > long.MaxValue ? 0 : (long)frame.ErrorCode;
+                if (!_flow.NoteStopSending(frame.StreamId, appError, out ulong error))
                 {
                     MarkClosed(error, send: true);
                     return false;
+                }
+
+                // RFC 9000 section 3.5: STOP_SENDING asks us to abandon the send side. MsQuic does not
+                // finish QuicStream.DisposeAsync until that RESET_STREAM arrives (RemoteCloseAcked), so a
+                // peer that aborts its read after a successful response waits forever if we only ACK.
+                if (_flow.TryAbandonSend(frame.StreamId, out ulong finalSize))
+                {
+                    ResetStream(frame.StreamId, appError, finalSize);
                 }
 
                 continue;
@@ -1383,7 +1395,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
             else
             {
-                _engine.Resume(true, output);
+                // In-process cores pass no callback and accept the peer certificate, which is what the
+                // handshake tests rely on. ConnectAsync always installs one, including the SslStream
+                // default that rejects any policy error when the caller did not supply a callback.
+                bool accepted = _client && _validateServerCertificate is not null
+                    ? AcceptServerCertificate()
+                    : true;
+                _engine.Resume(accepted, output);
+                _engine.ReleaseServerCheck();
             }
 
             if (_engine.State == TlsEngineState.Closed)
@@ -1404,6 +1423,41 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         return !IsClosed;
+    }
+
+    /// <summary>
+    /// Installs the callback <see cref="System.Net.Quic.QuicClientConnectionOptions.ClientAuthenticationOptions"/>
+    /// would have used. Without one, <see cref="ManagedQuicConnection.ConnectAsync"/> rejects any
+    /// <see cref="SslPolicyErrors"/>.
+    /// </summary>
+    internal void UseServerCertificateValidation(RemoteCertificateValidationCallback callback) =>
+        _validateServerCertificate = callback;
+
+    internal void UseRevocationMode(X509RevocationMode mode)
+    {
+        _revocationMode = mode;
+        if (_engine is not null)
+        {
+            _engine.RevocationMode = mode;
+        }
+    }
+
+    private bool AcceptServerCertificate()
+    {
+        try
+        {
+            TlsEngine engine = _engine!;
+            return _validateServerCertificate!(
+                this,
+                engine.RemoteCertificate,
+                engine.ServerChain,
+                engine.ServerCertificateErrors);
+        }
+        catch (Exception)
+        {
+            // A throwing callback rejects the certificate, matching SslStream.
+            return false;
+        }
     }
 
     private bool AcceptParameters()
@@ -2844,8 +2898,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             if (AcknowledgeEveryFourthInOrderPacket && kind == QuicPacketKind.OneRtt && HandshakeComplete)
             {
-                // Experiment only. The acknowledgement still goes out at once. A packet that moves the largest number up (a gap) is the one
-                // the delay is measured from, so a held batch before it cannot make the reported delay stale. The threshold falls back for a while.
+                // The acknowledgement still goes out at once. A gap resets the in-order run.
                 if (newLargest)
                 {
                     _applicationLargestAt = _now;

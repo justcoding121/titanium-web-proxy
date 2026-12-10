@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Network;
@@ -2695,7 +2696,8 @@ public static class TwpConfigValidator
 
     private static void ValidateManagedOnlyFeatures(TwpConfig config, List<string> errors)
     {
-        bool managedTls = config.Server?.ManagedTls ?? config.Server?.ManagedStack ?? false;
+        // Omitted managedTls and managedStack follow the library default, which is on.
+        bool managedTls = config.Server?.ManagedTls ?? config.Server?.ManagedStack ?? true;
         foreach (ClusterConfig cluster in config.Clusters ?? [])
         {
             string? profile = cluster.HttpClient?.Fingerprint;
@@ -2730,6 +2732,8 @@ public static class TwpConfigValidator
             return;
         }
 
+        // An explicit true in the file is refused under FIPS without an override.
+        // An omitted key is the library default and is not an explicit request; Start falls back instead.
         bool managedRequested = server.ManagedStack == true || server.ManagedTls == true || server.ManagedQuic == true;
         string? fipsRefusal = Titanium.Tls.FipsEnvironment.ManagedStackRefusal(
             managedRequested, server.ManagedStackFipsOverride == true);
@@ -2748,6 +2752,23 @@ public static class TwpConfigValidator
             !server.OriginHttpVersionPolicy.Equals("NormalizeToHttp11", StringComparison.OrdinalIgnoreCase))
         {
             errors.Add($"server.originHttpVersionPolicy '{server.OriginHttpVersionPolicy}' is unknown.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(server.LinuxTransport)
+            && (!Enum.TryParse<LinuxTransportMode>(server.LinuxTransport.Trim(), ignoreCase: true, out LinuxTransportMode linuxTransport)
+                || !Enum.IsDefined(linuxTransport)))
+        {
+            errors.Add($"server.linuxTransport '{server.LinuxTransport}' is unknown (Auto, Epoll, IoUring, NetworkStream).");
+        }
+
+        if (server.IoUringShards is int ioUringShards && ioUringShards is < 1 or > 16)
+        {
+            errors.Add($"server.ioUringShards {ioUringShards} is outside 1..16.");
+        }
+
+        if (server.IoUringBuffers is int ioUringBuffers && ioUringBuffers is < 8 or > 4096)
+        {
+            errors.Add($"server.ioUringBuffers {ioUringBuffers} is outside 8..4096.");
         }
 
         if (!string.IsNullOrWhiteSpace(server.CheckCertificateRevocation) &&
@@ -3142,6 +3163,7 @@ public static class TwpConfigValidator
         RequirePositiveIfSet(limits.MaxOpenHeaderBlockDurationSeconds, "server.limits.maxOpenHeaderBlockDurationSeconds", errors);
         RequirePositiveIfSet(limits.MaxCachedConnectionsPerHost, "server.limits.maxCachedConnectionsPerHost", errors);
         RequirePositiveIfSet(limits.MaxOriginHttp2ConnectionsPerAuthority, "server.limits.maxOriginHttp2ConnectionsPerAuthority", errors);
+        RequirePositiveIfSet(limits.MaxOriginQuicConnectionsPerAuthority, "server.limits.maxOriginQuicConnectionsPerAuthority", errors);
         RequirePositiveIfSet(limits.MaxCertificateCacheEntries, "server.limits.maxCertificateCacheEntries", errors);
         RequirePositiveIfSet(limits.MaxCertificateDiskCacheEntries, "server.limits.maxCertificateDiskCacheEntries", errors);
         RequireNonNegative(limits.MaxBufferedBodyBytes, "server.limits.maxBufferedBodyBytes", errors);

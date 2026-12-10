@@ -95,7 +95,9 @@ internal sealed class Http3QuicStream : Stream
         cancellationToken.ThrowIfCancellationRequested();
         if (_platform is not null)
             return _platform.FlushAsync(cancellationToken);
-        return Task.CompletedTask;
+        // A managed write can sit in the connection buffer until something sends it. The platform
+        // stream's Flush does that send; skipping it here left an open tunnel's DATA unsent.
+        return _managed!.FlushBufferedAsync(cancellationToken).AsTask();
     }
 
     public override int Read(byte[] buffer, int offset, int count) =>

@@ -28,7 +28,7 @@ Path-based routing and load balancing: [Configuration](/docs/configuration).
 ## Commands
 
 ```text
-titanium run -c <config> [-v|--verbose] [--watch] [--service] [--managed-stack [true|false]]
+titanium run -c <config> [-v|--verbose] [--watch] [--service] [--managed-stack [true|false]] [--linux-transport <Auto|Epoll|IoUring|NetworkStream>]
 titanium reload -c <config>
 titanium restart -c <config>      # Linux hot restart, needs server.hotRestart
 titanium test -c <config>
@@ -57,7 +57,7 @@ Nested help: `titanium <command> --help` (and `titanium service install --help`,
 ### `run`
 
 ```text
-titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-name>] [--managed-stack [true|false]]
+titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-name>] [--managed-stack [true|false]] [--linux-transport <Auto|Epoll|IoUring|NetworkStream>]
 ```
 
 | Flag | Meaning |
@@ -67,7 +67,8 @@ titanium run -c <config> [-v|--verbose] [--watch] [--service] [--name <service-n
 | `--watch` | Reload when the config (or a `*File` secret or certificate) changes, including Kubernetes ConfigMap and Secret `..data` symlink swaps. See [Kubernetes](/docs/kubernetes) |
 | `--service` | Service-worker mode (used by `titanium service install`; no “Press Ctrl+C” prompt; SIGTERM / SCM stop) |
 | `--name` | Windows SCM name when `--service` is set (default `titanium`) |
-| `--managed-stack` | Use the managed TLS and QUIC stacks. Also reads `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`). The flag wins, then the variable, then the config file. Fingerprint shaping and terminating QUIC from raw datagrams need these stacks, because the platform APIs do not expose the ClientHello layout or those datagrams. While FIPS mode is on, startup refuses the stacks unless `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`. They are not a FIPS-validated module. The default is off. |
+| `--managed-stack` | Use the managed TLS and QUIC stacks. Also reads `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`). The flag wins, then the variable, then the config file, then the library default, which is on. `0` or `false` selects the platform stacks (`SslStream` and MsQuic). Fingerprint shaping and terminating QUIC from raw datagrams need the managed stacks, because the platform APIs do not expose the ClientHello layout or those datagrams. While FIPS mode is on, `Start` falls back to the platform stacks unless `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1` or `managedStackFipsOverride` is set. A config file that explicitly turns the stacks on under FIPS without that override is rejected at validation. With the override the handshake uses FIPS-approved algorithms. The stacks are not a FIPS-validated module. |
+| `--linux-transport` | Linux socket transport: `Auto`, `Epoll`, `IoUring`, or `NetworkStream`. Applied after the config file. `Auto` uses io_uring when `TITANIUM_IO_URING=1`, the socket stream when `TITANIUM_LINUX_EPOLL=0`, and epoll otherwise. Other operating systems keep the socket stream. |
 
 ### `test`
 

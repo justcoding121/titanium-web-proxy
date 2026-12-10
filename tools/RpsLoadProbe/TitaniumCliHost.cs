@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,15 +18,31 @@ internal sealed class TitaniumCliHost : IDisposable
     public const string JwtAuthorityHost = "http://127.0.0.1";
 
     /// <summary>
-    ///     Set to <c>1</c> by the probe's <c>--managed-stack</c> argument. Both hosts read it: this one adds the
-    ///     product's own <c>--managed-stack</c> flag to <c>titanium run</c>, and <see cref="TwpProxyHost"/> sets
-    ///     <c>UseManagedTlsStack</c> and <c>UseManagedQuicStack</c> on the library proxy before it starts.
+    ///     <c>1</c> from <c>--managed-stack</c>, <c>0</c> from <c>--platform-stack</c>. Both hosts read it.
+    ///     This one passes the product flag to <c>titanium run</c>, and <see cref="TwpProxyHost"/> sets
+    ///     <c>UseManagedTlsStack</c> and <c>UseManagedQuicStack</c> before the library proxy starts.
+    ///     Unset leaves the product default (managed stacks on).
     /// </summary>
     public const string ManagedStackEnvironmentVariable = "TWP_RPS_MANAGED_STACK";
 
     /// <summary>True when the probe was started with <c>--managed-stack</c>.</summary>
     public static bool ManagedStackRequested =>
         string.Equals(Environment.GetEnvironmentVariable(ManagedStackEnvironmentVariable), "1", StringComparison.Ordinal);
+
+    /// <summary>True when the probe was started with <c>--platform-stack</c>.</summary>
+    public static bool PlatformStackRequested =>
+        string.Equals(Environment.GetEnvironmentVariable(ManagedStackEnvironmentVariable), "0", StringComparison.Ordinal);
+
+    /// <summary>Set to <c>1</c> by <c>--tls12</c>. The proxy and the load generator then use TLS 1.2.</summary>
+    public const string Tls12EnvironmentVariable = "TWP_RPS_TLS12";
+
+    /// <summary>True when the probe was started with <c>--tls12</c> or <c>TWP_RPS_TLS12=1</c>.</summary>
+    public static bool Tls12Requested =>
+        string.Equals(Environment.GetEnvironmentVariable(Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
+
+    /// <summary>TLS 1.2 when requested, otherwise the probe's TLS 1.3 default.</summary>
+    public static SslProtocols ProbeSslProtocol =>
+        Tls12Requested ? SslProtocols.Tls12 : SslProtocols.Tls13;
 
     private readonly Process process;
     private readonly string workDir;
@@ -334,8 +351,10 @@ internal sealed class TitaniumCliHost : IDisposable
         psi.ArgumentList.Add("run");
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(configPath);
-        // --managed-stack is the shipped product flag: it wins over the file's server.* settings.
-        if (ManagedStackRequested)
+        // An explicit probe choice wins over the file. Unset leaves the product default (managed on).
+        if (PlatformStackRequested)
+            psi.ArgumentList.Add("--managed-stack=false");
+        else if (ManagedStackRequested)
             psi.ArgumentList.Add("--managed-stack");
         if (NeedsPlusDll(kind))
             psi.Environment["TITANIUM_PLUS_ALLOW_DEV_SECRET"] = "1";

@@ -129,7 +129,7 @@ public class ServerConfigApplierTests
         untouched.UseManagedTlsStack = true;
         ServerConfigApplier.Apply(untouched, new ServerConfig());
         Assert.IsTrue(untouched.UseManagedTlsStack);
-        Assert.IsFalse(untouched.UseManagedQuicStack);
+        Assert.IsTrue(untouched.UseManagedQuicStack);
 
         using var both = new ProxyServer(userTrustRootCertificate: false);
         ServerConfigApplier.Apply(both, new ServerConfig { ManagedStack = true });
@@ -143,13 +143,19 @@ public class ServerConfigApplierTests
 
         using var quicOnly = new ProxyServer(userTrustRootCertificate: false);
         ServerConfigApplier.Apply(quicOnly, new ServerConfig { ManagedQuic = true });
-        Assert.IsFalse(quicOnly.UseManagedTlsStack);
+        Assert.IsTrue(quicOnly.UseManagedTlsStack);
         Assert.IsTrue(quicOnly.UseManagedQuicStack);
+
+        using var keptOff = new ProxyServer(userTrustRootCertificate: false);
+        keptOff.UseManagedTlsStack = false;
+        ServerConfigApplier.Apply(keptOff, new ServerConfig { ManagedQuic = true });
+        Assert.IsFalse(keptOff.UseManagedTlsStack);
+        Assert.IsTrue(keptOff.UseManagedQuicStack);
 
         using var fips = new ProxyServer(userTrustRootCertificate: false);
         ServerConfigApplier.Apply(fips, new ServerConfig { ManagedStackFipsOverride = true });
         Assert.IsTrue(fips.AllowManagedStackUnderFips);
-        Assert.IsFalse(fips.UseManagedTlsStack);
+        Assert.IsTrue(fips.UseManagedTlsStack);
     }
 
     [TestMethod]
@@ -223,6 +229,7 @@ public class ServerConfigApplierTests
                 ConnectionPoolingEnabled = true,
                 MaxCachedConnectionsPerHost = 6,
                 MaxOriginHttp2ConnectionsPerAuthority = 3,
+                MaxOriginQuicConnectionsPerAuthority = 2,
                 MaxCertificateCacheEntries = 100,
                 MaxCertificateDiskCacheEntries = 50,
                 MaxBufferedBodyBytes = 4096,
@@ -329,6 +336,8 @@ public class ServerConfigApplierTests
         Assert.AreEqual(8, proxy.ThreadPoolWorkerThread);
 
         Assert.AreEqual(2048, proxy.ResourceLimits.MaxHeaderLineBytes);
+        Assert.AreEqual(3, proxy.ResourceLimits.MaxOriginHttp2ConnectionsPerAuthority);
+        Assert.AreEqual(2, proxy.ResourceLimits.MaxOriginQuicConnectionsPerAuthority);
         Assert.AreEqual(50, proxy.ResourceLimits.MaxHeaderCount);
         Assert.AreEqual(4096, proxy.MaxBufferedBodyBytes);
         Assert.AreEqual(1024, proxy.MaxDecodedHeaderListBytes);
@@ -563,5 +572,26 @@ public class ServerConfigApplierTests
         Assert.AreEqual(TimeSpan.FromMinutes(15), proxy.DecryptFailureBypassTtl);
         Assert.AreEqual(64, proxy.DecryptFailureBypassMaxEntries);
         Assert.AreEqual(3, proxy.DecryptFailureBypassThreshold);
+    }
+
+    [TestMethod]
+    public void Apply_LinuxTransport_SetsTheProxyAndLeavesAnOmittedValue()
+    {
+        using var omitted = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(omitted, new ServerConfig());
+        Assert.AreEqual(LinuxTransportMode.Auto, omitted.LinuxTransport);
+        Assert.AreEqual(4, omitted.IoUringShards);
+        Assert.AreEqual(256, omitted.IoUringBuffers);
+
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(proxy, new ServerConfig
+        {
+            LinuxTransport = "ioUring",
+            IoUringShards = 8,
+            IoUringBuffers = 512,
+        });
+        Assert.AreEqual(LinuxTransportMode.IoUring, proxy.LinuxTransport);
+        Assert.AreEqual(8, proxy.IoUringShards);
+        Assert.AreEqual(512, proxy.IoUringBuffers);
     }
 }

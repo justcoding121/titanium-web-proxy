@@ -111,6 +111,8 @@ public class LoopbackListenAddressTests
         var quic = (IQuicInboundEndPoint)endPoint;
         Assert.IsNull(quic.QuicListener);
         Assert.IsNull(quic.LoopbackV4QuicListener);
+        Assert.IsNull(quic.ManagedQuicListener);
+        Assert.IsNull(quic.LoopbackV4ManagedQuicListener);
 
         using var probe = new System.Net.Sockets.Socket(
             System.Net.Sockets.AddressFamily.InterNetworkV6,
@@ -136,10 +138,22 @@ public class LoopbackListenAddressTests
         }
 
         var quic = (IQuicInboundEndPoint)endPoint;
-        Assert.IsNotNull(quic.QuicListener);
-        Assert.IsNotNull(quic.LoopbackV4QuicListener);
-        AssertSamePortLoopbackPair(quic.QuicListener.LocalEndPoint, quic.LoopbackV4QuicListener.LocalEndPoint);
-        Assert.AreEqual(endPoint.Port, quic.QuicListener.LocalEndPoint.Port);
+        // The managed stack binds the same loopback pair on ManagedQuicListener. The platform
+        // listeners stay unset, so the assertion follows whichever stack Start() actually bound.
+        if (quic.ManagedQuicListener is not null || quic.LoopbackV4ManagedQuicListener is not null)
+        {
+            Assert.IsNotNull(quic.ManagedQuicListener);
+            Assert.IsNotNull(quic.LoopbackV4ManagedQuicListener);
+            AssertSamePortLoopbackPair(quic.ManagedQuicListener.LocalEndPoint, quic.LoopbackV4ManagedQuicListener.LocalEndPoint);
+            Assert.AreEqual(endPoint.Port, quic.ManagedQuicListener.LocalEndPoint.Port);
+        }
+        else
+        {
+            Assert.IsNotNull(quic.QuicListener);
+            Assert.IsNotNull(quic.LoopbackV4QuicListener);
+            AssertSamePortLoopbackPair(quic.QuicListener.LocalEndPoint, quic.LoopbackV4QuicListener.LocalEndPoint);
+            Assert.AreEqual(endPoint.Port, quic.QuicListener.LocalEndPoint.Port);
+        }
         if (endPoint.Listener != null)
             Assert.AreEqual(endPoint.Port, ((IPEndPoint)endPoint.Listener.LocalEndpoint).Port);
     }
