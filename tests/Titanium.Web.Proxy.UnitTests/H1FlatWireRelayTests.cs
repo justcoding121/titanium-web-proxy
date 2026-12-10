@@ -841,6 +841,72 @@ public class H1FlatWireRelayTests
         H1FlatWireRelay.TryScanRequestHead(Encoding.ASCII.GetBytes(raw));
 
     [TestMethod]
+    public void MethodToken_ReusesCommonVerbs()
+    {
+        Assert.AreSame("GET", H1FlatWireRelay.MethodToken("GET"u8));
+        Assert.AreSame("POST", H1FlatWireRelay.MethodToken("POST"u8));
+        Assert.AreSame("HEAD", H1FlatWireRelay.MethodToken("HEAD"u8));
+        Assert.AreSame("PUT", H1FlatWireRelay.MethodToken("PUT"u8));
+        Assert.AreSame("DELETE", H1FlatWireRelay.MethodToken("DELETE"u8));
+        Assert.AreSame("OPTIONS", H1FlatWireRelay.MethodToken("OPTIONS"u8));
+        Assert.AreEqual("PATCH", H1FlatWireRelay.MethodToken("PATCH"u8));
+        Assert.AreEqual(string.Empty, H1FlatWireRelay.MethodToken(ReadOnlySpan<byte>.Empty));
+    }
+
+    [TestMethod]
+    public void ClientHost_IsReusedWhenTheBytesDoNotChange()
+    {
+        var cache = new H1FlatWireRelay.FlatClientCache();
+        var first = cache.RememberHost("app.test"u8);
+        var second = cache.RememberHost("app.test"u8);
+        Assert.AreEqual("app.test", first);
+        Assert.AreSame(first, second);
+        Assert.AreEqual("other.test", cache.RememberHost("other.test"u8));
+        Assert.IsNull(cache.RememberHost(ReadOnlySpan<byte>.Empty));
+        Assert.IsFalse(H1FlatWireRelay.NeedsClientHost(null, null));
+        Assert.IsTrue(H1FlatWireRelay.NeedsClientHost(null, [new TransformConfig { Kind = TransformKinds.RequestHeaderOriginalHost }]));
+        Assert.IsFalse(H1FlatWireRelay.NeedsClientHost(null, [new TransformConfig { Kind = TransformKinds.RequestHeaderSet }]));
+        Assert.IsTrue(H1FlatWireRelay.NeedsClientHost(
+            new ForwardedHeadersConfig { XForwardedHost = ForwardedHeaderAction.Set },
+            null));
+
+        var message = "GET / HTTP/1.1\r\nHost: app.test\r\n\r\n"u8.ToArray();
+        H1FlatWireRelay.BindClientHost(cache, null, null, message, default, out var skipped, out var skippedKnown);
+        Assert.IsFalse(skippedKnown);
+        Assert.IsNull(skipped);
+
+        var missing = new H1FlatRequestHead { HostValueOffset = -1, HostValueLength = 4 };
+        var forwarded = new ForwardedHeadersConfig { XForwardedHost = ForwardedHeaderAction.Set };
+        H1FlatWireRelay.BindClientHost(cache, forwarded, null, message, missing, out var absent, out var absentKnown);
+        Assert.IsTrue(absentKnown);
+        Assert.IsNull(absent);
+
+        var pastEnd = new H1FlatRequestHead { HostValueOffset = message.Length, HostValueLength = 4 };
+        H1FlatWireRelay.BindClientHost(cache, forwarded, null, message, pastEnd, out var overflow, out var overflowKnown);
+        Assert.IsTrue(overflowKnown);
+        Assert.IsNull(overflow);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ExplicitFlat_AppliesCachedForwardedHeaders()
+    {
+        await using var origin = await Origin.Start();
+        using var started = StartExplicit();
+        started.Server.ForwardedHeaders = new ForwardedHeadersConfig
+        {
+            XForwardedFor = ForwardedHeaderAction.Set,
+            XForwardedHost = ForwardedHeaderAction.Set,
+            TrustedProxies = ["127.0.0.0/8"],
+        };
+        var raw = $"GET http://127.0.0.1:{origin.Port}/ping HTTP/1.1\r\nHost: app.test\r\n\r\n";
+        var response = await RoundTrip(started.Port, raw);
+        Assert.AreEqual(200, response.Status);
+        StringAssert.Contains(origin.LastRequestText, "X-Forwarded-For: 127.0.0.1");
+        StringAssert.Contains(origin.LastRequestText, "X-Forwarded-Host: app.test");
+    }
+
+    [TestMethod]
     [Timeout(30_000)]
     public async Task FlatCluster_SplicesForwardedHeadersTransformsAndLogs()
     {

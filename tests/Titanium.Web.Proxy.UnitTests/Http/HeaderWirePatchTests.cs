@@ -794,6 +794,130 @@ namespace Titanium.Web.Proxy.UnitTests
                 line.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase));
         }
 
+        [TestMethod]
+        public void StaticHeaderTransforms_ApplyWithoutTheTransformEngine()
+        {
+            var raw = "GET /a HTTP/1.1\r\nHost: app.test\r\nX-A: old\r\nX-Drop: z\r\n\r\n";
+            var transforms = new List<TransformConfig>
+            {
+                new() { Kind = TransformKinds.RequestHeaderAppend, Parameters = new Dictionary<string, string> { ["name"] = "X-A", ["value"] = "mid" } },
+                new() { Kind = TransformKinds.RequestHeaderSet, Parameters = new Dictionary<string, string> { ["name"] = "X-A", ["value"] = "final" } },
+                new() { Kind = TransformKinds.RequestHeaderRemove, Parameters = new Dictionary<string, string> { ["name"] = "X-Drop" } },
+                new() { Kind = TransformKinds.RequestHeaderSet },
+                new() { Kind = TransformKinds.RequestHeaderSet, Parameters = new Dictionary<string, string> { ["name"] = "X-New", ["value"] = "1" } },
+                new() { Kind = TransformKinds.RequestHeaderOriginalHost },
+                new() { Kind = TransformKinds.RequestHostUseDestination },
+                new() { Kind = TransformKinds.ResponseHeaderRemove, Parameters = new Dictionary<string, string> { ["name"] = "X-Gone" } },
+                new() { Kind = TransformKinds.ResponseHeaderSet, Parameters = new Dictionary<string, string> { ["name"] = "X-Out", ["value"] = "yes" } },
+                new() { Kind = TransformKinds.ResponseHeaderAppend, Parameters = new Dictionary<string, string> { ["name"] = "X-Out", ["value"] = "more" } },
+                new() { Kind = TransformKinds.ResponseHeaderAppend, Parameters = new Dictionary<string, string> { ["name"] = "X-B", ["value"] = "extra" } },
+                new() { Kind = TransformKinds.ResponseHeaderRemove },
+            };
+            var (request, response) = Plan(raw, transforms, destinationHost: "origin.test");
+            var text = Write(raw, request);
+            StringAssert.Contains(text, "GET /a HTTP/1.1\r\n");
+            StringAssert.Contains(text, "X-A: final\r\n");
+            StringAssert.Contains(text, "X-New: 1\r\n");
+            StringAssert.Contains(text, "X-Original-Host: app.test\r\n");
+            StringAssert.Contains(text, "Host: origin.test\r\n");
+            Assert.IsFalse(text.Contains("X-Drop", StringComparison.Ordinal));
+            Assert.IsFalse(text.Contains("X-A: old", StringComparison.Ordinal));
+
+            var responseRaw = "HTTP/1.1 200 OK\r\nX-Gone: 1\r\nX-B: keep\r\n\r\n";
+            var responseText = Write(responseRaw, response);
+            StringAssert.Contains(responseText, "X-Out: yes, more\r\n");
+            StringAssert.Contains(responseText, "X-B: keep, extra\r\n");
+            Assert.IsFalse(responseText.Contains("X-Gone", StringComparison.Ordinal));
+
+            var appended = Plan(raw, [
+                new TransformConfig
+                {
+                    Kind = TransformKinds.RequestHeaderAppend,
+                    Parameters = new Dictionary<string, string> { ["name"] = "X-A", ["value"] = "mid" },
+                },
+            ]);
+            StringAssert.Contains(Write(raw, appended.Request), "X-A: old, mid\r\n");
+
+            var bare = "GET /a HTTP/1.1\r\n\r\n";
+            var (bareRequest, _) = Plan(bare, [new TransformConfig { Kind = TransformKinds.RequestHeaderOriginalHost }]);
+            Assert.IsFalse(Write(bare, bareRequest).Contains("X-Original-Host", StringComparison.Ordinal));
+
+            var bareBytes = Encoding.ASCII.GetBytes(bare);
+            var overflowHead = HeadFor(bare);
+            overflowHead.HostValueOffset = bareBytes.Length + 8;
+            overflowHead.HostValueLength = 4;
+            HeaderWirePatch overflowRequest = default;
+            HeaderWirePatch overflowResponse = default;
+            FlatWirePlan.Build(
+                [new TransformConfig { Kind = TransformKinds.RequestHeaderOriginalHost }],
+                null, bareBytes, overflowHead, null, false, null, false, ref overflowRequest, ref overflowResponse);
+            Assert.IsTrue(overflowRequest.IsEmpty);
+        }
+
+        [TestMethod]
+        public void ForwardedHeaders_HonorCachedClientTrustAndHost()
+        {
+            var raw = "GET /a HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.2\r\n\r\n";
+            var bytes = Encoding.ASCII.GetBytes(raw);
+            var head = HeadFor(raw);
+            var config = new ForwardedHeadersConfig
+            {
+                XForwardedFor = ForwardedHeaderAction.Append,
+                XForwardedProto = ForwardedHeaderAction.Set,
+                XForwardedHost = ForwardedHeaderAction.Set,
+                TrustedProxies = ["10.0.0.0/8"],
+            };
+            HeaderWirePatch request = default;
+            HeaderWirePatch response = default;
+            FlatWirePlan.Build(
+                [new TransformConfig { Kind = TransformKinds.RequestHeaderOriginalHost }],
+                config,
+                bytes,
+                head,
+                null,
+                false,
+                IPAddress.Parse("::ffff:203.0.113.9"),
+                true,
+                ref request,
+                ref response,
+                "203.0.113.9",
+                true,
+                "cached.host",
+                true);
+            var text = Write(raw, request);
+            StringAssert.Contains(text, "X-Forwarded-For: 198.51.100.2, 203.0.113.9");
+            StringAssert.Contains(text, "X-Forwarded-Proto: https");
+            StringAssert.Contains(text, "X-Forwarded-Host: cached.host");
+            StringAssert.Contains(text, "X-Original-Host: cached.host");
+            Assert.IsFalse(text.Contains("X-Forwarded-Host: app.test", StringComparison.Ordinal));
+
+            HeaderWirePatch replaced = default;
+            HeaderWirePatch ignored = default;
+            var trusting = new ForwardedHeadersConfig
+            {
+                XForwardedFor = ForwardedHeaderAction.Append,
+                TrustedProxies = ["203.0.113.0/24"],
+            };
+            FlatWirePlan.Build(
+                null,
+                trusting,
+                bytes,
+                head,
+                null,
+                false,
+                IPAddress.Parse("203.0.113.9"),
+                false,
+                ref replaced,
+                ref ignored,
+                "203.0.113.9",
+                false,
+                null,
+                false);
+            var replacedText = Write(raw, replaced);
+            Assert.AreEqual("203.0.113.9", HeaderMap(replacedText)["X-Forwarded-For"]);
+            Assert.IsFalse(replacedText.Contains("198.51.100.2", StringComparison.Ordinal));
+        }
+
         private static string ApplyPlan(string raw, ForwardedHeadersConfig config, IPAddress client, bool clientHttps)
         {
             var (request, _) = Plan(raw, null, null, false, config, client, clientHttps);
