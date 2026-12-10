@@ -50,6 +50,9 @@ internal sealed class Http2OriginConnection : IDisposable
     /// <summary>Every HTTP/2 endpoint must accept frames up to this size (RFC 7540 §4.2), so it is always safe to send.</summary>
     private const int SafeMaxFrameSize = 16384;
 
+    /// <summary>Times a buffered body was framed in the same write-lock batch as its HEADERS.</summary>
+    internal static long CoalescedBodySends;
+
     private const string DataPaddingProtocolError =
         "HTTP/2 protocol error: DATA padding length is the payload length or longer.";
 
@@ -376,6 +379,7 @@ internal sealed class Http2OriginConnection : IDisposable
 
             var streamRequest = copyRequestBody != null && !request.IsBodyRead && !request.BodyAvailable;
             byte[]? bufferedBody = null;
+            var coalescedBody = false;
             var enqueueBufferedTrailers = false;
             if (!streamRequest)
             {
@@ -408,13 +412,22 @@ internal sealed class Http2OriginConnection : IDisposable
                 var headersEndStream = !streamRequest && bufferedBody == null && !enqueueBufferedTrailers;
                 Http2Helper.EnqueueHeader(originSettings, frameHeader, frameHeaderBuffer, request,
                     headersEndStream, Writer, encoderAlreadyExclusive: true);
+                // Small known bodies share this critical section with HEADERS so the frame writer
+                // drains one batch instead of a later LimitedStream copy loop.
+                if (bufferedBody is { Length: > 0 } && !enqueueBufferedTrailers
+                    && sendFlow.TryReserve(streamId, bufferedBody.Length))
+                {
+                    Http2Helper.EnqueueDataFrames(Writer, streamId, bufferedBody, endStream: true, SafeMaxFrameSize);
+                    coalescedBody = true;
+                    Interlocked.Increment(ref CoalescedBodySends);
+                }
             }
             finally
             {
                 writeLock.Release();
             }
 
-            if (bufferedBody != null)
+            if (bufferedBody != null && !coalescedBody)
             {
                 await EnqueueDataWithFlowAsync(streamId, bufferedBody, endStream: !enqueueBufferedTrailers,
                     cancellationToken);

@@ -79,6 +79,8 @@ public partial class ProxyServer
         string? cachedPoolKey = null;
         SessionEventArgs? reusable = null;
         SessionEventArgs openSession = null!;
+        var fastEligible = H1H2SessionlessFastPath.ConnectionEligible(this, endPoint);
+        var fastState = fastEligible ? new H1H2SessionlessFastPath.RelayState() : null;
         // One open factory per H1 client connection — RentAsync only invokes it on a pool miss.
         Func<CancellationToken, Task<Http2OriginConnection>> openFactory = async ct =>
         {
@@ -92,6 +94,23 @@ public partial class ProxyServer
             while (true)
             {
                 if (clientStream.IsClosed) return;
+
+                if (fastState != null)
+                {
+                    if (!seedOffered && retainedConnectionTask != null)
+                    {
+                        await H1H2SessionlessFastPath.ReleaseSeedAsync(this, retainedConnectionTask);
+                        retainedConnectionTask = null;
+                        seedOffered = true;
+                    }
+
+                    var fast = await H1H2SessionlessFastPath.TryRelayAsync(this, logger, clientStream, endPoint,
+                        remoteHostName, remotePort, connectHost, connectPort, fastState, cancellationToken);
+                    if (fast == H1H2FastResult.Closed)
+                        return;
+                    if (fast == H1H2FastResult.Continue)
+                        continue;
+                }
 
                 var requestLineRead = await clientStream.ReadRequestLineWithResultAsync(cancellationToken);
                 if (requestLineRead.Cancelled) return;
