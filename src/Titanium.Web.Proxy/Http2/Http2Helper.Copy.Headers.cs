@@ -66,6 +66,18 @@ namespace Titanium.Web.Proxy.Http2
         int hbStreamId, SessionEventArgs sessionArgs,
         RequestResponseBase headerRr, byte[] compressed, bool endStreamFlag, bool isPromise)
         {
+            var responseCompressedRelay = !isClient
+                && connectionState.Streams.TryGetValue(hbStreamId, out var verbatimTrailerState)
+                && verbatimTrailerState.ResponseDataCompressedRelay;
+            // Unchanged grpc-status / grpc-message: keep the HPACK table in sync with a no-op
+            // listener and forward the original block. A handler that already edited trailers
+            // falls through to decode + re-encode.
+            // HasTrailingHeaders avoids allocating the trailer collection on ordinary header blocks.
+            var trailingMutationCount = headerRr.HasTrailingHeaders ? headerRr.TrailingHeaders.MutationCount : 0;
+            var verbatimCompressedTrailers = Http2TrailerRelay.ShouldRelayVerbatim(
+                isClient, endStreamFlag, forceStaticHpackTable, trailingMutationCount,
+                responseCompressedRelay);
+
             headerDecodeScratch.ResetForDecodeScratch();
             var collected = headerDecodeScratch;
             headerDecodeListener.ResetForDecode(collected);
@@ -106,7 +118,10 @@ namespace Titanium.Web.Proxy.Http2
                     hpack.Decoder.SetMaxHeaderTableSize(hpack.HeaderTableSize);
                 }
 
-                hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), headerListener);
+                if (verbatimCompressedTrailers)
+                    hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), NoOpHeaderListener.Instance);
+                else
+                    hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), headerListener);
                 var truncated = hpack.Decoder.EndHeaderBlock();
                 if (truncated)
                 {
@@ -144,6 +159,19 @@ namespace Titanium.Web.Proxy.Http2
                 await LockedWriteAsync(ownLegWriteLock, cancellationToken, () => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
                     connectionState.LastClientStreamId, Http2ErrorCode.CompressionError, input));
                 throw;
+            }
+
+            if (verbatimCompressedTrailers)
+            {
+                var relayTask = RelayCompressedHeaderBlockAsync(
+                    connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
+                    compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
+                    maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
+                    hbStreamId, compressed, endStreamFlag);
+                if (!relayTask.IsCompletedSuccessfully)
+                    await relayTask;
+                headerRr.Http2HeadersQueued = true;
+                return false;
             }
 
             if (headerListener.HasMalformedHeader)
@@ -1558,17 +1586,44 @@ namespace Titanium.Web.Proxy.Http2
                     }
                 }
 
+                // Baseline is the handler's edits. Zero means the trailers still match the wire block.
+                var trailersWereUntouched = headerRr.TrailingHeaders.MutationCount == 0;
                 foreach (var header in collected)
                 {
                     headerRr.TrailingHeaders.AddHeader(header);
                 }
 
+                var headersForwarded = headerRr.Http2HeadersQueued;
+                if (!headersForwarded
+                    && connectionState.Streams.TryGetValue(hbStreamId, out var relayedResponse)
+                    && relayedResponse.ResponseDataCompressedRelay)
+                {
+                    // Compressed response HEADERS never passed through QueueSendHeader.
+                    headersForwarded = true;
+                    headerRr.Http2HeadersQueued = true;
+                }
+
                 // Same contract as request trailers: only enqueue when HEADERS are already on the FIFO.
                 // GetResponseBody defers HEADERS to SendBody; enqueueing trailers here would put them first.
-                if (headerRr.Http2HeadersQueued)
+                // Unchanged blocks (including after a compressed response) are forwarded as the original
+                // bytes. A handler edit, or any case that cannot keep the static block, re-encodes.
+                if (headersForwarded && trailersWereUntouched && forceStaticHpackTable && endStreamFlag)
+                {
+                    var relayTask = RelayCompressedHeaderBlockAsync(
+                        connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
+                        compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
+                        maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
+                        hbStreamId, compressed, endStreamFlag);
+                    if (!relayTask.IsCompletedSuccessfully)
+                        await relayTask;
+                    headerRr.Http2HeadersQueued = true;
+                }
+                else if (headersForwarded)
                 {
                     if (headerRr.Http2BeforeHandlerTask is { IsCompleted: false } ownDispatch)
                         await ownDispatch;
+                    if (!headerRr.Http2HeadersQueued)
+                        headerRr.Http2HeadersQueued = true;
                     QueueSendTrailer(connectionState, towardServer: false, outputWriteLock, remoteSettings,
                         frameHeader, frameHeaderBuffer, hbStreamId, headerRr.TrailingHeaders, endStreamFlag, output);
                 }

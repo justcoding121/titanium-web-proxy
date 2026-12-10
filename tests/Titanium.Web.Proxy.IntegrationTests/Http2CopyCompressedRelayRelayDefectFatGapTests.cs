@@ -356,4 +356,45 @@ public class Http2CopyCompressedRelayRelayDefectFatGapTests
         Assert.AreEqual(Http2FrameType.RstStream, type);
         Assert.AreEqual((int)Http2ErrorCode.StreamClosed, code);
     }
+
+    /// <summary>
+    ///     Framed DATA relay strips PADDED bytes and forwards each frame's payload once.
+    /// </summary>
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task CompressedRelay_FramedData_StripsPaddingAcrossFrames()
+    {
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        var bodyTcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            var (streamId, _, body) = await conn.ReadRequestAsync();
+            bodyTcs.TrySetResult(body);
+            var resp = conn.EncodeHeaders([(":status", "204")], []);
+            await conn.WriteHeaderBlockAsync(streamId, resp, endStream: true);
+        });
+
+        using var suite = new TestSuite(sharedServer);
+        var proxy = suite.GetProxy();
+        proxy.EnableHttp2 = true;
+        proxy.EnableHttpInterception = false;
+
+        var uri = new Uri(origin.Url);
+        using var raw = await ConnectCompressedRelayAsync(proxy, uri);
+        var block = raw.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"),
+             (":authority", $"{uri.Host}:{uri.Port}"), (":path", "/framed")],
+            []);
+        await raw.Connection.WriteHeaderBlockAsync(1, block, endStream: false);
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, 0, "hello"u8.ToArray());
+        await raw.Connection.WriteFrameAsync(
+            Http2FrameType.Data, 1, Http2FrameFlag.Padded,
+            new byte[] { 3, (byte)'x', (byte)'y', (byte)'z', 0, 0, 0 });
+        await raw.Connection.WriteFrameAsync(
+            Http2FrameType.Data, 1, Http2FrameFlag.EndStream, new byte[] { (byte)'!' });
+
+        var body = await bodyTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        CollectionAssert.AreEqual("helloxyz!"u8.ToArray(), body);
+    }
 }

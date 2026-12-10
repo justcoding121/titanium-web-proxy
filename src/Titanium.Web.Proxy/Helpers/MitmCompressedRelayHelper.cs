@@ -6,9 +6,10 @@ using Titanium.Web.Proxy.Models;
 namespace Titanium.Web.Proxy.Helpers;
 
 /// <summary>
-///     Detects append-only header mutations for MITM compressed HPACK/QPACK relay.
-///     Up to <see cref="DefaultMaxAppendHeaders" /> new unique headers; remove/replace/non-unique edits
-///     fall back to full re-encode.
+///     Detects bounded header edits for MITM compressed HPACK/QPACK relay.
+///     Up to <see cref="DefaultMaxAppendHeaders" /> appends or value patches (the same cap as
+///     <see cref="HeaderWirePatch.MaxOps" />). Larger edits, and non-unique rewrites, fall back
+///     to a full re-encode.
 /// </summary>
 internal static class MitmCompressedRelayHelper
 {
@@ -50,7 +51,13 @@ internal static class MitmCompressedRelayHelper
         }
     }
 
-    internal const int DefaultMaxAppendHeaders = 4;
+    internal const int DefaultMaxAppendHeaders = HeaderWirePatch.MaxOps;
+
+    [System.Runtime.CompilerServices.InlineArray(HeaderWirePatch.MaxOps)]
+    internal struct AddedHeaderSlots
+    {
+        private AddedHeader _element0;
+    }
     internal const int DefaultMaxDrops = 4;
 
     internal readonly struct AddedHeader
@@ -69,33 +76,32 @@ internal static class MitmCompressedRelayHelper
         internal ByteString ValueData => Header.ValueData;
     }
 
-    /// <summary>Stack-friendly buffer for up to four appended header literals.</summary>
+    /// <summary>
+    ///     Stack-friendly buffer for up to <see cref="HeaderWirePatch.MaxOps" /> appended or patched literals.
+    /// </summary>
     internal struct AddedHeaderBuffer
     {
-        private AddedHeader _h0, _h1, _h2, _h3;
+        private AddedHeaderSlots _slots;
         internal int Count { get; private set; }
 
         internal void Add(HttpHeader header)
         {
-            switch (Count++)
-            {
-                case 0: _h0 = new AddedHeader(header); break;
-                case 1: _h1 = new AddedHeader(header); break;
-                case 2: _h2 = new AddedHeader(header); break;
-                default: _h3 = new AddedHeader(header); break;
-            }
+            if (Count >= HeaderWirePatch.MaxOps)
+                throw new InvalidOperationException("Header append buffer is full.");
+            _slots[Count++] = new AddedHeader(header);
         }
 
         internal void Add(string name, string value) => Add(new HttpHeader(name, value));
 
-        internal readonly AddedHeader this[int index] => index switch
+        internal readonly AddedHeader this[int index]
         {
-            0 => _h0,
-            1 => _h1,
-            2 => _h2,
-            3 => _h3,
-            _ => throw new ArgumentOutOfRangeException(nameof(index))
-        };
+            get
+            {
+                if ((uint)index >= (uint)Count)
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                return _slots[index];
+            }
+        }
 
         internal readonly bool ContainsName(string name, StringComparison comparison = StringComparison.OrdinalIgnoreCase)
         {
@@ -220,6 +226,47 @@ internal static class MitmCompressedRelayHelper
                 return after.MutationCount == _mutationCount;
 
             return added.Count <= maxAdds;
+        }
+
+        /// <summary>
+        ///     Value replacements plus new unique headers, within <paramref name="maxOps"/>.
+        ///     Append-only diffs stay on <see cref="TryDiffAppendOnly"/>. Drops stay on
+        ///     <see cref="TryDiffDropOnly"/>. A true result always includes at least one replacement
+        ///     so the caller rebuilds the static block and appends <paramref name="appended"/>.
+        /// </summary>
+        internal bool TryDiffBoundedEdits(HeaderCollection after, int maxOps,
+            out AddedHeaderBuffer appended, out AddedHeaderBuffer replaced)
+        {
+            appended = default;
+            replaced = default;
+            if (_unique is not { } unique || IsMutationCountOnly)
+                return false;
+            if (_nonUniqueNamesAtCapture > 0 || after.NonUniqueHeaders.Count > 0)
+                return false;
+            if (maxOps < 1)
+                return false;
+
+            foreach (var kv in unique)
+            {
+                if (!after.Headers.TryGetValue(kv.Key, out var header))
+                    return false;
+                if (string.Equals(header.Value, kv.Value, StringComparison.Ordinal))
+                    continue;
+                if (appended.Count + replaced.Count >= maxOps)
+                    return false;
+                replaced.Add(kv.Key, header.Value);
+            }
+
+            foreach (var kv in after.Headers)
+            {
+                if (unique.ContainsKey(kv.Key))
+                    continue;
+                if (appended.Count + replaced.Count >= maxOps)
+                    return false;
+                appended.Add(kv.Key, kv.Value.Value);
+            }
+
+            return replaced.Count > 0 && appended.Count + replaced.Count <= maxOps;
         }
 
         /// <summary>Allow trailing values on existing non-unique header names (e.g. second Set-Cookie).</summary>

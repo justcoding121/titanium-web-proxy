@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -146,6 +148,114 @@ public class Http2TransparentTests
         var (_, responseHeaders, _) = await rawClient.Connection.ReadHeaderBlockAsync();
         Assert.AreEqual("200", System.Linq.Enumerable.Single(responseHeaders, h => h.Name == ":status").Value,
             "The dynamically event-set forward target should have been used to reach the real h2 origin.");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Http2_Transparent_UnchangedGrpcTrailers_AreRelayedVerbatim()
+    {
+        byte[] originTrailers = null!;
+        using var rawServer = new Http2RawOriginServer(CreateOriginCertificate());
+        rawServer.HandleConnection(async connection =>
+        {
+            await connection.SendInitialSettingsAsync();
+            var (streamId, _, _) = await connection.ReadRequestAsync();
+            var headers = connection.EncodeHeaders(
+                [(":status", "200")], [("content-type", "application/grpc")]);
+            await connection.WriteHeaderBlockAsync(streamId, headers, endStream: false);
+            await connection.WriteFrameAsync(Http2FrameType.Data, streamId, 0, new byte[] { 0, 0, 0, 0, 1, (byte)'z' });
+            originTrailers = connection.EncodeHeaders(
+                Array.Empty<(string, string)>(), [("grpc-status", "0"), ("grpc-message", "fine")]);
+            await connection.WriteHeaderBlockAsync(streamId, originTrailers, endStream: true);
+        });
+
+        using var testSuite = new TestSuite(sharedServer);
+        var proxy = testSuite.GetReverseProxy();
+        proxy.EnableHttp2 = true;
+        proxy.BeforeResponse += (_, _) => Task.CompletedTask;
+
+        var endpoint = proxy.ProxyEndPoints.OfType<TransparentProxyEndPoint>().First();
+        endpoint.ForwardHost = "127.0.0.1";
+        endpoint.ForwardPort = rawServer.Port;
+
+        using var rawClient = await Http2RawClient.ConnectDirectAsync(proxy.ProxyEndPoints[0].Port, "localhost");
+        var requestHeaders = rawClient.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/grpc")],
+            [("content-type", "application/grpc")]);
+        await rawClient.Connection.WriteHeaderBlockAsync(1, requestHeaders, endStream: true);
+
+        byte[]? seenTrailers = null;
+        var data = new MemoryStream();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline && seenTrailers == null)
+        {
+            var frame = await rawClient.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
+            if (frame.Type == Http2FrameType.Data && frame.StreamId == 1)
+                data.Write(frame.Payload);
+            else if (frame.Type == Http2FrameType.Headers && frame.StreamId == 1
+                     && (frame.Flags & Http2FrameFlag.EndStream) != 0)
+                seenTrailers = frame.Payload;
+        }
+
+        Assert.IsNotNull(seenTrailers);
+        CollectionAssert.AreEqual(originTrailers, seenTrailers);
+        CollectionAssert.AreEqual(new byte[] { 0, 0, 0, 0, 1, (byte)'z' }, data.ToArray());
+        var decoded = rawClient.Connection.DecodeHeaders(seenTrailers);
+        Assert.IsTrue(decoded.Exists(h => h.Name == "grpc-status" && h.Value == "0"));
+        Assert.IsTrue(decoded.Exists(h => h.Name == "grpc-message" && h.Value == "fine"));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Http2_Transparent_MutatedTrailers_AreReencodedAndEmitted()
+    {
+        using var rawServer = new Http2RawOriginServer(CreateOriginCertificate());
+        rawServer.HandleConnection(async connection =>
+        {
+            await connection.SendInitialSettingsAsync();
+            var (streamId, _, _) = await connection.ReadRequestAsync();
+            var headers = connection.EncodeHeaders(
+                [(":status", "200")], [("content-type", "application/grpc")]);
+            await connection.WriteHeaderBlockAsync(streamId, headers, endStream: false);
+            await connection.WriteFrameAsync(Http2FrameType.Data, streamId, 0, new byte[] { 1 });
+            var trailers = connection.EncodeHeaders(
+                Array.Empty<(string, string)>(), [("grpc-status", "0"), ("grpc-message", "fine")]);
+            await connection.WriteHeaderBlockAsync(streamId, trailers, endStream: true);
+        });
+
+        using var testSuite = new TestSuite(sharedServer);
+        var proxy = testSuite.GetReverseProxy();
+        proxy.EnableHttp2 = true;
+        proxy.BeforeResponse += (_, e) =>
+        {
+            e.HttpClient.Response.TrailingHeaders.AddHeader("x-mutated", "yes");
+            return Task.CompletedTask;
+        };
+
+        var endpoint = proxy.ProxyEndPoints.OfType<TransparentProxyEndPoint>().First();
+        endpoint.ForwardHost = "127.0.0.1";
+        endpoint.ForwardPort = rawServer.Port;
+
+        using var rawClient = await Http2RawClient.ConnectDirectAsync(proxy.ProxyEndPoints[0].Port, "localhost");
+        var requestHeaders = rawClient.Connection.EncodeHeaders(
+            [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/grpc-edit")],
+            [("content-type", "application/grpc")]);
+        await rawClient.Connection.WriteHeaderBlockAsync(1, requestHeaders, endStream: true);
+
+        List<(string Name, string Value)>? trailers = null;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline && trailers == null)
+        {
+            var frame = await rawClient.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
+            if (frame.Type == Http2FrameType.Headers && frame.StreamId == 1
+                && (frame.Flags & Http2FrameFlag.EndStream) != 0)
+                trailers = rawClient.Connection.DecodeHeaders(frame.Payload);
+        }
+
+        Assert.IsNotNull(trailers);
+        Assert.IsTrue(trailers.Exists(h => h.Name == "grpc-status" && h.Value == "0"));
+        Assert.IsTrue(trailers.Exists(h => h.Name == "grpc-message" && h.Value == "fine"));
+        Assert.IsTrue(trailers.Exists(h => h.Name == "x-mutated" && h.Value == "yes"));
     }
 
     [TestMethod]

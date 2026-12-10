@@ -173,11 +173,56 @@ internal static class MitmStaticRebuildHelper
                 out appendLiterals))
             return true;
 
+        if (baseline.TryDiffBoundedEdits(after, MitmCompressedRelayHelper.DefaultMaxAppendHeaders,
+                out appendLiterals, out var replaced)
+            && TryRebuildStaticHpackValuePatches(capturedBlock, replaced, out blockToRelay))
+            return true;
+
+        appendLiterals = default;
+        blockToRelay = capturedBlock;
         if (baseline.TryDiffDropOnly(after, MitmCompressedRelayHelper.DefaultMaxDrops, out var dropped)
             && TryRebuildStaticHpackBlock(capturedBlock, dropped, out blockToRelay))
             return true;
 
         return false;
+    }
+
+    internal static bool TryRebuildStaticHpackValuePatches(
+        ReadOnlySpan<byte> block,
+        MitmCompressedRelayHelper.AddedHeaderBuffer replaced,
+        out byte[] rebuilt)
+    {
+        rebuilt = Array.Empty<byte>();
+        if (block.IsEmpty || replaced.Count == 0 || !IsStaticOnlyHpackBlock(block))
+            return false;
+
+        var headers = DecodeStaticHpackBlock(block);
+        if (headers == null)
+            return false;
+
+        var edited = new List<(ByteString Name, ByteString Value)>(headers.Count);
+        var applied = 0;
+        foreach (var (name, value) in headers)
+        {
+            var nameText = name.GetString();
+            var next = value;
+            for (var i = 0; i < replaced.Count; i++)
+            {
+                if (!nameText.Equals(replaced[i].Name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                next = replaced[i].ValueData;
+                applied++;
+                break;
+            }
+
+            edited.Add((name, next));
+        }
+
+        if (applied != replaced.Count)
+            return false;
+
+        rebuilt = EncodeStaticHpackBlock(edited);
+        return true;
     }
 
     private static List<(ByteString Name, ByteString Value)>? DecodeStaticHpackBlock(ReadOnlySpan<byte> block)

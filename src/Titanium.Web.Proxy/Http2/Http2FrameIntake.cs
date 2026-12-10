@@ -19,6 +19,9 @@ namespace Titanium.Web.Proxy.Http2;
 /// </remarks>
 internal sealed class Http2FrameIntake
 {
+    /// <summary>HTTP/2 frame header size reserved in front of a framed payload buffer.</summary>
+    internal const int FrameHeaderPrefix = 9;
+
     private const int DefaultCapacity = 64 * 1024;
     private readonly Stream input;
     private readonly byte[] buf;
@@ -103,6 +106,25 @@ internal sealed class Http2FrameIntake
         }
 
         return true;
+    }
+
+    /// <summary>
+    ///     Copies <paramref name="payloadLength"/> payload bytes into <paramref name="dest"/> at
+    ///     <see cref="FrameHeaderPrefix"/>, leaving the leading 9 bytes for the HTTP/2 frame header.
+    ///     One copy from the intake buffer. The caller stamps the header and can enqueue
+    ///     <paramref name="dest"/> without a second payload copy. Returns false on EOF.
+    /// </summary>
+    public ValueTask<bool> ReadFramedPayloadAsync(byte[] dest, int payloadLength, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(dest);
+        if (payloadLength < 0)
+            throw new ArgumentOutOfRangeException(nameof(payloadLength));
+        if (dest.Length < FrameHeaderPrefix + payloadLength)
+            throw new ArgumentException(
+                "Destination must reserve 9 leading bytes plus the payload.", nameof(dest));
+        if (payloadLength == 0)
+            return new ValueTask<bool>(true);
+        return ReadExactAsync(dest, FrameHeaderPrefix, payloadLength, cancellationToken);
     }
 
     public async ValueTask DiscardAsync(int length, CancellationToken cancellationToken)
