@@ -27,6 +27,12 @@ internal sealed class H3H2FastForward
     /// </summary>
     public byte[]? PreencodedQpackHeaders { get; set; }
 
+    /// <summary>Valid prefix of <see cref="PreencodedQpackHeaders"/> when the block was rented.</summary>
+    public int PreencodedQpackLength { get; set; }
+
+    /// <summary>Return <see cref="PreencodedQpackHeaders"/> to <c>ArrayPool&lt;byte&gt;.Shared</c> after the client write.</summary>
+    public bool PreencodedQpackRented { get; set; }
+
     /// <summary>Already-buffered tiny/medium body paired with <see cref="PreencodedQpackHeaders"/>.</summary>
     public byte[]? PreencodedBody { get; set; }
 

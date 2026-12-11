@@ -201,6 +201,7 @@ internal sealed class QuicPacketProtector : IDisposable
     /// on that small copy and the ciphertext is read in place from the caller's buffer.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal bool OpenFrom(ReadOnlySpan<byte> packet, int packetNumberOffset, ulong? largest, out ulong packetNumber, Span<byte> plaintext, out int plaintextLength, out byte firstByte)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

@@ -51,20 +51,37 @@ internal sealed class Http3QuicStream : Stream
 {
     private readonly QuicStream? _platform;
     private readonly ManagedQuicStream? _managed;
+    private readonly Stream? _sink;
+    private readonly bool _sinkFlush;
+    private readonly bool _sinkAtEnd;
 
     internal Http3QuicStream(QuicStream platform) => _platform = platform;
 
     internal Http3QuicStream(ManagedQuicStream managed) => _managed = managed;
 
-    internal long Id => _platform is not null ? _platform.Id : _managed!.Id;
+    /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
+    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true)
+    {
+        _sink = sink;
+        _sinkFlush = requiresExplicitFlush;
+        _sinkAtEnd = atReadEnd;
+    }
 
-    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed!.Type;
+    internal long Id => _platform is not null ? _platform.Id : _managed is not null ? _managed.Id : 0;
+
+    /// <summary>True when the managed stream already observed end-of-stream and has no unread bytes.</summary>
+    internal bool IsAtReadEnd => _sink is not null ? _sinkAtEnd : _managed is not null && _managed.IsAtReadEnd();
+
+    /// <summary>Platform QUIC still needs an explicit flush after a FIN write. The managed stack sends from the write.</summary>
+    internal bool RequiresExplicitFlush => _sink is not null ? _sinkFlush : _platform is not null;
+
+    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed is not null ? _managed.Type : QuicStreamType.Bidirectional;
 
     public override bool CanRead => true;
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => _platform is not null ? _platform.CanWrite : _managed!.CanWrite;
+    public override bool CanWrite => _sink is not null || (_platform is not null ? _platform.CanWrite : _managed!.CanWrite);
 
     public override long Length => throw new NotSupportedException();
 
@@ -76,6 +93,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal void Abort(QuicAbortDirection direction, long errorCode)
     {
+        if (_sink is not null)
+            return;
         if (_platform is not null)
             _platform.Abort(direction, errorCode);
         else
@@ -84,6 +103,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal void CompleteWrites()
     {
+        if (_sink is not null)
+            return;
         if (_platform is not null)
             _platform.CompleteWrites();
         else
@@ -94,6 +115,8 @@ internal sealed class Http3QuicStream : Stream
     {
         if (!completeWrites)
             return WriteAsync(buffer, cancellationToken);
+        if (_sink is not null)
+            return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, completeWrites: true, cancellationToken);
 
@@ -109,6 +132,8 @@ internal sealed class Http3QuicStream : Stream
     public override Task FlushAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_sink is not null)
+            return _sinkFlush ? _sink.FlushAsync(cancellationToken) : Task.CompletedTask;
         if (_platform is not null)
             return _platform.FlushAsync(cancellationToken);
         // A managed write can sit in the connection buffer until something sends it. The platform
@@ -128,6 +153,8 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (_sink is not null)
+            return _sink.ReadAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.ReadAsync(buffer, cancellationToken);
         return _managed!.ReadAsync(buffer, cancellationToken);
@@ -135,6 +162,8 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (_sink is not null)
+            return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, cancellationToken);
         return _managed!.WriteAsync(buffer, cancellationToken);
@@ -142,6 +171,8 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask DisposeAsync()
     {
+        if (_sink is not null)
+            return default;
         if (_platform is not null)
             return _platform.DisposeAsync();
         _managed!.Dispose();
@@ -150,7 +181,7 @@ internal sealed class Http3QuicStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && _sink is null)
         {
             if (_platform is not null)
                 _platform.Dispose();

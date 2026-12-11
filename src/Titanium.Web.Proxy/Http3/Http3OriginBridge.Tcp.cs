@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -9,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http.Responses;
 using Titanium.Web.Proxy.Http3.Qpack;
@@ -220,21 +222,21 @@ internal static partial class Http3OriginBridge
                         if (!connection.Stream.TryCopyAvailableExact(bodyBytes.AsSpan(0, bodyLength)))
                         {
                             server.BufferPool.ReturnBuffer(bodyBytes);
-                            bodyBytes = new byte[bodyLength];
+                            bodyBytes = server.BufferPool.GetBuffer(bodyLength);
+                            rented = true;
                             var offset = 0;
-                            while (offset < bodyBytes.Length)
+                            while (offset < bodyLength)
                             {
-                                var read = await connection.Stream.ReadAsync(bodyBytes.AsMemory(offset),
-                                    cancellationToken);
+                                var read = await connection.Stream.ReadAsync(
+                                    bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken);
                                 if (read == 0)
                                     break;
                                 offset += read;
                             }
 
-                            if (offset != bodyBytes.Length)
+                            if (offset != bodyLength)
                             {
                                 closeConnection = true;
-                                Array.Resize(ref bodyBytes, offset);
                                 bodyLength = offset;
                             }
                         }
@@ -245,26 +247,28 @@ internal static partial class Http3OriginBridge
                     }
                     else
                     {
-                        bodyBytes = new byte[bodyLength];
+                        bodyBytes = server.BufferPool.GetBuffer(bodyLength);
+                        rented = true;
                         var offset = 0;
-                        while (offset < bodyBytes.Length)
+                        while (offset < bodyLength)
                         {
-                            var read = await connection.Stream.ReadAsync(bodyBytes.AsMemory(offset),
-                                cancellationToken);
+                            var read = await connection.Stream.ReadAsync(
+                                bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken);
                             if (read == 0)
                                 break;
                             offset += read;
                         }
 
-                        if (offset != bodyBytes.Length)
+                        if (offset != bodyLength)
                         {
                             closeConnection = true;
-                            Array.Resize(ref bodyBytes, offset);
                             bodyLength = offset;
                         }
                     }
 
                     fwd.PreencodedQpackHeaders = parsed.Value.QpackHeaders;
+                    fwd.PreencodedQpackLength = parsed.Value.QpackLength;
+                    fwd.PreencodedQpackRented = parsed.Value.QpackRented;
                     fwd.PreencodedBody = bodyBytes;
                     fwd.PreencodedBodyLength = bodyLength;
                     fwd.PreencodedBodyRented = rented;
@@ -288,6 +292,8 @@ internal static partial class Http3OriginBridge
                     var originContentLength = contentLength;
                     var trailingHeaders = new HeaderCollection();
                     fwd.PreencodedQpackHeaders = parsed.Value.QpackHeaders;
+                    fwd.PreencodedQpackLength = parsed.Value.QpackLength;
+                    fwd.PreencodedQpackRented = parsed.Value.QpackRented;
                     fwd.PreencodedStreamBodyWriter = async (clientBodyStream, ct) =>
                     {
                         IHttpStreamReader reader = originConnection.Stream;
@@ -331,6 +337,8 @@ internal static partial class Http3OriginBridge
             else
             {
                 fwd.PreencodedQpackHeaders = parsed.Value.QpackHeaders;
+                fwd.PreencodedQpackLength = parsed.Value.QpackLength;
+                fwd.PreencodedQpackRented = parsed.Value.QpackRented;
                 fwd.PreencodedBody = null;
                 if (fwd.Response != null)
                 {
@@ -389,6 +397,356 @@ internal static partial class Http3OriginBridge
         }
 
         _ = logger;
+    }
+
+    internal readonly struct FlatTcpResult
+    {
+        public byte[]? QpackHeaders { get; init; }
+
+        public int QpackLength { get; init; }
+
+        public bool QpackRented { get; init; }
+
+        public byte[]? Body { get; init; }
+
+        public int BodyLength { get; init; }
+
+        public bool BodyRented { get; init; }
+
+        public Func<Stream, CancellationToken, Task>? StreamBody { get; init; }
+    }
+
+    /// <summary>
+    ///     H3→H1 exchange that writes the origin request from the decoded header list.
+    ///     No <see cref="Request"/> and no <see cref="HeaderCollection"/> on the small-response path.
+    /// </summary>
+    internal static async Task<FlatTcpResult> ForwardOverTcpFlatAsync(
+        ProxyEndPoint endPoint,
+        string method,
+        string authority,
+        string path,
+        bool isHttps,
+        List<(string Name, string Value)> headers,
+        byte[]? smallBody,
+        ProxyServer server,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        QpackContext? qpackContext,
+        QuicClientConnection clientConnection,
+        BeforeQuicAuthenticateEventArgs authArgs)
+    {
+        var hostHeader = authority;
+        string? connectHost = null;
+        int? connectPort = null;
+        if (endPoint is TransparentBaseProxyEndPoint ep)
+        {
+            if (ep.ForwardCleartext)
+                isHttps = false;
+            if (!string.IsNullOrEmpty(ep.ForwardHost))
+            {
+                connectHost = ep.ForwardHost;
+                connectPort = ep.ForwardPort;
+                if (ep.ForwardCleartext)
+                    hostHeader = Helpers.HttpHostHeader.Format(ep.ForwardHost, ep.ForwardPort ?? 80);
+            }
+        }
+
+        string? poolKey = null;
+        if (connectHost == null
+            && endPoint is TransparentBaseProxyEndPoint poolEp
+            && poolEp.CachedHttp11PoolKey != null
+            && poolEp.CachedHttp11PoolIsHttps == isHttps)
+            poolKey = poolEp.CachedHttp11PoolKey;
+
+        TcpServerConnection? connection = null;
+        SessionEventArgs? openSession = null;
+        var closeConnection = false;
+        byte[]? qpack = null;
+        var qpackRented = false;
+        byte[]? bodyBytes = null;
+        var bodyRented = false;
+        Func<Stream, CancellationToken, Task>? streamBody = null;
+        _ = logger;
+        try
+        {
+            if (poolKey != null)
+                server.TcpConnectionFactory.TryRentPooled(server, poolKey, SslExtensions.Http11ProtocolAsList, out connection);
+
+            if (connection == null)
+            {
+                var sni = HostFromAuthority(string.IsNullOrEmpty(authority) ? hostHeader : authority);
+                var host = sni;
+                var port = connectPort ?? (isHttps ? 443 : 80);
+                var nullStream = new HttpClientStream(
+                    server, clientConnection, System.IO.Stream.Null, server.BufferPool, CancellationToken.None, rentReadBuffer: false);
+                var stubCts = new CancellationTokenSource();
+                openSession = new SessionEventArgs(server, endPoint, nullStream, null, stubCts);
+                openSession.IsFastPath = true;
+                openSession.CustomUpStreamProxy = authArgs.CustomUpStreamProxy;
+                openSession.UpstreamHttpProtocol = authArgs.UpstreamHttpProtocol;
+                connection = await server.TcpConnectionFactory.GetServerConnection(
+                    server, host, port, HttpHeader.Version11, isHttps,
+                    SslExtensions.Http11ProtocolAsList, false, openSession,
+                    server.UpStreamEndPoint,
+                    authArgs.CustomUpStreamProxy ?? (isHttps ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy),
+                    false, false, cancellationToken, connectHost, connectPort,
+                    precomputedCacheKey: poolKey)
+                    ?? throw new InvalidOperationException(
+                        $"Failed to establish an HTTP/1.1 origin connection to '{host}:{port}'.");
+
+                if (connectHost == null
+                    && endPoint is TransparentBaseProxyEndPoint store
+                    && authArgs.CustomUpStreamProxy == null
+                    && server.UpStreamEndPoint == null)
+                {
+                    store.CachedHttp11PoolKey = connection.CacheKey;
+                    store.CachedHttp11PoolIsHttps = isHttps;
+                }
+            }
+
+            var headerBuilder = HeaderBuilder.Rent();
+            var bodyWritten = false;
+            try
+            {
+                WriteFlatRequest(headerBuilder, method, path, hostHeader, headers);
+                if (smallBody is { Length: > 0 } && connection.Stream.TryDeferHeaders(headerBuilder))
+                {
+                    await connection.Stream.WriteAsync(smallBody, cancellationToken);
+                    bodyWritten = true;
+                }
+                else
+                {
+                    await connection.Stream.WriteHeadersAsync(headerBuilder, cancellationToken);
+                    if (smallBody is { Length: > 0 })
+                    {
+                        await connection.Stream.WriteAsync(smallBody, cancellationToken);
+                        bodyWritten = true;
+                    }
+                }
+            }
+            finally
+            {
+                HeaderBuilder.Return(headerBuilder);
+            }
+
+            var httpStatus = await connection.Stream.ReadResponseStatus(cancellationToken);
+            if (httpStatus == null)
+            {
+                if (bodyWritten && method is "POST" or "PUT")
+                {
+                    throw new ProxyHttpException(
+                        "Server connection was closed after the request body was written.", null, null);
+                }
+
+                throw new RetryableServerConnectionException(
+                    "Server connection was closed before any response was received.");
+            }
+
+            var parsed = await H3H1QpackResponseReader.TryReadAsync(
+                connection.Stream, httpStatus.Value.StatusCode, qpackContext, cancellationToken);
+            if (parsed is null)
+                throw new OperationCanceledException(cancellationToken);
+
+            qpack = parsed.Value.QpackHeaders;
+            qpackRented = parsed.Value.QpackRented;
+            var qpackLength = parsed.Value.QpackLength;
+            var statusCode = httpStatus.Value.StatusCode;
+            var contentLength = parsed.Value.ContentLength;
+            var isChunked = parsed.Value.IsChunked;
+            var connectionClose = parsed.Value.ConnectionClose;
+            var mayHaveBody = ResponseMayHaveBody(statusCode, method, contentLength, isChunked, connectionClose);
+            var bodyLength = 0;
+            if (mayHaveBody)
+            {
+                if (!isChunked && contentLength >= 0 && contentLength <= 64 * 1024)
+                {
+                    bodyLength = (int)contentLength;
+                    if (bodyLength == 0)
+                    {
+                        bodyBytes = [];
+                    }
+                    else
+                    {
+                        bodyBytes = server.BufferPool.GetBuffer(bodyLength);
+                        bodyRented = true;
+                        var offset = 0;
+                        if (connection.Stream.Available >= bodyLength
+                            && connection.Stream.TryCopyAvailableExact(bodyBytes.AsSpan(0, bodyLength)))
+                        {
+                            offset = bodyLength;
+                        }
+                        else
+                        {
+                            while (offset < bodyLength)
+                            {
+                                var read = await connection.Stream.ReadAsync(
+                                    bodyBytes.AsMemory(offset, bodyLength - offset), cancellationToken);
+                                if (read == 0)
+                                    break;
+                                offset += read;
+                            }
+                        }
+
+                        if (offset != bodyLength)
+                        {
+                            closeConnection = true;
+                            bodyLength = offset;
+                        }
+                    }
+                }
+                else
+                {
+                    var originConnection = connection;
+                    var originIsChunked = isChunked;
+                    var originContentLength = contentLength;
+                    var trailingHeaders = new HeaderCollection();
+                    streamBody = async (clientBodyStream, ct) =>
+                    {
+                        IHttpStreamReader reader = originConnection.Stream;
+                        using var limited = new LimitedStream(reader, server.BufferPool, originIsChunked,
+                            originContentLength, trailingHeaders);
+                        const int frameBytes = Http3Frame.RelayUnitBytes;
+                        var buffer = server.BufferPool.GetBuffer(frameBytes);
+                        try
+                        {
+                            var filled = 0;
+                            while (true)
+                            {
+                                var read = await limited.ReadAsync(buffer.AsMemory(filled, frameBytes - filled), ct);
+                                if (read == 0)
+                                {
+                                    if (filled > 0)
+                                        await clientBodyStream.WriteAsync(buffer.AsMemory(0, filled), ct);
+                                    break;
+                                }
+
+                                filled += read;
+                                if (filled == frameBytes)
+                                {
+                                    await clientBodyStream.WriteAsync(buffer.AsMemory(0, filled), ct);
+                                    filled = 0;
+                                }
+                            }
+
+                            await limited.Finish();
+                        }
+                        finally
+                        {
+                            server.BufferPool.ReturnBuffer(buffer);
+                        }
+                    };
+                }
+            }
+
+            if (streamBody != null && connection != null)
+            {
+                var owned = connection;
+                var shouldClose = closeConnection;
+                var inner = streamBody;
+                streamBody = async (dest, ct) =>
+                {
+                    var copyCompleted = false;
+                    try
+                    {
+                        await inner(dest, ct);
+                        copyCompleted = true;
+                    }
+                    finally
+                    {
+                        if (!copyCompleted
+                            || (owned.Stream is Helpers.HttpStream residual && residual.DataAvailable))
+                            shouldClose = true;
+                        await server.TcpConnectionFactory.Release(owned, shouldClose);
+                    }
+                };
+                connection = null;
+            }
+
+            var ownedQpack = qpack;
+            var ownedBody = bodyBytes;
+            qpack = null;
+            bodyBytes = null;
+            return new FlatTcpResult
+            {
+                QpackHeaders = ownedQpack,
+                QpackLength = qpackLength,
+                QpackRented = qpackRented,
+                Body = ownedBody,
+                BodyLength = bodyLength,
+                BodyRented = bodyRented,
+                StreamBody = streamBody,
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            closeConnection = true;
+            throw;
+        }
+        finally
+        {
+            if (qpackRented && qpack != null)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(qpack);
+                System.Buffers.ArrayPool<byte>.Shared.Return(qpack);
+            }
+
+            if (bodyRented && bodyBytes != null)
+                server.BufferPool.ReturnBuffer(bodyBytes);
+
+            if (connection != null)
+                await server.TcpConnectionFactory.Release(connection, closeConnection);
+
+            if (openSession != null)
+            {
+                openSession.CancellationTokenSource.Dispose();
+                openSession.Dispose();
+            }
+        }
+    }
+
+    internal static void WriteFlatRequest(
+        HeaderBuilder builder,
+        string method,
+        string path,
+        string hostHeader,
+        List<(string Name, string Value)> headers)
+    {
+        builder.WriteRequestLine(method, string.IsNullOrEmpty(path) ? "/" : path, HttpHeader.Version11);
+        var wroteHost = false;
+        foreach (var (name, value) in headers)
+        {
+            if (name.Equals("connection", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("keep-alive", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("proxy-connection", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (name.Equals("host", StringComparison.OrdinalIgnoreCase))
+            {
+                builder.WriteHeader("host", hostHeader);
+                wroteHost = true;
+                continue;
+            }
+
+            builder.WriteHeader(name, value);
+        }
+
+        if (!wroteHost && hostHeader.Length > 0)
+            builder.WriteHeader("host", hostHeader);
+        builder.WriteLine();
+    }
+
+    private static string HostFromAuthority(string authority)
+    {
+        if (authority.Length > 0 && authority[0] == '[')
+        {
+            var closing = authority.IndexOf(']');
+            if (closing > 1)
+                return authority.Substring(1, closing - 1);
+        }
+
+        var colon = authority.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(authority.AsSpan(colon + 1), out _))
+            return authority[..colon];
+        return authority;
     }
 
     /// <summary>

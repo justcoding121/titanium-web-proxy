@@ -70,8 +70,19 @@ internal sealed class QuicFlow
     private readonly List<ulong> _wake = [];
 
     // Peer-initiated streams, in the order a STREAM, RESET_STREAM, or STOP_SENDING frame first opened them.
-    // Eager AcceptInboundStreamAsync does not use this queue.
+    // Eager AcceptInboundStreamAsync does not use this queue. The queue itself is created on the first peer open.
     private Queue<ulong>? _peerOpened;
+
+    // Completed client-initiated bidirectional streams, scrubbed and ready to rebind. Capped so a long
+    // connection does not keep every shell it has ever retired.
+    private const int ShellCap = 64;
+
+    private StreamFlow?[] _shells = new StreamFlow?[8];
+
+    private int _shellCount;
+
+    /// <summary>Scrubbed client-initiated bidirectional shells waiting for the next stream id.</summary>
+    internal int PooledClientBidiShells => _shellCount;
 
     private ulong _nextLocalBidi;
 
@@ -209,6 +220,13 @@ internal sealed class QuicFlow
         _retiredOrder.Clear();
         _initialCrypto.Discard();
         _handshakeCrypto.Discard();
+        for (int i = 0; i < _shellCount; i++)
+        {
+            _shells[i]?.Retire();
+            _shells[i] = null;
+        }
+
+        _shellCount = 0;
     }
 
     /// <param name="streamId">The stream the bytes belong to.</param>
@@ -582,7 +600,7 @@ internal sealed class QuicFlow
         }
 
         long deliveredBefore = stream.Receive.End;
-        if (!stream.Incoming.Push(offset, data, FlowControlError, stream.Receive, out error))
+        if (!stream.AcceptBytes(offset, data, FlowControlError, out error))
         {
             return false;
         }
@@ -736,7 +754,8 @@ internal sealed class QuicFlow
     internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead)
     {
         StreamFlow stream = Open(streamId);
-        stream.Incoming.FastForward((ulong)offset);
+        stream.InOrder = (ulong)offset;
+        stream.Incoming?.FastForward((ulong)offset);
         stream.Receive.FastForward(offset);
         _dataReceived = _dataReceived - stream.ReceivedEnd + (ulong)offset;
         _consumedAll = _consumedAll - stream.AppConsumed + (ulong)offset;
@@ -1010,7 +1029,10 @@ internal sealed class QuicFlow
         _streams.Remove(streamId);
         RemoveSending(stream);
         Record(streamId, stream);
-        stream.Retire();
+        if (!TryRecycle(stream))
+        {
+            stream.Retire();
+        }
     }
 
     // Both directions are terminal, so the stream credit goes back now, as RFC 9000 section 4.6 describes: the peer may
@@ -1520,9 +1542,44 @@ internal sealed class QuicFlow
             return stream;
         }
 
-        stream = new StreamFlow(LocalStreamLimit(streamId)) { Id = streamId, SendLimit = PeerStreamLimit(streamId) };
+        stream = RentFlow(streamId);
         _streams.Add(streamId, stream);
         return stream;
+    }
+
+    private StreamFlow RentFlow(ulong streamId)
+    {
+        ulong receive = LocalStreamLimit(streamId);
+        ulong send = PeerStreamLimit(streamId);
+        if ((streamId & 3) == 0 && _shellCount > 0)
+        {
+            StreamFlow shell = _shells[--_shellCount]!;
+            _shells[_shellCount] = null;
+            shell.Rebind(streamId, receive, send);
+            return shell;
+        }
+
+        return new StreamFlow(receive) { Id = streamId, SendLimit = send };
+    }
+
+    private bool TryRecycle(StreamFlow stream)
+    {
+        // Client-initiated bidirectional ids are 0, 4, 8, … A server request stream and a client
+        // request stream are both that shape. Other kinds stay unpooled.
+        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap)
+        {
+            return false;
+        }
+
+        stream.Scrub();
+        if (_shellCount == _shells.Length)
+        {
+            int next = Math.Min(ShellCap, _shells.Length * 2);
+            Array.Resize(ref _shells, next);
+        }
+
+        _shells[_shellCount++] = stream;
+        return true;
     }
 
     // A remote stream is queued once, when the first frame opens it. Local allocation does not.
@@ -1586,7 +1643,6 @@ internal sealed class QuicFlow
         internal StreamFlow(ulong receiveLimit)
         {
             ReceiveLimit = receiveLimit;
-            Incoming = new QuicReassembly(CapFor(receiveLimit));
         }
 
         internal ulong Id;
@@ -1594,6 +1650,9 @@ internal sealed class QuicFlow
         internal ulong SendLimit;
 
         internal ulong ReceiveLimit;
+
+        /// <summary>Next in-order receive offset. The reassembly object exists only after a gap.</summary>
+        internal ulong InOrder;
 
         internal void RaiseReceiveLimit(ulong limit)
         {
@@ -1603,7 +1662,101 @@ internal sealed class QuicFlow
             }
 
             ReceiveLimit = limit;
-            Incoming.RaiseCap(CapFor(limit));
+            Incoming?.RaiseCap(CapFor(limit));
+        }
+
+        /// <summary>Drops buffers and flags so the shell can be pooled. The id is left for the caller to overwrite.</summary>
+        internal void Scrub()
+        {
+            Send.ResetState();
+            Receive.ResetState();
+            Incoming?.Discard();
+            Incoming = null;
+            InOrder = 0;
+            ReceivedEnd = 0;
+            FinalSize = 0;
+            AppConsumed = 0;
+            HandedOff = 0;
+            Reset = false;
+            ApplicationError = 0;
+            StopSending = false;
+            StopError = 0;
+            FinishRequested = false;
+            LocalSendClosed = false;
+            Retired = false;
+            CreditReturned = false;
+            PeerFinished = false;
+            InSending = false;
+            WakeQueued = false;
+        }
+
+        internal void Rebind(ulong id, ulong receiveLimit, ulong sendLimit)
+        {
+            Scrub();
+            Id = id;
+            ReceiveLimit = receiveLimit;
+            SendLimit = sendLimit;
+        }
+
+        internal bool AcceptBytes(ulong offset, ReadOnlySpan<byte> data, ulong overflowError, out ulong error)
+        {
+            error = 0;
+            if (Incoming is not null)
+            {
+                bool through = Incoming.Push(offset, data, overflowError, Receive, out error);
+                if (through)
+                {
+                    InOrder = Incoming.Cursor;
+                }
+
+                return through;
+            }
+
+            if (data.IsEmpty)
+            {
+                return true;
+            }
+
+            ulong end = offset + (ulong)data.Length;
+            if (end < offset)
+            {
+                error = QuicFrameReader.ProtocolViolation;
+                return false;
+            }
+
+            if (end <= InOrder)
+            {
+                return true;
+            }
+
+            if (offset > InOrder)
+            {
+                int cap = CapFor(ReceiveLimit);
+                if (offset - InOrder > (ulong)cap || data.Length > cap)
+                {
+                    error = overflowError;
+                    return false;
+                }
+
+                Incoming = new QuicReassembly(cap);
+                if (InOrder != 0)
+                {
+                    Incoming.FastForward(InOrder);
+                }
+
+                bool queued = Incoming.Push(offset, data, overflowError, Receive, out error);
+                if (queued)
+                {
+                    InOrder = Incoming.Cursor;
+                }
+
+                return queued;
+            }
+
+            int skip = (int)(InOrder - offset);
+            Receive.Write((long)InOrder, data[skip..]);
+            InOrder = end;
+            return true;
         }
 
         internal ulong ReceivedEnd;
@@ -1646,14 +1799,15 @@ internal sealed class QuicFlow
 
         internal QuicReceiveRing Receive { get; } = new();
 
-        internal QuicReassembly Incoming { get; }
+        internal QuicReassembly? Incoming;
 
         /// <summary>Returns every pooled block this stream holds. Called once, as the stream leaves the map.</summary>
         internal void Retire()
         {
             Send.Discard();
             Receive.Discard();
-            Incoming.Discard();
+            Incoming?.Discard();
+            Incoming = null;
         }
 
         // A sender that fills the window we advertised can leave every byte of it out of
@@ -1724,7 +1878,12 @@ internal readonly struct Outgoing
 /// </summary>
 internal sealed class QuicSendBuffer
 {
+    /// <summary>Largest stream slab. Bulk transfers grow to this. Tiny writes do not start here.</summary>
     internal const int BlockSize = 16 * 1024;
+
+    internal const int SmallSlab = 1024;
+
+    internal const int MidSlab = 4096;
 
     private readonly List<Block> _blocks = [];
 
@@ -1763,16 +1922,28 @@ internal sealed class QuicSendBuffer
         long at = _end;
         while (!data.IsEmpty)
         {
-            int index = _blocks.Count == 0 || at >= _blocks[^1].Start + BlockSize ? -1 : _blocks.Count - 1;
+            int index = -1;
+            if (_blocks.Count > 0)
+            {
+                Block tail = _blocks[^1];
+                if (at < tail.Start + tail.Capacity)
+                {
+                    index = _blocks.Count - 1;
+                }
+            }
+
             if (index < 0)
             {
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(BlockSize), at));
+                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+                long buffered = _blocks.Count == 0 ? 0 : at - _blocks[0].Start;
+                int slab = SlabSize(data.Length, previous, buffered);
+                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), at, slab));
                 index = _blocks.Count - 1;
             }
 
             Block block = _blocks[index];
             int used = (int)(at - block.Start);
-            int take = Math.Min(BlockSize - used, data.Length);
+            int take = Math.Min(block.Capacity - used, data.Length);
             data[..take].CopyTo(block.Data.AsSpan(used, take));
             block.Length = used + take;
             _blocks[index] = block;
@@ -1781,6 +1952,47 @@ internal sealed class QuicSendBuffer
         }
 
         _end = at;
+    }
+
+    /// <summary>
+    /// First slab is a power of two in [1 KiB, 16 KiB]. Later slabs grow 4 KiB then 16 KiB only once
+    /// the stream is actually holding more than 1 KiB, so a 100-byte H3 frame does not memset 16 KiB.
+    /// </summary>
+    internal static int SlabSize(int needed, int previousCapacity, long buffered)
+    {
+        if (needed < 1)
+        {
+            needed = 1;
+        }
+
+        if (previousCapacity <= 0)
+        {
+            int clamped = needed < SmallSlab ? SmallSlab : (needed > BlockSize ? BlockSize : needed);
+            return RoundUpPowerOfTwo(clamped);
+        }
+
+        if (buffered <= SmallSlab && needed <= previousCapacity)
+        {
+            return previousCapacity;
+        }
+
+        if (previousCapacity < MidSlab)
+        {
+            return MidSlab;
+        }
+
+        return BlockSize;
+    }
+
+    private static int RoundUpPowerOfTwo(int value)
+    {
+        int size = SmallSlab;
+        while (size < value && size < BlockSize)
+        {
+            size <<= 1;
+        }
+
+        return size;
     }
 
     /// <summary>Test hook. Drops every held block and restarts the offsets at <paramref name="offset"/>.</summary>
@@ -1815,7 +2027,7 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Collect()
     {
-        while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + BlockSize <= _framed))
+        while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + _blocks[0].Capacity <= _framed))
         {
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
             _blocks.RemoveAt(0);
@@ -1824,10 +2036,22 @@ internal sealed class QuicSendBuffer
 
     internal int PooledBlockCount => _blocks.Count;
 
+    internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+
+    internal int FirstCapacity => _blocks.Count == 0 ? 0 : _blocks[0].Capacity;
+
+    internal void ResetState()
+    {
+        Discard();
+        _framed = 0;
+        _credited = 0;
+        _end = 0;
+    }
+
     internal int UntilBlockEnd(long at)
     {
         Block block = _blocks[BlockOf(at)];
-        return (int)(block.Start + BlockSize - at);
+        return (int)(block.Start + block.Capacity - at);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1868,20 +2092,41 @@ internal sealed class QuicSendBuffer
         }
     }
 
-    private int BlockOf(long at) => (int)((at - _blocks[0].Start) / BlockSize);
+    private int BlockOf(long at)
+    {
+        int lo = 0;
+        int hi = _blocks.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (at >= _blocks[mid].Start + _blocks[mid].Capacity)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
 
     private struct Block
     {
-        internal Block(byte[] data, long start)
+        internal Block(byte[] data, long start, int capacity)
         {
             Data = data;
             Start = start;
+            Capacity = capacity;
             Length = 0;
         }
 
         internal byte[] Data;
 
         internal long Start;
+
+        internal int Capacity;
 
         internal int Length;
     }
@@ -1918,16 +2163,28 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
         while (!data.IsEmpty)
         {
-            int index = _blocks.Count == 0 || offset >= _blocks[^1].Start + QuicSendBuffer.BlockSize ? -1 : _blocks.Count - 1;
+            int index = -1;
+            if (_blocks.Count > 0)
+            {
+                Block tail = _blocks[^1];
+                if (offset < tail.Start + tail.Capacity)
+                {
+                    index = _blocks.Count - 1;
+                }
+            }
+
             if (index < 0)
             {
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(QuicSendBuffer.BlockSize), offset));
+                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+                long buffered = _blocks.Count == 0 ? 0 : offset - _blocks[0].Start;
+                int slab = QuicSendBuffer.SlabSize(data.Length, previous, buffered);
+                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
                 index = _blocks.Count - 1;
             }
 
             Block block = _blocks[index];
             int used = (int)(offset - block.Start);
-            int take = Math.Min(QuicSendBuffer.BlockSize - used, data.Length);
+            int take = Math.Min(block.Capacity - used, data.Length);
             data[..take].CopyTo(block.Data.AsSpan(used, take));
             block.Length = used + take;
             _blocks[index] = block;
@@ -1986,7 +2243,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
         }
 
         _base = below;
-        while (_blocks.Count > 0 && (_base >= _end || _blocks[0].Start + QuicSendBuffer.BlockSize <= _base))
+        while (_blocks.Count > 0 && (_base >= _end || _blocks[0].Start + _blocks[0].Capacity <= _base))
         {
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
             _blocks.RemoveAt(0);
@@ -1994,6 +2251,18 @@ internal sealed class QuicReceiveRing : IReceiveSink
     }
 
     internal int PooledBlockCount => _blocks.Count;
+
+    internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+
+    internal int FirstCapacity => _blocks.Count == 0 ? 0 : _blocks[0].Capacity;
+
+    internal void ResetState()
+    {
+        Discard();
+        _base = 0;
+        _end = 0;
+        _first = 0;
+    }
 
     internal void Discard()
     {
@@ -2005,20 +2274,41 @@ internal sealed class QuicReceiveRing : IReceiveSink
         _blocks.Clear();
     }
 
-    private int BlockOf(long at) => (int)((at - _blocks[0].Start) / QuicSendBuffer.BlockSize);
+    private int BlockOf(long at)
+    {
+        int lo = 0;
+        int hi = _blocks.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (at >= _blocks[mid].Start + _blocks[mid].Capacity)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
 
     private struct Block
     {
-        internal Block(byte[] data, long start)
+        internal Block(byte[] data, long start, int capacity)
         {
             Data = data;
             Start = start;
+            Capacity = capacity;
             Length = 0;
         }
 
         internal byte[] Data;
 
         internal long Start;
+
+        internal int Capacity;
 
         internal int Length;
     }
@@ -2105,6 +2395,8 @@ internal sealed class QuicReassembly
     private int _held;
 
     internal QuicReassembly(int cap) => _cap = cap;
+
+    internal ulong Cursor => _cursor;
 
     /// <summary>Grows the cap after the receive window grew, so held bytes stay bounded by what was advertised.</summary>
     internal void RaiseCap(int cap)

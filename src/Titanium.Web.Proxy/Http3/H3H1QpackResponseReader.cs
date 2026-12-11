@@ -23,6 +23,13 @@ internal static class H3H1QpackResponseReader
     internal readonly struct Result
     {
         public required byte[] QpackHeaders { get; init; }
+
+        /// <summary>Valid prefix of <see cref="QpackHeaders"/>. A rented buffer may be longer.</summary>
+        public int QpackLength { get; init; }
+
+        /// <summary>When true, <see cref="QpackHeaders"/> must be returned to <c>ArrayPool&lt;byte&gt;.Shared</c>.</summary>
+        public bool QpackRented { get; init; }
+
         /// <summary>Content-Length when present; -1 when absent.</summary>
         public long ContentLength { get; init; }
         public bool IsChunked { get; init; }
@@ -111,9 +118,12 @@ internal static class H3H1QpackResponseReader
     {
         if (used != null)
             AppendUnseenResponseOps(builder, responsePatch, used);
+        var pooled = builder.FinishPooled();
         return new Result
         {
-            QpackHeaders = builder.Finish(),
+            QpackHeaders = pooled.Buffer,
+            QpackLength = pooled.Length,
+            QpackRented = true,
             ContentLength = contentLength,
             IsChunked = isChunked,
             ConnectionClose = connectionClose
