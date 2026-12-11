@@ -96,10 +96,13 @@ public sealed class QuicConnectionSessionTests
         var transport = new FakeTransport();
         using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
         using var cts = new CancellationTokenSource();
+        Assert.IsFalse(session.CompletePeerAcceptForTest(99));
 
         ValueTask<ulong> first = session.WaitPeerStreamAsync(cts.Token);
         Assert.IsFalse(first.IsCompleted);
         Assert.AreEqual(1, session.PeerStickyAdopts);
+        using var other = new CancellationTokenSource();
+        Assert.ThrowsException<InvalidOperationException>(() => session.WaitPeerStreamAsync(other.Token));
         Assert.IsTrue(session.CompletePeerAcceptForTest(4));
         Assert.AreEqual(4UL, await first);
 
