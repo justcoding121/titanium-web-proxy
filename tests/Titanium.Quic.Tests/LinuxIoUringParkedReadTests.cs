@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
@@ -149,6 +151,46 @@ public sealed class LinuxIoUringParkedReadTests
         }
         finally
         {
+            shard.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task WriteSpan_CancelDisposeQueueAndProbeFailureStayOutsideTheLock()
+    {
+        using var registration = OpenRegistration(out LinuxIoUringEngine.Shard shard);
+        try
+        {
+            using var canceled = new CancellationTokenSource();
+            await canceled.CancelAsync();
+            Assert.ThrowsExactly<TaskCanceledException>(() =>
+                registration.Write(new byte[] { 1 }.AsSpan(), canceled.Token));
+
+            registration.SendProbeForTests = static _ => throw new IOException("probe");
+            Assert.ThrowsExactly<IOException>(() => registration.Write(new byte[] { 2, 3 }.AsSpan(), CancellationToken.None));
+
+            registration.SendProbeForTests = static _ => 1;
+            ValueTask queued = registration.WriteAsync(new byte[] { 4, 5, 6 }, CancellationToken.None);
+            Assert.IsFalse(queued.IsCompletedSuccessfully);
+            var writes = (IList)typeof(LinuxIoUringEngine.Registration)
+                .GetField("_writes", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(registration)!;
+            Assert.IsTrue(writes.Count > 0);
+            ((LinuxIoUringEngine.Ticket)writes[0]!).Complete(3);
+            await queued;
+
+            registration.SendProbeForTests = static _ => 1;
+            ValueTask again = registration.WriteAsync(new byte[] { 7, 8 }, CancellationToken.None);
+            Assert.ThrowsExactly<ObjectDisposedException>(() =>
+            {
+                registration.Dispose();
+                registration.Write(new byte[] { 9 }.AsSpan(), CancellationToken.None);
+            });
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await again);
+        }
+        finally
+        {
+            registration.Dispose();
             shard.Dispose();
         }
     }

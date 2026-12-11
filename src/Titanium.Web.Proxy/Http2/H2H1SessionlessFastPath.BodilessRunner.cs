@@ -81,15 +81,6 @@ internal static partial class H2H1SessionlessFastPath
             return true;
         }
 
-        internal static int PooledForTests
-        {
-            get
-            {
-                lock (Gate)
-                    return pooled;
-            }
-        }
-
         internal void Begin(
             H2H1BridgeContext context,
             Http2ConnectionState connectionState,
