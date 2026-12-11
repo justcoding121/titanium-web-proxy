@@ -92,8 +92,9 @@ public partial class ProxyServer
     /// <summary>
     ///     Gets or sets the Linux socket transport for this proxy.
     ///     The default is <see cref="LinuxTransportMode.Auto" />.
-    ///     Auto uses <c>io_uring</c> when <c>TITANIUM_IO_URING=1</c> and the probe accepts the kernel,
-    ///     the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>, and epoll otherwise.
+    ///     Auto TCP uses <c>io_uring</c> when the probe accepts the kernel, unless <c>TITANIUM_IO_URING=0</c>.
+    ///     A miss uses epoll, or the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>.
+    ///     Auto QUIC UDP stays on the socket transport unless <c>TITANIUM_IO_URING=1</c>.
     ///     Other operating systems keep the socket stream.
     ///     Reading this after <see cref="Start" /> is allowed.
     ///     Assigning a different value after <see cref="Start" /> throws <see cref="InvalidOperationException" />.

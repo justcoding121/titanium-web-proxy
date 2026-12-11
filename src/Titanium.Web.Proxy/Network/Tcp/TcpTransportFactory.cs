@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
@@ -9,9 +10,9 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 internal static class TcpTransportFactory
 {
     /// <summary>
-    /// Linux follows <paramref name="mode"/>. <see cref="LinuxTransportMode.Auto"/> uses
-    /// <c>io_uring</c> when <c>TITANIUM_IO_URING=1</c>, the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>,
-    /// and epoll otherwise. A failed <c>io_uring</c> probe uses epoll, then the socket stream.
+    /// Linux follows <paramref name="mode"/>. <see cref="LinuxTransportMode.Auto"/> probes
+    /// <c>io_uring</c> unless <c>TITANIUM_IO_URING=0</c>, then epoll, then the socket stream when
+    /// <c>TITANIUM_LINUX_EPOLL=0</c>. A failed probe uses that same fallback.
     /// Every other operating system gets <see cref="NetworkStream"/>.
     /// </summary>
     internal static Stream CreateTcpTransport(
@@ -27,37 +28,65 @@ internal static class TcpTransportFactory
             return new NetworkStream(socket, ownsSocket);
         }
 
-        LinuxTransportMode selected = mode == LinuxTransportMode.Auto ? ResolveAuto() : mode;
-        return selected switch
-        {
-            LinuxTransportMode.NetworkStream => new NetworkStream(socket, ownsSocket),
-            LinuxTransportMode.IoUring => CreateIoUring(socket, ownsSocket, ioUringShards, ioUringBuffers),
-            _ => new LinuxEpollStream(socket, ownsSocket),
-        };
+        return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers);
     }
 
-    private static LinuxTransportMode ResolveAuto()
+    /// <summary>
+    /// Pure Auto decision. <paramref name="ioUringDisabled"/> is <c>TITANIUM_IO_URING=0</c>.
+    /// QUIC UDP does not use this method.
+    /// </summary>
+    internal static LinuxTransportMode SelectAuto(bool ioUringDisabled, bool probeReady, bool reactorStarted, bool epollEnabled)
     {
-        if (LinuxIoUringProbe.IsEnvRequested())
+        if (!ioUringDisabled && probeReady && reactorStarted)
         {
             return LinuxTransportMode.IoUring;
         }
 
-        if (LinuxEpollEngine.IsEnvDisabled())
+        if (epollEnabled)
         {
-            return LinuxTransportMode.NetworkStream;
+            return LinuxTransportMode.Epoll;
         }
 
-        return LinuxTransportMode.Epoll;
+        return LinuxTransportMode.NetworkStream;
     }
 
-    private static Stream CreateIoUring(Socket socket, bool ownsSocket, int shards, int buffers)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers)
     {
-        if (LinuxIoUringProbe.TryProbeTcp() && LinuxIoUringEngine.EnsureStarted(shards, buffers))
+        bool disabled = LinuxIoUringProbe.IsEnvDisabled();
+        bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
+        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, probe, probe && LinuxIoUringEngine.EnsureStarted(shards, buffers), LinuxEpollEngine.IsEnabled);
+    }
+
+    /// <summary>
+    /// Applies a transport choice. <paramref name="reactorStarted"/> is the io_uring reactor probe.
+    /// Explicit epoll stays on the epoll stream. A failed io_uring arm uses epoll when that reactor is enabled.
+    /// </summary>
+    internal static Stream OpenLinux(
+        Socket socket,
+        bool ownsSocket,
+        LinuxTransportMode mode,
+        int shards,
+        int buffers,
+        bool ioUringDisabled,
+        bool probeReady,
+        bool reactorStarted,
+        bool epollEnabled)
+    {
+        if (mode == LinuxTransportMode.Auto)
         {
-            return new LinuxIoUringStream(socket, ownsSocket, shards, buffers);
+            mode = SelectAuto(ioUringDisabled, probeReady, reactorStarted, epollEnabled);
+        }
+        else if (mode == LinuxTransportMode.IoUring && !reactorStarted)
+        {
+            mode = epollEnabled ? LinuxTransportMode.Epoll : LinuxTransportMode.NetworkStream;
         }
 
-        return new LinuxEpollStream(socket, ownsSocket);
+        return mode switch
+        {
+            LinuxTransportMode.NetworkStream => new NetworkStream(socket, ownsSocket),
+            LinuxTransportMode.IoUring => new LinuxIoUringStream(socket, ownsSocket, shards, buffers),
+            _ => new LinuxEpollStream(socket, ownsSocket),
+        };
     }
 }

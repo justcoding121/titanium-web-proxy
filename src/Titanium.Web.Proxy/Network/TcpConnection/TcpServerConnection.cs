@@ -34,6 +34,7 @@ internal class TcpServerConnection : IDisposable
     {
         TcpSocket = tcpSocket;
         LastAccess = DateTime.UtcNow;
+        LastAccessTick64 = Environment.TickCount64;
         ProxyServer = proxyServer;
         ProxyServer.UpdateServerConnectionCount(true);
         Stream = stream;
@@ -133,9 +134,21 @@ internal class TcpServerConnection : IDisposable
     internal HttpServerStream Stream { get; }
 
     /// <summary>
-    ///     Last time this connection was used
+    ///     Last time this connection was used. Pool admission uses <see cref="LastAccessTick64" />
+    ///     so the rent and release path does not call <see cref="DateTime.UtcNow" />.
     /// </summary>
     internal DateTime LastAccess { get; set; }
+
+    /// <summary>
+    ///     <see cref="Environment.TickCount64" /> at the last pool touch. Monotonic for the process lifetime.
+    /// </summary>
+    internal long LastAccessTick64 { get; set; }
+
+    /// <summary>Stamps the pool clock without a wall-clock read.</summary>
+    internal void MarkPoolAccess()
+    {
+        LastAccessTick64 = Environment.TickCount64;
+    }
 
     private int exchangesStarted;
 

@@ -104,6 +104,115 @@ public sealed class LinuxTransportModeTests
     }
 
     [TestMethod]
+    public void SelectAuto_PrefersIoUringThenEpollThenTheSocketStream()
+    {
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, true));
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, false));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(true, true, true, true));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, false, false, true));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, false, true));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(true, false, false, false));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(false, false, false, false));
+    }
+
+    [TestMethod]
+    public void OpenLinux_BuildsTheSelectedStreamAndFallsBackWhenTheReactorIsDown()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.Connect(listener.LocalEndPoint!);
+        using Socket socket = listener.Accept();
+        using Stream autoOff = TcpTransportFactory.OpenLinux(socket, false, LinuxTransportMode.Auto, 0, 0, true, false, false, false);
+        Assert.IsInstanceOfType<NetworkStream>(autoOff);
+        using Stream epoll = TcpTransportFactory.OpenLinux(socket, false, LinuxTransportMode.Auto, 0, 0, false, false, false, true);
+        Assert.IsInstanceOfType<LinuxEpollStream>(epoll);
+        using Stream ring = TcpTransportFactory.OpenLinux(socket, false, LinuxTransportMode.IoUring, 4, 256, false, true, true, true);
+        Assert.IsInstanceOfType<LinuxIoUringStream>(ring);
+        using Stream fellBack = TcpTransportFactory.OpenLinux(socket, false, LinuxTransportMode.IoUring, 0, 0, false, false, false, true);
+        Assert.IsInstanceOfType<LinuxEpollStream>(fellBack);
+        using Stream plain = TcpTransportFactory.OpenLinux(socket, false, LinuxTransportMode.Epoll, 0, 0, true, false, false, false);
+        Assert.IsInstanceOfType<LinuxEpollStream>(plain);
+    }
+
+    [TestMethod]
+    public void IoUringOptOut_IsDistinctFromARequest()
+    {
+        string? ioUring = Environment.GetEnvironmentVariable("TITANIUM_IO_URING");
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", "0");
+            Assert.IsTrue(LinuxIoUringProbe.IsEnvDisabled());
+            Assert.IsFalse(LinuxIoUringProbe.IsEnvRequested());
+            Assert.IsFalse(LinuxIoUringProbe.TryProbeTcp());
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", null);
+            Assert.IsFalse(LinuxIoUringProbe.IsEnvDisabled());
+            if (!OperatingSystem.IsLinux())
+            {
+                Assert.IsFalse(LinuxIoUringProbe.TryProbeTcp());
+            }
+
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", "1");
+            Assert.IsFalse(LinuxIoUringProbe.IsEnvDisabled());
+            Assert.AreEqual(OperatingSystem.IsLinux(), LinuxIoUringProbe.IsEnvRequested());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", ioUring);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void Auto_MissAndOptOutFallBackWithoutThrowing()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Kernel fallback is exercised on Linux.");
+            return;
+        }
+
+        string? ioUring = Environment.GetEnvironmentVariable("TITANIUM_IO_URING");
+        string? epoll = Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL");
+        string? simulate = Environment.GetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE");
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", null);
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", null);
+            foreach (int errno in new[] { 1, 38, 22, 12 })
+            {
+                Environment.SetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE", errno.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                Assert.IsFalse(LinuxIoUringProbe.TryProbeTcp(), "errno " + errno);
+                AssertStream(LinuxTransportMode.Auto, typeof(LinuxEpollStream));
+                AssertStream(LinuxTransportMode.IoUring, typeof(LinuxEpollStream));
+            }
+
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", "0");
+            foreach (int errno in new[] { 1, 38, 22, 12 })
+            {
+                Environment.SetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE", errno.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                AssertStream(LinuxTransportMode.Auto, typeof(NetworkStream));
+                AssertStream(LinuxTransportMode.IoUring, typeof(NetworkStream));
+            }
+
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE", null);
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", "0");
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", null);
+            Assert.IsTrue(LinuxIoUringProbe.IsEnvDisabled());
+            AssertStream(LinuxTransportMode.Auto, typeof(LinuxEpollStream));
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", "0");
+            AssertStream(LinuxTransportMode.Auto, typeof(NetworkStream));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", ioUring);
+            Environment.SetEnvironmentVariable("TITANIUM_LINUX_EPOLL", epoll);
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE", simulate);
+        }
+    }
+
+    [TestMethod]
     public void QuicFollowsTheTransportMode()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
@@ -190,9 +299,16 @@ public sealed class LinuxTransportModeTests
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
         Assert.AreEqual(LinuxTransportMode.Auto, proxy.LinuxTransport);
-        Type expected = LinuxIoUringProbe.IsEnvRequested()
-            ? typeof(LinuxIoUringStream)
-            : LinuxEpollEngine.IsEnvDisabled() ? typeof(NetworkStream) : typeof(LinuxEpollStream);
+        bool disabled = LinuxIoUringProbe.IsEnvDisabled();
+        bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
+        bool started = probe && LinuxIoUringEngine.EnsureStarted(proxy.EffectiveIoUringShards(), proxy.EffectiveIoUringBuffers());
+        LinuxTransportMode selected = TcpTransportFactory.SelectAuto(disabled, probe, started, LinuxEpollEngine.IsEnabled);
+        Type expected = selected switch
+        {
+            LinuxTransportMode.IoUring => typeof(LinuxIoUringStream),
+            LinuxTransportMode.Epoll => typeof(LinuxEpollStream),
+            _ => typeof(NetworkStream),
+        };
         AssertStream(proxy.LinuxTransport, expected);
     }
 

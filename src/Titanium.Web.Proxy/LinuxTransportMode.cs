@@ -7,8 +7,10 @@ namespace Titanium.Web.Proxy;
 public enum LinuxTransportMode
 {
     /// <summary>
-    ///     <c>io_uring</c> when <c>TITANIUM_IO_URING=1</c> and the probe accepts the kernel,
-    ///     the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>, otherwise epoll.
+    ///     TCP uses <c>io_uring</c> when the probe accepts the kernel, unless <c>TITANIUM_IO_URING=0</c>.
+    ///     A miss uses epoll, or the socket stream when <c>TITANIUM_LINUX_EPOLL=0</c>.
+    ///     QUIC UDP stays on the socket transport unless the mode is <see cref="IoUring" />
+    ///     or <c>TITANIUM_IO_URING=1</c>.
     /// </summary>
     Auto = 0,
 
