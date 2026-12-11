@@ -11,6 +11,13 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class Http2FrameIntakeTests
 {
     [TestMethod]
+    public void DefaultCapacity_HoldsTwoMaxSizePayloads()
+    {
+        var intake = new Http2FrameIntake(Stream.Null);
+        Assert.AreEqual(32 * 1024, intake.Capacity);
+    }
+
+    [TestMethod]
     public async Task One_socket_read_with_two_frames_does_not_issue_second_Read()
     {
         // Two minimal frames back-to-back (9-byte headers, empty payloads) in one ReadAsync.

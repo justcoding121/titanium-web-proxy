@@ -37,6 +37,44 @@ namespace Titanium.Web.Proxy.Http2
                     framed.Array!, framed.Count);
         }
 
+        /// <summary>
+        ///     Forwards one unchanged HEADERS frame already packed at offset 9 of <paramref name="framed"/>.
+        ///     Returns false when a warm origin leg is not available so the caller can use the cold relay.
+        /// </summary>
+        internal static bool TryEnqueueUnchangedHeaderFrame(
+            Http2ConnectionState connectionState,
+            bool isClient,
+            int streamId,
+            byte[] framed,
+            int payloadLength,
+            Http2FrameFlag flags,
+            SemaphoreSlim outputWriteLock,
+            Stream output)
+        {
+            var wireId = streamId;
+            Http2FrameWriter? writer = null;
+            var gate = outputWriteLock;
+            var target = output;
+            if (isClient && connectionState.OriginRelayPool != null)
+            {
+                if (!connectionState.OriginRelayPool.TryAssignStreamWithoutOpen(streamId, out var assignment))
+                    return false;
+
+                wireId = assignment.OriginStreamId;
+                writer = assignment.Leg.Writer;
+                gate = assignment.Leg.WriteLock;
+                target = assignment.Leg.Stream;
+            }
+
+            Http2UnchangedHeaderFrame.Stamp(framed, payloadLength, flags, wireId);
+            var wireLength = Http2FrameIntake.FrameHeaderPrefix + payloadLength;
+            if (writer != null)
+                writer.EnqueueRented(framed, wireLength);
+            else
+                connectionState.EnqueueWriteRented(isClient, gate, target, framed, wireLength);
+            return true;
+        }
+
         private static Task RelayCompressedHeaderBlockAsync( // NOSONAR S107 -- Relay collaborators stay explicit to avoid allocating a context on the compressed-relay path.
         Http2ConnectionState connectionState,
         Stream input,

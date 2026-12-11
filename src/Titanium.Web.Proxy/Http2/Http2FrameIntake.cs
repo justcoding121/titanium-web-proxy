@@ -13,16 +13,16 @@ namespace Titanium.Web.Proxy.Http2;
 ///     <see cref="Http2OriginConnection" />.
 /// </summary>
 /// <remarks>
-///     Default capacity is 64 KiB — large enough that a typical TLS record / TCP read yields multiple
-///     frames before the next Fill, matching the inbound MITM path comment historically paired with
-///     this type. Frames larger than the capacity must use <see cref="ReadExactAsync"/> (chunked copy).
+///     Default capacity is 32 KiB — two max-size 16 KiB frame payloads, half the previous per-connection
+///     slab. A typical TLS record still yields several small frames before the next Fill. Frames larger
+///     than the capacity must use <see cref="ReadExactAsync"/> (chunked copy).
 /// </remarks>
 internal sealed class Http2FrameIntake
 {
     /// <summary>HTTP/2 frame header size reserved in front of a framed payload buffer.</summary>
     internal const int FrameHeaderPrefix = 9;
 
-    private const int DefaultCapacity = 64 * 1024;
+    private const int DefaultCapacity = 32 * 1024;
     private readonly Stream input;
     private readonly byte[] buf;
     private int start;

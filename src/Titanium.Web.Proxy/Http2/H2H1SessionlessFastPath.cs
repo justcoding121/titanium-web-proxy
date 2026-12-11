@@ -206,9 +206,23 @@ internal static class H2H1SessionlessFastPath
                 streamId, decoded, endStream);
         }
 
-        var state = connectionState.RegisterSessionless(streamId);
-        if (!endStream)
+        Http2StreamState state;
+        if (endStream)
+        {
+            state = connectionState.StreamStatePool.RentSessionless(streamId);
+            state.SessionlessUntracked = true;
+            if (!connectionState.TrackBodiless(state))
+            {
+                connectionState.ReturnStreamState(state);
+                Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
+                return Task.CompletedTask;
+            }
+        }
+        else
+        {
+            state = connectionState.RegisterSessionless(streamId);
             state.SessionlessBody = new H2H1InboundBody((int)decoded.ContentLength);
+        }
         // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
         // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
         var work = default(FastWork);
@@ -385,7 +399,7 @@ internal static class H2H1SessionlessFastPath
                     return;
                 }
 
-                if (TryEmitCoalesced(origin, connectionState, streamId, work.Method, work.ResponsePatch,
+                if (TryEmitCoalesced(origin, connectionState, state, work.Method, work.ResponsePatch,
                         out status, out var sentBytes, out var canPool))
                 {
                     bytesOut = sentBytes;
@@ -399,7 +413,7 @@ internal static class H2H1SessionlessFastPath
                 }
 
                 var cold = await ReadAndEmitAsync(origin, connectionState, streamId, work.Method, work.ResponsePatch,
-                    connectionToken).ConfigureAwait(false);
+                    state, connectionToken).ConfigureAwait(false);
                 if (cold.Started)
                 {
                     responseStarted = true;
@@ -526,6 +540,7 @@ internal static class H2H1SessionlessFastPath
         int streamId,
         string method,
         HeaderWirePatch responsePatch,
+        Http2StreamState state,
         CancellationToken cancellationToken)
     {
         var canPool = true;
@@ -598,6 +613,7 @@ internal static class H2H1SessionlessFastPath
                     throw new IOException("HTTP/1 origin response body ended early.");
                 }
 
+                EnsureResponseFlow(connectionState, state);
                 await EnqueueHeadersAndBody(connectionState, streamId, block, headers.HpackLength,
                     captured.Buffer!, captured.Length, cancellationToken).ConfigureAwait(false);
                 bytesOut += captured.Length;
@@ -606,6 +622,7 @@ internal static class H2H1SessionlessFastPath
                 return new ColdResult { CanPool = canPool, Status = status, BytesOut = bytesOut, Started = true };
             }
 
+            EnsureResponseFlow(connectionState, state);
             EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: false);
             H2H1HpackResponseReader.ReturnHpack(headers);
             var sent = await StreamRemainderAsync(origin, connectionState, streamId, headers, cancellationToken)
@@ -733,10 +750,42 @@ internal static class H2H1SessionlessFastPath
         return sent;
     }
 
+    private static void EnsureResponseFlow(Http2ConnectionState connectionState, Http2StreamState state)
+    {
+        if (!state.SessionlessUntracked || state.SessionlessFlowRegistered)
+            return;
+
+        connectionState.ClientSendFlow.RegisterStream(state.StreamId);
+        state.SessionlessFlowRegistered = true;
+    }
+
+    internal static bool CancelBodiless(Http2ConnectionState connectionState, int streamId, out Http2StreamState? state)
+    {
+        if (!connectionState.TryRemoveBodiless(streamId, out state) || state == null)
+            return false;
+
+        state.IsReset = true;
+        state.CompleteAndDrainRequestBodyChannel();
+        state.Cancellation.Cancel();
+        return true;
+    }
+
     private static void FinishStream(Http2ConnectionState connectionState, Http2StreamState state,
         ConcurrentDictionary<int, byte> syntheticStreams)
     {
         syntheticStreams.TryRemove(state.StreamId, out _);
+        if (state.SessionlessUntracked)
+        {
+            connectionState.ReleaseBodiless(state.StreamId);
+            if (state.SessionlessFlowRegistered)
+                connectionState.ClientSendFlow.RemoveStream(state.StreamId);
+            state.RequestClosed = true;
+            state.ResponseClosed = true;
+            if (System.Threading.Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) == 0)
+                connectionState.ReturnStreamState(state);
+            return;
+        }
+
         connectionState.TryTakeStream(state.StreamId, out _);
         connectionState.ClientSendFlow.RemoveStream(state.StreamId);
         connectionState.ServerSendFlow.RemoveStream(state.StreamId);
@@ -1063,10 +1112,27 @@ internal static class H2H1SessionlessFastPath
         return new Wired { Buffer = buffer, Length = written, ResponsePatch = responsePatch };
     }
 
+    internal static bool TryReserveResponse(Http2ConnectionState connectionState, Http2StreamState state, int bytes)
+    {
+        if (bytes <= 0)
+            return true;
+        if (!state.SessionlessUntracked)
+            return connectionState.ClientSendFlow.TryReserve(state.StreamId, bytes);
+        if (connectionState.ClientSendFlow.TryReserveEphemeral(bytes))
+            return true;
+        if (!state.SessionlessFlowRegistered)
+        {
+            connectionState.ClientSendFlow.RegisterStream(state.StreamId);
+            state.SessionlessFlowRegistered = true;
+        }
+
+        return connectionState.ClientSendFlow.TryReserve(state.StreamId, bytes);
+    }
+
     private static bool TryEmitCoalesced(
         TcpServerConnection origin,
         Http2ConnectionState connectionState,
-        int streamId,
+        Http2StreamState state,
         string method,
         HeaderWirePatch responsePatch,
         out int status,
@@ -1076,6 +1142,7 @@ internal static class H2H1SessionlessFastPath
         status = 0;
         bytesOut = 0;
         canPool = false;
+        var streamId = state.StreamId;
         var unread = origin.Stream.UnreadCount;
         if (unread <= 0)
             return false;
@@ -1119,7 +1186,7 @@ internal static class H2H1SessionlessFastPath
             return false;
         }
 
-        if (bodyLen > 0 && !connectionState.ClientSendFlow.TryReserve(streamId, bodyLen))
+        if (bodyLen > 0 && !TryReserveResponse(connectionState, state, bodyLen))
         {
             ArrayPool<byte>.Shared.Return(buf);
             return false;
@@ -1139,7 +1206,7 @@ internal static class H2H1SessionlessFastPath
         }
 
         origin.Stream.ConsumeUnread(head.Consumed + bodyLen);
-        Writer(connectionState).EnqueueRented(buf, total);
+        Writer(connectionState).EnqueueRented(buf, total, flushImmediately: true);
         status = head.StatusCode;
         bytesOut = bodyLen;
         canPool = !head.ConnectionClose;
@@ -1185,7 +1252,7 @@ internal static class H2H1SessionlessFastPath
         var headers = FrameBlock(streamId, hpack.AsSpan(0, hpackLength), endStream: false, MaxFrame(connectionState), out var headerLength);
         var data = FrameData(streamId, body.AsSpan(0, bodyLength), true, MaxFrame(connectionState), out var dataLength);
         var writer = Writer(connectionState);
-        writer.EnqueueCopiedPair(headers.AsSpan(0, headerLength), data.AsSpan(0, dataLength));
+        writer.EnqueueCopiedPair(headers.AsSpan(0, headerLength), data.AsSpan(0, dataLength), flushImmediately: true);
         ArrayPool<byte>.Shared.Return(headers);
         ArrayPool<byte>.Shared.Return(data);
     }

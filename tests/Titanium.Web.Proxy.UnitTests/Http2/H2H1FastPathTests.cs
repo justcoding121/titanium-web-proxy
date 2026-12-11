@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Middleware;
 using Titanium.Web.Proxy.Abstractions.Routing;
@@ -482,6 +483,97 @@ public class H2H1FastPathTests
         Assert.IsFalse(task!.IsCompleted, "a response must not be written before the connection preface");
         harness.State.ServerSettingsRelayed.TrySetResult(true);
         await task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task BodilessGet_SkipsTheStreamDictionaryAndBothFlowMaps()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nGET");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port, settingsRelayed: false);
+        var task = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(task);
+        await Task.Delay(80);
+        Assert.AreEqual(0, harness.State.Streams.Count);
+        Assert.AreEqual(1, harness.State.BodilessActive);
+        Assert.AreEqual(0, harness.State.ClientSendFlow.TrackedStreamCount);
+        Assert.AreEqual(0, harness.State.ServerSendFlow.TrackedStreamCount);
+        Assert.IsFalse(task!.IsCompleted);
+
+        harness.State.ServerSettingsRelayed.TrySetResult(true);
+        await task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, harness.State.BodilessActive);
+        Assert.AreEqual(0, harness.State.Streams.Count);
+        Assert.AreEqual(0, harness.State.ClientSendFlow.TrackedStreamCount);
+        Assert.AreEqual(0, harness.State.ServerSendFlow.TrackedStreamCount);
+    }
+
+    [TestMethod]
+    public void CancelBodiless_ClearsTheShellWithoutAFlowEntry()
+    {
+        using var cts = new CancellationTokenSource();
+        var connection = new Http2ConnectionState(1, cts);
+        var shell = connection.StreamStatePool.RentSessionless(1);
+        shell.SessionlessUntracked = true;
+        Assert.IsTrue(connection.TrackBodiless(shell));
+        var duplicate = connection.StreamStatePool.RentSessionless(1);
+        Assert.IsFalse(connection.TrackBodiless(duplicate));
+        Assert.AreEqual(1, connection.BodilessActive);
+
+        Assert.IsTrue(H2H1SessionlessFastPath.CancelBodiless(connection, 1, out var removed));
+        Assert.IsNotNull(removed);
+        Assert.IsTrue(removed!.IsReset);
+        Assert.IsTrue(removed.Cancellation.IsCancellationRequested);
+        Assert.AreEqual(0, connection.BodilessActive);
+        Assert.AreEqual(0, connection.Streams.Count);
+        Assert.AreEqual(0, connection.ClientSendFlow.TrackedStreamCount);
+        Assert.IsFalse(H2H1SessionlessFastPath.CancelBodiless(connection, 1, out _));
+
+        var flow = new Http2FlowController();
+        Assert.IsTrue(flow.TryReserveEphemeral(0));
+        Assert.IsTrue(flow.TryReserveEphemeral(128));
+        Assert.AreEqual(0, flow.TrackedStreamCount);
+        Assert.IsFalse(flow.TryReserveEphemeral(Http2FlowController.InitialConnectionWindow + 1));
+        Assert.AreEqual(0, flow.TrackedStreamCount);
+        connection.ReturnStreamState(duplicate);
+        connection.ReturnStreamState(removed);
+
+        var reserved = connection.StreamStatePool.RentSessionless(3);
+        Assert.IsTrue(H2H1SessionlessFastPath.TryReserveResponse(connection, reserved, 0));
+        reserved.SessionlessUntracked = true;
+        Assert.IsTrue(connection.ClientSendFlow.TryReserveEphemeral(Http2FlowController.InitialConnectionWindow));
+        Assert.IsFalse(H2H1SessionlessFastPath.TryReserveResponse(connection, reserved, 10));
+        Assert.IsTrue(reserved.SessionlessFlowRegistered);
+        Assert.AreEqual(1, connection.ClientSendFlow.TrackedStreamCount);
+        connection.ReturnStreamState(reserved);
+    }
+
+    [TestMethod]
+    public async Task DuplicateBodilessGet_ResetsInsteadOfTrackingTwice()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var planted = harness.State.StreamStatePool.RentSessionless(1);
+        planted.SessionlessUntracked = true;
+        Assert.IsTrue(harness.State.TrackBodiless(planted));
+
+        var task = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(task);
+        await task!.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(1, harness.State.BodilessActive);
+        Assert.AreEqual(0, harness.State.Streams.Count);
+        harness.State.ReleaseBodiless(1);
+        harness.State.ReturnStreamState(planted);
+    }
+
+    [TestMethod]
+    public void TlsStream_DoesNotRequireAnExplicitFlush()
+    {
+        using var tls = new TlsStream(Stream.Null);
+        Assert.IsFalse(StreamExtensions.RequiresExplicitFlush(tls));
+        Assert.IsTrue(StreamExtensions.RequiresExplicitFlush(new MemoryStream()));
     }
 
     private static bool Eligible(ReverseProxyOptions options)
