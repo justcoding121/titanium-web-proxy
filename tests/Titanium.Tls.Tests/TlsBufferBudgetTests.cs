@@ -16,7 +16,7 @@ public sealed class TlsBufferBudgetTests
         Assert.AreEqual(
             TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext,
             InboundBufferPool.BufferLength);
-        Assert.AreEqual(256, InboundBufferPool.MaxPooled);
+        Assert.AreEqual(64, InboundBufferPool.MaxPooled);
     }
 
     [TestMethod]

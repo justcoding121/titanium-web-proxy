@@ -476,7 +476,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (list.IsEmpty || !TryCopyLeaf(list))
+        if (list.IsEmpty || !HasLeafCertificate(list))
         {
             Fail(output, (byte)HandshakeAlert.DecodeError);
             return;
@@ -485,6 +485,7 @@ internal sealed partial class TlsEngine
         _transcript!.Append(message);
         _serverCheck?.Dispose();
         _serverCheck = TlsChainValidator.EvaluateTls12(list, _serverName, TrustAnchors, RevocationMode);
+        AdoptParsedLeaf(_serverCheck);
         ServerCertificateErrors = _serverCheck.Errors;
         State = TlsEngineState.WaitCertificateDecision;
         _paused = true;
@@ -518,18 +519,17 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (parameters.Length > 160 || _serverRandom is null || _leaf is null)
+        if (parameters.Length > 160 || _serverRandom is null || _remoteCertificate is null)
         {
             Fail(output, (byte)HandshakeAlert.DecodeError);
             return;
         }
 
-        using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(_leaf);
         Span<byte> content = stackalloc byte[224];
         _clientRandom.CopyTo(content);
         _serverRandom.CopyTo(content.Slice(32, 32));
         parameters.CopyTo(content.Slice(64, parameters.Length));
-        if (!TlsCertificateVerifier.VerifyTls12(certificate, scheme, _tls12EcdsaSuite, content[..(64 + parameters.Length)], signature))
+        if (!TlsCertificateVerifier.VerifyTls12(_remoteCertificate, scheme, _tls12EcdsaSuite, content[..(64 + parameters.Length)], signature))
         {
             Fail(output, AlertDecryptError);
             return;

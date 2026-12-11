@@ -11,7 +11,7 @@ namespace Titanium.Tls;
 /// </summary>
 internal sealed class TlsCertificateCheck : IDisposable
 {
-    private readonly X509Certificate2[] _certificates;
+    private X509Certificate2[] _certificates;
 
     internal TlsCertificateCheck(SslPolicyErrors errors, X509Certificate2[] certificates, X509Chain? chain, byte[]? stapledStatus, byte[]? signedTimestamps)
     {
@@ -20,6 +20,21 @@ internal sealed class TlsCertificateCheck : IDisposable
         Chain = chain;
         StapledStatus = stapledStatus;
         SignedCertificateTimestamps = signedTimestamps;
+    }
+
+    /// <summary>
+    /// Hands the leaf to the caller. The check keeps the chain and no longer disposes the leaf.
+    /// </summary>
+    internal X509Certificate2? DetachLeaf()
+    {
+        if (_certificates.Length == 0)
+        {
+            return null;
+        }
+
+        X509Certificate2 leaf = _certificates[0];
+        _certificates = [];
+        return leaf;
     }
 
     internal SslPolicyErrors Errors { get; }
@@ -53,7 +68,7 @@ internal static class TlsChainValidator
     {
         if (!TryReadCertificates(certificateList, out X509Certificate2[] certificates, out byte[]? stapled, out byte[]? timestamps))
         {
-            return new TlsCertificateCheck(SslPolicyErrors.RemoteCertificateChainErrors, certificates, null, stapled, timestamps);
+            return LeafOnly(SslPolicyErrors.RemoteCertificateChainErrors, certificates, stapled, timestamps);
         }
 
         if (certificates.Length == 0)
@@ -77,14 +92,50 @@ internal static class TlsChainValidator
         }
 
         bool built = false;
-        CryptoExecutionPolicy.Run(CryptoExecutionPolicy.Revocation(revocationMode == X509RevocationMode.Online), () => built = chain.Build(certificates[0]));
-        SslPolicyErrors errors = built ? SslPolicyErrors.None : SslPolicyErrors.RemoteCertificateChainErrors;
-        if (!HostMatches(certificates[0], targetHost))
+        SslPolicyErrors errors;
+        using (new IntermediateCertificates(certificates, chain))
         {
-            errors |= SslPolicyErrors.RemoteCertificateNameMismatch;
+            CryptoExecutionPolicy.Run(CryptoExecutionPolicy.Revocation(revocationMode == X509RevocationMode.Online), () => built = chain.Build(certificates[0]));
+            errors = built ? SslPolicyErrors.None : SslPolicyErrors.RemoteCertificateChainErrors;
+            if (!HostMatches(certificates[0], targetHost))
+            {
+                errors |= SslPolicyErrors.RemoteCertificateNameMismatch;
+            }
         }
 
-        return new TlsCertificateCheck(errors, certificates, chain, stapled, timestamps);
+        return new TlsCertificateCheck(errors, [certificates[0]], chain, stapled, timestamps);
+    }
+
+    private static TlsCertificateCheck LeafOnly(SslPolicyErrors errors, X509Certificate2[] certificates, byte[]? stapled, byte[]? timestamps)
+    {
+        using (new IntermediateCertificates(certificates))
+        {
+            X509Certificate2[] owned = certificates.Length == 0 ? certificates : [certificates[0]];
+            return new TlsCertificateCheck(errors, owned, null, stapled, timestamps);
+        }
+    }
+
+    /// <summary>Disposes every certificate after the leaf. The leaf stays with the check.</summary>
+    private readonly struct IntermediateCertificates : IDisposable
+    {
+        private readonly X509Certificate2[] _certificates;
+        private readonly X509Chain? _chain;
+
+        internal IntermediateCertificates(X509Certificate2[] certificates, X509Chain? chain = null)
+        {
+            _certificates = certificates;
+            _chain = chain;
+        }
+
+        public void Dispose()
+        {
+            // The chain has its own copies of the built path. Drop the inputs before disposing them.
+            _chain?.ChainPolicy.ExtraStore.Clear();
+            for (int i = 1; i < _certificates.Length; i++)
+            {
+                _certificates[i].Dispose();
+            }
+        }
     }
 
     internal static TlsCertificateCheck EvaluateTls12(ReadOnlySpan<byte> certificateList, string? targetHost, X509Certificate2Collection? trustAnchors, X509RevocationMode revocationMode = X509RevocationMode.NoCheck)

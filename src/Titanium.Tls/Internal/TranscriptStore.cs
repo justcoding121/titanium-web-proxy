@@ -12,6 +12,8 @@ internal sealed class TranscriptStore : IDisposable
 {
     internal const int MaxTranscriptBytes = 256 * 1024;
 
+    private const int InitialBytes = 4096;
+
     private HashAlgorithmName _hash;
     private int _hashLength;
     private byte[] _buffer;
@@ -23,7 +25,7 @@ internal sealed class TranscriptStore : IDisposable
     {
         _hashLength = TlsHkdf.HashLength(hash);
         _hash = hash;
-        _buffer = ArrayPool<byte>.Shared.Rent(256);
+        _buffer = ArrayPool<byte>.Shared.Rent(InitialBytes);
         _running = IncrementalHash.CreateHash(hash);
     }
 
@@ -127,6 +129,7 @@ internal sealed class TranscriptStore : IDisposable
         }
 
         CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
+        ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
         _buffer = [];
         _length = 0;
     }
@@ -157,7 +160,7 @@ internal sealed class TranscriptStore : IDisposable
             return;
         }
 
-        int next = _buffer.Length == 0 ? 256 : _buffer.Length;
+        int next = _buffer.Length == 0 ? InitialBytes : _buffer.Length;
         while (next < size)
         {
             next = Math.Min(next * 2, MaxTranscriptBytes);

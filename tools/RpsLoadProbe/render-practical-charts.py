@@ -20,6 +20,12 @@ Example (CSV):
 Wiki fallback (current Performance.md reverse + heavier + gRPC tables):
   python3 tools/RpsLoadProbe/render-practical-charts.py \\
     --from-wiki wiki/Performance.md --out-dir wiki/images --title-suffix '@ <sha>'
+
+Managed versus platform (separate probe CSVs, same arm names; optional native peer):
+  python3 tools/RpsLoadProbe/render-practical-charts.py \\
+    --mode managed-vs-platform --os linux \\
+    --managed-csv managed.csv --platform-csv platform.csv \\
+    --managed-vs-platform-out wiki/images/rps-managed-vs-platform-linux.png
 """
 
 from __future__ import annotations
@@ -1073,6 +1079,262 @@ def render_chart(
     plt.close(fig)
 
 
+# Managed-versus-platform clusters. Exact probe arm names, first match wins.
+MANAGED_PLATFORM_CLUSTERS: List[Tuple[str, Tuple[str, ...]]] = [
+    ("H1 TLS", ("twp-reverse-http1-tls", "twp-reverse-http1-mitm")),
+    ("H2 TLS", ("twp-reverse-http2", "twp-reverse-http2-to-https")),
+    ("H3", ("twp-reverse-http3", "twp-reverse-http3-cleartext")),
+    ("WebSocket", ("twp-reverse-http1-tls-duplex-ws-h1tls", "twp-reverse-http1-tls-duplex-ws")),
+    ("gRPC", ("twp-grpc-http2",)),
+]
+
+MANAGED_PLATFORM_COLORS = {
+    "Managed Default": "#0B6E4F",
+    "Platform Stack": "#2F5D8C",
+    "Peer": "#6B5B95",
+    "Native Peer": "#6B5B95",
+}
+
+
+def _c64_samples(csv_path: Path, arm: str) -> List[dict]:
+    """c=64 rows chosen the same way as arm_sustain_c64, kept so RPS and CPU stay paired."""
+    rows = [r for r in csv.DictReader(csv_path.open(newline="")) if r.get("arm") == arm]
+    if not rows:
+        return []
+    steps = 4
+    chosen: List[dict] = []
+    saw_c64 = False
+    index = 0
+    while index + steps <= len(rows):
+        chunk = rows[index : index + steps]
+        passed = [r for r in chunk if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
+        if passed:
+            chosen.append(passed[-1])
+            saw_c64 = True
+        elif any(r.get("concurrency") == "64" for r in chunk):
+            saw_c64 = True
+        index += steps
+    if chosen:
+        return chosen
+    passed_any = [r for r in rows if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
+    if passed_any:
+        return passed_any
+    if not saw_c64:
+        return []
+    missed = [r for r in rows if r.get("concurrency") == "64"]
+    return missed[:1]
+
+
+def _proxy_us(row: dict) -> Optional[float]:
+    """CPU microseconds per request from the probe's proxy_cpu_avg_pct column."""
+    try:
+        rps = float(row.get("rps") or 0)
+        cpu = float((row.get("proxy_cpu_avg_pct") or "").strip() or "nan")
+        cpus = float((row.get("sample_cpu_count") or "").strip() or "nan")
+    except ValueError:
+        return None
+    if rps <= 0 or cpus <= 0 or cpu != cpu:
+        return None
+    return cpu * cpus / 100.0 / rps * 1e6
+
+
+def _sample_rps_and_us(samples: Sequence[dict]) -> Tuple[Optional[float], Optional[float]]:
+    if not samples:
+        return None, None
+    rps_values = []
+    us_values = []
+    for row in samples:
+        try:
+            rps_values.append(float(row.get("rps") or 0))
+        except ValueError:
+            continue
+        us = _proxy_us(row)
+        if us is not None:
+            us_values.append(us)
+    if not rps_values:
+        return None, None
+    rps = median(rps_values)
+    us = median(us_values) if us_values else None
+    return rps, us
+
+
+def _cluster_point(csv_path: Path, arms: Sequence[str]) -> Tuple[Optional[float], Optional[float]]:
+    present = set()
+    with csv_path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            arm = row.get("arm")
+            if arm:
+                present.add(arm)
+    for arm in arms:
+        if arm in present:
+            return _sample_rps_and_us(_c64_samples(csv_path, arm))
+    return None, None
+
+
+def _format_ratio(managed: Optional[float], platform: Optional[float]) -> Optional[str]:
+    if managed is None or platform is None or managed <= 0 or platform <= 0:
+        return None
+    return f"{managed / platform:.2f}×"
+
+
+def _format_us(us: Optional[float]) -> Optional[str]:
+    if us is None or us <= 0:
+        return None
+    if us >= 100:
+        return f"{us:.0f} µs"
+    if us >= 10:
+        return f"{us:.1f} µs"
+    return f"{us:.2f} µs"
+
+
+def render_managed_vs_platform(
+    os_key: str,
+    managed_csv: Path,
+    platform_csv: Path,
+    out_path: Path,
+    native_csv: Optional[Path] = None,
+    title_suffix: str = "",
+) -> None:
+    """Grouped RPS bars for Managed Default, Platform Stack, and an optional peer."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    os_title = next((title for key, title, _folders, _spec in OS_SPECS if key == os_key), os_key)
+    peer_name = "Native Peer" if os_key == "macos" else "Peer"
+    labels = [label for label, _arms in MANAGED_PLATFORM_CLUSTERS]
+    managed_points = [_cluster_point(managed_csv, arms) for _label, arms in MANAGED_PLATFORM_CLUSTERS]
+    platform_points = [_cluster_point(platform_csv, arms) for _label, arms in MANAGED_PLATFORM_CLUSTERS]
+    peer_points = (
+        [_cluster_point(native_csv, arms) for _label, arms in MANAGED_PLATFORM_CLUSTERS]
+        if native_csv is not None
+        else [(None, None)] * len(labels)
+    )
+    series: List[Tuple[str, List[Tuple[Optional[float], Optional[float]]]]] = [
+        ("Managed Default", managed_points),
+        ("Platform Stack", platform_points),
+    ]
+    if any(point[0] is not None and point[0] > 0 for point in peer_points):
+        series.append((peer_name, peer_points))
+
+    x = np.arange(len(labels), dtype=float)
+    fig, ax = plt.subplots(figsize=(14.5, 5.8), dpi=140)
+    bar_width = 0.22 if len(series) >= 3 else 0.28
+    bar_tops: List[List[float]] = []
+    for _name, points in series:
+        bar_tops.append([0.0 if point[0] is None or point[0] <= 0 else float(point[0]) for point in points])
+    ymax = 1.0
+    for heights in bar_tops:
+        if heights:
+            ymax = max(ymax, max(heights))
+    for series_index, (name, points) in enumerate(series):
+        heights = bar_tops[series_index]
+        offset = (series_index - (len(series) - 1) / 2.0) * bar_width
+        ax.bar(
+            x + offset,
+            heights,
+            bar_width,
+            label=name,
+            color=MANAGED_PLATFORM_COLORS[name],
+            edgecolor="white",
+            linewidth=0.4,
+            zorder=3,
+        )
+        for xi, height, point in zip(x + offset, heights, points):
+            us_label = _format_us(point[1])
+            if height <= 0 or us_label is None:
+                continue
+            # Vertical labels stay in their own bar column instead of running into the neighbor.
+            ax.text(
+                xi,
+                height + ymax * 0.015,
+                us_label,
+                rotation=90,
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="#333333",
+                zorder=4,
+            )
+
+    for index, (managed, platform) in enumerate(zip(managed_points, platform_points)):
+        badge = _format_ratio(managed[0], platform[0])
+        if badge is None:
+            continue
+        top = max(column[index] for column in bar_tops)
+        ax.text(
+            x[index],
+            top + ymax * 0.16,
+            badge,
+            ha="center",
+            va="bottom",
+            fontsize=11,
+            color="#0B6E4F",
+            bbox={
+                "boxstyle": "round,pad=0.25",
+                "facecolor": "#E7F3EE",
+                "edgecolor": "#0B6E4F",
+                "linewidth": 0.8,
+            },
+            zorder=5,
+        )
+
+    if os_key == "macos":
+        title = f"Managed vs Native Peers — {os_title}"
+    else:
+        title = f"Managed vs Platform TLS & QUIC — {os_title}"
+    if title_suffix:
+        title = f"{title} {title_suffix}"
+    ax.set_title(title, fontsize=15)
+    ax.set_ylabel("Sustain RPS @ concurrency 64", fontsize=13)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=0, ha="center", fontsize=12)
+    ax.tick_params(axis="y", labelsize=12)
+    ax.set_ylim(0, ymax * 1.48)
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: f"{int(value):,}"))
+    ax.grid(axis="y", linestyle=":", alpha=0.45, zorder=0)
+    ax.legend(
+        loc="upper right",
+        framealpha=0.92,
+        ncols=len(series),
+        fontsize=13,
+        handlelength=1.4,
+        handleheight=1.4,
+        borderpad=0.45,
+        labelspacing=0.45,
+        columnspacing=1.0,
+        handletextpad=0.5,
+        borderaxespad=0.2,
+    )
+    ax.set_axisbelow(True)
+    peer_note = " The third bar is the native peer." if os_key == "macos" and len(series) == 3 else ""
+    fig.text(
+        0.01,
+        0.01,
+        "Badges are Managed / Platform. Bar labels are proxy CPU microseconds per request."
+        + peer_note
+        + f" GitHub Actions {os_runner_spec(os_key)}.",
+        fontsize=12,
+        color="#444444",
+    )
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+    for index, label in enumerate(labels):
+        managed_rps = managed_points[index][0]
+        platform_rps = platform_points[index][0]
+        badge = _format_ratio(managed_rps, platform_rps) or "n/a"
+        managed_us = _format_us(managed_points[index][1]) or "n/a"
+        platform_us = _format_us(platform_points[index][1]) or "n/a"
+        print(
+            f"  {label}: managed={managed_rps or 0:.0f} ({managed_us}) "
+            f"platform={platform_rps or 0:.0f} ({platform_us}) ratio={badge}"
+        )
+
+
 def _print_series(labels: Sequence[str], series: Dict[str, List[Optional[float]]]) -> None:
     for i, label in enumerate(labels):
         parts = []
@@ -1087,6 +1349,20 @@ def _print_series(labels: Sequence[str], series: Dict[str, List[Optional[float]]
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--mode",
+        choices=("practical", "managed-vs-platform"),
+        default="practical",
+        help="practical keeps the existing product charts; managed-vs-platform draws TLS and QUIC stacks",
+    )
+    ap.add_argument("--managed-csv", type=Path, help="Managed Default probe CSV")
+    ap.add_argument("--platform-csv", type=Path, help="Platform Stack probe CSV")
+    ap.add_argument("--native-csv", type=Path, help="Optional peer CSV (native peers on macOS)")
+    ap.add_argument(
+        "--managed-vs-platform-out",
+        type=Path,
+        help="PNG path for --mode managed-vs-platform (default: <out-dir>/rps-managed-vs-platform-<os>.png)",
+    )
     ap.add_argument(
         "--results-root",
         action="append",
@@ -1134,6 +1410,21 @@ def main() -> int:
         help="compare-grpc run root(s) for gRPC unary cluster",
     )
     args = ap.parse_args()
+    if args.mode == "managed-vs-platform":
+        if args.managed_csv is None or args.platform_csv is None:
+            ap.error("--mode managed-vs-platform requires --managed-csv and --platform-csv")
+        os_key = args.os[0] if args.os else "linux"
+        out = args.managed_vs_platform_out or (args.out_dir / f"rps-managed-vs-platform-{os_key}.png")
+        render_managed_vs_platform(
+            os_key,
+            args.managed_csv,
+            args.platform_csv,
+            out,
+            native_csv=args.native_csv,
+            title_suffix=args.title_suffix.strip(),
+        )
+        print(f"  wrote {out}")
+        return 0
 
     suffix = args.title_suffix.strip()
     written: List[Path] = []
