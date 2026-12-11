@@ -19,6 +19,8 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class H3H2QpackCapture : IHeaderListener
 {
+    /// <inheritdoc />
+    public bool RetainsHeaderBuffers => false;
     public int StatusCode { get; private set; }
     public long ContentLength { get; private set; } = -1;
     public bool IsInterim { get; private set; }

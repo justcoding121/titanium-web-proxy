@@ -85,7 +85,7 @@ internal static class LinuxIoUringEngine
                 return _startOk;
             }
 
-            shards = ResolveCount(shards, 1, 16, "TITANIUM_IO_URING_SHARDS", 4);
+            shards = ResolveCount(shards, 1, 16, "TITANIUM_IO_URING_SHARDS", DefaultShardCount(Environment.ProcessorCount));
             buffers = ResolveCount(buffers, 8, 4096, "TITANIUM_IO_URING_BUFFERS", 256);
 
             var created = new Shard[shards];
@@ -118,6 +118,13 @@ internal static class LinuxIoUringEngine
             return _startOk;
         }
     }
+
+    /// <summary>
+    ///     Default shard count. Ceiling of (2*n+2)/3, clamped to 2..8:
+    ///     4 processors → 4, 8 → 6, 12 or more → 8.
+    /// </summary>
+    internal static int DefaultShardCount(int processorCount) =>
+        Math.Clamp((processorCount * 2 + 4) / 3, 2, 8);
 
     private static int ResolveCount(int configured, int minimum, int maximum, string variable, int fallback)
     {

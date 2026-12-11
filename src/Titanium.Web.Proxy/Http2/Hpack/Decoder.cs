@@ -40,6 +40,10 @@ internal class Decoder
     private int skipLength;
     private State state;
     private int valueLength;
+    private byte[] _nameScratch = Array.Empty<byte>();
+    private byte[] _valueScratch = Array.Empty<byte>();
+    private bool _nameFromScratch;
+    private bool _valueFromScratch;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="Decoder" /> class.
@@ -265,7 +269,7 @@ internal class Decoder
                     // Wait until entire name is readable
                     if (input.Length - pos < nameLength) return;
 
-                    name = ReadStringLiteral(input, ref pos, nameLength);
+                    name = ReadStringLiteral(input, ref pos, nameLength, isName: true, headerListener.RetainsHeaderBuffers);
                     state = State.ReadLiteralHeaderValueLengthPrefix;
                     break;
 
@@ -375,7 +379,7 @@ internal class Decoder
                     // Wait until entire value is readable
                     if (input.Length - pos < valueLength) return;
 
-                    var value = ReadStringLiteral(input, ref pos, valueLength);
+                    var value = ReadStringLiteral(input, ref pos, valueLength, isName: false, headerListener.RetainsHeaderBuffers);
                     InsertHeader(headerListener, name, value, indexType);
                     state = State.ReadHeaderRepresentation;
                     break;
@@ -463,6 +467,7 @@ internal class Decoder
     private void ReadName(int index)
     {
         name = GetHeaderField(index).NameData;
+        _nameFromScratch = false;
     }
 
     private void IndexHeader(int index, IHeaderListener headerListener)
@@ -505,12 +510,20 @@ internal class Decoder
                 break;
 
             case HpackUtil.IndexType.Incremental:
+                // Scratch bytes are reused for the next field. The dynamic table must own its copy.
+                if (_nameFromScratch)
+                    name = new ByteString(name.Span.ToArray());
+                if (_valueFromScratch)
+                    value = new ByteString(value.Span.ToArray());
                 dynamicTable.Add(new HttpHeader(name, value));
                 break;
 
             default:
                 throw new InvalidOperationException("should not reach here");
         }
+
+        _nameFromScratch = false;
+        _valueFromScratch = false;
     }
 
     private void AddHeader(IHeaderListener headerListener, ByteString name, ByteString value, bool sensitive)
@@ -540,12 +553,55 @@ internal class Decoder
         return true;
     }
 
-    private ByteString ReadStringLiteral(ReadOnlySpan<byte> input, ref int pos, int length)
+    private ByteString ReadStringLiteral(ReadOnlySpan<byte> input, ref int pos, int length, bool isName, bool retain)
     {
-        var buf = input.Slice(pos, length).ToArray();
+        var literal = input.Slice(pos, length);
         pos += length;
+        if (isName)
+            _nameFromScratch = false;
+        else
+            _valueFromScratch = false;
+        if (length == 0)
+            return ByteString.Empty;
+        if (retain)
+        {
+            var owned = literal.ToArray();
+            return new ByteString(huffmanEncoded ? HuffmanDecoder.Decode(owned) : owned);
+        }
 
-        return new ByteString(huffmanEncoded ? HuffmanDecoder.Decode(buf) : buf);
+        if (!huffmanEncoded)
+        {
+            var plain = GrowScratch(isName, length);
+            literal.CopyTo(plain);
+            MarkScratch(isName);
+            return new ByteString(plain.AsMemory(0, length));
+        }
+
+        var decoded = GrowScratch(isName, Math.Max(1, length * 2));
+        var size = HuffmanDecoder.DecodeInto(literal, decoded);
+        MarkScratch(isName);
+        return new ByteString(decoded.AsMemory(0, size));
+    }
+
+    private void MarkScratch(bool isName)
+    {
+        if (isName)
+            _nameFromScratch = true;
+        else
+            _valueFromScratch = true;
+    }
+
+    private byte[] GrowScratch(bool isName, int needed)
+    {
+        ref var scratch = ref isName ? ref _nameScratch : ref _valueScratch;
+        if (scratch.Length >= needed)
+            return scratch;
+
+        var size = scratch.Length == 0 ? 64 : scratch.Length;
+        while (size < needed)
+            size *= 2;
+        scratch = new byte[size];
+        return scratch;
     }
 
     // Unsigned Little Endian Base 128 Variable-Length Integer Encoding

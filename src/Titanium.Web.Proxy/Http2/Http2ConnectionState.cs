@@ -75,7 +75,7 @@ internal sealed class Http2ConnectionState
     public Http2DeferredOutboundData ServerOutboundDeferred { get; }
 
     /// <summary>All currently open (or draining) streams, keyed by the stream id used identically on both legs.</summary>
-    public ConcurrentDictionary<int, Http2StreamState> Streams { get; } = new();
+    public FastStreamTable<Http2StreamState> Streams { get; } = new();
 
     /// <summary>
     ///     Writes toward the client can originate from the server->client relay as well as a synthetic

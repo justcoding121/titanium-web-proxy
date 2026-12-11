@@ -1619,6 +1619,8 @@ internal sealed class H2H1InboundBody
 
 internal sealed class H2H1DecodedRequest : IHeaderListener
 {
+    /// <inheritdoc />
+    public bool RetainsHeaderBuffers => false;
     private byte[] _lines = ArrayPool<byte>.Shared.Rent(256);
     private byte[] _pseudo = ArrayPool<byte>.Shared.Rent(128);
     private int _pseudoLength;
