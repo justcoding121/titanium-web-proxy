@@ -187,27 +187,12 @@ namespace Titanium.Web.Proxy.Http2
                 }
             }
 
-            // Writes directly back onto `input` (same leg this task reads from) - PING ACK, receive-credit
-            // WINDOW_UPDATE, or a stream-level RST_STREAM for a malformed header block.
-            async ValueTask lockedOwnLegWrite(Func<ValueTask> writeAction)
-            {
-                await ownLegWriteLock.WaitAsync(cancellationToken);
-                try
-                {
-                    await writeAction();
-                }
-                finally
-                {
-                    ownLegWriteLock.Release();
-                }
-            }
-
             // Grants back flow-control credit consumed by reading DATA frames. Batched at
             // ReceiveCreditBatchThreshold (half of the 768 KiB stream window) so every DATA frame
             // does not take the write lock for two WINDOW_UPDATE frames. Flushed on END_STREAM / stream
             // removal and when the threshold is crossed.
             int pendingConnectionReceiveCredit = 0;
-            var pendingStreamReceiveCredit = new Dictionary<int, int>();
+            var pendingStreamReceiveCredit = new FastStreamIntTable();
             var settingsFlushArmed = 0;
             // SETTINGS-completion flush runs on a continuation thread; gate pending mutations.
             var receiveCreditGate = new object();
@@ -223,11 +208,6 @@ namespace Titanium.Web.Proxy.Http2
             // Stream window only. Used for bytes that were actually forwarded (or consumed), not parked.
             ValueTask GrantStreamCreditAsync(int streamId, int bytes) =>
                 AccountReceiveCreditAsync(streamId, 0, bytes, forceFlush: false);
-
-            // Stream WINDOW_UPDATE for parked bytes, sent on the source frame writer. Does not take
-            // the other direction's write lock: Http2FrameWriter.EnqueueWindowUpdate only queues.
-            void EnqueueDeferredStreamCredit(Http2DeferredOutboundData queue, int queueStreamId, int bytes) =>
-                EnqueueDeferredStreamCreditCore(connectionState, originReceiveLeg, queue, queueStreamId, bytes);
 
             ValueTask AccountReceiveCreditAsync(int streamId, int connectionCredit, int streamCredit, bool forceFlush)
             {
@@ -480,14 +460,16 @@ namespace Titanium.Web.Proxy.Http2
             {
                 try
                 {
-                    await lockedOutputWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                        connectionState.LastClientStreamId, Http2ErrorCode.NoError, output));
+                    await LockedGoAwayAsync(outputWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.NoError, output);
                 }
                 catch
                 {
                     // best-effort only - see remarks above.
                 }
             }
+
+            Func<int, int, ValueTask> grantStreamCredit = GrantStreamCreditAsync;
+            var drainHooks = new CopyDrainHooks(connectionState, originReceiveLeg, isClient, onAfterResponse, logger);
 
             while (true)
             {
@@ -534,8 +516,7 @@ namespace Titanium.Web.Proxy.Http2
                         ReportException(logger, new ProxyHttpException(
                             $"HTTP/2 protocol error: expected a SETTINGS frame immediately after the connection preface, got {type}.",
                             null, null));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.ProtocolError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                         if (length > 0)
                             await intake.DiscardAsync(length, cancellationToken);
                         return;
@@ -551,8 +532,7 @@ namespace Titanium.Web.Proxy.Http2
                     ReportException(logger, new ProxyHttpException(
                         $"HTTP/2 protocol error: frame of type {type} exceeded the maximum accepted frame size.",
                         null, null));
-                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                        Http2ErrorCode.FrameSizeError, input));
+                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                     // Unlike every other rejection path here, this one fires before the frame's payload is
                     // ever read (see the ForceRead call right below this block) - drain it now so the GOAWAY
                     // just flushed above is not itself lost to an abortive close; see
@@ -568,8 +548,7 @@ namespace Titanium.Web.Proxy.Http2
                     // stream-specific; stream id 0 on any of them is a connection-level PROTOCOL_ERROR.
                     ReportException(logger, new ProxyHttpException(
                         $"HTTP/2 protocol error: frame of type {type} received with stream id 0.", null, null));
-                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                        Http2ErrorCode.ProtocolError, input));
+                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                     if (length > 0)
                         await intake.DiscardAsync(length, cancellationToken);
                     return;
@@ -582,8 +561,7 @@ namespace Titanium.Web.Proxy.Http2
                     ReportException(logger, new ProxyHttpException(
                         $"HTTP/2 protocol error: frame of type {type} received with non-zero stream id {streamId}.",
                         null, null));
-                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                        connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                     if (length > 0)
                         await intake.DiscardAsync(length, cancellationToken);
                     return;
@@ -600,8 +578,7 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             await GrantReceiveCreditAsync(peerStreamId, length, forceFlush: true);
                             await intake.DiscardAsync(length, cancellationToken);
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                peerStreamId, Http2ErrorCode.StreamClosed, input));
+                            await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId, Http2ErrorCode.StreamClosed, input);
                             continue;
                         }
 
@@ -724,9 +701,7 @@ namespace Titanium.Web.Proxy.Http2
                                     ArrayPool<byte>.Shared.Return(payloadRented);
                                 ReportException(logger, new ProxyHttpException(
                                     "HTTP/2 protocol error: DATA frame padding exceeds the frame payload.", null, null));
-                                await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                    connectionState.LastClientStreamId,
-                                    padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input));
+                                await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input);
                                 return;
                             }
                         }
@@ -784,9 +759,7 @@ namespace Titanium.Web.Proxy.Http2
                                         payloadRented = Array.Empty<byte>(); // already returned
                                     ReportException(logger, new ProxyHttpException(
                                         DeferredDataQueueCapExceededMessage, null, null));
-                                    await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                        new byte[9], peerStreamId != 0 ? peerStreamId : dataStreamId,
-                                        Http2ErrorCode.EnhanceYourCalm, input));
+                                    await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                                     connectionState.RemoveStream(dataStreamId);
                                 }
                                 else
@@ -855,9 +828,7 @@ namespace Titanium.Web.Proxy.Http2
                                 ArrayPool<byte>.Shared.Return(payloadRented);
                                 ReportException(logger, new ProxyHttpException(
                                     DeferredDataQueueCapExceededMessage, null, null));
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                    new byte[9], peerStreamId != 0 ? peerStreamId : dataStreamId,
-                                    Http2ErrorCode.EnhanceYourCalm, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                                 connectionState.RemoveStream(dataStreamId);
                             }
                             else
@@ -900,9 +871,7 @@ namespace Titanium.Web.Proxy.Http2
                             ArrayPool<byte>.Shared.Return(payloadRented);
                             ReportException(logger, new ProxyHttpException(
                                 DeferredDataQueueCapExceededMessage, null, null));
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                new byte[9], peerStreamId != 0 ? peerStreamId : dataStreamId,
-                                Http2ErrorCode.EnhanceYourCalm, input));
+                            await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                             connectionState.RemoveStream(dataStreamId);
                             var rejectedImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
                             if (rejectedImmediate > 0)
@@ -965,8 +934,7 @@ namespace Titanium.Web.Proxy.Http2
                         if (type is Http2FrameType.Data or Http2FrameType.Headers or Http2FrameType.RstStream
                             or Http2FrameType.Continuation or Http2FrameType.Priority)
                         {
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                peerStreamId, Http2ErrorCode.StreamClosed, input));
+                            await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId, Http2ErrorCode.StreamClosed, input);
                         }
 
                         continue;
@@ -993,8 +961,7 @@ namespace Titanium.Web.Proxy.Http2
                     ReportException(logger, new ProxyHttpException(
                         $"HTTP/2 protocol error: unexpected PUSH_PROMISE frame from the {(isClient ? "client" : "server")}.",
                         null, null));
-                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                        Http2ErrorCode.ProtocolError, input));
+                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                     return;
                 }
 
@@ -1052,14 +1019,11 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: DATA frame received for an idle stream.", null, null));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(
-                            new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.ProtocolError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                         return;
                     }
 
-                    await lockedOwnLegWrite(() => SendRstStreamAsync(
-                        new Http2FrameHeader(), new byte[9], streamId, Http2ErrorCode.StreamClosed, input));
+                    await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.StreamClosed, input);
                     continue;
                 }
 
@@ -1108,8 +1072,7 @@ namespace Titanium.Web.Proxy.Http2
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 protocol error: invalid client stream id on compressed-relay HEADERS.",
                                         null, null));
-                                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                        connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                                     return;
                                 }
 
@@ -1119,15 +1082,13 @@ namespace Titanium.Web.Proxy.Http2
                             if (connectionState.ServerGoingAway &&
                                 streamId > connectionState.ServerLastStreamId)
                             {
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                    streamId, Http2ErrorCode.RefusedStream, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.RefusedStream, input);
                                 continue;
                             }
 
                             if (isClient && connectionState.ClientResetBudgetExceeded)
                             {
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                    streamId, Http2ErrorCode.RefusedStream, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.RefusedStream, input);
                                 continue;
                             }
 
@@ -1146,8 +1107,7 @@ namespace Titanium.Web.Proxy.Http2
                                 }
 
                                 RemoveAndFinalizeStream(streamId);
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                    streamId, Http2ErrorCode.RefusedStream, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.RefusedStream, input);
                                 continue;
                             }
                         }
@@ -1159,8 +1119,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS PRIORITY flag set but payload is too short.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                             return;
                         }
 
@@ -1172,8 +1131,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS padding length is the payload length or longer.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                             return;
                         }
 
@@ -1183,8 +1141,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS frame received while a previous header block on this connection was still open.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                             return;
                         }
 
@@ -1273,8 +1230,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS PRIORITY flag set but payload is too short.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                             return;
                         }
 
@@ -1286,8 +1242,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS padding length is the payload length or longer.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                             return;
                         }
 
@@ -1296,8 +1251,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 protocol error: HEADERS frame received while a previous header block on this connection was still open.",
                                 null, null));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                             return;
                         }
 
@@ -1348,8 +1302,7 @@ namespace Titanium.Web.Proxy.Http2
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: HEADERS PRIORITY flag set but payload is too short.",
                             null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                            connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -1365,8 +1318,7 @@ namespace Titanium.Web.Proxy.Http2
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: HEADERS padding length is the payload length or longer.",
                             null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                            connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                         return;
                     }
 
@@ -1380,8 +1332,7 @@ namespace Titanium.Web.Proxy.Http2
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: HEADERS frame received while a previous header block on this connection was still open.",
                             null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                            connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                         return;
                     }
 
@@ -1437,8 +1388,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: unexpected CONTINUATION frame.", null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.ProtocolError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                         return;
                     }
 
@@ -1449,8 +1399,7 @@ namespace Titanium.Web.Proxy.Http2
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 header block exceeded the maximum allowed compressed size.", null,
                             pendingHeaderArgs));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.EnhanceYourCalm, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                         return;
                     }
 
@@ -1478,8 +1427,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 "HTTP/2 header block exceeded the maximum allowed CONTINUATION frame count or " +
                                 "stayed open too long - possible CONTINUATION flood.", null, pendingHeaderArgs));
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                connectionState.LastClientStreamId, Http2ErrorCode.EnhanceYourCalm, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                             return;
                         }
                     }
@@ -1739,9 +1687,7 @@ namespace Titanium.Web.Proxy.Http2
                                     "HTTP/2 extended CONNECT stream exceeded its bounded relay buffer.",
                                     null, args));
                                 RemoveAndFinalizeStream(streamId);
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(
-                                    new Http2FrameHeader(), new byte[9], streamId,
-                                    Http2ErrorCode.EnhanceYourCalm, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.EnhanceYourCalm, input);
                             }
                         }
                         if (endStreamFlag)
@@ -1777,9 +1723,7 @@ namespace Titanium.Web.Proxy.Http2
                             ReportException(logger, new ProxyHttpException(
                                 $"HTTP/2 protocol error: DATA received on a half-closed ({(isClient ? "local" : "remote")}) stream.",
                                 null, args));
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(
-                                new Http2FrameHeader(), new byte[9], streamId,
-                                Http2ErrorCode.StreamClosed, input));
+                            await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.StreamClosed, input);
                             sendPacket = false;
                         }
                         else
@@ -1834,9 +1778,10 @@ namespace Titanium.Web.Proxy.Http2
                                     var mpBoundary = mpBoundaryMemory.IsEmpty
                                         ? string.Empty
                                         : mpBoundaryMemory.ToString();
+                                    var partSink = new MultipartPartSink(args, mpBoundary);
                                     var newObserver = MultipartStreamObserver.TryCreate(
                                         mpContentType,
-                                        headers => args.OnMultipartRequestPartSent(mpBoundary.AsSpan(), headers),
+                                        partSink.OnPart,
                                         null);
                                     if (newObserver != null)
                                     {
@@ -1877,8 +1822,7 @@ namespace Titanium.Web.Proxy.Http2
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 protocol error: DATA padding length is the payload length or longer.",
                                         null, args));
-                                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                        connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                                     return;
                                 }
 
@@ -1929,9 +1873,7 @@ namespace Titanium.Web.Proxy.Http2
                                 rr.Http2BodyData = null;
 
                                 RemoveAndFinalizeStream(streamId);
-                                await lockedOwnLegWrite(() => SendRstStreamAsync(
-                                    new Http2FrameHeader(), new byte[9], streamId,
-                                    Http2ErrorCode.EnhanceYourCalm, input));
+                                await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.EnhanceYourCalm, input);
                                 sendPacket = false;
                             }
                             else
@@ -1958,8 +1900,7 @@ namespace Titanium.Web.Proxy.Http2
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 protocol error: DATA padding length is the payload length or longer.",
                                         null, args));
-                                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                        connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input));
+                                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                                     return;
                                 }
 
@@ -2005,8 +1946,7 @@ namespace Titanium.Web.Proxy.Http2
                                 {
                                     ReportException(logger, new ProxyHttpException(
                                         DeferredDataQueueCapExceededMessage, null, args));
-                                    await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                        new byte[9], streamId, Http2ErrorCode.EnhanceYourCalm, input));
+                                    await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.EnhanceYourCalm, input);
                                     RemoveAndFinalizeStream(streamId);
                                 }
 
@@ -2057,28 +1997,10 @@ namespace Titanium.Web.Proxy.Http2
                                     var hookTowardServer = isClient;
                                     if (hookWriter != null)
                                     {
+                                        drainHooks.Queue = bodyDeferred;
+                                        drainHooks.TowardServer = hookTowardServer;
                                         bodyDeferred.TryDrain(outboundFlow, hookWriter,
-                                            sentId =>
-                                            {
-                                                if (!connectionState.Streams.TryGetValue(sentId, out var st))
-                                                    return;
-                                                if (st.IsClosed)
-                                                {
-                                                    connectionState.OriginRelayPool?.ReleaseStream(sentId);
-                                                    connectionState.RemoveStream(sentId);
-                                                    ScheduleFinalize(st, onAfterResponse, logger, connectionState);
-                                                }
-                                            },
-                                            queuedId =>
-                                            {
-                                                if (!connectionState.Streams.TryGetValue(queuedId, out var st))
-                                                    return;
-                                                if (hookTowardServer)
-                                                    st.RequestClosed = true;
-                                                else
-                                                    st.ResponseClosed = true;
-                                            },
-                                            (sid, n) => EnqueueDeferredStreamCredit(bodyDeferred, sid, n));
+                                            drainHooks.RelayEndSent, drainHooks.RelayEndQueued, drainHooks.OnBytes);
                                     }
                                 }
                             }
@@ -2102,8 +2024,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: WINDOW_UPDATE frame with invalid length.", null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -2114,13 +2035,11 @@ namespace Titanium.Web.Proxy.Http2
                         // stream id 0) of type PROTOCOL_ERROR.
                         if (streamId == 0)
                         {
-                            await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                                Http2ErrorCode.ProtocolError, input));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.ProtocolError, input);
                             return;
                         }
 
-                        await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                            peerStreamId, Http2ErrorCode.ProtocolError, input));
+                        await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId, Http2ErrorCode.ProtocolError, input);
                     }
                     else
                     {
@@ -2144,86 +2063,42 @@ namespace Titanium.Web.Proxy.Http2
                                 null, args));
                             if (flowStreamId == 0)
                             {
-                                await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                                    Http2ErrorCode.FlowControlError, input));
+                                await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FlowControlError, input);
                                 return;
                             }
 
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(), new byte[9],
-                                peerStreamId, Http2ErrorCode.FlowControlError, input));
+                            await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId, Http2ErrorCode.FlowControlError, input);
                         }
                         else
                         {
                             // Resume DATA that was deferred so the peer frame loop never parked on ReserveAsync.
                             // Mark the half inside the drain lock; RemoveStream only after the lock drops
                             // (CancelStream mutates the round-robin list mid-iteration).
-                            bool TryResolveDeferredStream(int deferredStreamId, out int clientStreamId,
-                                out Http2StreamState? resolved)
-                            {
-                                clientStreamId = deferredStreamId;
-                                if (originReceiveLeg != null
-                                    && originReceiveLeg.OriginToClient.TryGetValue(deferredStreamId, out var mapped))
-                                    clientStreamId = mapped;
-
-                                return connectionState.Streams.TryGetValue(clientStreamId, out resolved);
-                            }
-
-                            void MarkDeferredHalfClosed(int deferredStreamId)
-                            {
-                                if (!TryResolveDeferredStream(deferredStreamId, out _, out var st) || st == null)
-                                    return;
-
-                                // Client WINDOW_UPDATE resumes origin→client DATA (response).
-                                // Origin WINDOW_UPDATE resumes client→origin DATA (request).
-                                // Flags only: channel completion and RemoveStream run after the lock.
-                                if (isClient && originReceiveLeg == null)
-                                    st.ResponseClosed = true;
-                                else
-                                    st.RequestClosed = true;
-                            }
-
-                            void OnDeferredEndStream(int deferredStreamId)
-                            {
-                                if (!TryResolveDeferredStream(deferredStreamId, out var clientStreamId, out var st) ||
-                                    st == null)
-                                    return;
-
-                                // Idempotent with MarkDeferredHalfClosed (already run under the drain lock).
-                                MarkDeferredHalfClosed(deferredStreamId);
-                                if (st.RequestClosed && st.IsExtendedConnect)
-                                    st.InboundTunnelChannel?.Writer.TryComplete();
-
-                                if (st.IsClosed)
-                                {
-                                    connectionState.OriginRelayPool?.ReleaseStream(clientStreamId);
-                                    connectionState.RemoveStream(clientStreamId);
-                                    ScheduleFinalize(st, onAfterResponse, logger, connectionState);
-                                }
-                            }
-
                             if (originReceiveLeg != null)
                             {
+                                drainHooks.Queue = originReceiveLeg.OutboundDeferred;
                                 originReceiveLeg.OutboundDeferred.TryDrain(flow, originReceiveLeg.Writer,
-                                    OnDeferredEndStream, MarkDeferredHalfClosed,
-                                    (sid, n) => EnqueueDeferredStreamCredit(originReceiveLeg.OutboundDeferred, sid, n));
+                                    drainHooks.WindowEndSent, drainHooks.WindowEndQueued, drainHooks.OnBytes);
                             }
                             else if (isClient)
                             {
                                 var writer = connectionState.ClientFrameWriter;
                                 if (writer != null)
+                                {
+                                    drainHooks.Queue = connectionState.ClientOutboundDeferred;
                                     connectionState.ClientOutboundDeferred.TryDrain(flow, writer,
-                                        OnDeferredEndStream, MarkDeferredHalfClosed,
-                                        (sid, n) => EnqueueDeferredStreamCredit(
-                                            connectionState.ClientOutboundDeferred, sid, n));
+                                        drainHooks.WindowEndSent, drainHooks.WindowEndQueued, drainHooks.OnBytes);
+                                }
                             }
                             else
                             {
                                 var writer = connectionState.ServerFrameWriter;
                                 if (writer != null)
+                                {
+                                    drainHooks.Queue = connectionState.ServerOutboundDeferred;
                                     connectionState.ServerOutboundDeferred.TryDrain(flow, writer,
-                                        OnDeferredEndStream, MarkDeferredHalfClosed,
-                                        (sid, n) => EnqueueDeferredStreamCredit(
-                                            connectionState.ServerOutboundDeferred, sid, n));
+                                        drainHooks.WindowEndSent, drainHooks.WindowEndQueued, drainHooks.OnBytes);
+                                }
                             }
                         }
                     }
@@ -2236,8 +2111,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: PING frame with invalid length.", null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -2247,20 +2121,7 @@ namespace Titanium.Web.Proxy.Http2
                         // through to the other leg, which has no bearing on this leg's round trip.
                         var ackPayload = new byte[8];
                         Buffer.BlockCopy(buffer, 0, ackPayload, 0, 8);
-                        await lockedOwnLegWrite(async () =>
-                        {
-                            // dedicated header/buffer - never the outer `frameHeader`/`frameHeaderBuffer`,
-                            // which still holds this same PING frame's own metadata that the main loop below
-                            // (harmlessly, since PING always suppresses the default relay) still references.
-                            var pingFrameHeader = new Http2FrameHeader
-                            {
-                                StreamId = 0, Type = Http2FrameType.Ping, Flags = Http2FrameFlag.Ack, Length = 8
-                            };
-                            var pingFrameHeaderBuffer = new byte[9];
-                            pingFrameHeader.CopyToBuffer(pingFrameHeaderBuffer);
-                            await input.WriteAsync(pingFrameHeaderBuffer.AsMemory(), cancellationToken);
-                            await input.WriteAsync(ackPayload.AsMemory(0, 8), cancellationToken);
-                        });
+                        await LockedPingAckAsync(ownLegWriteLock, cancellationToken, input, ackPayload);
                     }
                     // an ACK for a PING this proxy never sends today - nothing to do.
                 }
@@ -2316,8 +2177,7 @@ namespace Titanium.Web.Proxy.Http2
                         // 6.5. SETTINGS
                         // A SETTINGS frame with a length other than a multiple of 6 octets MUST be treated as a connection error (Section 5.4.1) of type FRAME_SIZE_ERROR
                         ReportException(logger, new ProxyHttpException("Invalid settings length", null, null));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -2328,8 +2188,7 @@ namespace Titanium.Web.Proxy.Http2
                         // FRAME_SIZE_ERROR."
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: SETTINGS ACK frame with non-zero length.", null, null));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -2590,8 +2449,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: SETTINGS frame contained an out-of-range value.", null, null));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            invalidSettingsError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, invalidSettingsError, input);
                         return;
                     }
 
@@ -2721,8 +2579,7 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         ReportException(logger, new ProxyHttpException(
                             "HTTP/2 protocol error: RST_STREAM frame with invalid length.", null, args));
-                        await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9], connectionState.LastClientStreamId,
-                            Http2ErrorCode.FrameSizeError, input));
+                        await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, Http2ErrorCode.FrameSizeError, input);
                         return;
                     }
 
@@ -2875,9 +2732,7 @@ namespace Titanium.Web.Proxy.Http2
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 abuse budget exceeded: too many client-initiated resets of " +
                                         "incomplete streams (possible Rapid Reset / CVE-2023-44487).", null, null));
-                                    await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                        connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm,
-                                        input));
+                                    await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                                     // Do not return: already-admitted streams (id <= the last-stream-id just
                                     // announced) must still be allowed to drain per RFC 9113 §6.8. Only new
                                     // stream admission is refused, at the isMainHeaders check below.
@@ -2899,9 +2754,7 @@ namespace Titanium.Web.Proxy.Http2
                                 ReportException(logger, new ProxyHttpException(
                                     "HTTP/2 abuse budget exceeded: too many client-initiated resets of " +
                                     "incomplete streams (possible Rapid Reset / CVE-2023-44487).", null, null));
-                                await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
-                                    connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm,
-                                    input));
+                                await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                             }
                         }
                     }
@@ -3081,25 +2934,16 @@ namespace Titanium.Web.Proxy.Http2
                                 bodyStreamState.Cancellation.Token)
                             : null;
                         var replacementToken = replacementCts?.Token ?? cancellationToken;
+                        var replacementState = new SyntheticReplacementState(
+                                replacementCts, logger, args, streamId, connectionState, output, onAfterResponse);
                         var replacementTask = EmitSyntheticResponseAsync(args, streamId, connectionState, output,
                                 replacementToken, onAfterResponse, logger)
-                            .ContinueWith(t =>
-                            {
-                                replacementCts?.Dispose();
-                                if (t.IsFaulted)
-                                {
-                                    ReportException(logger, new ProxyHttpException(
-                                        SyntheticResponseFailedMessage, t.Exception.GetBaseException(), args));
-                                }
-
-                                if (t.IsFaulted || t.IsCanceled)
-                                {
-                                    // Headers may already be queued: reset the stream rather than leave it half
-                                    // open, then run the close/finalize bookkeeping the emitter skipped.
-                                    QueueRstStreamFrame(connectionState, output, streamId, Http2ErrorCode.InternalError);
-                                    MarkSyntheticResponseClosed(streamId, connectionState, onAfterResponse, logger);
-                                }
-                            }, TaskScheduler.Default);
+                            .ContinueWith(
+                                static (Task t, object? state) => FinishSyntheticReplacement(t, state),
+                                replacementState,
+                                CancellationToken.None,
+                                TaskContinuationOptions.None,
+                                TaskScheduler.Default);
                         if (bodyStreamState != null) bodyStreamState.SyntheticTask = replacementTask;
                         pendingSynthetics.Track(replacementTask);
                         replacementEmitStarted = true;
@@ -3217,110 +3061,15 @@ namespace Titanium.Web.Proxy.Http2
                                 : connectionState.ClientFrameWriter;
                         }
 
-                        void MarkNonRelayClosedIfFullySent()
-                        {
-                            if (!dataEndStream)
-                                return;
-                            if (!connectionState.Streams.TryGetValue(streamId, out var closing))
-                                return;
-                            if (isClient)
-                            {
-                                closing.RequestClosed = true;
-                                if (closing.IsExtendedConnect)
-                                    closing.InboundTunnelChannel?.Writer.TryComplete();
-                            }
-                            else
-                                closing.ResponseClosed = true;
 
-                            if (closing.IsClosed)
-                            {
-                                connectionState.OriginRelayPool?.ReleaseStream(streamId);
-                                connectionState.RemoveStream(streamId);
-                                ScheduleFinalize(closing, onAfterResponse, logger, connectionState);
-                            }
-                        }
 
-                        void EnqueueNonRelayWire(ReadOnlySpan<byte> payload, bool endStreamFlag)
-                        {
-                            var wl = 9 + payload.Length;
-                            var rentedFrame = ArrayPool<byte>.Shared.Rent(wl);
-                            var hdr = new Http2FrameHeader
-                            {
-                                Length = payload.Length,
-                                Type = Http2FrameType.Data,
-                                Flags = endStreamFlag ? Http2FrameFlag.EndStream : 0,
-                                StreamId = wireStreamId
-                            };
-                            hdr.CopyToBuffer(rentedFrame);
-                            payload.CopyTo(rentedFrame.AsSpan(9));
-                            if (dedicatedWriter != null)
-                                dedicatedWriter.EnqueueRented(rentedFrame, wl);
-                            else
-                                connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
-                                    rentedFrame, wl);
-                        }
-
-                        async ValueTask RejectDeferredCapAsync()
-                        {
-                            ReportException(logger, new ProxyHttpException(
-                                DeferredDataQueueCapExceededMessage, null, args));
-                            await lockedOwnLegWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                new byte[9], streamId, Http2ErrorCode.EnhanceYourCalm, input));
-                            // Cap overflow must drop the stream. Leaving it tracked stalls the peer
-                            // after ENHANCE_YOUR_CALM with no half-close and no AfterResponse.
-                            RemoveAndFinalizeStream(streamId);
-                        }
 
                         var inboundCreditStreamId = originReceiveLeg != null ? peerStreamId : streamId;
 
-                        async ValueTask NoteSessionStreamCreditAsync(int reservedNow, bool parked)
-                        {
-                            if (dataEndStream)
-                                return;
-
-                            if (reservedNow > 0)
-                                await GrantStreamCreditAsync(inboundCreditStreamId, reservedNow);
-                            if (!parked)
-                                return;
-
-                            var withheld = frameLength - reservedNow;
-                            if (withheld <= 0)
-                                return;
-                            if (!sendDeferred.TryWithholdStreamCredit(wireStreamId, withheld,
-                                    deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId))
-                                await GrantStreamCreditAsync(inboundCreditStreamId, withheld);
-                        }
 
                         // Lost-wakeup guard, same as compressed relay. Skipped when the wire id was
                         // remapped: the end-stream callbacks below key the client stream table.
                         // Known gap (pre-existing, opt-in pool): originReceiveLeg != null skips redrain.
-                        void RedrainSessionIfParked()
-                        {
-                            if (originReceiveLeg != null || dedicatedWriter == null || wireStreamId != streamId
-                                || sendDeferred.PendingCount(wireStreamId) == 0)
-                                return;
-
-                            sendDeferred.TryDrain(sendFlow, dedicatedWriter,
-                                sentId =>
-                                {
-                                    if (connectionState.Streams.TryGetValue(sentId, out var st) && st.IsClosed)
-                                    {
-                                        connectionState.OriginRelayPool?.ReleaseStream(sentId);
-                                        connectionState.RemoveStream(sentId);
-                                        ScheduleFinalize(st, onAfterResponse, logger, connectionState);
-                                    }
-                                },
-                                queuedId =>
-                                {
-                                    if (!connectionState.Streams.TryGetValue(queuedId, out var st))
-                                        return;
-                                    if (isClient)
-                                        st.RequestClosed = true;
-                                    else
-                                        st.ResponseClosed = true;
-                                },
-                                (sid, n) => EnqueueDeferredStreamCredit(sendDeferred, sid, n));
-                        }
 
                         // Pending before reserve: the WINDOW_UPDATE drain runs on the other leg.
                         // Reserving credit and then queueing the frame (because older DATA is still
@@ -3337,7 +3086,7 @@ namespace Titanium.Web.Proxy.Http2
                                         dataEndStream))
                                 {
                                     ArrayPool<byte>.Shared.Return(payloadRented);
-                                    await RejectDeferredCapAsync();
+                                    await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
                                 {
@@ -3345,7 +3094,7 @@ namespace Titanium.Web.Proxy.Http2
                                 }
                             }
 
-                            await NoteSessionStreamCreditAsync(0, parked);
+                            await NoteSessionStreamCreditAsync(dataEndStream, 0, parked, inboundCreditStreamId, frameLength, sendDeferred, wireStreamId, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId, grantStreamCredit);
                         }
                         else
                         {
@@ -3370,12 +3119,12 @@ namespace Titanium.Web.Proxy.Http2
                                 else
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
                                         rented, wireLen);
-                                MarkNonRelayClosedIfFullySent();
-                                await NoteSessionStreamCreditAsync(frameLength, parked: false);
+                                MarkNonRelayDataClosedIfFullySent(dataEndStream, connectionState, streamId, isClient, onAfterResponse, logger);
+                                await NoteSessionStreamCreditAsync(dataEndStream, frameLength, parked: false, inboundCreditStreamId, frameLength, sendDeferred, wireStreamId, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId, grantStreamCredit);
                             }
                             else if (reserved > 0)
                             {
-                                EnqueueNonRelayWire(buffer.AsSpan(0, reserved), endStreamFlag: false);
+                                EnqueueNonRelayDataWire(buffer.AsSpan(0, reserved), endStreamFlag: false, wireStreamId, dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                                 var rem = frameLength - reserved;
                                 var payloadRented = ArrayPool<byte>.Shared.Rent(rem);
                                 buffer.AsSpan(reserved, rem).CopyTo(payloadRented);
@@ -3383,14 +3132,14 @@ namespace Titanium.Web.Proxy.Http2
                                 if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, 0, rem, dataEndStream))
                                 {
                                     ArrayPool<byte>.Shared.Return(payloadRented);
-                                    await RejectDeferredCapAsync();
+                                    await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
                                 {
                                     parked = true;
                                 }
 
-                                await NoteSessionStreamCreditAsync(reserved, parked);
+                                await NoteSessionStreamCreditAsync(dataEndStream, reserved, parked, inboundCreditStreamId, frameLength, sendDeferred, wireStreamId, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId, grantStreamCredit);
                             }
                             else if (frameLength == 0)
                             {
@@ -3403,7 +3152,7 @@ namespace Titanium.Web.Proxy.Http2
                                 else
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
                                         rented, wireLen);
-                                MarkNonRelayClosedIfFullySent();
+                                MarkNonRelayDataClosedIfFullySent(dataEndStream, connectionState, streamId, isClient, onAfterResponse, logger);
                             }
                             else
                             {
@@ -3413,18 +3162,18 @@ namespace Titanium.Web.Proxy.Http2
                                 if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, 0, frameLength, dataEndStream))
                                 {
                                     ArrayPool<byte>.Shared.Return(payloadRented);
-                                    await RejectDeferredCapAsync();
+                                    await RejectDeferredDataCapAsync(logger, args, ownLegWriteLock, cancellationToken, streamId, input, removeAndFinalizeStream);
                                 }
                                 else
                                 {
                                     parked = true;
                                 }
 
-                                await NoteSessionStreamCreditAsync(0, parked);
+                                await NoteSessionStreamCreditAsync(dataEndStream, 0, parked, inboundCreditStreamId, frameLength, sendDeferred, wireStreamId, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId, grantStreamCredit);
                             }
                         }
 
-                        RedrainSessionIfParked();
+                        RedrainSessionIfParked(originReceiveLeg, dedicatedWriter, wireStreamId, streamId, sendDeferred, sendFlow, drainHooks, isClient);
                     }
                         else
                         {
@@ -3465,14 +3214,9 @@ namespace Titanium.Web.Proxy.Http2
                                 }
                                 else
                                 {
-                                    async ValueTask writeFrame()
-                                    {
-                                        await output.WriteAsync(frameHeaderBuffer.AsMemory(0, 9), CancellationToken.None);
-                                        if (frameLength > 0)
-                                            await output.WriteAsync(buffer.AsMemory(0, frameLength), CancellationToken.None);
-                                    }
-
-                                    await lockedOutputWrite(writeFrame);
+                                    await LockedWriteExactAsync(outputWriteLock, cancellationToken, output,
+                                        frameHeaderBuffer.AsMemory(0, 9),
+                                        frameLength > 0 ? buffer.AsMemory(0, frameLength) : ReadOnlyMemory<byte>.Empty);
                                 }
                             }
                         }
@@ -3492,8 +3236,8 @@ namespace Titanium.Web.Proxy.Http2
                         // wire (see SendHttp2 remarks). Same CompareExchange guard as the origin path.
                         if (Interlocked.CompareExchange(ref connectionState.InitialClientWindowUpdateSent, 1, 0) == 0)
                         {
-                            await lockedOutputWrite(() => SendWindowUpdateAsync(frameHeader, frameHeaderBuffer, 0,
-                                ClientConnectionWindowIncrement, output));
+                            await LockedWindowUpdateAsync(outputWriteLock, cancellationToken, frameHeader, frameHeaderBuffer, 0,
+                                ClientConnectionWindowIncrement, output);
                         }
                     }
 
@@ -3505,8 +3249,8 @@ namespace Titanium.Web.Proxy.Http2
                     if (isClient && type == Http2FrameType.Settings && (flags & Http2FrameFlag.Ack) == 0 &&
                         Interlocked.CompareExchange(ref connectionState.InitialOriginWindowUpdateSent, 1, 0) == 0)
                     {
-                        await lockedOutputWrite(() => SendWindowUpdateAsync(frameHeader, frameHeaderBuffer, 0,
-                            InitialConnectionWindowIncrement, output));
+                        await LockedWindowUpdateAsync(outputWriteLock, cancellationToken, frameHeader, frameHeaderBuffer, 0,
+                            InitialConnectionWindowIncrement, output);
                     }
                 }
 
