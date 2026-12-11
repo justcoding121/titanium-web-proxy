@@ -198,6 +198,33 @@ public sealed class QuicCommit9HTests
         live.Dispose();
     }
 
+    [TestMethod]
+    public void AThrowingSendAndADelayedSendStillQueueTheStream()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var remote = new IPEndPoint(IPAddress.Parse("10.0.0.2"), 50000);
+        var clientCore = new QuicConnectionCore();
+        using var serverCore = new QuicConnectionCore();
+        Connect(clientCore, serverCore, certificate);
+        var throwing = new ModeTransport(throwOnSend: true, gate: null);
+        var failed = new QuicConnectionSession(clientCore, throwing, throwing.LocalEndpoint, remote, ownsTransport: false);
+        var rejected = failed.RentStream(0, QuicStreamType.Bidirectional);
+        Assert.ThrowsException<System.IO.IOException>(() =>
+            rejected.WriteAsync(new byte[] { 1, 2, 3, 4 }, completeWrites: false).AsTask().GetAwaiter().GetResult());
+        failed.Dispose();
+
+        var clientCore2 = new QuicConnectionCore();
+        using var serverCore2 = new QuicConnectionCore();
+        Connect(clientCore2, serverCore2, certificate);
+        var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delaying = new ModeTransport(throwOnSend: false, gate);
+        var live = new QuicConnectionSession(clientCore2, delaying, delaying.LocalEndpoint, remote, ownsTransport: false);
+        var stream = live.RentStream(0, QuicStreamType.Bidirectional);
+        stream.WriteAsync(new byte[] { 1, 2, 3, 4 }, completeWrites: false).AsTask().GetAwaiter().GetResult();
+        gate.TrySetResult(4);
+        live.Dispose();
+    }
+
     private static QuicFlow ServerFlow(ulong bidi)
     {
         var flow = new QuicFlow();
@@ -266,6 +293,45 @@ public sealed class QuicCommit9HTests
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
         return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    }
+
+    private sealed class ModeTransport : IUdpPacketTransport
+    {
+        private readonly bool _throwOnSend;
+        private readonly TaskCompletionSource<int>? _gate;
+
+        public ModeTransport(bool throwOnSend, TaskCompletionSource<int>? gate)
+        {
+            _throwOnSend = throwOnSend;
+            _gate = gate;
+        }
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Parse("10.0.0.1"), 443);
+
+        public int MaximumDatagramSize => 2048;
+
+        public bool DatagramPending => false;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            if (_throwOnSend)
+                throw new System.IO.IOException("send failed");
+            return new ValueTask<int>(_gate!.Task);
+        }
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            if (_throwOnSend)
+                throw new System.IO.IOException("send failed");
+            return new ValueTask<int>(_gate!.Task);
+        }
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            new(new UdpReceived(0, new IPEndPoint(IPAddress.Parse("10.0.0.2"), 50000)));
+
+        public void Dispose()
+        {
+        }
     }
 
     private sealed class CountingTransport : IUdpPacketTransport
