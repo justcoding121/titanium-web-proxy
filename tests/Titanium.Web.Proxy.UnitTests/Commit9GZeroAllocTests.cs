@@ -99,9 +99,9 @@ public class Commit9GZeroAllocTests
             ],
         };
         var inFlight = new ConcurrentDictionary<string, long> { ["busy"] = 4 };
-        var cursor = 0;
+        var rowAt = 0;
         Assert.AreEqual("idle", ReverseProxyFastPath.SelectFlatInFlight(
-            least, ImmutableClusterSnapshot.Empty, inFlight, ref cursor)!.Id);
+            least, ImmutableClusterSnapshot.Empty, inFlight, ref rowAt)!.Id);
     }
 
     [TestMethod]

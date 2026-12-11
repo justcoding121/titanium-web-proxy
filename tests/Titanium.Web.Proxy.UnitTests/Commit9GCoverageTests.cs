@@ -602,6 +602,11 @@ public class Commit9GCoverageTests
                 if (mode == Mode.GoAwayNow)
                 {
                     await WriteFrame(stream, 7, 0, 0, new byte[8]);
+                    var sink = new byte[1024];
+                    while (await stream.ReadAsync(sink, _cts.Token) > 0)
+                    {
+                    }
+
                     return;
                 }
 
