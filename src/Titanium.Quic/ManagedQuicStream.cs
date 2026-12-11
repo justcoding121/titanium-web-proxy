@@ -522,7 +522,13 @@ public sealed class ManagedQuicStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
-            FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            // FailPending only signals a large write that is still parked. Building the exception
+            // when nothing is parked allocated a QuicException on every completed request dispose.
+            if (Volatile.Read(ref _largeState) != 0)
+            {
+                FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            }
+
             ReleaseReadAhead();
             // QuicStream.DisposeAsync ends a send side the app did not abort with FIN. RESET is Abort. A reader
             // waiting on that FIN must see end-of-stream. Abort and Dispose share one terminal frame: sending both

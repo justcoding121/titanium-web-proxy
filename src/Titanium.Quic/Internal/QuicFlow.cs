@@ -674,6 +674,10 @@ internal sealed class QuicFlow
                 fin = gone.Finished || gone.Reset;
                 reset = gone.Reset;
             }
+            else if (IsRetired(streamId))
+            {
+                fin = true;
+            }
 
             return;
         }
@@ -708,6 +712,10 @@ internal sealed class QuicFlow
             {
                 fin = gone.Finished || gone.Reset;
                 reset = gone.Reset;
+            }
+            else if (IsRetired(streamId))
+            {
+                fin = true;
             }
 
             return 0;
@@ -815,11 +823,16 @@ internal sealed class QuicFlow
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < stream.Receive.End)
         {
-            if (!_streams.ContainsKey(streamId) && _retired.TryGetValue(streamId, out FinalSize gone))
+            if (!_streams.ContainsKey(streamId) && IsRetired(streamId))
             {
                 // The stream retired after the application read it to the end. A later read is at EOF, which is what the
-                // caller would have seen from the live stream.
-                return gone.Reset || (gone.Finished && (ulong)offset >= gone.Size);
+                // caller would have seen from the live stream. Below the contiguous watermark the record itself is gone.
+                if (_retired.TryGetValue(streamId, out FinalSize gone))
+                {
+                    return gone.Reset || (gone.Finished && (ulong)offset >= gone.Size);
+                }
+
+                return true;
             }
 
             return false;
@@ -1090,18 +1103,90 @@ internal sealed class QuicFlow
     // lower sequence must not be treated as closed.
     private void Record(ulong streamId, StreamFlow stream)
     {
-        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
-        _retiredOrder.Enqueue(streamId);
+        // Contiguous client bidi ids (0, 4, 8, …) are the steady state of one HTTP/3 connection.
+        // The floor is the contiguous retired watermark. Only the newest tail, plus gaps and resets,
+        // stay in the dictionary, so a long connection does not resize it once per request.
+        // A frame for an id below the floor is still "retired" (it must not reopen). Its exact final
+        // size is no longer stored: the peer was already told those streams are done. Active streams
+        // and anything still above the floor keep the RFC 9000 final-size check.
         ulong sequence = (streamId >> 2) + 1;
         int kind = (int)(streamId & 3);
-        if (sequence == _retiredFloor[kind] + 1)
+        if (sequence <= _retiredFloor[kind])
         {
-            _retiredFloor[kind] = sequence;
+            return;
         }
 
+        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
+        if (sequence != _retiredFloor[kind] + 1)
+        {
+            _retiredOrder.Enqueue(streamId);
+            TrimRetired();
+            return;
+        }
+
+        ulong previous = _retiredFloor[kind];
+        _retiredFloor[kind] = sequence;
+        if (previous > 0)
+        {
+            ForgetContiguousTail(kind, previous);
+        }
+
+        AbsorbRetired(kind);
+    }
+
+    private void ForgetContiguousTail(int kind, ulong previousSequence)
+    {
+        ulong previousId = ((previousSequence - 1) << 2) | (uint)kind;
+        if (!_retired.TryGetValue(previousId, out FinalSize previous))
+        {
+            return;
+        }
+
+        // A reset can still be read after the stream leaves the live map. Keep it until the cap.
+        if (previous.Reset)
+        {
+            _retiredOrder.Enqueue(previousId);
+            TrimRetired();
+            return;
+        }
+
+        _retired.Remove(previousId);
+    }
+
+    private void AbsorbRetired(int kind)
+    {
+        while (true)
+        {
+            ulong nextSequence = _retiredFloor[kind] + 1;
+            ulong nextId = ((nextSequence - 1) << 2) | (uint)kind;
+            if (!_retired.ContainsKey(nextId))
+            {
+                return;
+            }
+
+            ulong previous = _retiredFloor[kind];
+            _retiredFloor[kind] = nextSequence;
+            if (previous > 0)
+            {
+                ForgetContiguousTail(kind, previous);
+            }
+        }
+    }
+
+    private void TrimRetired()
+    {
         while (_retiredOrder.Count > RetiredLimit)
         {
-            _retired.Remove(_retiredOrder.Dequeue());
+            ulong old = _retiredOrder.Dequeue();
+            int kind = (int)(old & 3);
+            ulong floor = _retiredFloor[kind];
+            ulong tailId = floor == 0 ? ulong.MaxValue : ((floor - 1) << 2) | (uint)kind;
+            if (old == tailId)
+            {
+                continue;
+            }
+
+            _retired.Remove(old);
         }
     }
 

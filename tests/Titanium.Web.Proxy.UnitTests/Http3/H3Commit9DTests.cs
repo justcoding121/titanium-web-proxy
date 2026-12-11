@@ -1,0 +1,429 @@
+#pragma warning disable TWP001
+#pragma warning disable CA1416
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Quic;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Http3;
+using Titanium.Web.Proxy.Http3.Qpack;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
+using Titanium.Web.Proxy.Network.Tcp;
+
+namespace Titanium.Web.Proxy.UnitTests.Http3;
+
+[TestClass]
+public class H3Commit9DTests
+{
+    [TestMethod]
+    public void HeaderListReturnsToTheSharedPool()
+    {
+        var rented = Http3RequestStream.RentHeaderList();
+        rented.Add(("x", "1"));
+        Http3RequestStream.ReturnHeaderList(rented);
+        var again = Http3RequestStream.RentHeaderList();
+        Assert.AreSame(rented, again);
+        Assert.AreEqual(0, again.Count);
+        Http3RequestStream.ReturnHeaderList(again);
+
+        var wide = new List<(string Name, string Value)>(128);
+        Http3RequestStream.ReturnHeaderList(wide);
+        var afterWide = Http3RequestStream.RentHeaderList();
+        Assert.AreNotSame(wide, afterWide);
+        Http3RequestStream.ReturnHeaderList(afterWide);
+    }
+
+    [TestMethod]
+    public async Task WireWindowReadsASingleFillAndASplitHeaderBlock()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var whole = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        var single = new HttpServerStream(proxy, new ScriptedStream(whole), proxy.BufferPool, CancellationToken.None);
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(single));
+        Assert.IsTrue(single.TryPrepareFill(out var oneWindow));
+        var oneRead = await single.Transport.ReadAsync(oneWindow);
+        single.CommitDirectFill(oneRead);
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(single));
+        var oneStatus = single.ReadResponseStatus();
+        Assert.IsTrue(oneStatus.IsCompletedSuccessfully);
+        Assert.IsTrue(oneStatus.Result.HasValue);
+        Assert.AreEqual(200, oneStatus.Result.Value.StatusCode);
+        var oneParsed = H3H1QpackResponseReader.TryReadAsync(single, 200, qpackContext: null, CancellationToken.None);
+        Assert.IsTrue(oneParsed.IsCompletedSuccessfully);
+        Assert.IsTrue(oneParsed.Result.HasValue);
+        Assert.AreEqual(4, oneParsed.Result.Value.ContentLength);
+        Assert.IsTrue(single.UnreadCount >= 4);
+
+        var split = new HttpServerStream(
+            proxy,
+            new ScriptedStream("HTTP/1.1 200 OK\r\nCont"u8.ToArray(), "ent-Length: 4\r\n\r\nping"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(split.TryPrepareFill(out var splitWindow));
+        split.CommitDirectFill(await split.Transport.ReadAsync(splitWindow));
+        Assert.IsFalse(Http3OriginBridge.HeaderBlockReady(split));
+        Assert.IsTrue(await Http3OriginBridge.FillUntilHeaderBlockAsync(split, CancellationToken.None));
+        var splitStatus = split.ReadResponseStatus();
+        Assert.IsTrue(splitStatus.IsCompletedSuccessfully);
+        Assert.IsTrue(splitStatus.Result.HasValue);
+        var splitParsed = H3H1QpackResponseReader.TryReadAsync(split, 200, null, CancellationToken.None);
+        Assert.IsTrue(splitParsed.IsCompletedSuccessfully);
+        Assert.IsTrue(splitParsed.Result.HasValue);
+        Assert.AreEqual(4, splitParsed.Result.Value.ContentLength);
+
+        var reset = new HttpServerStream(
+            proxy,
+            new ScriptedStream(throwOnLaterReads: true, "HTTP/1.1 200 OK\r\nCont"u8.ToArray()),
+            proxy.BufferPool,
+            CancellationToken.None);
+        Assert.IsTrue(reset.TryPrepareFill(out var resetWindow));
+        reset.CommitDirectFill(await reset.Transport.ReadAsync(resetWindow));
+        Assert.IsFalse(await Http3OriginBridge.FillUntilHeaderBlockAsync(reset, CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task FlatOriginPoolHitsOnTheSecondRequestAndRetriesAStaleEof()
+    {
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var accepts = 0;
+        var served = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            Interlocked.Increment(ref accepts);
+            await using var stream = client.GetStream();
+            var buffer = new byte[4096];
+            for (var i = 0; i < 2; i++)
+            {
+                if (await ReadHeadersAsync(stream, buffer) == 0)
+                    return;
+                await stream.WriteAsync(ok);
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var client = Client(proxy, port);
+            var headers = new List<(string Name, string Value)> { ("x-trace", "pool") };
+            var authority = $"127.0.0.1:{port}";
+
+            var first = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", authority, "/", false, headers, null,
+                proxy, NullLogger.Instance, cts.Token, null, client, Auth(proxy, port));
+            Assert.AreEqual(4, first.BodyLength);
+            Assert.AreEqual("ping", Encoding.ASCII.GetString(first.Body!, 0, first.BodyLength));
+            Assert.IsNotNull(client.FlatOriginCache);
+            Assert.IsNotNull(client.FlatOriginCache!.Bucket);
+            Assert.IsFalse(string.IsNullOrEmpty(ep.CachedHttp11PoolKey));
+            ReturnFlat(proxy, first);
+
+            var second = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", authority, "/again", false, headers, null,
+                proxy, NullLogger.Instance, cts.Token, null, client, Auth(proxy, port));
+            Assert.AreEqual(4, second.BodyLength);
+            ReturnFlat(proxy, second);
+            await served.WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(1, accepts);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+
+        accepts = 0;
+        using var staleListener = new TcpListener(IPAddress.Loopback, 0);
+        staleListener.Start();
+        var stalePort = ((IPEndPoint)staleListener.LocalEndpoint).Port;
+        var staleServed = Task.Run(async () =>
+        {
+            using (var dead = await staleListener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref accepts);
+                await using var deadStream = dead.GetStream();
+                var buffer = new byte[1024];
+                _ = await ReadHeadersAsync(deadStream, buffer);
+            }
+
+            using var live = await staleListener.AcceptTcpClientAsync();
+            Interlocked.Increment(ref accepts);
+            await using var liveStream = live.GetStream();
+            var liveBuffer = new byte[1024];
+            _ = await ReadHeadersAsync(liveStream, liveBuffer);
+            await liveStream.WriteAsync(ok);
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var client = Client(proxy, stalePort);
+            var recovered = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", $"127.0.0.1:{stalePort}", "/", false, [], null,
+                proxy, NullLogger.Instance, cts.Token, null, client, Auth(proxy, stalePort));
+            Assert.AreEqual("ping", Encoding.ASCII.GetString(recovered.Body!, 0, recovered.BodyLength));
+            ReturnFlat(proxy, recovered);
+            await staleServed.WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(2, accepts);
+        }
+        finally
+        {
+            staleListener.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task FlatPostWritesTheBodyWithTheHeaders()
+    {
+        var ok = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var seen = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var buffer = new byte[2048];
+                var count = 0;
+                while (count < buffer.Length)
+                {
+                    var n = await stream.ReadAsync(buffer.AsMemory(count));
+                    if (n == 0)
+                        break;
+                    count += n;
+                    if (count >= 4)
+                    {
+                        var text = Encoding.ASCII.GetString(buffer, 0, count);
+                        if (text.Contains("\r\n\r\n", StringComparison.Ordinal) && text.EndsWith("ping", StringComparison.Ordinal))
+                        {
+                            seen.TrySetResult(text);
+                            await stream.WriteAsync(ok);
+                            return;
+                        }
+                    }
+                }
+
+                seen.TrySetResult(Encoding.ASCII.GetString(buffer, 0, count));
+            }
+            catch (Exception ex)
+            {
+                seen.TrySetException(ex);
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var headers = new List<(string Name, string Value)> { ("content-length", "4") };
+            var flat = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "POST", $"127.0.0.1:{port}", "/submit", false, headers, "ping"u8.ToArray(),
+                proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port));
+            Assert.IsNotNull(flat.QpackHeaders);
+            Assert.AreEqual(0, flat.BodyLength);
+            ReturnFlat(proxy, flat);
+            var request = await seen.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            StringAssert.Contains(request, "POST /submit HTTP/1.1\r\n");
+            StringAssert.Contains(request, "ping");
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task FlatRespondPathSwallowsAClientQuicAbort()
+    {
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var buffer = new byte[1024];
+                _ = await ReadHeadersAsync(stream, buffer);
+                await stream.WriteAsync(ok);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await using var respond = new Http3QuicStream(new QuicAbortStream(), requiresExplicitFlush: false, atReadEnd: true);
+            var flat = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", $"127.0.0.1:{port}", "/", false, [], null,
+                proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port),
+                respond, (_, _) => { });
+            Assert.IsNull(flat.QpackHeaders);
+            Assert.IsNull(flat.Body);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    private static QuicClientConnection Client(ProxyServer proxy, int port) =>
+        new(proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, port));
+
+    private static BeforeQuicAuthenticateEventArgs Auth(ProxyServer proxy, int port)
+    {
+        var auth = new BeforeQuicAuthenticateEventArgs(
+            proxy, new CancellationTokenSource(), "origin.example", "127.0.0.1", port,
+            new IPEndPoint(IPAddress.Loopback, port), new IPEndPoint(IPAddress.Loopback, 9));
+        auth.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+        return auth;
+    }
+
+    private static async Task<int> ReadHeadersAsync(NetworkStream stream, byte[] buffer)
+    {
+        var count = 0;
+        while (count + 4 < buffer.Length)
+        {
+            var n = await stream.ReadAsync(buffer.AsMemory(count));
+            if (n == 0)
+                return count;
+            count += n;
+            if (buffer.AsSpan(0, count).IndexOf("\r\n\r\n"u8) >= 0)
+                return count;
+        }
+
+        return count;
+    }
+
+    private static void ReturnFlat(ProxyServer proxy, Http3OriginBridge.FlatTcpResult flat)
+    {
+        if (flat.BodyRented && flat.Body != null)
+            proxy.BufferPool.ReturnBuffer(flat.Body);
+        if (flat.QpackRented && flat.QpackHeaders != null)
+        {
+            var len = flat.QpackLength > 0 ? Math.Min(flat.QpackLength, flat.QpackHeaders.Length) : flat.QpackHeaders.Length;
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(flat.QpackHeaders.AsSpan(0, len));
+            System.Buffers.ArrayPool<byte>.Shared.Return(flat.QpackHeaders);
+        }
+    }
+
+    private sealed class ScriptedStream : Stream
+    {
+        private readonly byte[][] _chunks;
+        private readonly bool _throwOnLaterReads;
+        private int _index;
+
+        public ScriptedStream(params byte[][] chunks)
+            : this(false, chunks)
+        {
+        }
+
+        public ScriptedStream(bool throwOnLaterReads, params byte[][] chunks)
+        {
+            _throwOnLaterReads = throwOnLaterReads;
+            _chunks = chunks;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_index >= _chunks.Length)
+            {
+                if (_throwOnLaterReads)
+                    throw new IOException("origin reset");
+                return new ValueTask<int>(0);
+            }
+
+            var chunk = _chunks[_index++];
+            if (chunk.Length > buffer.Length)
+                throw new InvalidOperationException("The scripted chunk does not fit the wire window.");
+            chunk.CopyTo(buffer.Span);
+            return new ValueTask<int>(chunk.Length);
+        }
+    }
+
+    private sealed class QuicAbortStream : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => 0;
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            throw new QuicException(QuicError.OperationAborted, 0, "The stream was aborted.");
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            throw new QuicException(QuicError.OperationAborted, 0, "The stream was aborted.");
+    }
+}
