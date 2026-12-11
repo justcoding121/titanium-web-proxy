@@ -392,6 +392,10 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     /// </summary>
     internal bool HasWebSocketDataTapHandler => DataSent != null || DataReceived != null;
 
+    internal bool HasDataSentHandler => DataSent != null;
+
+    internal bool HasDataReceivedHandler => DataReceived != null;
+
     internal void OnDataSent(byte[] buffer, int offset, int count)
     {
         var handler = DataSent;

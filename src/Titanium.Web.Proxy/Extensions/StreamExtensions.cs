@@ -1,7 +1,11 @@
 ﻿using System;
+using System.Buffers;
 using System.IO;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 
 namespace Titanium.Web.Proxy.Extensions;
@@ -96,5 +100,88 @@ internal static class StreamExtensions
         }
 
         return await task;
+    }
+
+    /// <summary>
+    ///     Duplex copy with no tap callback and no <see cref="HttpStream"/> read-buffer on the steady path.
+    ///     Buffered unread bytes are written first, then each direction is one <see cref="Stream.ReadAsync"/> and one
+    ///     <see cref="Stream.WriteAsync"/> on the underlying transport. The buffer is at least 16 KiB.
+    /// </summary>
+    internal static async ValueTask CopyToNoTapAsync(this Stream input, Stream output, CancellationToken cancellationToken)
+    {
+        Stream source = input;
+        Stream destination = output;
+        if (destination is HttpStream httpDestination)
+        {
+            await httpDestination.FlushHeldHeadersAsync(cancellationToken).ConfigureAwait(false);
+            destination = httpDestination.Transport;
+        }
+
+        if (source is HttpStream httpSource)
+        {
+            var unread = httpSource.UnreadCount;
+            if (unread > 0)
+            {
+                await destination.WriteAsync(httpSource.UnreadMemory.Slice(0, unread), cancellationToken).ConfigureAwait(false);
+                httpSource.ConsumeUnread(unread);
+            }
+
+            source = httpSource.Transport;
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (true)
+            {
+                int bytesRead;
+                try
+                {
+                    var readVt = source.ReadAsync(buffer.AsMemory(), cancellationToken);
+                    bytesRead = readVt.IsCompletedSuccessfully
+                        ? readVt.Result
+                        : await readVt.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (bytesRead == 0)
+                    break;
+
+                try
+                {
+                    var writeVt = destination.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+                    if (!writeVt.IsCompletedSuccessfully)
+                        await writeVt.ConfigureAwait(false);
+                    if (RequiresExplicitFlush(destination))
+                    {
+                        var flushVt = destination.FlushAsync(cancellationToken);
+                        if (!flushVt.IsCompletedSuccessfully)
+                            await flushVt.ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    /// <summary>
+    ///     A socket stream and a syscall transport already push each write. An extra <see cref="Stream.FlushAsync"/>
+    ///     only adds a round trip. <see cref="HttpStream"/> is unwrapped to the transport it writes.
+    /// </summary>
+    internal static bool RequiresExplicitFlush(Stream stream)
+    {
+        if (stream is HttpStream http)
+            stream = http.Transport;
+        return stream is not NetworkStream and not ISyscallTransport;
     }
 }

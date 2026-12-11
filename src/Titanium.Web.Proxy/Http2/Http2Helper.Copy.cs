@@ -1626,7 +1626,7 @@ namespace Titanium.Web.Proxy.Http2
                         // InboundTunnelChannel, which the later DATA branch never reaches.
                         if (connectionState.Streams.TryGetValue(streamId, out var tunnelState)
                             && tunnelState.IsExtendedConnect
-                            && tunnelState.InboundTunnelChannel != null)
+                            && (tunnelState.OriginSink != null || tunnelState.InboundTunnelChannel != null))
                         {
                             GetHttp2PaddedDataRange(buffer, length, (flags & Http2FrameFlag.Padded) != 0,
                                 out int tunnelOff, out int tunnelLen);
@@ -1634,8 +1634,8 @@ namespace Titanium.Web.Proxy.Http2
                             {
                                 var chunk = new byte[tunnelLen];
                                 Buffer.BlockCopy(buffer, tunnelOff, chunk, 0, tunnelLen);
-                                if (!tunnelState.InboundTunnelChannel.Writer.TryWrite(chunk)
-                                    && !tunnelState.InboundTunnelChannel.Reader.Completion.IsCompleted)
+                                if (!ExtendedConnectIngress.TryWrite(tunnelState, chunk)
+                                    && !ExtendedConnectIngress.IsClosed(tunnelState))
                                 {
                                     ReportException(logger, new ProxyHttpException(
                                         "HTTP/2 extended CONNECT stream exceeded its bounded relay buffer.",
@@ -1649,7 +1649,7 @@ namespace Titanium.Web.Proxy.Http2
                             if (dataEndStream)
                             {
                                 endStream = true;
-                                tunnelState.InboundTunnelChannel.Writer.TryComplete();
+                                ExtendedConnectIngress.Complete(tunnelState);
                             }
                         }
                         else if (connectionState.Streams.TryGetValue(streamId, out var sessionlessState)
@@ -1746,7 +1746,7 @@ namespace Titanium.Web.Proxy.Http2
                     // before the first DATA frame for the stream can be processed here.
                     if (isClient
                         && dataStreamState?.IsExtendedConnect == true
-                        && dataStreamState.InboundTunnelChannel != null)
+                        && (dataStreamState.OriginSink != null || dataStreamState.InboundTunnelChannel != null))
                     {
                         bool endStreamFlag = (flags & Http2FrameFlag.EndStream) != 0;
                         GetHttp2PaddedDataRange(buffer, length, (flags & Http2FrameFlag.Padded) != 0,
@@ -1755,9 +1755,8 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             var chunk = new byte[dataLen];
                             Buffer.BlockCopy(buffer, dataOff, chunk, 0, dataLen);
-                            if (!dataStreamState.InboundTunnelChannel.Writer.TryWrite(
-                                    new ReadOnlyMemory<byte>(chunk))
-                                && !dataStreamState.InboundTunnelChannel.Reader.Completion.IsCompleted)
+                            if (!ExtendedConnectIngress.TryWrite(dataStreamState, chunk)
+                                && !ExtendedConnectIngress.IsClosed(dataStreamState))
                             {
                                 ReportException(logger, new ProxyHttpException(
                                     "HTTP/2 extended CONNECT stream exceeded its bounded relay buffer.",
@@ -1771,7 +1770,7 @@ namespace Titanium.Web.Proxy.Http2
                         if (endStreamFlag)
                         {
                             endStream = true;
-                            dataStreamState.InboundTunnelChannel.Writer.TryComplete();
+                            ExtendedConnectIngress.Complete(dataStreamState);
                         }
 
                         rr = args.HttpClient.Request; // required for the endStream cleanup block below

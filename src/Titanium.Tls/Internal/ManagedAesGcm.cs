@@ -11,12 +11,12 @@ using X86Aes = System.Runtime.Intrinsics.X86.Aes;
 using X86Pclmulqdq = System.Runtime.Intrinsics.X86.Pclmulqdq;
 using X86Sse2 = System.Runtime.Intrinsics.X86.Sse2;
 
-namespace Titanium.Quic;
+namespace Titanium.Tls;
 
 /// <summary>
-/// AES-128-GCM with a 96-bit nonce and a 128-bit tag, written on the hardware instructions: AES-NI and PCLMULQDQ on x86, and the AES and PMULL
-/// instructions on Arm64. There is no call into a platform library, so a packet pays no per-call entry cost. The counter mode and the GHASH run four
-/// blocks at a time, and the four GHASH products share one reduction.
+/// AES-GCM with a 96-bit nonce and a 128-bit tag, for a 16-byte key (AES-128, 10 rounds) or a 32-byte key (AES-256, 14 rounds). Written on the hardware
+/// instructions: AES-NI and PCLMULQDQ on x86, and the AES and PMULL instructions on Arm64. There is no call into a platform library, so a record pays no
+/// per-call entry cost. The counter mode and the GHASH run four blocks at a time, and the four GHASH products share one reduction.
 /// </summary>
 /// <remarks>
 /// Constant-time review. Every instruction that touches the key, the keystream, the hash key or the data is AESENC, AESENCLAST, AESKEYGENASSIST (x86),
@@ -26,15 +26,17 @@ namespace Titanium.Quic;
 /// that fails the tag has its plaintext cleared before the call returns, as <see cref="AesGcm"/> does. The round keys and the hash key powers are
 /// secret, live on the heap in this object, and are cleared by <see cref="Dispose"/>.
 /// </remarks>
-internal sealed class QuicManagedAesGcm : IDisposable
+internal sealed class ManagedAesGcm : IDisposable
 {
-    internal const int KeyLength = 16;
+    internal const int KeyLength128 = 16;
+
+    internal const int KeyLength256 = 32;
 
     internal const int NonceLength = 12;
 
     internal const int TagLength = 16;
 
-    private const int Rounds = 10;
+    private readonly int _rounds;
 
     private static readonly string[] OnValues = ["1", "true", "on", "yes"];
     private static readonly string[] OffValues = ["0", "false", "off", "no"];
@@ -44,7 +46,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
     private static bool? _forced;
 
-    private readonly Vector128<byte>[] _round = new Vector128<byte>[Rounds + 1];
+    private readonly Vector128<byte>[] _round;
 
     // Powers of the hash key in the byte-reflected form the multiply uses, h1 = H, h2 = H squared, up to h4.
     private Vector128<ulong> _h1;
@@ -57,8 +59,10 @@ internal sealed class QuicManagedAesGcm : IDisposable
 
     private bool _disposed;
 
-    private QuicManagedAesGcm()
+    private ManagedAesGcm(int rounds)
     {
+        _rounds = rounds;
+        _round = new Vector128<byte>[rounds + 1];
     }
 
     /// <summary>True when the CPU has the instructions this class needs.</summary>
@@ -131,10 +135,10 @@ internal sealed class QuicManagedAesGcm : IDisposable
     /// <summary>Test hook. Forces the policy on or off, or back to the real decision with null. Protectors made afterwards follow it.</summary>
     internal static void UseForTest(bool? enabled) => _forced = enabled;
 
-    /// <summary>Returns null when the policy or the CPU says to use the platform cipher, or the key is not 16 bytes.</summary>
-    internal static QuicManagedAesGcm? TryCreate(ReadOnlySpan<byte> key)
+    /// <summary>Returns null when the policy or the CPU says to use the platform cipher, or the key is neither 16 nor 32 bytes.</summary>
+    internal static ManagedAesGcm? TryCreate(ReadOnlySpan<byte> key)
     {
-        if (key.Length != KeyLength || !Enabled)
+        if (!IsAesKey(key.Length) || !Enabled)
         {
             return null;
         }
@@ -143,11 +147,40 @@ internal sealed class QuicManagedAesGcm : IDisposable
     }
 
     /// <summary>Builds the cipher without asking the policy. The caller has checked <see cref="IsSupported"/>.</summary>
-    internal static QuicManagedAesGcm Create(ReadOnlySpan<byte> key)
+    internal static ManagedAesGcm Create(ReadOnlySpan<byte> key)
     {
-        if (key.Length != KeyLength)
+        ManagedAesGcm gcm = Allocate(key);
+        gcm.Expand(key);
+        gcm.FinishHashKey();
+        return gcm;
+    }
+
+    /// <summary>
+    /// Same cipher as <see cref="Create"/>, but the round keys come from the word schedule the Arm path uses. Tests on x86 cover that schedule;
+    /// production x86 keeps the AES-NI schedule.
+    /// </summary>
+    internal static ManagedAesGcm CreateWithWordSchedule(ReadOnlySpan<byte> key)
+    {
+        ManagedAesGcm gcm = Allocate(key);
+        WriteArmRoundKeys(key, gcm._round);
+        gcm.FinishHashKey();
+        return gcm;
+    }
+
+    /// <summary>Clears the cached policy so a test can change FIPS or the switch and read <see cref="Enabled"/> again.</summary>
+    internal static void ResetForTest()
+    {
+        _forced = null;
+        _enabled = null;
+    }
+
+    private static bool IsAesKey(int length) => length is KeyLength128 or KeyLength256;
+
+    private static ManagedAesGcm Allocate(ReadOnlySpan<byte> key)
+    {
+        if (!IsAesKey(key.Length))
         {
-            throw new ArgumentException("AES-128-GCM uses a 16-byte key.", nameof(key));
+            throw new ArgumentException("AES-GCM uses a 16-byte or 32-byte key.", nameof(key));
         }
 
         if (!IsSupported)
@@ -155,14 +188,16 @@ internal sealed class QuicManagedAesGcm : IDisposable
             throw new PlatformNotSupportedException();
         }
 
-        var gcm = new QuicManagedAesGcm();
-        gcm.Expand(key);
-        Vector128<byte> zero = gcm.EncryptBlock(Vector128<byte>.Zero);
-        gcm._h1 = Reflect(zero).AsUInt64();
-        gcm._h2 = Multiply(gcm._h1, gcm._h1);
-        gcm._h3 = Multiply(gcm._h2, gcm._h1);
-        gcm._h4 = Multiply(gcm._h3, gcm._h1);
-        return gcm;
+        return new ManagedAesGcm(key.Length == KeyLength128 ? 10 : 14);
+    }
+
+    private void FinishHashKey()
+    {
+        Vector128<byte> zero = EncryptBlock(Vector128<byte>.Zero);
+        _h1 = Reflect(zero).AsUInt64();
+        _h2 = Multiply(_h1, _h1);
+        _h3 = Multiply(_h2, _h1);
+        _h4 = Multiply(_h3, _h1);
     }
 
     /// <summary>Encrypts <paramref name="plaintext"/> into <paramref name="ciphertext"/> (the same length) and writes the 16-byte tag.</summary>
@@ -464,21 +499,21 @@ internal sealed class QuicManagedAesGcm : IDisposable
         if (X86Aes.IsSupported)
         {
             state ^= keys;
-            for (int i = 1; i < Rounds; i++)
+            for (int i = 1; i < _rounds; i++)
             {
                 state = X86Aes.Encrypt(state, Unsafe.Add(ref keys, i));
             }
 
-            return X86Aes.EncryptLast(state, Unsafe.Add(ref keys, Rounds));
+            return X86Aes.EncryptLast(state, Unsafe.Add(ref keys, _rounds));
         }
 
-        for (int i = 0; i < Rounds - 1; i++)
+        for (int i = 0; i < _rounds - 1; i++)
         {
             state = ArmAes.MixColumns(ArmAes.Encrypt(state, Unsafe.Add(ref keys, i)));
         }
 
-        state = ArmAes.Encrypt(state, Unsafe.Add(ref keys, Rounds - 1));
-        return state ^ Unsafe.Add(ref keys, Rounds);
+        state = ArmAes.Encrypt(state, Unsafe.Add(ref keys, _rounds - 1));
+        return state ^ Unsafe.Add(ref keys, _rounds);
     }
 
     // Four independent blocks through the rounds together, so the instruction latency of one overlaps the others.
@@ -497,7 +532,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
             s1 ^= k;
             s2 ^= k;
             s3 ^= k;
-            for (int i = 1; i < Rounds; i++)
+            for (int i = 1; i < _rounds; i++)
             {
                 k = Unsafe.Add(ref keys, i);
                 s0 = X86Aes.Encrypt(s0, k);
@@ -506,7 +541,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
                 s3 = X86Aes.Encrypt(s3, k);
             }
 
-            k = Unsafe.Add(ref keys, Rounds);
+            k = Unsafe.Add(ref keys, _rounds);
             a = X86Aes.EncryptLast(s0, k);
             b = X86Aes.EncryptLast(s1, k);
             c = X86Aes.EncryptLast(s2, k);
@@ -514,7 +549,7 @@ internal sealed class QuicManagedAesGcm : IDisposable
             return;
         }
 
-        for (int i = 0; i < Rounds - 1; i++)
+        for (int i = 0; i < _rounds - 1; i++)
         {
             Vector128<byte> k = Unsafe.Add(ref keys, i);
             s0 = ArmAes.MixColumns(ArmAes.Encrypt(s0, k));
@@ -523,8 +558,8 @@ internal sealed class QuicManagedAesGcm : IDisposable
             s3 = ArmAes.MixColumns(ArmAes.Encrypt(s3, k));
         }
 
-        Vector128<byte> penultimate = Unsafe.Add(ref keys, Rounds - 1);
-        Vector128<byte> last = Unsafe.Add(ref keys, Rounds);
+        Vector128<byte> penultimate = Unsafe.Add(ref keys, _rounds - 1);
+        Vector128<byte> last = Unsafe.Add(ref keys, _rounds);
         a = ArmAes.Encrypt(s0, penultimate) ^ last;
         b = ArmAes.Encrypt(s1, penultimate) ^ last;
         c = ArmAes.Encrypt(s2, penultimate) ^ last;
@@ -535,6 +570,12 @@ internal sealed class QuicManagedAesGcm : IDisposable
     {
         if (X86Aes.IsSupported)
         {
+            if (key.Length == KeyLength256)
+            {
+                Expand256(key);
+                return;
+            }
+
             Vector128<byte> current = Vector128.Create<byte>(key);
             _round[0] = current;
             current = ExpandStep(current, X86Aes.KeygenAssist(current, 0x01));
@@ -560,55 +601,124 @@ internal sealed class QuicManagedAesGcm : IDisposable
             return;
         }
 
-        // Arm has no key-generation assist. One schedule, shared with header protection.
+        // Arm has no key-generation assist. One schedule, shared with header protection. It accepts a 16-byte or 32-byte key.
         WriteArmRoundKeys(key, _round);
     }
 
-    /// <summary>
-    /// AES-128 round keys on Arm. SubWord comes from AESE with a zero round key: with the same word in all four columns ShiftRows changes nothing, so
-    /// the instruction leaves SubBytes of each byte, in constant time and without a table. The branch follows the word index, which is public. Header
-    /// protection calls this rather than carrying a second schedule. <paramref name="rounds"/> receives the eleven round keys.
-    /// </summary>
-    internal static void WriteArmRoundKeys(ReadOnlySpan<byte> key, Span<Vector128<byte>> rounds)
+    private void Expand256(ReadOnlySpan<byte> key)
     {
-        Span<uint> words = stackalloc uint[4 * (Rounds + 1)];
-        for (int i = 0; i < 4; i++)
-        {
-            words[i] = BinaryPrimitives.ReadUInt32LittleEndian(key.Slice(4 * i, 4));
-        }
-
-        uint rcon = 1;
-        for (int i = 4; i < words.Length; i++)
-        {
-            uint t = words[i - 1];
-            if ((i & 3) == 0)
-            {
-                t = SubWord(uint.RotateRight(t, 8)) ^ rcon;
-                rcon = ((rcon << 1) ^ (((rcon >> 7) & 1) * 0x11b)) & 0xff;
-            }
-
-            words[i] = words[i - 4] ^ t;
-        }
-
-        for (int r = 0; r <= Rounds; r++)
-        {
-            rounds[r] = Vector128.Create(words[4 * r], words[(4 * r) + 1], words[(4 * r) + 2], words[(4 * r) + 3]).AsByte();
-        }
-
-        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(words));
+        Vector128<byte> even = Vector128.Create<byte>(key[..16]);
+        Vector128<byte> odd = Vector128.Create<byte>(key.Slice(16, 16));
+        _round[0] = even;
+        _round[1] = odd;
+        Expand256Pair(ref even, ref odd, 0x01);
+        _round[2] = even;
+        _round[3] = odd;
+        Expand256Pair(ref even, ref odd, 0x02);
+        _round[4] = even;
+        _round[5] = odd;
+        Expand256Pair(ref even, ref odd, 0x04);
+        _round[6] = even;
+        _round[7] = odd;
+        Expand256Pair(ref even, ref odd, 0x08);
+        _round[8] = even;
+        _round[9] = odd;
+        Expand256Pair(ref even, ref odd, 0x10);
+        _round[10] = even;
+        _round[11] = odd;
+        Expand256Pair(ref even, ref odd, 0x20);
+        _round[12] = even;
+        _round[13] = odd;
+        even = ExpandStep(even, X86Aes.KeygenAssist(odd, 0x40));
+        _round[14] = even;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint SubWord(uint word) =>
-        ArmAes.Encrypt(Vector128.Create(word).AsByte(), Vector128<byte>.Zero).AsUInt32().GetElement(0);
+    private static void Expand256Pair(ref Vector128<byte> even, ref Vector128<byte> odd, [ConstantExpected] byte rcon)
+    {
+        even = ExpandStep(even, X86Aes.KeygenAssist(odd, rcon));
+        Vector128<byte> assist = X86Aes.KeygenAssist(even, 0x00);
+        Vector128<byte> word = X86Sse2.Shuffle(assist.AsInt32(), 0xAA).AsByte();
+        odd = XorExpand(odd, word);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<byte> ExpandStep(Vector128<byte> key, Vector128<byte> assist)
+    private static Vector128<byte> XorExpand(Vector128<byte> key, Vector128<byte> word)
     {
-        Vector128<byte> word = X86Sse2.Shuffle(assist.AsInt32(), 0xFF).AsByte();
         key = X86Sse2.Xor(key, X86Sse2.ShiftLeftLogical128BitLane(key, 4));
         key = X86Sse2.Xor(key, X86Sse2.ShiftLeftLogical128BitLane(key, 4));
         key = X86Sse2.Xor(key, X86Sse2.ShiftLeftLogical128BitLane(key, 4));
         return X86Sse2.Xor(key, word);
     }
+
+    /// <summary>
+    /// AES-128 or AES-256 round keys on the word schedule. SubWord comes from AESE with a zero round key on Arm: with the same word in all four
+    /// columns ShiftRows changes nothing, so the instruction leaves SubBytes of each byte, in constant time and without a table. On x86 the same
+    /// SubWord is taken from AESKEYGENASSIST so tests can run this schedule. The branch follows the word index, which is public. Header protection
+    /// calls this for a 16-byte key rather than carrying a second schedule. <paramref name="rounds"/> receives eleven keys for AES-128 and fifteen for
+    /// AES-256.
+    /// </summary>
+    internal static void WriteArmRoundKeys(ReadOnlySpan<byte> key, Span<Vector128<byte>> rounds)
+    {
+        if (!IsAesKey(key.Length))
+        {
+            throw new ArgumentException("AES round keys need a 16-byte or 32-byte key.", nameof(key));
+        }
+
+        int nk = key.Length >> 2;
+        int nr = nk == 4 ? 10 : 14;
+        if (rounds.Length < nr + 1)
+        {
+            throw new ArgumentException("The round-key span is shorter than the schedule.", nameof(rounds));
+        }
+
+        int wordCount = 4 * (nr + 1);
+        Span<uint> words = stackalloc uint[60];
+        for (int i = 0; i < nk; i++)
+        {
+            words[i] = BinaryPrimitives.ReadUInt32LittleEndian(key.Slice(4 * i, 4));
+        }
+
+        uint rcon = 1;
+        for (int i = nk; i < wordCount; i++)
+        {
+            uint t = words[i - 1];
+            int mod = i % nk;
+            if (mod == 0)
+            {
+                t = SubWord(uint.RotateRight(t, 8)) ^ rcon;
+                rcon = ((rcon << 1) ^ (((rcon >> 7) & 1) * 0x11b)) & 0xff;
+            }
+            else if (nk > 6 && mod == 4)
+            {
+                t = SubWord(t);
+            }
+
+            words[i] = words[i - nk] ^ t;
+        }
+
+        for (int r = 0; r <= nr; r++)
+        {
+            rounds[r] = Vector128.Create(words[4 * r], words[(4 * r) + 1], words[(4 * r) + 2], words[(4 * r) + 3]).AsByte();
+        }
+
+        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(words[..wordCount]));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint SubWord(uint word)
+    {
+        if (ArmAes.IsSupported)
+        {
+            return ArmAes.Encrypt(Vector128.Create(word).AsByte(), Vector128<byte>.Zero).AsUInt32().GetElement(0);
+        }
+
+        // Element 3 of AESKEYGENASSIST is RotWord(SubWord(high dword)) xor rcon. rcon is 0, and the high dword is word, so rotating back is SubWord.
+        Vector128<byte> assist = X86Aes.KeygenAssist(Vector128.Create(word).AsByte(), 0);
+        return uint.RotateLeft(assist.AsUInt32().GetElement(3), 8);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> ExpandStep(Vector128<byte> key, Vector128<byte> assist) =>
+        XorExpand(key, X86Sse2.Shuffle(assist.AsInt32(), 0xFF).AsByte());
 }
