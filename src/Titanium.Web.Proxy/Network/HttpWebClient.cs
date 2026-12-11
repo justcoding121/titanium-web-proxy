@@ -235,6 +235,7 @@ public class HttpWebClient
     internal void SetConnection(TcpServerConnection serverConnection)
     {
         serverConnection.LastAccess = DateTime.UtcNow;
+        serverConnection.LastAccessTick64 = Environment.TickCount64;
         connection = serverConnection;
         // Overwrite any previously bound multiplexed (e.g. QUIC) metadata so TCP fallback is accurate.
         BindUpstreamConnection(serverConnection);

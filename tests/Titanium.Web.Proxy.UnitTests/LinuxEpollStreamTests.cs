@@ -128,16 +128,23 @@ public sealed class LinuxEpollStreamTests
         var (client, server) = Pair();
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
-        if (LinuxIoUringEngine.IsSelected)
+        if (!LinuxIoUringProbe.IsEnvDisabled() && LinuxIoUringProbe.TryProbeTcp())
         {
             Assert.IsInstanceOfType<LinuxIoUringStream>(stream);
         }
-        else
+        else if (LinuxEpollEngine.IsEnabled)
         {
             Assert.IsInstanceOfType<LinuxEpollStream>(stream);
         }
+        else
+        {
+            Assert.IsInstanceOfType<NetworkStream>(stream);
+        }
 
-        Assert.IsInstanceOfType<ISyscallTransport>(stream);
+        if (stream is not NetworkStream)
+        {
+            Assert.IsInstanceOfType<ISyscallTransport>(stream);
+        }
     }
 
     [TestMethod]
@@ -303,7 +310,7 @@ public sealed class LinuxEpollStreamTests
         await WarmAsync();
         int before = StableFdCount();
         var (client, server) = Pair();
-        var stream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        var stream = EpollOf(client);
         Task<int> pending = stream.ReadAsync(new byte[32]).AsTask();
         await Task.Delay(40);
         stream.Dispose();
@@ -322,7 +329,7 @@ public sealed class LinuxEpollStreamTests
         await WarmAsync();
         int before = StableFdCount();
         var (client, server) = Pair();
-        var stream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
+        var stream = EpollOf(client);
         Task<int> pending = stream.ReadAsync(new byte[32]).AsTask();
         await Task.Delay(40);
         await stream.DisposeAsync();
@@ -339,8 +346,8 @@ public sealed class LinuxEpollStreamTests
     {
         RequireLinux();
         var (client, server) = Pair();
-        using var clientStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
-        using var serverStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(server, ownsSocket: true);
+        using var clientStream = EpollOf(client);
+        using var serverStream = EpollOf(server);
         byte[] payload = [7, 8, 9, 10];
         clientStream.Write(payload);
         byte[] got = new byte[payload.Length];
@@ -367,8 +374,8 @@ public sealed class LinuxEpollStreamTests
         (Socket clientSocket, Socket serverSocket) = Pair();
         clientSocket.SendBufferSize = 1024;
         serverSocket.ReceiveBufferSize = 1024;
-        using var client = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(clientSocket, ownsSocket: true);
-        using var server = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(serverSocket, ownsSocket: true);
+        using var client = EpollOf(clientSocket);
+        using var server = EpollOf(serverSocket);
         byte[] payload = new byte[256 * 1024];
         payload[1] = 3;
         Task write = Task.Run(() => client.Write(payload));
@@ -508,11 +515,73 @@ public sealed class LinuxEpollStreamTests
         Assert.Throws<IOException>(() => fallen.Read(new byte[1], 0, 1));
     }
 
+    [TestMethod]
+    public void ReactorCount_ScalesWithCoresAndStaysInRange()
+    {
+        int expected = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+        Assert.AreEqual(expected, LinuxEpollEngine.ReactorCount);
+        Assert.IsTrue(LinuxEpollEngine.ReactorCount is >= 2 and <= 6);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task ShortReadDoesNotStallTheNextPayload()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        await pair.Server.WriteAsync(new byte[] { 1, 2, 3 });
+        byte[] wide = new byte[64];
+        int first = await pair.Client.ReadAsync(wide);
+        Assert.AreEqual(3, first);
+        await pair.Server.WriteAsync(new byte[] { 4, 5 });
+        int second = await pair.Client.ReadAsync(wide.AsMemory(0, 8));
+        Assert.AreEqual(2, second);
+        Assert.AreEqual(4, wide[0]);
+        Assert.AreEqual(5, wide[1]);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task FullBufferReadDoesNotStrandTheTail()
+    {
+        RequireLinux();
+        await using var pair = await OpenAsync();
+        byte[] payload = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        await pair.Server.WriteAsync(payload);
+        await Task.Delay(30);
+        byte[] head = new byte[4];
+        Assert.AreEqual(4, await pair.Client.ReadAsync(head));
+        byte[] tail = new byte[4];
+        Task<int> pending = pair.Client.ReadAsync(tail).AsTask();
+        Task finished = await Task.WhenAny(pending, Task.Delay(2000));
+        Assert.AreSame(pending, finished, "a full recv must leave the unread tail readable");
+        Assert.AreEqual(4, await pending);
+        CollectionAssert.AreEqual(new byte[] { 5, 6, 7, 8 }, tail);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task RapidPeerCloseReturnsEof()
+    {
+        RequireLinux();
+        for (int i = 0; i < 20; i++)
+        {
+            var (client, server) = Pair();
+            await using var stream = EpollOf(client);
+            server.Dispose();
+            Assert.AreEqual(0, await stream.ReadAsync(new byte[16]));
+        }
+    }
+
+    private static LinuxEpollStream EpollOf(Socket socket) =>
+        (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(
+            socket, ownsSocket: true, Titanium.Web.Proxy.LinuxTransportMode.Epoll);
+
     private static async Task<Connected> OpenAsync()
     {
         var (client, server) = Pair();
-        var clientStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
-        var serverStream = (LinuxEpollStream)TcpTransportFactory.CreateTcpTransport(server, ownsSocket: true);
+        var clientStream = EpollOf(client);
+        var serverStream = EpollOf(server);
         await Task.Yield();
         return new Connected(clientStream, serverStream, server);
     }

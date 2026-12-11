@@ -91,7 +91,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
-    [Timeout(60000)]
+    [Timeout(180000)]
     public void Factory_FallsBackWhenSeccompIsSimulated()
     {
         if (!OperatingSystem.IsLinux())
@@ -102,6 +102,8 @@ public sealed class LinuxIoUringTests
 
         AssertChild(LinuxIoUringNative.Eperm);
         AssertChild(LinuxIoUringNative.Enosys);
+        AssertChild(LinuxIoUringNative.Einval);
+        AssertChild(LinuxIoUringNative.Enomem);
     }
 
     [TestMethod]
@@ -114,7 +116,7 @@ public sealed class LinuxIoUringTests
         }
 
         string? raw = Environment.GetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE");
-        if (raw != "1" && raw != "38")
+        if (raw != "1" && raw != "38" && raw != "22" && raw != "12")
         {
             Assert.Inconclusive("Started by Factory_FallsBackWhenSeccompIsSimulated.");
             return;
