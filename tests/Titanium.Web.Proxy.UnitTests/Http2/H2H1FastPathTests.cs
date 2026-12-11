@@ -486,6 +486,45 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task BodilessRunner_ParksTheOriginReadThenCompletes()
+    {
+        var pause = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var origin = new ScriptedOrigin { KeepOpen = true, PauseAfterRequest = pause.Task };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var task = harness.Try(GetBlock(), 1, true);
+        Assert.IsNotNull(task);
+        await Task.Delay(50);
+        pause.TrySetResult();
+        await task!;
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, harness.State.BodilessActive);
+    }
+
+    [TestMethod]
+    public async Task BodilessRunner_HandsChunkedResponsesToTheSlowPath()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        await DrainFast(harness, 1);
+        Assert.AreEqual(0, harness.State.BodilessActive);
+    }
+
+    [TestMethod]
+    public async Task BodilessRunner_RetriesWhenTheOriginDropsTheResponse()
+    {
+        await using var origin = new ScriptedOrigin { DropNextResponse = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        await DrainFast(harness, 1);
+        Assert.AreEqual(0, harness.State.BodilessActive);
+    }
+
+    [TestMethod]
     public async Task ResponseWaitsUntilTheConnectionPrefaceIsRelayed()
     {
         await using var origin = new ScriptedOrigin();
@@ -809,6 +848,12 @@ public class H2H1FastPathTests
 
         public bool KeepOpen { get; set; }
 
+        /// <summary>Held after the request arrives so the runner's read parks instead of completing inline.</summary>
+        public Task? PauseAfterRequest { get; set; }
+
+        /// <summary>Closes the accepted socket before a response is written, once.</summary>
+        public bool DropNextResponse { get; set; }
+
         public void Start()
         {
             _listener.Start();
@@ -853,6 +898,14 @@ public class H2H1FastPathTests
 
                         if (got < 0)
                             break;
+                        if (PauseAfterRequest != null)
+                            await PauseAfterRequest.WaitAsync(token);
+                        if (DropNextResponse)
+                        {
+                            DropNextResponse = false;
+                            break;
+                        }
+
                         if (_responses.TryDequeue(out var response))
                             await stream.WriteAsync(response, token);
                         if (!KeepOpen)
