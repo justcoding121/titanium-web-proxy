@@ -622,6 +622,37 @@ internal sealed partial class QuicConnectionCore : IDisposable
         EmitPendingMaxStreams();
     }
 
+    private bool TryAppendPendingMaxStreams(ref StageCursor cursor)
+    {
+        Span<byte> frame = stackalloc byte[16];
+        while (_flow.TryPeekMaxStreams(out bool unidirectional, out ulong limit))
+        {
+            var maxStreams = new QuicFrame
+            {
+                Kind = QuicFrameKind.MaxStreams,
+                Unidirectional = unidirectional,
+                Limit = limit,
+            };
+            int count = QuicFrameWriter.Write(in maxStreams, default, frame);
+            int room = cursor.FrameRoom - cursor.PacketAt;
+            if (count <= 0 || count > room)
+            {
+                return false;
+            }
+
+            frame[..count].CopyTo(cursor.Frame.AsSpan(cursor.PacketAt));
+            cursor.PacketAt += count;
+            if (cursor.PacketAt > cursor.Dirty)
+            {
+                cursor.Dirty = cursor.PacketAt;
+            }
+
+            CommitMaxStreams(unidirectional, limit);
+        }
+
+        return true;
+    }
+
     private void EmitPendingMaxStreams()
     {
         if (_applicationSend is null || IsClosed)
@@ -3056,9 +3087,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _flow.ClearFinish(outgoing.StreamId);
             _flow.NoteLocalSendClosed(outgoing.StreamId);
-            // Queued, not sealed: the byte-window updates and the stream-count update ride the packets this call
-            // is still filling, or the one it stages for them at the end.
-            EmitPendingMaxStreams();
+            // A MAX_STREAMS that this close released rides the packet already holding STREAM(FIN) when it fits.
+            // Otherwise it stays queued for the next packet instead of forcing a second datagram every time.
+            if (!TryAppendPendingMaxStreams(ref cursor))
+            {
+                EmitPendingMaxStreams();
+            }
         }
 
         at += chunk;

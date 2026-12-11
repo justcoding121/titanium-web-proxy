@@ -63,28 +63,29 @@ public sealed class QuicMaxStreamsTests
         Assert.AreEqual(16, OpenUntilBlocked(client, unidirectional: false));
         Assert.AreEqual(0, OpenUntilBlocked(client, unidirectional: false));
 
-        RetireBidirectional(client, server, streamId: 0, expect: 17);
+        // Limit 16 batches until a quarter of the window (4) retires. The first three closes stay
+        // silent; the fourth advertises 20, and the client can open past the initial window.
+        RetireBidirectional(client, server, streamId: 0, expect: null);
+        RetireBidirectional(client, server, streamId: 4, expect: null);
+        RetireBidirectional(client, server, streamId: 8, expect: null);
+        Assert.AreEqual(0, server.MaxStreamsBidiFramesSent);
+        Assert.AreEqual(16UL, client.PeerBidirectionalStreamLimit);
+
+        RetireBidirectional(client, server, streamId: 12, expect: 20);
         Assert.AreEqual(1, server.MaxStreamsBidiFramesSent);
-        Assert.AreEqual(17UL, server.LastMaxStreamsBidiSent);
-        Assert.AreEqual(17UL, client.PeerBidirectionalStreamLimit);
+        Assert.AreEqual(20UL, server.LastMaxStreamsBidiSent);
+        Assert.AreEqual(20UL, client.PeerBidirectionalStreamLimit);
         Assert.IsTrue(client.TryAllocateLocal(unidirectional: false, out ulong pastTheInitial));
         Assert.AreEqual(64UL, pastTheInitial);
-
-        RetireBidirectional(client, server, streamId: 4, expect: 18);
-        Assert.AreEqual(2, server.MaxStreamsBidiFramesSent);
-        Assert.AreEqual(18UL, server.LastMaxStreamsBidiSent);
-        Assert.IsTrue(server.LastMaxStreamsBidiSent > 17UL);
-        Assert.AreEqual(18UL, client.PeerBidirectionalStreamLimit);
         Assert.IsFalse(server.IsClosed);
         Assert.IsFalse(client.IsClosed);
 
-        RetireUnidirectional(client, server);
+        RetireUnidirectional(client, server, count: 4, expect: 20);
         Assert.AreEqual(1, server.MaxStreamsUniFramesSent);
-        Assert.AreEqual(17UL, server.LastMaxStreamsUniSent);
-        Assert.IsTrue(server.LastMaxStreamsUniSent > 16UL);
-        Assert.AreEqual(17UL, client.PeerUnidirectionalStreamLimit);
-        Assert.AreEqual(18UL, server.LastMaxStreamsBidiSent);
-        Assert.AreEqual(2, server.MaxStreamsBidiFramesSent);
+        Assert.AreEqual(20UL, server.LastMaxStreamsUniSent);
+        Assert.AreEqual(20UL, client.PeerUnidirectionalStreamLimit);
+        Assert.AreEqual(20UL, server.LastMaxStreamsBidiSent);
+        Assert.AreEqual(1, server.MaxStreamsBidiFramesSent);
     }
 
     [TestMethod]
@@ -296,19 +297,27 @@ public sealed class QuicMaxStreamsTests
         await Assert.ThrowsAsync<OperationCanceledException>(
             async () => await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, dead.Token));
 
-        // Releasing client-side credit is the peer's job: it retires the peer-initiated stream and sends MAX_STREAMS. Finish one
-        // held stream so the server can retire it, and the next open goes through — proving the cancelled wait did not wedge
+        // A limit of 16 returns credit after a quarter of the window retires. Finish four held streams so the
+        // server advertises the next batch, and the next open goes through — proving the cancelled wait did not wedge
         // the credit path.
+        const int batch = 4;
         Task serverTask = Task.Run(async () =>
         {
-            ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
-            _ = await ReadUntilEndAsync(inbound, cancel.Token);
-            await inbound.CompleteWritesAsync(cancel.Token);
-            await inbound.DisposeAsync();
+            for (int i = 0; i < batch; i++)
+            {
+                ManagedQuicStream inbound = await server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+                _ = await ReadUntilEndAsync(inbound, cancel.Token);
+                await inbound.CompleteWritesAsync(cancel.Token);
+                await inbound.DisposeAsync();
+            }
         }, cancel.Token);
 
-        await held[0].WriteAsync(Encoding.UTF8.GetBytes("req"), cancel.Token);
-        await held[0].CompleteWritesAsync(cancel.Token);
+        for (int i = 0; i < batch; i++)
+        {
+            await held[i].WriteAsync(Encoding.UTF8.GetBytes("req"), cancel.Token);
+            await held[i].CompleteWritesAsync(cancel.Token);
+        }
+
         await serverTask.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
 
         ManagedQuicStream next = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -317,21 +326,36 @@ public sealed class QuicMaxStreamsTests
         await cancel.CancelAsync();
     }
 
-    private static void RetireBidirectional(QuicConnectionCore client, QuicConnectionCore server, ulong streamId, ulong expect)
+    private static void RetireBidirectional(QuicConnectionCore client, QuicConnectionCore server, ulong streamId, ulong? expect)
     {
         Assert.AreEqual(1, client.SendStream(streamId, [0x01]));
         client.FinishStream(streamId);
         Assert.IsTrue(PumpUntil(client, server, () => server.IsStreamReadClosed(streamId, 1)));
+        ulong before = server.LastMaxStreamsBidiSent;
         server.FinishStream(streamId);
-        Assert.IsTrue(PumpUntil(client, server, () => client.PeerBidirectionalStreamLimit >= expect && server.LastMaxStreamsBidiSent >= expect));
+        if (expect is ulong limit)
+        {
+            Assert.IsTrue(PumpUntil(client, server, () => client.PeerBidirectionalStreamLimit >= limit && server.LastMaxStreamsBidiSent >= limit));
+            return;
+        }
+
+        Assert.IsTrue(PumpUntil(client, server, () => client.IsStreamReadClosed(streamId, 0)));
+        Assert.AreEqual(before, server.LastMaxStreamsBidiSent);
     }
 
-    private static void RetireUnidirectional(QuicConnectionCore client, QuicConnectionCore server)
+    private static void RetireUnidirectional(QuicConnectionCore client, QuicConnectionCore server, int count, ulong expect)
     {
-        Assert.IsTrue(client.TryAllocateLocal(unidirectional: true, out ulong id));
-        Assert.AreEqual(1, client.SendStream(id, [0x02]));
-        client.FinishStream(id);
-        Assert.IsTrue(PumpUntil(client, server, () => server.LastMaxStreamsUniSent >= 17UL && client.PeerUnidirectionalStreamLimit >= 17UL));
+        ulong last = 0;
+        for (int i = 0; i < count; i++)
+        {
+            Assert.IsTrue(client.TryAllocateLocal(unidirectional: true, out ulong id));
+            last = id;
+            Assert.AreEqual(1, client.SendStream(id, [0x02]));
+            client.FinishStream(id);
+        }
+
+        Assert.IsTrue(PumpUntil(client, server, () => server.LastMaxStreamsUniSent >= expect && client.PeerUnidirectionalStreamLimit >= expect),
+            "uni stream {0} did not raise the limit to {1}", last, expect);
     }
 
     private static int OpenUntilBlocked(QuicConnectionCore core, bool unidirectional)

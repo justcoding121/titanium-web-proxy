@@ -834,6 +834,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return false;
     }
 
+    /// <summary>
+    /// A stream delivery below the burst cap keeps the acknowledgement on the response packet.
+    /// A PING, or eight ack-eliciting packets with no reply, still flushes a standalone acknowledgement.
+    /// </summary>
+    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck)
+        => streamsWaiting && awaitingAck < 8;
+
     private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
     {
         leave = false;
@@ -861,6 +868,17 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         held = false;
         queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
         NoteBulkProgress(queue, taken);
+        // A packet that opened a stream leaves the acknowledgement queued. The response STREAM frame is
+        // packed into the same datagram. A standalone acknowledgement is forced when eight ack-eliciting
+        // packets have arrived with no reply, or when this batch did not deliver a stream (a PING). The
+        // max_ack_delay timer still fires when neither a reply nor that burst arrives.
+        bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
+        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked))
+        {
+            DeliverPending(queue);
+            return;
+        }
+
         if (FlushDrain(queue, batch, taken))
         {
             leave = true;
@@ -1020,6 +1038,9 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
+        // Concurrent response streams share one actor turn, the same way a client packs several requests.
+        // A single response still sends on the writer that produced it.
+        session.EnableCoalescedWrites();
         return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
 

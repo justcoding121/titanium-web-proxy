@@ -322,7 +322,22 @@ internal sealed class ChildProcessStack : IAsyncDisposable
                 env[key] = value;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            // Proven macOS socket defaults. Applied only when the operator has not already set them,
+            // and only for children, so Linux and Windows runs keep their runtime defaults.
+            SetChildDefault(env, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
+            SetChildDefault(env, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
+            SetChildDefault(env, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+        }
+
         return env;
+    }
+
+    private static void SetChildDefault(Dictionary<string, string> env, string name, string value)
+    {
+        if (!env.ContainsKey(name) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+            env[name] = value;
     }
 
     private static int? TryParseUrlPort(Dictionary<string, string> map, string key)

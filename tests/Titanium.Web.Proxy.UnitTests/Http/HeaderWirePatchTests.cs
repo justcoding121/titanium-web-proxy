@@ -743,6 +743,38 @@ namespace Titanium.Web.Proxy.UnitTests
         }
 
         [TestMethod]
+        public void SplicedResponse_ReplacesPrewrittenStatusLine()
+        {
+            var response = new Response
+            {
+                HttpVersion = HttpHeader.Version11,
+                StatusCode = 200,
+                StatusDescription = "OK",
+            };
+            response.Headers.AddHeader("X-A", "1");
+            response.AppendRawHeader("HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n"u8);
+            response.Headers.ArmMitmRelayBaseline();
+            response.Headers.SetOrAddHeaderValue("X-A", "2");
+
+            var builder = HeaderBuilder.Rent();
+            try
+            {
+                builder.WriteResponseLine(HttpHeader.Version11, 200, "OK");
+                Assert.IsTrue(response.TryAppendSplicedHeaders(builder, out var includedBody));
+                Assert.IsFalse(includedBody);
+                var text = builder.GetString(Encoding.ASCII);
+                var first = text.IndexOf("HTTP/1.1 200 OK", StringComparison.Ordinal);
+                Assert.IsTrue(first >= 0, text);
+                Assert.AreEqual(-1, text.IndexOf("HTTP/1.1 200 OK", first + 1, StringComparison.Ordinal), text);
+                StringAssert.Contains(text, "X-A: 2");
+            }
+            finally
+            {
+                HeaderBuilder.Return(builder);
+            }
+        }
+
+        [TestMethod]
         public void RemainingEdges_DuplicateAddDecodeResetAndGrow()
         {
             var headers = new HeaderCollection();

@@ -288,22 +288,7 @@ internal static partial class Http3RequestStream
                     // 5. Leave the inbound Http3QuicStream readable. BeforeRequest runs on headers only
                     // (matching HTTP/1.1 / HTTP/2). GetRequestBody() buffers remaining DATA; otherwise
                     // the origin bridge streams DATA frames as they arrive.
-                    sessionArgs.Http3BufferedBodyReader = async ct =>
-                    {
-                        var bytes = await BufferRequestBodyAsync(
-                            stream, sessionArgs.HttpClient.Request, server, sessionArgs, ct);
-                        streamState.RequestClosed = true;
-                        sessionArgs.Http3BufferedBodyReader = null;
-                        sessionArgs.Http3RequestBodyPump = null;
-                        return bytes;
-                    };
-                    sessionArgs.Http3RequestBodyPump = async (writeData, ct) =>
-                    {
-                        sessionArgs.Http3BufferedBodyReader = null;
-                        sessionArgs.Http3RequestBodyPump = null;
-                        await StreamRequestBodyToWriteAsync(stream, writeData, server, sessionArgs, ct);
-                        streamState.RequestClosed = true;
-                    };
+                    InstallRequestBodyPumps(sessionArgs, stream, streamState, server);
                 }
 
                 // Proxy Basic / scheme auth. HTTP/3 407 has no Proxy-Connection header.
@@ -566,29 +551,11 @@ internal static partial class Http3RequestStream
 
                     // Stream unread client DATA to the origin when the body was not buffered
                     // during BeforeRequest. Bodiless fast path already drained FIN above.
-                    Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody = null;
-                    if (!sessionArgs.HttpClient.Request.IsBodyRead
-                        && !sessionArgs.HttpClient.Request.IsBodyReceived)
-                    {
-                        copyRequestBody = async (originStream, ct) =>
-                        {
-                            sessionArgs.Http3BufferedBodyReader = null;
-                            sessionArgs.Http3RequestBodyPump = null;
-                            await StreamRequestBodyToOriginAsync(
-                                stream, originStream, server, sessionArgs, ct);
-                            streamState.RequestClosed = true;
-                        };
-                    }
-
-                    // 7. Forward to origin using the appropriate protocol bridge (H3→H3, H3→H2, or H3→H1.1).
-                    // Passthrough lite: when no session interception and RFC 8441 is off, skip 1xx relay so
-                    // Http2OriginConnection.SendAsync does not allocate InterimChannel (same as H1→H2 lite).
-                    Func<Response, CancellationToken, Task>? onInterimResponse = null;
-                    if (server.NeedsHttpInterception(endPoint) || server.EnableRfc8441)
-                    {
-                        onInterimResponse = (interim, ct) =>
-                            SendInterimResponseAsync(stream, interim, qpackContext, ct);
-                    }
+                    // Closures live in the helper so a bodiless fast GET does not allocate them.
+                    BindColdForwardCallbacks(
+                        sessionArgs, stream, streamState, server, endPoint, qpackContext,
+                        out Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody,
+                        out Func<Response, CancellationToken, Task>? onInterimResponse);
 
                     await Http3OriginBridge.ForwardAsync(sessionArgs, server, logger, cancellationToken,
                         onInterimResponse: onInterimResponse,
@@ -736,6 +703,61 @@ internal static partial class Http3RequestStream
             endPoint, method, authority, normalizedPath, isHttps, regularHeaders, requestBody,
             server, logger, cancellationToken, qpackContext, clientConnection, authArgs,
             stream, onSessionCreated);
+    }
+
+    private static void InstallRequestBodyPumps(
+        SessionEventArgs sessionArgs,
+        Http3QuicStream stream,
+        Http3StreamState streamState,
+        ProxyServer server)
+    {
+        sessionArgs.Http3BufferedBodyReader = async ct =>
+        {
+            var bytes = await BufferRequestBodyAsync(
+                stream, sessionArgs.HttpClient.Request, server, sessionArgs, ct);
+            streamState.RequestClosed = true;
+            sessionArgs.Http3BufferedBodyReader = null;
+            sessionArgs.Http3RequestBodyPump = null;
+            return bytes;
+        };
+        sessionArgs.Http3RequestBodyPump = async (writeData, ct) =>
+        {
+            sessionArgs.Http3BufferedBodyReader = null;
+            sessionArgs.Http3RequestBodyPump = null;
+            await StreamRequestBodyToWriteAsync(stream, writeData, server, sessionArgs, ct);
+            streamState.RequestClosed = true;
+        };
+    }
+
+    private static void BindColdForwardCallbacks(
+        SessionEventArgs sessionArgs,
+        Http3QuicStream stream,
+        Http3StreamState streamState,
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        QpackContext? qpackContext,
+        out Func<Http3QuicStream, CancellationToken, Task>? copyRequestBody,
+        out Func<Response, CancellationToken, Task>? onInterimResponse)
+    {
+        copyRequestBody = null;
+        if (!sessionArgs.HttpClient.Request.IsBodyRead
+            && !sessionArgs.HttpClient.Request.IsBodyReceived)
+        {
+            copyRequestBody = async (originStream, ct) =>
+            {
+                sessionArgs.Http3BufferedBodyReader = null;
+                sessionArgs.Http3RequestBodyPump = null;
+                await StreamRequestBodyToOriginAsync(stream, originStream, server, sessionArgs, ct);
+                streamState.RequestClosed = true;
+            };
+        }
+
+        onInterimResponse = null;
+        if (server.NeedsHttpInterception(endPoint) || server.EnableRfc8441)
+        {
+            onInterimResponse = (interim, ct) =>
+                SendInterimResponseAsync(stream, interim, qpackContext, ct);
+        }
     }
 
     /// <summary>

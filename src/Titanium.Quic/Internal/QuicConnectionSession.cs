@@ -50,6 +50,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private readonly CancellationTokenRegistration _peerStopRegistration;
 
+    private CancellationToken _peerStickyToken;
+
+    private CancellationTokenRegistration _peerStickyReg;
+
+    private int _peerStickyAdopts;
+
     private TaskCompletionSource<ulong>? _peerFallback;
 
     private bool _peerArmedStop;
@@ -213,8 +219,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal int QueuedFlushes { get; private set; }
 
+    /// <summary>Packs concurrent bidirectional writes into one actor turn.</summary>
+    internal void EnableCoalescedWrites() => Volatile.Write(ref _coalesceWrites, 1);
+
     /// <summary>Test hook. Turns on multiplexed write coalescing without starting the receive loop.</summary>
-    internal void EnableCoalesceForTest() => Volatile.Write(ref _coalesceWrites, 1);
+    internal void EnableCoalesceForTest() => EnableCoalescedWrites();
 
     /// <summary>Test hook. Runs <paramref name="action"/> while this session holds the send gate.</summary>
     internal void RunWithGate(Action action)
@@ -712,6 +721,17 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     /// <summary>Ends the hold that <see cref="Handle"/> started. The packets taken since the last acknowledgement are acknowledged once.</summary>
+    internal int ApplicationUnacked
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _disposed ? 0 : _core.ApplicationUnacked;
+            }
+        }
+    }
+
     internal void ReleaseAcknowledgement()
     {
         lock (_gate)
@@ -2272,8 +2292,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// <summary>Copies bytes that arrived before the stream object existed. The connection gate is not held with the stream list.</summary>
     internal void PullExistingInbound(ManagedQuicStream stream)
     {
-        var one = new List<ManagedQuicStream>(1) { stream };
-        DispatchInbound(one);
+        lock (_dispatchLock)
+        {
+            stream.Notify();
+        }
     }
 
     // A stream that is disposed, or whose connection is gone, has no reader left to wake. Leaving it in the list made
@@ -2848,6 +2870,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             wakes[i].Wake();
         }
 
+        _peerStickyReg.Dispose();
         _stop.Cancel();
         _peerStopRegistration.Dispose();
         DisposeTransport();
@@ -3394,14 +3417,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// <summary>
     /// Waits until the peer opens a stream. Returns streams in the order their first frame arrived,
     /// bidirectional and unidirectional together. Does not allocate a stream the peer has not opened.
-    /// The steady state (no caller token, or the connection token) reuses one
-    /// <see cref="PeerStreamWait"/>. A different caller token, or a second waiter, uses the allocating
-    /// fallback. A second waiter while one is already parked is still rejected.
+    /// The steady state reuses one <see cref="PeerStreamWait"/> and, for a repeated caller token, one
+    /// registration. A second waiter while one is already parked is still rejected.
     /// </summary>
     internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        TaskCompletionSource<ulong>? fallback = null;
         lock (_gate)
         {
             if (_disposed || _core.IsClosed)
@@ -3420,17 +3441,80 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
 
             bool connectionToken = cancellationToken.CanBeCanceled && cancellationToken.Equals(_stop.Token);
-            if (!cancellationToken.CanBeCanceled || connectionToken)
+            if (!cancellationToken.CanBeCanceled || connectionToken || _peerStickyToken.Equals(cancellationToken))
             {
                 _peerArmedStop = connectionToken;
                 return _peerWait.Arm();
             }
-
-            fallback = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _peerFallback = fallback;
         }
 
-        return WaitPeerCancelledAsync(fallback, cancellationToken);
+        return AdoptStickyPeerWait(cancellationToken);
+    }
+
+    /// <summary>How many times a new caller token took the reusable accept registration.</summary>
+    internal int PeerStickyAdopts => _peerStickyAdopts;
+
+    /// <summary>Completes the parked accept. Tests use this to start a second wait on the same token.</summary>
+    internal bool CompletePeerAcceptForTest(ulong id)
+    {
+        lock (_gate)
+        {
+            if (!_peerWait.TryComplete(id))
+            {
+                return false;
+            }
+
+            _peerArmedStop = false;
+            return true;
+        }
+    }
+
+    private ValueTask<ulong> AdoptStickyPeerWait(CancellationToken cancellationToken)
+    {
+        CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(
+            static state => ((QuicConnectionSession)state!).OnStickyPeerCancel(), this);
+        lock (_gate)
+        {
+            if (_disposed || _core.IsClosed)
+            {
+                registration.Dispose();
+                throw PeerClosed();
+            }
+
+            if (_pendingPeer.Count > 0)
+            {
+                registration.Dispose();
+                return new ValueTask<ulong>(_pendingPeer.Dequeue());
+            }
+
+            if (_peerWait.IsArmed || _peerFallback is not null)
+            {
+                registration.Dispose();
+                throw new InvalidOperationException("A peer stream is already being accepted.");
+            }
+
+            CancellationTokenRegistration previous = _peerStickyReg;
+            _peerStickyReg = registration;
+            _peerStickyToken = cancellationToken;
+            _peerStickyAdopts++;
+            _peerArmedStop = false;
+            ValueTask<ulong> wait = _peerWait.Arm();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                _peerWait.TryCancel(cancellationToken);
+            }
+
+            previous.Dispose();
+            return wait;
+        }
+    }
+
+    private void OnStickyPeerCancel()
+    {
+        lock (_gate)
+        {
+            _peerWait.TryCancel(_peerStickyToken);
+        }
     }
 
     private async ValueTask<ulong> WaitPeerCancelledAsync(TaskCompletionSource<ulong> waiter, CancellationToken cancellationToken)

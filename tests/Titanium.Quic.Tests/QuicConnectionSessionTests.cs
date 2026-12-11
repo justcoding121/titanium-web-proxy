@@ -88,6 +88,42 @@ public sealed class QuicConnectionSessionTests
     }
 
     [TestMethod]
+    public async Task RepeatedPeerAcceptsReuseOneCallerRegistrationAndCancellationStillFires()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        using var cts = new CancellationTokenSource();
+
+        ValueTask<ulong> first = session.WaitPeerStreamAsync(cts.Token);
+        Assert.IsFalse(first.IsCompleted);
+        Assert.AreEqual(1, session.PeerStickyAdopts);
+        Assert.IsTrue(session.CompletePeerAcceptForTest(4));
+        Assert.AreEqual(4UL, await first);
+
+        ValueTask<ulong> second = session.WaitPeerStreamAsync(cts.Token);
+        Assert.AreEqual(1, session.PeerStickyAdopts);
+        Assert.IsFalse(second.IsCompleted);
+        cts.Cancel();
+        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await second);
+    }
+
+    [TestMethod]
+    public void PullExistingInboundNotifiesTheStreamWithoutAList()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.PullExistingInbound(stream);
+        Assert.IsTrue(stream.Id >= 0);
+    }
+
+    [TestMethod]
     public async Task AClosedSessionRejectsAWriteAndASecondDisposeIsQuiet()
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

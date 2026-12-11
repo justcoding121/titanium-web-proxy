@@ -11,8 +11,34 @@ namespace Titanium.Cli;
 
 internal static class Program
 {
+    internal static void ApplyMacSocketDefaults(bool macOS, Func<string, string?> read, Action<string, string> write)
+    {
+        if (!macOS)
+        {
+            return;
+        }
+
+        SetIfEmpty(read, write, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
+        SetIfEmpty(read, write, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
+        SetIfEmpty(read, write, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+    }
+
+    private static void SetIfEmpty(Func<string, string?> read, Action<string, string> write, string name, string value)
+    {
+        if (string.IsNullOrEmpty(read(name)))
+        {
+            write(name, value);
+        }
+    }
+
     public static async Task<int> Main(string[] args)
     {
+        // SocketAsyncEngine reads these from the environment the first time a socket engine
+        // is created. Set them before any network type loads. The thread-pool spin limit is
+        // read by the runtime at process start, so this export only reaches processes spawned
+        // after Main; the probe sets it on macOS children before they start.
+        ApplyMacSocketDefaults(OperatingSystem.IsMacOS(), Environment.GetEnvironmentVariable, Environment.SetEnvironmentVariable);
+
         args = PrivilegePrompt.TakeInternalArgs(args);
         PrivilegePrompt.TryAttachParentConsole();
 

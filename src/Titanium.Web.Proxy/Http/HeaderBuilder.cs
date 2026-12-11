@@ -219,6 +219,12 @@ internal class HeaderBuilder
         stream.Write(span);
     }
 
+    /// <summary>
+    ///     Drops bytes already staged in this builder. A spliced header block already contains its
+    ///     start line, so the caller-written status or request line must not stay in front of it.
+    /// </summary>
+    public void Clear() => stream.SetLength(0);
+
     /// <summary>Appends raw bytes (e.g. a tiny response body after the header block).</summary>
     public void WriteRaw(ReadOnlySpan<byte> data)
     {

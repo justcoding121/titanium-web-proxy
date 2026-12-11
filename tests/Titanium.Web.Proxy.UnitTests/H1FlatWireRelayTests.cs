@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -18,6 +19,7 @@ using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
@@ -1381,6 +1383,55 @@ public class H1FlatWireRelayTests
         head.CopyTo(raw, 0);
         body.CopyTo(raw, head.Length);
         return raw;
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public void OriginDialFault_ClassifiesTransportTlsAndRetryable()
+    {
+        Assert.IsTrue(H1FlatWireRelay.IsOriginDialFault(new IOException("Could not establish connection")));
+        Assert.IsTrue(H1FlatWireRelay.IsOriginDialFault(new SocketException((int)SocketError.ConnectionRefused)));
+        Assert.IsTrue(H1FlatWireRelay.IsOriginDialFault(new AuthenticationException("handshake failed")));
+        Assert.IsTrue(H1FlatWireRelay.IsOriginDialFault(new RetryableServerConnectionException("stale")));
+        Assert.IsFalse(H1FlatWireRelay.IsOriginDialFault(new InvalidOperationException("not a dial")));
+        Assert.IsFalse(H1FlatWireRelay.IsOriginDialFault(new OperationCanceledException()));
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ExplicitAndTransparent_OriginRefusedOrUnknownHost_Returns502WithExplanation()
+    {
+        var refused = RefusedPort();
+        using (var explicitProxy = StartExplicit())
+        {
+            var refusedResponse = await RoundTrip(
+                explicitProxy.Port,
+                $"GET http://127.0.0.1:{refused}/ HTTP/1.1\r\nHost: 127.0.0.1:{refused}\r\n\r\n");
+            Assert.AreEqual(502, refusedResponse.Status);
+            var refusedBody = Encoding.ASCII.GetString(refusedResponse.Body);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(refusedBody));
+            StringAssert.Contains(refusedBody, "Bad Gateway");
+
+            var dnsResponse = await RoundTrip(
+                explicitProxy.Port,
+                "GET http://no-such-host.invalid/ HTTP/1.1\r\nHost: no-such-host.invalid\r\n\r\n");
+            Assert.AreEqual(502, dnsResponse.Status);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(Encoding.ASCII.GetString(dnsResponse.Body)));
+        }
+
+        using var transparent = StartTransparent(refused);
+        var forwarded = await RoundTrip(transparent.Port, "GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(502, forwarded.Status);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(Encoding.ASCII.GetString(forwarded.Body)));
+    }
+
+    private static int RefusedPort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
     }
 
     private static StartedProxy StartTransparent(int originPort, bool intercept = false)

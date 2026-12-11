@@ -202,6 +202,12 @@ internal sealed class TitaniumCliHost : IDisposable
         or CliArmKind.PlusDiscoveryFile or CliArmKind.PlusMetricsScrape or CliArmKind.PlusCacheHit
         or CliArmKind.PlusCors or CliArmKind.PlusCircuit or CliArmKind.PlusRetry;
 
+    private static void SetCliDefault(ProcessStartInfo psi, string name, string value)
+    {
+        if (!psi.Environment.TryGetValue(name, out var existing) || string.IsNullOrEmpty(existing))
+            psi.Environment[name] = value;
+    }
+
     public static bool NeedsControlPlane(CliArmKind kind) => NeedsPlusDll(kind);
 
     public static bool NeedsJsonConfig(CliArmKind kind) => kind is
@@ -394,6 +400,12 @@ internal sealed class TitaniumCliHost : IDisposable
         }
         if (NeedsPlusDll(kind))
             psi.Environment["TITANIUM_PLUS_ALLOW_DEV_SECRET"] = "1";
+        if (OperatingSystem.IsMacOS())
+        {
+            SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
+            SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
+            SetCliDefault(psi, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+        }
 
         var process = Process.Start(psi)
                       ?? throw new InvalidOperationException("Failed to start titanium CLI.");
