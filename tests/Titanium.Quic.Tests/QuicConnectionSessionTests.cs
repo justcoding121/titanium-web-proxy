@@ -1,6 +1,7 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. These tests do not start the platform QUIC stack.
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -329,6 +330,36 @@ public sealed class QuicConnectionSessionTests
         int queued = session.QueuedFlushes;
         session.RunWithGate(() => session.ScheduleFlush());
         Assert.IsTrue(session.QueuedFlushes > queued, "a flush that already holds the gate must not re-enter");
+        session.Dispose();
+    }
+
+    [TestMethod]
+    public void StageScratchFallsBackWhenBusyAndAFreshStreamIsNotAtReadEnd()
+    {
+        using var core = new QuicConnectionCore();
+        MethodInfo rent = typeof(QuicConnectionCore).GetMethod(
+            "RentStageScratch", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        MethodInfo back = typeof(QuicConnectionCore).GetMethod(
+            "ReturnStageScratch", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object[] firstArgs = [128, false];
+        byte[] shared = (byte[])rent.Invoke(core, firstArgs)!;
+        object[] secondArgs = [128, false];
+        byte[] fallback = (byte[])rent.Invoke(core, secondArgs)!;
+        back.Invoke(core, [fallback, false, 4]);
+        back.Invoke(core, [shared, true, 0]);
+        object[] wideArgs = [64 * 1024, false];
+        byte[] grown = (byte[])rent.Invoke(core, wideArgs)!;
+        back.Invoke(core, [grown, wideArgs[1], 0]);
+
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        var session = new QuicConnectionSession(core, new FakeTransport(), local, remote, ownsTransport: false);
+        var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+        Assert.IsFalse(stream.IsAtReadEnd());
+        var connection = new ManagedQuicConnection(session);
+        Assert.AreEqual(0, connection.PooledStreamShells);
+        stream.Dispose();
+        Assert.AreEqual(1, connection.PooledStreamShells);
         session.Dispose();
     }
 

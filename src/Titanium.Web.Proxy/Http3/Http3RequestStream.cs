@@ -2030,7 +2030,7 @@ internal static partial class Http3RequestStream
         headerListCache ??= list;
     }
 
-    private static void MaterializeRentedQpack(H3H2FastForward fwd)
+    internal static void MaterializeRentedQpack(H3H2FastForward fwd)
     {
         if (!fwd.PreencodedQpackRented || fwd.PreencodedQpackHeaders == null)
             return;
@@ -2048,7 +2048,7 @@ internal static partial class Http3RequestStream
         fwd.PreencodedQpackRented = false;
     }
 
-    private static void ReturnRentedQpack(H3H2FastForward fwd)
+    internal static void ReturnRentedQpack(H3H2FastForward fwd)
     {
         if (!fwd.PreencodedQpackRented || fwd.PreencodedQpackHeaders == null)
             return;

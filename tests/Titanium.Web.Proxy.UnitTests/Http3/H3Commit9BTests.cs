@@ -1,8 +1,10 @@
 #pragma warning disable TWP001
+#pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Quic;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +16,7 @@ using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
 
@@ -98,6 +101,175 @@ public class H3Commit9BTests
             wideStream, headers, large, null, CancellationToken.None);
         Assert.AreEqual(1, wide.Writes);
         Assert.AreEqual(0, wide.Flushes);
+
+        var flushed = new CountingStream();
+        var flushedStream = new Http3QuicStream(flushed, requiresExplicitFlush: true);
+        await Http3RequestStream.SendPreencodedResponseAsync(
+            flushedStream, headers, large, null, CancellationToken.None);
+        Assert.AreEqual(1, flushed.Flushes);
+
+        var trailed = new CountingStream();
+        var trailedStream = new Http3QuicStream(trailed, requiresExplicitFlush: false);
+        await Http3RequestStream.SendPreencodedResponseAsync(
+            trailedStream, headers, body, null, CancellationToken.None, trailerQpack: headers);
+        Assert.IsTrue(trailed.Writes >= 2);
+
+        var streamed = new CountingStream();
+        var streamedStream = new Http3QuicStream(streamed, requiresExplicitFlush: false);
+        await Http3RequestStream.SendPreencodedResponseAsync(
+            streamedStream, headers, ReadOnlyMemory<byte>.Empty,
+            async (dest, token) => await dest.WriteAsync(body, token), CancellationToken.None);
+        Assert.IsTrue(streamed.Writes >= 1);
+
+        streamedStream.Abort(QuicAbortDirection.Read, 0);
+        streamedStream.CompleteWrites();
+        _ = await streamedStream.ReadAsync(new byte[1]);
+        await streamedStream.DisposeAsync();
+    }
+
+    [TestMethod]
+    public async Task HandleAsyncDecodesIntoTheFlatPathAndTheLoggedPath()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); }
+                catch (HttpListenerException) { return; }
+                catch (ObjectDisposedException) { return; }
+                var payload = Encoding.UTF8.GetBytes("hello-flat");
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "text/plain";
+                ctx.Response.ContentLength64 = payload.Length;
+                await ctx.Response.OutputStream.WriteAsync(payload);
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+            {
+                ForwardCleartext = true,
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+            };
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var auth = new BeforeQuicAuthenticateEventArgs(
+                proxy, new CancellationTokenSource(), "origin.example", "127.0.0.1", port,
+                new IPEndPoint(IPAddress.Loopback, port), new IPEndPoint(IPAddress.Loopback, 9));
+            auth.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+            var client = new QuicClientConnection(
+                proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+            static Task Nop(SessionEventArgs args) => Task.CompletedTask;
+
+            await Http3RequestStream.HandleAsync(
+                await RequestStream(port, atReadEnd: true), new LoopbackConnection(), ep, auth, proxy,
+                NullLogger.Instance, cts.Token, (_, _) => { }, Nop, Nop, Nop, clientConnection: client);
+
+            proxy.LiteAccessLogSink = new NullAccessLog();
+            await Http3RequestStream.HandleAsync(
+                await RequestStream(port, atReadEnd: false), new LoopbackConnection(), ep, auth, proxy,
+                NullLogger.Instance, cts.Token, (_, _) => { }, Nop, Nop, Nop, clientConnection: client);
+        }
+        finally
+        {
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    [TestMethod]
+    public async Task PooledQpackPrefixAndRentedBlockRoundTrip()
+    {
+        await using var context = new QpackContext(4096);
+        context.MaxTableCapacityFromPeer = 4096;
+        using var body = new MemoryStream();
+        body.WriteByte(1);
+        var pooled = QpackEncoder.FinishBlockPooled(body, 2, context.OutboundEncoderTable, context);
+        try
+        {
+            Assert.IsTrue(pooled.Length >= 2);
+            Assert.AreNotEqual(0, pooled.Buffer[1] & 0x80);
+        }
+        finally
+        {
+            ArrayPoolReturn(pooled.Buffer);
+        }
+
+        var fwd = new H3H2FastForward
+        {
+            Request = new Request { Method = "GET", HttpVersion = HttpHeader.Version30 },
+            ProxyEndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
+            PreencodedQpackHeaders = System.Buffers.ArrayPool<byte>.Shared.Rent(32),
+            PreencodedQpackLength = 4,
+            PreencodedQpackRented = true,
+        };
+        fwd.PreencodedQpackHeaders[0] = 1;
+        Http3RequestStream.MaterializeRentedQpack(fwd);
+        Assert.IsFalse(fwd.PreencodedQpackRented);
+        Assert.AreEqual(4, fwd.PreencodedQpackHeaders!.Length);
+        fwd.PreencodedQpackRented = true;
+        fwd.PreencodedQpackHeaders = System.Buffers.ArrayPool<byte>.Shared.Rent(8);
+        fwd.PreencodedQpackLength = 2;
+        Http3RequestStream.ReturnRentedQpack(fwd);
+        Assert.IsNull(fwd.PreencodedQpackHeaders);
+    }
+
+    [TestMethod]
+    public async Task FlatTcpMissesThePoolAndParsesAnIpv6Authority()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            CachedHttp11PoolKey = "missing-pool",
+            CachedHttp11PoolIsHttps = false,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var auth = new BeforeQuicAuthenticateEventArgs(
+            proxy, new CancellationTokenSource(), "origin.example", "::1", 9,
+            new IPEndPoint(IPAddress.IPv6Loopback, 9), new IPEndPoint(IPAddress.IPv6Loopback, 1));
+        auth.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+        var client = new QuicClientConnection(
+            proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
+        var headers = new List<(string Name, string Value)>();
+        Exception? failed = null;
+        try
+        {
+            await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", "[::1]:9", "/", false, headers, null,
+                proxy, NullLogger.Instance, cts.Token, null, client, auth);
+        }
+        catch (Exception ex)
+        {
+            failed = ex;
+        }
+
+        Assert.IsNotNull(failed);
+    }
+
+    private static async Task<Http3QuicStream> RequestStream(int port, bool atReadEnd)
+    {
+        var block = QpackEncoder.Encode(
+        [
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":authority", $"127.0.0.1:{port}"),
+            (":path", "/"),
+        ]);
+        var bytes = new MemoryStream();
+        await Http3Frame.WriteAsync(bytes, Titanium.Web.Proxy.Http3.Http3FrameType.Headers, block, CancellationToken.None);
+        bytes.Position = 0;
+        return new Http3QuicStream(bytes, requiresExplicitFlush: false, atReadEnd);
     }
 
     [TestMethod]
@@ -229,6 +401,28 @@ public class H3Commit9BTests
 
     private static void ArrayPoolReturn(byte[] buffer) =>
         System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+
+    private sealed class LoopbackConnection : IHttp3QuicConnection
+    {
+        public IPEndPoint LocalEndPoint { get; } = new(IPAddress.Loopback, 443);
+
+        public IPEndPoint RemoteEndPoint { get; } = new(IPAddress.Loopback, 9);
+
+        public ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) => default;
+    }
+
+    private sealed class NullAccessLog : ILiteAccessLogSink
+    {
+        public void Record(in LiteAccessLogRecord record)
+        {
+        }
+    }
 
     private sealed class CountingStream : MemoryStream
     {
