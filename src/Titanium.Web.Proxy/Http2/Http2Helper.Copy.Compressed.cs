@@ -145,7 +145,7 @@ namespace Titanium.Web.Proxy.Http2
             return 0;
         }
 
-        private static void EnqueueCompressedDataWireFrame(
+        internal static void EnqueueCompressedDataWireFrame(
             ReadOnlySpan<byte> payload,
             bool endStream,
             int wireStreamId,
