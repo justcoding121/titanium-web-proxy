@@ -1,0 +1,571 @@
+#pragma warning disable CA1416
+#pragma warning disable TWP001
+
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Quic;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Abstractions;
+using Titanium.Web.Proxy.Abstractions.Clusters;
+using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Clusters;
+using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Http3;
+using Titanium.Web.Proxy.IntegrationTests.Helpers;
+using Titanium.Web.Proxy.IntegrationTests.Setup;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Routing;
+using Titanium.Web.Proxy.Transforms;
+
+namespace Titanium.Web.Proxy.IntegrationTests;
+
+/// <summary>
+///     Session-less H3 fast path: direct HPACK to QPACK, small POST/PUT, flat load balancing.
+/// </summary>
+[DoNotParallelize]
+[TestClass]
+public class H3FastPathCommit6Tests
+{
+    private static void RequireQuic()
+    {
+        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
+            Assert.Inconclusive("MsQuic / System.Net.Quic is not supported on this platform.");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task H3ToH2_DirectQpack_StripsHopHeaders_AppliesTransform_AndForwardsTrailers()
+    {
+        RequireQuic();
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, _, _) = await conn.ReadRequestAsync();
+                var headers = conn.EncodeHeaders(
+                    [(":status", "200")],
+                    [
+                        ("content-type", "text/plain"),
+                        ("content-length", "4"),
+                        ("etag", "\"keep\""),
+                        ("X-Mixed", "nope"),
+                        ("connection", "close"),
+                    ]);
+                await conn.WriteHeaderBlockAsync(streamId, headers, false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, streamId, 0, "pong"u8.ToArray());
+                var trailers = conn.EncodeHeaders([], [("grpc-status", "0")]);
+                await conn.WriteHeaderBlockAsync(streamId, trailers, true);
+            }
+        });
+
+        var proxy = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http2, ResponseOut("yes"));
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var response = await client.SendAsync("GET", $"localhost:{origin.Port}", "/qpack");
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("pong", response.TextBody);
+            Assert.AreEqual("\"keep\"", Header(response.ExtraHeaders, "etag"));
+            Assert.AreEqual("yes", Header(response.ExtraHeaders, "x-out"));
+            Assert.IsNull(Header(response.ExtraHeaders, "x-mixed"));
+            Assert.IsNull(Header(response.ExtraHeaders, "connection"));
+            Assert.AreEqual("0", Header(response.TrailerHeaders, "grpc-status"));
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task H3ToH2_LargeBody_StreamsPastTheInlineCap()
+    {
+        RequireQuic();
+        var payload = new byte[70 * 1024];
+        payload[0] = 7;
+        payload[^1] = 9;
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, _, _) = await conn.ReadRequestAsync();
+                var headers = conn.EncodeHeaders(
+                    [(":status", "200")],
+                    [("content-type", "application/octet-stream"), ("content-length", payload.Length.ToString())]);
+                await conn.WriteHeaderBlockAsync(streamId, headers, false);
+                var left = payload.Length;
+                var offset = 0;
+                while (left > 0)
+                {
+                    var n = Math.Min(8192, left);
+                    var last = n == left;
+                    await conn.WriteFrameAsync(Http2FrameType.Data, streamId, last ? Http2FrameFlag.EndStream : 0,
+                        payload.AsSpan(offset, n).ToArray());
+                    offset += n;
+                    left -= n;
+                }
+            }
+        });
+
+        var proxy = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http2);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var response = await client.SendAsync("GET", $"localhost:{origin.Port}", "/big");
+            Assert.AreEqual(200, response.StatusCode);
+            Assert.AreEqual(payload.Length, response.Body.Length);
+            Assert.AreEqual(7, response.Body[0]);
+            Assert.AreEqual(9, response.Body[^1]);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task H3ToH2_ForwardsInterimBeforeTheFinalResponse()
+    {
+        RequireQuic();
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, _, _) = await conn.ReadRequestAsync();
+                var interim = conn.EncodeHeaders([(":status", "103")], [("link", "</app.css>; rel=preload")]);
+                await conn.WriteHeaderBlockAsync(streamId, interim, false);
+                var headers = conn.EncodeHeaders(
+                    [(":status", "200")],
+                    [("content-type", "text/plain"), ("content-length", "2")]);
+                await conn.WriteHeaderBlockAsync(streamId, headers, false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, streamId, Http2FrameFlag.EndStream, "ok"u8.ToArray());
+            }
+        });
+
+        var proxy = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http2);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var response = await client.SendAsync("GET", $"localhost:{origin.Port}", "/early");
+            Assert.AreEqual(103, response.StatusCode);
+            Assert.AreEqual("</app.css>; rel=preload", Header(response.ExtraHeaders, "link"));
+            Assert.AreEqual("text/plain", Header(response.TrailerHeaders, "content-type"));
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(90_000)]
+    public async Task SmallPostAndPut_RoundTrip_OnH1H2AndH3()
+    {
+        RequireQuic();
+        var post = Encoding.UTF8.GetBytes("post-body");
+        var put = Encoding.UTF8.GetBytes("put-body");
+
+        using var h1 = new TestSuite();
+        var h1Server = h1.GetServer();
+        byte[]? h1Seen = null;
+        h1Server.HandleRequest(async ctx =>
+        {
+            using var buffer = new System.IO.MemoryStream();
+            await ctx.Request.Body.CopyToAsync(buffer);
+            h1Seen = buffer.ToArray();
+            await ctx.Response.WriteAsync("h1");
+        });
+
+        byte[]? h2Seen = null;
+        using var h2 = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        h2.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, _, body) = await conn.ReadRequestAsync();
+                h2Seen = body;
+                var headers = conn.EncodeHeaders([(":status", "200")], [("content-length", "2")]);
+                await conn.WriteHeaderBlockAsync(streamId, headers, false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, streamId, Http2FrameFlag.EndStream, "h2"u8.ToArray());
+            }
+        });
+
+        byte[]? h3Seen = null;
+        await using var h3 = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        h3.HandleRequest(req =>
+        {
+            h3Seen = req.Body;
+            return Task.FromResult(new QuicHttp3Response(200, "h3"));
+        });
+
+        var p1 = StartQuicProxy(h1Server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        var p2 = StartQuicProxy(h2.Port, UpstreamHttpProtocol.Http2);
+        var p3 = StartQuicProxy(h3.Port, UpstreamHttpProtocol.Http3);
+        try
+        {
+            await using var c1 = await QuicHttp3Client.ConnectAsync(new IPEndPoint(IPAddress.Loopback, p1.Port), "localhost");
+            var r1 = await c1.SendAsync("POST", $"localhost:{h1Server.HttpsListeningPort}", "/echo", post);
+            Assert.AreEqual(200, r1.StatusCode, r1.TextBody);
+            CollectionAssert.AreEqual(post, h1Seen);
+
+            await using var c2 = await QuicHttp3Client.ConnectAsync(new IPEndPoint(IPAddress.Loopback, p2.Port), "localhost");
+            var r2 = await c2.SendAsync("PUT", $"localhost:{h2.Port}", "/echo", put);
+            Assert.AreEqual(200, r2.StatusCode, r2.TextBody);
+            CollectionAssert.AreEqual(put, h2Seen);
+
+            await using var c3 = await QuicHttp3Client.ConnectAsync(new IPEndPoint(IPAddress.Loopback, p3.Port), "localhost");
+            var r3 = await c3.SendAsync("POST", $"localhost:{h3.Port}", "/echo", post);
+            Assert.AreEqual(200, r3.StatusCode, r3.TextBody);
+            CollectionAssert.AreEqual(post, h3Seen);
+        }
+        finally
+        {
+            p1.Dispose();
+            p2.Dispose();
+            p3.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ContentLengthBoundary_16384StaysSessionless_16385UsesTheSessionPath()
+    {
+        RequireQuic();
+        using var suite = new TestSuite();
+        var server = suite.GetServer();
+        server.HandleRequest(async ctx =>
+        {
+            using var buffer = new System.IO.MemoryStream();
+            await ctx.Request.Body.CopyToAsync(buffer);
+            await ctx.Response.WriteAsync(buffer.Length.ToString());
+        });
+
+        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var before = H3SessionlessDispatch.SmallBodies;
+            var fit = new byte[16384];
+            var inside = await client.SendAsync("POST", $"localhost:{server.HttpsListeningPort}", "/edge", fit);
+            Assert.AreEqual(200, inside.StatusCode, inside.TextBody);
+            Assert.AreEqual("16384", inside.TextBody);
+            Assert.AreEqual(before + 1, H3SessionlessDispatch.SmallBodies);
+
+            var over = new byte[16385];
+            var outside = await client.SendAsync("POST", $"localhost:{server.HttpsListeningPort}", "/edge", over);
+            Assert.AreEqual(200, outside.StatusCode, outside.TextBody);
+            Assert.AreEqual("16385", outside.TextBody);
+            Assert.AreEqual(before + 1, H3SessionlessDispatch.SmallBodies);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task NonIdempotentPost_IsNotReplayed_WhenTheOriginGoesAway()
+    {
+        RequireQuic();
+        var hits = 0;
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            Interlocked.Increment(ref hits);
+            await conn.SendInitialSettingsAsync();
+            var (streamId, _, body) = await conn.ReadRequestAsync();
+            Assert.AreEqual(4, body.Length);
+            var goAway = new byte[8];
+            BinaryPrimitives.WriteUInt32BigEndian(goAway.AsSpan(0, 4), 0);
+            BinaryPrimitives.WriteUInt32BigEndian(goAway.AsSpan(4, 4), (uint)Http2ErrorCode.NoError);
+            await conn.WriteFrameAsync(Http2FrameType.GoAway, 0, 0, goAway);
+            _ = streamId;
+        });
+
+        var proxy = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http2);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            try
+            {
+                await client.SendAsync("POST", $"localhost:{origin.Port}", "/once", "ping"u8.ToArray());
+            }
+            catch (Exception)
+            {
+                // The origin closed the stream after accepting the body.
+            }
+
+            await Task.Delay(400);
+            Assert.AreEqual(1, hits);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task MultiBackend_StaticTransforms_ForwardedHeaders_AndAccessLog()
+    {
+        RequireQuic();
+        await using var left = StartCleartext();
+        await using var right = StartCleartext();
+        var sink = new ListSink();
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations =
+                [
+                    new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = left.Port },
+                    new DestinationConfig { Id = "b", Address = "127.0.0.1", Port = right.Port },
+                ],
+            },
+        ]);
+
+        var proxy = StartQuicProxy(left.Port, UpstreamHttpProtocol.Http2, ResponseOut("yes"), manager, sink, cleartext: true);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var one = await client.SendAsync("GET", "app.test", "/lb");
+            var two = await client.SendAsync("GET", "app.test", "/lb");
+            Assert.AreEqual(200, one.StatusCode, one.TextBody);
+            Assert.AreEqual(200, two.StatusCode, two.TextBody);
+            Assert.AreEqual("yes", Header(one.ExtraHeaders, "x-out"));
+            Assert.AreEqual(1, left.Hits);
+            Assert.AreEqual(1, right.Hits);
+            Assert.IsTrue(left.SawMark || right.SawMark);
+            Assert.IsTrue(left.SawForwarded || right.SawForwarded);
+            var logDeadline = DateTime.UtcNow.AddSeconds(2);
+            while (sink.Records.Count < 2 && DateTime.UtcNow < logDeadline)
+                await Task.Delay(20);
+            Assert.IsTrue(sink.Records.Count >= 2, $"access records={sink.Records.Count}");
+            Assert.IsTrue(sink.Records.All(r => r.Protocol == "h3"));
+            Assert.IsTrue(sink.Records.Any(r => r.DestinationId == "a"));
+            Assert.IsTrue(sink.Records.Any(r => r.DestinationId == "b"));
+            Assert.AreEqual("all", sink.Records[0].RouteId);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    private static List<TransformConfig> ResponseOut(string value) =>
+    [
+        new TransformConfig
+        {
+            Kind = TransformKinds.ResponseHeaderSet,
+            Parameters = new Dictionary<string, string> { ["name"] = "X-Out", ["value"] = value },
+        },
+    ];
+
+    private static Running StartQuicProxy(
+        int originPort,
+        UpstreamHttpProtocol upstream,
+        List<TransformConfig>? transforms = null,
+        ClusterManager? manager = null,
+        ListSink? sink = null,
+        bool cleartext = false)
+    {
+        var quicEp = new TransparentQuicProxyEndPoint(IPAddress.Loopback, 0)
+        {
+            ForwardHost = cleartext ? "127.0.0.1" : "localhost",
+            ForwardPort = originPort,
+            ForwardCleartext = cleartext,
+        };
+        quicEp.BeforeQuicAuthenticate += (_, args) =>
+        {
+            args.UpstreamHttpProtocol = upstream;
+            args.AllowHttpProtocolTranslation = true;
+            return Task.CompletedTask;
+        };
+
+        var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp3 = true,
+            EnableHttp2 = true,
+            EnableHttpsSvcbDnsDiscovery = false,
+        };
+        if (sink != null)
+            proxy.LiteAccessLogSink = sink;
+        if (manager != null)
+        {
+            proxy.ForwardedHeaders = new ForwardedHeadersConfig { XForwardedFor = ForwardedHeaderAction.Append };
+            proxy.ReverseProxy = new ReverseProxyOptions
+            {
+                Routes =
+                [
+                    new RouteConfig
+                    {
+                        Id = "all",
+                        ClusterId = "c",
+                        Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                        Transforms =
+                        [
+                            new TransformConfig
+                            {
+                                Kind = TransformKinds.RequestHeaderSet,
+                                Parameters = new Dictionary<string, string> { ["name"] = "X-Mark", ["value"] = "flat" },
+                            },
+                            new TransformConfig
+                            {
+                                Kind = TransformKinds.ResponseHeaderSet,
+                                Parameters = new Dictionary<string, string> { ["name"] = "X-Out", ["value"] = "yes" },
+                            },
+                        ],
+                    },
+                ],
+                ClusterManager = manager,
+                RouteMatcher = new RouteMatcher(),
+                LoadBalancer = new LoadBalancer(),
+                TransformEngine = new TransformEngine(),
+            };
+        }
+        else if (transforms != null)
+        {
+            // A single flat route so the response transform runs without a session.
+            var one = new ClusterManager();
+            one.ApplyAsync(
+            [
+                new ClusterConfig
+                {
+                    Id = "c",
+                    Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                    Destinations = [new DestinationConfig { Id = "a", Address = "localhost", Port = originPort }],
+                },
+            ]).GetAwaiter().GetResult();
+            proxy.ReverseProxy = new ReverseProxyOptions
+            {
+                Routes =
+                [
+                    new RouteConfig
+                    {
+                        Id = "all",
+                        ClusterId = "c",
+                        Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                        Transforms = transforms,
+                    },
+                ],
+                ClusterManager = one,
+                RouteMatcher = new RouteMatcher(),
+                LoadBalancer = new LoadBalancer(),
+                TransformEngine = new TransformEngine(),
+            };
+        }
+
+        proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
+        proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
+        proxy.CertificateManager.SaveFakeCertificates = false;
+        proxy.ServerCertificateValidationCallback += (_, args) =>
+        {
+            args.IsValid = TestCertificateAuthority.Validate(args.Certificate, args.SslPolicyErrors);
+            return Task.CompletedTask;
+        };
+        proxy.AddEndPoint(quicEp);
+        proxy.Start();
+        return new Running(proxy, quicEp.Port);
+    }
+
+    private static ClearOrigin StartCleartext()
+    {
+        var origin = new ClearOrigin();
+        var server = Http2RawOriginServer.CreateCleartext();
+        origin.Server = server;
+        var hitRef = origin;
+        server.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, headers, _) = await conn.ReadRequestAsync();
+                Interlocked.Increment(ref hitRef.Hits);
+                if (headers.Any(h => h.Name.Equals("x-mark", StringComparison.OrdinalIgnoreCase) && h.Value == "flat"))
+                    hitRef.SawMark = true;
+                if (headers.Any(h => h.Name.Equals("x-forwarded-for", StringComparison.OrdinalIgnoreCase)))
+                    hitRef.SawForwarded = true;
+                var block = conn.EncodeHeaders([(":status", "200")], [("content-length", "2")]);
+                await conn.WriteHeaderBlockAsync(streamId, block, false);
+                await conn.WriteFrameAsync(Http2FrameType.Data, streamId, Http2FrameFlag.EndStream, "ok"u8.ToArray());
+            }
+        });
+        return origin;
+    }
+
+    private static string? Header(IReadOnlyList<(string Name, string Value)>? headers, string name) =>
+        headers?.FirstOrDefault(h => h.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
+
+    private sealed class ListSink : ILiteAccessLogSink
+    {
+        public List<LiteAccessLogRecord> Records { get; } = new();
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            lock (Records)
+                Records.Add(record);
+        }
+    }
+
+    private sealed class Running : IDisposable
+    {
+        private readonly ProxyServer proxy;
+        public int Port { get; }
+
+        public Running(ProxyServer proxy, int port)
+        {
+            this.proxy = proxy;
+            Port = port;
+        }
+
+        public void Dispose()
+        {
+            proxy.Stop();
+            proxy.Dispose();
+        }
+    }
+
+    private sealed class ClearOrigin : IAsyncDisposable
+    {
+        public Http2RawOriginServer Server = null!;
+        public int Port => Server.Port;
+        public int Hits;
+        public bool SawMark;
+        public bool SawForwarded;
+
+        public ValueTask DisposeAsync()
+        {
+            Server.Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+}
+#pragma warning restore TWP001
+#pragma warning restore CA1416

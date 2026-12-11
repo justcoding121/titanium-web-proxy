@@ -232,6 +232,8 @@ internal static class H1H2SessionlessFastPath
     {
         public string Host { get; init; }
         public int Port { get; init; }
+        public string? ConnectHost { get; init; }
+        public int? ConnectPort { get; init; }
         public bool Https { get; init; }
         public bool UseDestinationHost { get; init; }
         public string? RouteId { get; init; }
@@ -263,11 +265,19 @@ internal static class H1H2SessionlessFastPath
                     return false;
                 }
 
+                // TLS SNI stays the client name (often the listener certificate name when the
+                // client connected by address). The destination address is connect-only, matching
+                // the session bridge. UseHttps defaults to false and must not decide the scheme.
+                var sni = picked.UseDestinationHost || remoteHostName.Length == 0
+                    ? picked.Address
+                    : remoteHostName;
                 target = new Target
                 {
-                    Host = picked.Address,
-                    Port = picked.Port,
-                    Https = picked.UseHttps,
+                    Host = sni,
+                    Port = remotePort > 0 ? remotePort : picked.Port,
+                    ConnectHost = picked.Address,
+                    ConnectPort = picked.Port,
+                    Https = ListenerOriginHttps(endPoint),
                     UseDestinationHost = picked.UseDestinationHost,
                     RouteId = route.Id,
                     ClusterId = cluster.Id,
@@ -278,18 +288,28 @@ internal static class H1H2SessionlessFastPath
             }
         }
 
-        var host = connectHost is { Length: > 0 } ? connectHost : remoteHostName;
+        var host = remoteHostName.Length > 0 ? remoteHostName : connectHost ?? remoteHostName;
         var port = connectPort ?? remotePort;
-        if (host.Length == 0 || port <= 0)
+        if (host.Length == 0 || (connectPort ?? port) <= 0)
         {
             target = default;
             return false;
         }
 
-        var https = endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
-        target = new Target { Host = host, Port = port, Https = https };
+        target = new Target
+        {
+            Host = host,
+            Port = port,
+            ConnectHost = connectHost,
+            ConnectPort = connectPort,
+            Https = ListenerOriginHttps(endPoint),
+        };
         return true;
     }
+
+    /// <summary>True when the HTTP/1.1-to-HTTP/2 bridge should open a TLS origin.</summary>
+    internal static bool ListenerOriginHttps(ProxyEndPoint endPoint) =>
+        endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
 
     private static Request BuildRequest(
         ReadOnlySpan<byte> message,
@@ -316,7 +336,9 @@ internal static class H1H2SessionlessFastPath
             var requestPatch = default(HeaderWirePatch);
             var clientAddress = TryClientAddress(client);
             var clientHttps = endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
-            var destHost = HttpHostHeader.Format(target.Host, target.Port, target.Https ? 443 : 80);
+            var planHost = target.ConnectHost ?? target.Host;
+            var planPort = target.ConnectPort ?? target.Port;
+            var destHost = HttpHostHeader.Format(planHost, planPort, target.Https ? 443 : 80);
             FlatWirePlan.Build(target.Transforms, server.ForwardedHeaders, message, head, destHost,
                 target.UseDestinationHost, clientAddress, clientHttps, ref requestPatch, ref responsePatch,
                 clientAddress?.ToString(), null, host, host != null);
@@ -489,7 +511,7 @@ internal static class H1H2SessionlessFastPath
 
     private static string PoolKey(ProxyServer server, ProxyEndPoint endPoint, Target target) =>
         Http2OriginConnectionPool.BuildPoolKey(server, endPoint, null, server.UpStreamEndPoint,
-            target.Host, target.Port, null, null);
+            target.Host, target.Port, target.ConnectHost, target.ConnectPort);
 
     private static async Task<Http2OriginConnection> RentAsync(
         ProxyServer server,
@@ -526,7 +548,7 @@ internal static class H1H2SessionlessFastPath
                 HttpHeader.Version20, target.Https,
                 target.Https ? SslExtensions.Http2ProtocolAsList : null, false, session,
                 server.UpStreamEndPoint, target.Https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy,
-                true, false, cancellationToken, null, null).ConfigureAwait(false);
+                true, false, cancellationToken, target.ConnectHost, target.ConnectPort).ConfigureAwait(false);
             if (tcp != null && !target.Https)
                 tcp.Http2Cleartext = true;
             if (tcp == null || (target.Https

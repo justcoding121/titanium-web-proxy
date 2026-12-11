@@ -54,7 +54,8 @@ public class Http3RequestStreamChunkedRequestFatGapTests
     }
 
     /// <summary>
-    ///     Bug class: chunked H3 request DATA is not coalesced before the origin handler runs.
+    ///     A known-length POST at or under 16 KiB is buffered and written to the origin once.
+    ///     The origin still receives every body byte.
     /// </summary>
     [TestMethod]
     [Timeout(60_000)]
@@ -85,8 +86,8 @@ public class Http3RequestStreamChunkedRequestFatGapTests
             var response = await client.SendAsync(
                 "POST", $"localhost:{origin.Port}", "/chunks", body, requestDataFrameSize: 16);
             Assert.AreEqual(200, response.StatusCode, response.TextBody);
-            Assert.AreEqual("f=3", response.TextBody);
-            Assert.IsTrue(frames >= 2, "Origin must observe multiple request DATA frames.");
+            Assert.AreEqual("f=1", response.TextBody);
+            Assert.AreEqual(1, frames);
             CollectionAssert.AreEqual(body, seen);
         }
         finally

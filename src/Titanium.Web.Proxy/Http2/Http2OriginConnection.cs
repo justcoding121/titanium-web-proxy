@@ -13,6 +13,7 @@ using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -45,7 +46,7 @@ internal sealed class Http2OriginGoAwayException : IOException
 ///         <c>MaxBufferedBodyBytes</c> and propagate RST_STREAM/GOAWAY cancellation promptly.
 ///     </para>
 /// </summary>
-internal sealed class Http2OriginConnection : IDisposable
+internal sealed partial class Http2OriginConnection : IDisposable
 {
     /// <summary>Every HTTP/2 endpoint must accept frames up to this size (RFC 7540 §4.2), so it is always safe to send.</summary>
     private const int SafeMaxFrameSize = 16384;
@@ -1652,6 +1653,12 @@ internal sealed class Http2OriginConnection : IDisposable
 
     private void ProcessHeaderBlock(int streamId, ReadOnlySpan<byte> compressed, bool endStream) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
+        if (TryGetStream(streamId, out var direct) && direct.QpackCapture != null)
+        {
+            ProcessDirectQpackBlock(streamId, direct, compressed, endStream);
+            return;
+        }
+
         // Decode into the Response's own HeaderCollection (or a temporary for 1xx) so we do not
         // allocate a second HeaderCollection and copy every field — H3→H2 tiny-GET pays this
         // once per request on the origin ReadLoop. Reuse the connection's HeaderCollectorListener
@@ -2012,6 +2019,15 @@ internal sealed class Http2OriginConnection : IDisposable
 
         internal Response? Response;
         internal HeaderCollection? TrailingHeaders;
+        internal H3H2QpackCapture? QpackCapture;
+        internal HeaderWirePatch DirectResponsePatch;
+        internal bool DirectNoBody;
+        internal bool DirectHeadersFinished;
+        internal int DirectStatus;
+        internal long DirectContentLength = -1;
+        internal byte[]? DirectQpackBlock;
+        internal byte[]? DirectTrailerQpack;
+        internal long PipedContentLength = -1;
 
         HeaderCollection? IOriginTrailerSource.CurrentTrailers => TrailingHeaders;
 
@@ -2115,12 +2131,15 @@ internal sealed class Http2OriginConnection : IDisposable
         ///     When Content-Length is known and ≤ <see cref="InlineBodyThresholdBytes"/>, allocate a
         ///     single body buffer for the ReadLoop. Returns true when inline mode is active.
         /// </summary>
-        internal bool TryPrepareInlineBody(Response response)
+        internal bool TryPrepareInlineBody(Response response) =>
+            PrepareInlineBodyForLength(response.ContentLength);
+
+        internal bool PrepareInlineBodyForLength(long contentLength)
         {
-            if (IsTunnel || response.ContentLength is < 0 or > InlineBodyThresholdBytes)
+            if (IsTunnel || contentLength is < 0 or > InlineBodyThresholdBytes)
                 return false;
 
-            var expected = (int)response.ContentLength;
+            var expected = (int)contentLength;
             inlineBody = expected == 0 ? Array.Empty<byte>() : new byte[expected];
             inlineWritten = 0;
             return true;
@@ -2159,7 +2178,7 @@ internal sealed class Http2OriginConnection : IDisposable
             var existing = bodyPipe;
             if (existing != null) return existing;
 
-            var contentLength = Response?.ContentLength ?? -1;
+            var contentLength = PipedContentLength >= 0 ? PipedContentLength : Response?.ContentLength ?? -1;
             // Known length: overrun is a protocol error. Unknown length: no cumulative cap.
             // Backpressure is off so ReadLoop never waits on the consumer.
             var created = new BoundedBodyPipe(contentLength > 0 ? contentLength : 0, applyBackpressure: false);
