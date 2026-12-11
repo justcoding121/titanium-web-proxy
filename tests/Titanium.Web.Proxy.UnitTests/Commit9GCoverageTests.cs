@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -10,6 +11,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Abstractions.Clusters;
+using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Clusters;
 using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http2;
@@ -79,9 +83,28 @@ public class Commit9GCoverageTests
         Assert.AreEqual(200, pending.Status);
         var exchange = pending.BuildExchange();
         Assert.AreEqual(4, exchange.Body.Length);
-        pending.Fail(new IOException("late"));
-        pending.Fail(new IOException("again"));
         pending.Return();
+
+        var reset = DirectH1PendingStream.Rent();
+        reset.Prepare(false);
+        reset.AddHeader((ByteString)"content-length", (ByteString)"70000", false);
+        reset.AppendData(new byte[8]);
+        reset.Prepare(false);
+        reset.AddHeader((ByteString)":status", (ByteString)"", false);
+        reset.AddHeader((ByteString)"connectiox", (ByteString)"1", false);
+        reset.Fail(new IOException("first"));
+        reset.Complete();
+        reset.Return();
+
+        var overflow = DirectH1PendingStream.Rent();
+        overflow.Prepare(false);
+        overflow.AddHeader((ByteString)":status", (ByteString)"200", false);
+        overflow.AddHeader((ByteString)"content-length", (ByteString)"4", false);
+        overflow.FinishHeaders(false);
+        overflow.AppendData(new byte[DirectH1PendingStream.InlineCap + 1]);
+        overflow.Complete();
+        Assert.IsTrue(overflow.Fallback);
+        overflow.Return();
 
         var grown = DirectH1PendingStream.Rent();
         grown.Prepare(false);
@@ -154,6 +177,9 @@ public class Commit9GCoverageTests
         var tryGet = typeof(Http2OriginConnection).GetMethod("TryGetDirect", flags)!;
         var args = new object?[] { int.MaxValue, null };
         Assert.IsFalse((bool)tryGet.Invoke(origin, args)!);
+        var unregister = typeof(Http2OriginConnection).GetMethod("TryUnregisterDirect", flags)!;
+        var missing = new object?[] { int.MaxValue, null };
+        Assert.IsFalse((bool)unregister.Invoke(origin, missing)!);
 
         await using var windowed = await H2Peer.Start(H2Peer.Mode.TinyWindow);
         using var windowOrigin = await windowed.ConnectAsync();
@@ -172,6 +198,16 @@ public class Commit9GCoverageTests
             await SendGet(goneOrigin).AsTask().WaitAsync(TimeSpan.FromSeconds(8)));
         await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(async () =>
             await SendGet(goneOrigin).AsTask().WaitAsync(TimeSpan.FromSeconds(8)));
+
+        await using var early = await H2Peer.Start(H2Peer.Mode.GoAwayNow);
+        using var earlyOrigin = await early.ConnectAsync();
+        await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(async () =>
+            await SendGet(earlyOrigin).AsTask().WaitAsync(TimeSpan.FromSeconds(8)));
+
+        await using var tiny = await H2Peer.Start(H2Peer.Mode.Ok);
+        using var tinyOrigin = await tiny.ConnectAsync(maxHeaders: 8);
+        await Assert.ThrowsExactlyAsync<ProxyHttpException>(async () =>
+            await SendGet(tinyOrigin).AsTask().WaitAsync(TimeSpan.FromSeconds(8)));
     }
 
     [TestMethod]
@@ -181,11 +217,7 @@ public class Commit9GCoverageTests
         await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayAfterHeaders, H2Peer.Mode.Ok);
         using var proxy = new ProxyServer(false, false, false);
         proxy.LiteAccessLogSink = new CountingSink();
-        using var origin = await peer.ConnectAsync(proxy);
         var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false) { ForwardCleartext = true };
-        var key = Http2OriginConnectionPool.BuildPoolKey(proxy, endpoint, null, proxy.UpStreamEndPoint,
-            "127.0.0.1", peer.Port, null, null);
-        proxy.Http2OriginConnectionPool.Offer(key, origin);
 
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -230,6 +262,115 @@ public class Commit9GCoverageTests
         StringAssert.StartsWith(response, "HTTP/1.1 502");
         await client.DisposeAsync();
     }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task TryRelay_UsesTheSessionExchangeWhenATransformIsSet()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayAfterHeaders, H2Peer.Mode.Ok);
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations = [new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = peer.Port }],
+            },
+        ]);
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            ReverseProxy = new Abstractions.ReverseProxyOptions
+            {
+                Routes =
+                [
+                    new RouteConfig
+                    {
+                        Id = "all",
+                        ClusterId = "c",
+                        Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                        Transforms =
+                        [
+                            new TransformConfig
+                            {
+                                Kind = TransformKinds.ResponseHeaderSet,
+                                Parameters = new Dictionary<string, string> { ["name"] = "X-T", ["value"] = "1" },
+                            },
+                        ],
+                    },
+                ],
+                ClusterManager = manager,
+            },
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false) { ForwardCleartext = true };
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var acceptedTask = listener.AcceptSocketAsync();
+        using var browser = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await browser.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+        var accepted = await acceptedTask;
+        var client = new HttpClientStream(proxy, new TcpClientConnection(proxy, accepted),
+            new NetworkStream(accepted, ownsSocket: false), proxy.BufferPool, CancellationToken.None);
+        await browser.SendAsync("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"u8.ToArray(), SocketFlags.None);
+        var result = await H1H2SessionlessFastPath.TryRelayAsync(proxy, NullLogger.Instance, client, endpoint,
+            "127.0.0.1", peer.Port, null, null, new H1H2SessionlessFastPath.RelayState(), CancellationToken.None)
+            .AsTask().WaitAsync(TimeSpan.FromSeconds(12));
+        Assert.AreEqual(H1H2FastResult.Continue, result);
+        var response = await ReadAscii(browser, 256);
+        StringAssert.StartsWith(response, "HTTP/1.1 200");
+        await client.DisposeAsync();
+        await proxy.Http2OriginConnectionPool.DrainAsync();
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task SendDirect_ThrowsWhenGoAwayArrivesWhileTheSendIsBlocked()
+    {
+        await using var peer = await H2Peer.Start(H2Peer.Mode.GoAwayWhileBlocked);
+        using var origin = await peer.ConnectAsync();
+        var gate = new SemaphoreSlim(0, 2);
+        typeof(Http2OriginConnection).GetField("concurrencyGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(origin, gate);
+        var released = false;
+        try
+        {
+            var send = SendGet(origin);
+            await Task.Delay(280);
+            gate.Release();
+            released = true;
+            await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(async () =>
+                await send.AsTask().WaitAsync(TimeSpan.FromSeconds(8)));
+        }
+        finally
+        {
+            if (!released)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    public void DirectPending_IgnoresAHeaderBlockWithoutCrlfAndAnEmptyFallback()
+    {
+        var pending = DirectH1PendingStream.Rent();
+        pending.Prepare(false);
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = typeof(DirectH1PendingStream);
+        var wire = "HTTP/1.1 200 OK"u8.ToArray();
+        type.GetField("_wire", flags)!.SetValue(pending, wire);
+        type.GetField("_length", flags)!.SetValue(pending, wire.Length);
+        type.GetField("_fallback", flags)!.SetValue(pending, true);
+        type.GetMethod("ParseWrittenHeaders", flags)!.Invoke(pending, null);
+        Assert.IsNull(type.GetField("_headers", flags)!.GetValue(pending));
+
+        var append = type.GetMethod("AppendFallback", flags)!
+            .CreateDelegate<AppendFallback>(pending);
+        append(ReadOnlySpan<byte>.Empty);
+        Assert.AreEqual(0, (int)type.GetField("_fallbackLength", flags)!.GetValue(pending)!);
+        type.GetField("_wire", flags)!.SetValue(pending, null);
+        pending.Return();
+    }
+
+    private delegate void AppendFallback(ReadOnlySpan<byte> data);
 
     [TestMethod]
     [Timeout(20000)]
@@ -383,7 +524,7 @@ public class Commit9GCoverageTests
 
     private sealed class H2Peer : IAsyncDisposable
     {
-        internal enum Mode { Ok, GoAwayAfterHeaders, BadHeaders, TinyWindow }
+        internal enum Mode { Ok, GoAwayAfterHeaders, GoAwayNow, GoAwayWhileBlocked, BadHeaders, TinyWindow }
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly ConcurrentQueue<Mode> _modes = new();
@@ -406,14 +547,14 @@ public class Commit9GCoverageTests
             return peer;
         }
 
-        internal async Task<Http2OriginConnection> ConnectAsync(ProxyServer? proxy = null)
+        internal async Task<Http2OriginConnection> ConnectAsync(ProxyServer? proxy = null, int maxHeaders = 64 * 1024)
         {
             proxy ??= new ProxyServer(false, false, false);
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             await socket.ConnectAsync(IPAddress.Loopback, Port);
             var stream = new HttpServerStream(proxy, new NetworkStream(socket, ownsSocket: true), proxy.BufferPool, CancellationToken.None);
             var server = new TcpServerConnection(proxy, socket, stream, "127.0.0.1", Port, false, default, HttpHeader.Version20, null, null, "h2");
-            return await Http2OriginConnection.CreateAsync(server, NullLogger.Instance, CancellationToken.None);
+            return await Http2OriginConnection.CreateAsync(server, NullLogger.Instance, CancellationToken.None, null, maxHeaders);
         }
 
         public async ValueTask DisposeAsync()
@@ -458,6 +599,17 @@ public class Commit9GCoverageTests
                     await WriteFrame(stream, 4, 0, 0, new byte[] { 0, 4, 0, 0, 0, 1 });
                 else
                     await WriteFrame(stream, 4, 0, 0, ReadOnlyMemory<byte>.Empty);
+                if (mode == Mode.GoAwayNow)
+                {
+                    await WriteFrame(stream, 7, 0, 0, new byte[8]);
+                    return;
+                }
+
+                if (mode == Mode.GoAwayWhileBlocked)
+                {
+                    await Task.Delay(200);
+                    await WriteFrame(stream, 7, 0, 0, new byte[8]);
+                }
 
                 var buffer = new byte[64 * 1024];
                 var filled = 0;
