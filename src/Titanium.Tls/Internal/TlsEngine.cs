@@ -62,6 +62,8 @@ internal sealed class TlsOutput
 {
     // A 0-RTT flight carries the ClientHello plus up to 16 KiB of early records. The ordinary handshake stays well under 16 KiB.
     private const int MaxBytes = 32768;
+
+    private const int InitialBytes = 4096;
     private byte[] _bytes = [];
     private readonly TlsEvent[] _events = new TlsEvent[8];
     private readonly TlsSegment[] _segments = new TlsSegment[8];
@@ -156,7 +158,7 @@ internal sealed class TlsOutput
             return;
         }
 
-        int size = _bytes.Length == 0 ? 256 : _bytes.Length;
+        int size = _bytes.Length == 0 ? InitialBytes : _bytes.Length;
         while (size < length)
         {
             size *= 2;
@@ -395,12 +397,9 @@ internal sealed partial class TlsEngine : IDisposable
             output.AddEvent(TlsEventKind.NeedMoreData);
         }
 
-        // Handshake scratch goes away once the handshake is idle. The record buffer stays
-        // after the first application record so the next record does not allocate it again.
-        if (!_keepRecordBuffer)
-        {
-            ReleaseHandshakeBuffers();
-        }
+        // Handshake scratch goes away once the handshake is idle. After the first application
+        // record the stash stays rented so the next record does not take another slab.
+        ReleaseHandshakeBuffers();
     }
 
     private bool TakeRecord(ReadOnlySpan<byte> input, ref int offset, TlsOutput output, ref bool needMore)
@@ -720,41 +719,58 @@ internal sealed partial class TlsEngine : IDisposable
         }
 
         _paused = false;
-        if (!accepted)
+        try
         {
-            byte alert = State == TlsEngineState.WaitClientHelloDecision ? (byte)40 : (byte)42;
-            Fail(output, alert);
-            return;
-        }
-
-        if (State == TlsEngineState.WaitClientHelloDecision)
-        {
-            if (_selection is null)
+            if (!accepted)
             {
-                Fail(output, 80);
+                byte alert = State == TlsEngineState.WaitClientHelloDecision ? (byte)40 : (byte)42;
+                Fail(output, alert);
                 return;
             }
 
-            SendServerFlight(output);
-            return;
-        }
+            if (State == TlsEngineState.WaitClientHelloDecision)
+            {
+                if (_selection is null)
+                {
+                    Fail(output, 80);
+                    return;
+                }
 
-        if (State == TlsEngineState.WaitClientCertificateDecision)
-        {
-            State = TlsEngineState.WaitClientCertificateVerify;
+                SendServerFlight(output);
+                return;
+            }
+
+            if (State == TlsEngineState.WaitClientCertificateDecision)
+            {
+                State = TlsEngineState.WaitClientCertificateVerify;
+                DrainHandshake(output);
+                return;
+            }
+
+            if (_tls12Handshake && State == TlsEngineState.WaitCertificateDecision)
+            {
+                State = TlsEngineState.WaitTls12ServerKeyExchange;
+                DrainHandshake(output);
+                return;
+            }
+
+            State = TlsEngineState.WaitCertificateVerify;
             DrainHandshake(output);
-            return;
         }
-
-        if (_tls12Handshake && State == TlsEngineState.WaitCertificateDecision)
+        finally
         {
-            State = TlsEngineState.WaitTls12ServerKeyExchange;
-            DrainHandshake(output);
+            ReleaseHandshakeBuffers();
+        }
+    }
+
+    private void EnsureStash()
+    {
+        if (_stash.Length >= InboundBufferPool.BufferLength)
+        {
             return;
         }
 
-        State = TlsEngineState.WaitCertificateVerify;
-        DrainHandshake(output);
+        _stash = InboundBufferPool.Rent();
     }
 
     private void EnsureBuffers()
@@ -764,9 +780,8 @@ internal sealed partial class TlsEngine : IDisposable
             return;
         }
 
-        // One record fits in the stash. The body and the reassembler start small and double
-        // up to the existing caps. Idle connections return all three.
-        _stash = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        // The body and the reassembler are one page. The record stash is rented only when a
+        // record needs it, and returned unless application data is still using it.
         _body = new byte[4096];
         _handshake = new HandshakeReassembler(_maxHandshakeMessage);
         _buffersReady = true;
@@ -837,28 +852,44 @@ internal sealed partial class TlsEngine : IDisposable
 
     private void ReleaseHandshakeBuffers()
     {
-        // The record buffer is the receive path for every application record. Dropping it
-        // here allocated a fresh 16 KiB stash on the next record.
-        if (_keepRecordBuffer || !_buffersReady || _pendingHandshake != 0 || _stashLength != 0 || _handshake.Pending != 0)
+        bool scratchBusy = _pendingHandshake != 0 || (_buffersReady && _handshake.Pending != 0);
+        if (scratchBusy || _stashLength != 0)
         {
             return;
         }
 
-        ReturnHandshakeBuffers();
+        if (!_buffersReady && _stash.Length == 0)
+        {
+            return;
+        }
+
+        // Early data still needs the scratch. Application data keeps the stash only.
+        if (_keepRecordBuffer && State != TlsEngineState.Connected)
+        {
+            return;
+        }
+
+        if (_keepRecordBuffer)
+        {
+            ReleaseScratch();
+            if (State == TlsEngineState.Connected)
+            {
+                _transcript?.DropRawBytes();
+            }
+
+            return;
+        }
+
+        ReturnStash();
+        ReleaseScratch();
         if (State == TlsEngineState.Connected)
         {
             _transcript?.DropRawBytes();
         }
     }
 
-    private void ReturnHandshakeBuffers()
+    private void ReleaseScratch()
     {
-        if (_stash.Length > 0)
-        {
-            CryptographicOperations.ZeroMemory(_stash);
-            _stash = [];
-        }
-
         if (_body.Length > 0)
         {
             CryptographicOperations.ZeroMemory(_body);
@@ -868,7 +899,30 @@ internal sealed partial class TlsEngine : IDisposable
         _handshake?.Return();
         _handshake = null!;
         _buffersReady = false;
+    }
+
+    private void ReturnStash()
+    {
+        if (_stash.Length == 0)
+        {
+            _stashLength = 0;
+            return;
+        }
+
+        CryptographicOperations.ZeroMemory(_stash);
+        if (_stash.Length == InboundBufferPool.BufferLength)
+        {
+            InboundBufferPool.Return(_stash);
+        }
+
+        _stash = [];
         _stashLength = 0;
+    }
+
+    private void ReturnHandshakeBuffers()
+    {
+        ReturnStash();
+        ReleaseScratch();
     }
 
     private bool TryFillRecord(ReadOnlySpan<byte> input, ref int offset, out int recordLength, out bool incomplete, out byte alert)
@@ -909,13 +963,13 @@ internal sealed partial class TlsEngine : IDisposable
     {
         if (_stash.Length < total)
         {
-            // An idle connection has no handshake bytes yet. Allocate when the peer sends some.
-            if (!_buffersReady && input.Length == offset && _stashLength == 0)
+            // An idle connection has no record bytes yet. Rent when the peer sends some.
+            if (_stash.Length == 0 && input.Length == offset && _stashLength == 0)
             {
                 return false;
             }
 
-            EnsureBuffers();
+            EnsureStash();
         }
 
         if (total > _stash.Length)

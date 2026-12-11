@@ -38,7 +38,6 @@ internal sealed partial class TlsEngine
     private bool _resumed;
 
     internal bool AcceptedResumption => _resumed;
-    private byte[]? _clientLeaf;
     private TlsCertificateCheck? _clientCheck;
 
     internal SslPolicyErrors ClientCertificateErrors => _clientCheck?.Errors ?? SslPolicyErrors.None;
@@ -494,13 +493,14 @@ internal sealed partial class TlsEngine
         }
 
         TlsCertificateCheck check = TlsChainValidator.Evaluate(certificate.CertificateList, targetHost: null, _selection?.ClientTrustAnchors, serverCertificate: false, RevocationMode);
-        if (!TryCopyClientLeaf(certificate.CertificateList))
+        if (!HasLeafCertificate(certificate.CertificateList))
         {
             check.Dispose();
             Fail(output, 42);
             return;
         }
 
+        AdoptParsedLeaf(check);
         _transcript!.Append(message);
         if (_selection?.ClientCertificateCallback is not null)
         {
@@ -551,7 +551,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (_clientLeaf is null || scheme is not (0x0403 or 0x0804))
+        if (_remoteCertificate is null || scheme is not (0x0403 or 0x0804))
         {
             Fail(output, 47);
             return;
@@ -566,8 +566,7 @@ internal sealed partial class TlsEngine
         "TLS 1.3, client CertificateVerify"u8.CopyTo(content[64..]);
         content[64 + 33] = 0;
         transcriptHash[..hashLength].CopyTo(content[(64 + 34)..]);
-        using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(_clientLeaf);
-        if (!TlsCertificateVerifier.Verify(certificate, scheme, content[..(64 + 34 + hashLength)], signature))
+        if (!TlsCertificateVerifier.Verify(_remoteCertificate, scheme, content[..(64 + 34 + hashLength)], signature))
         {
             Fail(output, AlertDecryptError);
             return;
@@ -576,18 +575,6 @@ internal sealed partial class TlsEngine
         _transcript.Append(message);
         _clientAuthenticated = true;
         State = TlsEngineState.WaitFinished;
-    }
-
-    private bool TryCopyClientLeaf(ReadOnlySpan<byte> list)
-    {
-        TlsReader reader = new(list);
-        if (!reader.TryReadVector24(out ReadOnlySpan<byte> encoded) || encoded.IsEmpty)
-        {
-            return false;
-        }
-
-        _clientLeaf = encoded.ToArray();
-        return true;
     }
 
     private void OnClientFinished(int bodyLength, TlsOutput output)

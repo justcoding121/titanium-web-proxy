@@ -20,17 +20,20 @@ internal sealed partial class TlsEngine
 
     internal bool IsMutuallyAuthenticated => _sentClientCertificate || _clientAuthenticated;
 
-    internal X509Certificate2? RemoteCertificate
-    {
-        get
-        {
-            byte[]? encoded = _role == TlsRole.Server ? _clientLeaf : _leaf;
-            if (_remoteCertificate is null && encoded is not null)
-            {
-                _remoteCertificate = X509CertificateLoader.LoadCertificate(encoded);
-            }
+    internal X509Certificate2? RemoteCertificate => _remoteCertificate;
 
-            return _remoteCertificate;
+    private void AdoptParsedLeaf(TlsCertificateCheck check)
+    {
+        X509Certificate2? leaf = check.DetachLeaf();
+        if (leaf is null)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(_remoteCertificate, leaf))
+        {
+            _remoteCertificate?.Dispose();
+            _remoteCertificate = leaf;
         }
     }
 
@@ -55,9 +58,12 @@ internal sealed partial class TlsEngine
         _plaintextOffset += count;
         if (_plaintextOffset == _plaintextLength)
         {
-            CryptographicOperations.ZeroMemory(_plaintext.AsSpan(0, _plaintextLength));
+            byte[] drained = _plaintext;
+            CryptographicOperations.ZeroMemory(drained.AsSpan(0, _plaintextLength));
+            _plaintext = null;
             _plaintextLength = 0;
             _plaintextOffset = 0;
+            ArrayPool<byte>.Shared.Return(drained, clearArray: true);
         }
 
         return count;
