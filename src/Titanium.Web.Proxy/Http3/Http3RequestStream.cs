@@ -61,14 +61,16 @@ internal static partial class Http3RequestStream
         ProxyServer server,
         ILogger logger,
         CancellationToken cancellationToken,
-        Action<SessionEventArgs?, Http3StreamState> onSessionCreated,
+        Action<SessionEventArgs?, Http3StreamState>? onSessionCreated,
         Func<SessionEventArgs, Task> onBeforeRequest,
         Func<SessionEventArgs, Task> onBeforeResponse,
         Func<SessionEventArgs, Task> onAfterResponse,
         QpackContext? qpackContext = null,
         QuicClientConnection? clientConnection = null,
         Http3DatagramRelay? datagrams = null,
-        Http3AuthorityCache? authorityCache = null)
+        Http3AuthorityCache? authorityCache = null,
+        Http3Frame? prefetchedHeaders = null,
+        Http3Connection? streamOwner = null)
     {
         await using (stream)
         {
@@ -81,7 +83,8 @@ internal static partial class Http3RequestStream
             try
             {
                 // 1. Read HEADERS frame (the first frame on a request stream MUST be HEADERS per RFC 9114 §4.1).
-                var headersFrame = await Http3Frame.ReadAsync(stream, maxPayloadBytes: server.MaxDecodedHeaderListBytes, cancellationToken);
+                // A pooled flat runner may already have consumed the frame; it hands the bytes over instead of reading twice.
+                var headersFrame = prefetchedHeaders ?? await Http3Frame.ReadAsync(stream, maxPayloadBytes: server.MaxDecodedHeaderListBytes, cancellationToken);
                 if (headersFrame is null) return;
 
                 if (headersFrame.Type != Http3FrameType.Headers)
@@ -183,7 +186,7 @@ internal static partial class Http3RequestStream
                             stream, endPoint, authArgs, server, logger, cancellationToken,
                             onSessionCreated, qpackContext, clientConnection,
                             method, scheme, authority, normalizedPath, regularHeaders,
-                            requestBody);
+                            requestBody, streamOwner);
                         return;
                     }
 
@@ -191,7 +194,7 @@ internal static partial class Http3RequestStream
                         stream, endPoint, authArgs, server, logger, cancellationToken,
                         onSessionCreated, qpackContext, clientConnection,
                         method, scheme, authority, normalizedPath, regularHeaders,
-                        requestBody, clientIp);
+                        requestBody, clientIp, streamOwner);
                     return;
                 }
 
@@ -282,7 +285,7 @@ internal static partial class Http3RequestStream
                 sessionArgs.UpstreamHttpProtocol = authArgs.UpstreamHttpProtocol;
 
                 streamState = new Http3StreamState(stream.Id, sessionArgs, cts);
-                onSessionCreated(sessionArgs, streamState);
+                PublishStream(streamOwner, onSessionCreated, sessionArgs, streamState);
 
                 // Bodiless methods (probe GETs): drain client FIN eagerly and skip installing
                 // Http3BufferedBodyReader / Http3RequestBodyPump lambdas (two async closures per
@@ -685,6 +688,8 @@ internal static partial class Http3RequestStream
                         sessionArgs.Dispose();
                     }
                 }
+
+                streamOwner?.UnregisterActiveStream(stream.Id);
             }
         }
     }
@@ -700,7 +705,7 @@ internal static partial class Http3RequestStream
         ProxyServer server,
         ILogger logger,
         CancellationToken cancellationToken,
-        Action<SessionEventArgs?, Http3StreamState> onSessionCreated,
+        Action<SessionEventArgs?, Http3StreamState>? onSessionCreated,
         QpackContext? qpackContext,
         QuicClientConnection clientConnection,
         string method,
@@ -708,13 +713,14 @@ internal static partial class Http3RequestStream
         string authority,
         string normalizedPath,
         List<(string Name, string Value)> regularHeaders,
-        byte[]? requestBody)
+        byte[]? requestBody,
+        Http3Connection? streamOwner = null)
     {
         var isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         return Http3OriginBridge.ForwardOverTcpFlatAsync(
             endPoint, method, authority, normalizedPath, isHttps, regularHeaders, requestBody,
             server, logger, cancellationToken, qpackContext, clientConnection, authArgs,
-            stream, onSessionCreated);
+            stream, onSessionCreated, streamOwner);
     }
 
     internal static void InstallRequestBodyPumps(
@@ -784,7 +790,7 @@ internal static partial class Http3RequestStream
         ProxyServer server,
         ILogger logger,
         CancellationToken cancellationToken,
-        Action<SessionEventArgs?, Http3StreamState> onSessionCreated,
+        Action<SessionEventArgs?, Http3StreamState>? onSessionCreated,
         QpackContext? qpackContext,
         QuicClientConnection clientConnection,
         string method,
@@ -793,7 +799,8 @@ internal static partial class Http3RequestStream
         string normalizedPath,
         List<(string Name, string Value)> regularHeaders,
         byte[]? requestBody = null,
-        IPAddress? clientIp = null)
+        IPAddress? clientIp = null,
+        Http3Connection? streamOwner = null)
     {
         var cts = server.RentSessionCancellation();
         // Link so connection teardown cancels stream waits even before FinalizeAllStreams runs.
@@ -824,7 +831,7 @@ internal static partial class Http3RequestStream
         }
 
         var streamState = new Http3StreamState(stream.Id, sessionArgs: null, cts);
-        onSessionCreated(null, streamState);
+        PublishStream(streamOwner, onSessionCreated, null, streamState);
         H3H2FastForward? fwd = null;
         var accessLog = server.LiteAccessLogSink;
         var started = accessLog == null ? 0L : System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1920,7 +1927,7 @@ internal static partial class Http3RequestStream
     ///     Extracts HTTP/3 pseudo-headers from the decoded field section and returns them alongside
     ///     the remaining regular headers.
     /// </summary>
-    private static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol)
+    internal static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol)
         ExtractPseudoHeaders(List<(string Name, string Value)> fields)
     {
         string? method = null, scheme = null, authority = null, path = null, protocol = null;
@@ -1962,6 +1969,16 @@ internal static partial class Http3RequestStream
     private static readonly Stack<List<(string Name, string Value)>> HeaderListPool = new();
 
     private static readonly object HeaderListGate = new();
+
+    private static void PublishStream(
+        Http3Connection? owner,
+        Action<SessionEventArgs?, Http3StreamState>? callback,
+        SessionEventArgs? args,
+        Http3StreamState state)
+    {
+        owner?.RegisterActiveStream(state.StreamId, state);
+        callback?.Invoke(args, state);
+    }
 
     internal static List<(string Name, string Value)> RentHeaderList()
     {

@@ -351,30 +351,11 @@ public sealed class ManagedQuicStream : Stream
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteBegin, _session.LocalEndPoint.Port, buffer.Length);
 #endif
-        if (completeWrites)
-        {
-            _session.Send((ulong)Id, buffer.Span, completeWrites: true);
-        }
-        else
-        {
-            _session.Send((ulong)Id, buffer.Span);
-        }
-
-        _written += (ulong)buffer.Length;
-        if (completeWrites)
-        {
-            // Only after the queue call, so a send that threw leaves the stream writable and reports the error again.
-            _writesCompleted = true;
-        }
-
+        // Queue and start the send under one gate. The written counters move inside that call, after the bytes are accepted
+        // and before the flush runs, so a flush that throws still leaves the send side finished.
+        _session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
-#endif
-        // The bytes are in the send buffer. A flush already in flight only asks for another pass, so concurrent writers on one
-        // connection share one datagram instead of each sealing their own. A socket send that finishes immediately has finished
-        // before this returns; CloseAsync still waits until its datagram has gone out.
-        _session.ScheduleFlush();
-#if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
 #endif
         return default;

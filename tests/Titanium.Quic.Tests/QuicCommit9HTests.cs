@@ -1,6 +1,12 @@
+#pragma warning disable CA1416
 using System;
 using System.Net;
+using System.Net.Quic;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 
@@ -99,21 +105,89 @@ public sealed class QuicCommit9HTests
         IPEndPoint first = transport.EndpointFor(mapped, 443);
         IPEndPoint second = transport.EndpointFor(mapped, 443);
         Assert.AreSame(first, second);
-        Assert.AreEqual(AddressFamily.InterNetwork, first.AddressFamily);
-        Assert.AreEqual(IPAddress.Parse("127.0.0.1"), first.Address);
+        Assert.AreEqual(AddressFamily.InterNetworkV6, first.AddressFamily);
+        Assert.AreEqual(IPAddress.Parse("::ffff:127.0.0.1"), first.Address);
         Assert.AreEqual(443, first.Port);
 
         Span<byte> realV6 = stackalloc byte[16];
         realV6[15] = 1;
         IPEndPoint v6 = transport.EndpointFor(realV6, 443);
+        IPEndPoint v6Again = transport.EndpointFor(realV6, 443);
+        Assert.AreSame(v6, v6Again);
         Assert.AreEqual(AddressFamily.InterNetworkV6, v6.AddressFamily);
+        Assert.AreEqual(IPAddress.IPv6Loopback, v6.Address);
         Assert.AreNotSame(first, v6);
+
+        _ = GC.GetAllocatedBytesForCurrentThread();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.AreSame(first, transport.EndpointFor(mapped, 443));
+        Assert.AreSame(v6, transport.EndpointFor(realV6, 443));
+        Assert.AreSame(v6, transport.EndpointFor(realV6, 443));
+        Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        Span<byte> v4 = stackalloc byte[4];
+        v4[0] = 127;
+        v4[3] = 1;
+        IPEndPoint plain = transport.EndpointFor(v4, 80);
+        Assert.AreSame(plain, transport.EndpointFor(v4, 80));
+        Assert.AreEqual(AddressFamily.InterNetwork, plain.AddressFamily);
 
         Span<byte> nonZeroPrefix = stackalloc byte[16];
         nonZeroPrefix[0] = 0x20;
         nonZeroPrefix[15] = 1;
         IPEndPoint prefixed = transport.EndpointFor(nonZeroPrefix, 443);
         Assert.AreEqual(AddressFamily.InterNetworkV6, prefixed.AddressFamily);
+        Assert.AreSame(prefixed, transport.EndpointFor(nonZeroPrefix, 443));
+    }
+
+    [TestMethod]
+    public void ServerSessionsLeaveCoalesceWritesOffAndClientsTurnItOn()
+    {
+        using var transport = new UdpSocketTransport();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var core = new QuicConnectionCore();
+        var server = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        Assert.IsFalse(server.CoalesceWrites, "a server session does not pack responses into one actor turn");
+        server.Dispose();
+
+        using var clientTransport = new UdpSocketTransport();
+        var clientCore = new QuicConnectionCore();
+        var client = new QuicConnectionSession(clientCore, clientTransport, clientTransport.LocalEndpoint, remote, ownsTransport: false);
+        client.StartClientLoop();
+        Assert.IsTrue(client.CoalesceWrites);
+        client.Dispose();
+    }
+
+    [TestMethod]
+    public void SendAndScheduleFlushQueuesBeforeTheFlushAndLeavesAFailedQueueWritable()
+    {
+        using var transport = new UdpSocketTransport();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var core = new QuicConnectionCore();
+        var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        session.Close(1);
+        var stream = session.RentStream(4, QuicStreamType.Bidirectional);
+        Assert.ThrowsException<QuicException>(() =>
+            stream.WriteAsync(new byte[] { 1, 2, 3 }, completeWrites: true).AsTask().GetAwaiter().GetResult());
+        Assert.ThrowsException<QuicException>(() =>
+            stream.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true).AsTask().GetAwaiter().GetResult());
+        session.Dispose();
+
+        using X509Certificate2 certificate = Certificate();
+        var clientCore = new QuicConnectionCore();
+        using var serverCore = new QuicConnectionCore();
+        Connect(clientCore, serverCore, certificate);
+        var sink = new CountingTransport();
+        var live = new QuicConnectionSession(clientCore, sink, sink.LocalEndpoint, remote, ownsTransport: false);
+        var outbound = live.RentStream(0, QuicStreamType.Bidirectional);
+        ReadOnlyMemory<byte> payload = new byte[] { 9, 8, 7, 6 };
+        outbound.WriteAsync(payload, completeWrites: false).AsTask().GetAwaiter().GetResult();
+        outbound.WriteAsync(payload, completeWrites: true).AsTask().GetAwaiter().GetResult();
+        outbound.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true).AsTask().GetAwaiter().GetResult();
+        Assert.ThrowsException<QuicException>(() =>
+            outbound.WriteAsync(payload, completeWrites: false).AsTask().GetAwaiter().GetResult());
+        Assert.IsTrue(sink.Sends > 0);
+        live.Dispose();
     }
 
     private static QuicFlow ServerFlow(ulong bidi)
@@ -133,6 +207,89 @@ public sealed class QuicCommit9HTests
         return flow;
     }
 
+    private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static readonly PathInfo Path = new([10, 0, 0, 1], 443, [10, 0, 0, 2], 50000);
+
+    private static readonly byte[] ClientId = [0xC1, 0xC1, 0xC1, 0xC1];
+
+    private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
+
+    private static void Connect(QuicConnectionCore client, QuicConnectionCore server, X509Certificate2 certificate)
+    {
+        client.StartClient(Path, ClientId, ServerId, Parameters(client: true));
+        server.StartServer(ServerId, certificate, Parameters(client: false));
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 16; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count > 0)
+                server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+            count = server.PollTransmit(Now, buffer, out path);
+            if (count > 0)
+                client.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        Assert.IsTrue(client.HandshakeComplete);
+        Assert.IsTrue(server.HandshakeComplete);
+    }
+
+    private static byte[] Parameters(bool client)
+    {
+        var parameters = new QuicTransportParameters
+        {
+            InitialSourceConnectionId = client ? ClientId : ServerId,
+            InitialMaxData = 1 << 20,
+            InitialMaxStreamDataBidiLocal = 1 << 20,
+            InitialMaxStreamDataBidiRemote = 1 << 20,
+            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxStreamsBidi = 4,
+            InitialMaxStreamsUni = 4,
+        };
+        if (!client)
+            parameters.OriginalDestinationConnectionId = ServerId;
+        byte[] buffer = new byte[512];
+        int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        return buffer[..written];
+    }
+
+    private static X509Certificate2 Certificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+    }
+
+    private sealed class CountingTransport : IUdpPacketTransport
+    {
+        public int Sends;
+
+        public IPEndPoint LocalEndpoint { get; } = new(IPAddress.Parse("10.0.0.1"), 443);
+
+        public int MaximumDatagramSize => 2048;
+
+        public bool DatagramPending => false;
+
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            Sends++;
+            return ValueTask.FromResult(datagram.Length);
+        }
+
+        public ValueTask<int> SendBatchAsync(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+        {
+            Sends += datagrams.Length;
+            return ValueTask.FromResult(datagrams.Length);
+        }
+
+        public ValueTask<UdpReceived> ReceiveAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
+            new(new UdpReceived(0, new IPEndPoint(IPAddress.Parse("10.0.0.2"), 50000)));
+
+        public void Dispose()
+        {
+        }
+    }
+
     private static void RetirePeer(QuicFlow flow, ulong streamId)
     {
         Assert.IsTrue(flow.AcceptStream(streamId, 0, [1], out _, fin: true));
@@ -140,3 +297,4 @@ public sealed class QuicCommit9HTests
         flow.NoteLocalSendClosed(streamId);
     }
 }
+#pragma warning restore CA1416

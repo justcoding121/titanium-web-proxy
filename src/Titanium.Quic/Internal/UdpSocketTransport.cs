@@ -114,8 +114,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int _remoteNext;
 
-    // The peer a connection just heard from. The next datagram is almost always the same IPv4 source, so that one is compared without the cache lock.
+    // The peer a connection just heard from. The next datagram is almost always the same source, so that one is compared without the cache lock.
+    // IPv4-mapped peers stay IPv6: a dual-stack socket delivers them as 16-byte addresses, and an IPv4 endpoint makes the next send fail on Linux.
     private IPEndPoint? _lastV4;
+
+    private IPEndPoint? _lastV6;
 
     private readonly System.Threading.Lock _gate = new();
 
@@ -1581,36 +1584,20 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // sources are kept and reused instead of building an IPAddress and an IPEndPoint for every datagram. A cached endpoint is compared by its
     // current address and port, so one that a caller changed no longer matches. The cache is small and replaced round-robin, so a flood
     // of spoofed sources costs the allocations it cost before and holds no more than RemoteCacheSize endpoints.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool IsIpv4Mapped(ReadOnlySpan<byte> address)
-    {
-        if (address.Length != 16)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < 10; i++)
-        {
-            if (address[i] != 0)
-            {
-                return false;
-            }
-        }
-
-        return address[10] == 0xFF && address[11] == 0xFF;
-    }
-
     internal IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
     {
-        if (address.Length == 16 && IsIpv4Mapped(address))
-        {
-            address = address.Slice(12, 4);
-        }
-
         if (address.Length == 4)
         {
             IPEndPoint? last = Volatile.Read(ref _lastV4);
             if (last is not null && SameV4(last, address, port))
+            {
+                return last;
+            }
+        }
+        else if (address.Length == 16)
+        {
+            IPEndPoint? last = Volatile.Read(ref _lastV6);
+            if (last is not null && SameV6(last, address, port))
             {
                 return last;
             }
@@ -1633,6 +1620,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                     {
                         Volatile.Write(ref _lastV4, candidate);
                     }
+                    else if (address.Length == 16)
+                    {
+                        Volatile.Write(ref _lastV6, candidate);
+                    }
 
                     return candidate;
                 }
@@ -1643,6 +1634,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         if (address.Length == 4)
         {
             Volatile.Write(ref _lastV4, created);
+        }
+        else if (address.Length == 16)
+        {
+            Volatile.Write(ref _lastV6, created);
         }
 
         lock (_gate)
@@ -1665,6 +1660,20 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         Span<byte> known = stackalloc byte[4];
         return endpoint.Address.TryWriteBytes(known, out int written)
             && written == 4
+            && known.SequenceEqual(address);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SameV6(IPEndPoint endpoint, ReadOnlySpan<byte> address, int port)
+    {
+        if (endpoint.Port != port || endpoint.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            return false;
+        }
+
+        Span<byte> known = stackalloc byte[16];
+        return endpoint.Address.TryWriteBytes(known, out int written)
+            && written == 16
             && known.SequenceEqual(address);
     }
 
