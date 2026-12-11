@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic;
@@ -221,9 +222,21 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
         return new Http3QuicStream(stream);
     }
 
-    public async ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
+    public ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
     {
-        ManagedQuicStream stream = await _connection.AcceptPeerInitiatedStreamAsync(cancellationToken).ConfigureAwait(false);
+        ValueTask<ManagedQuicStream> pending = _connection.AcceptPeerInitiatedStreamAsync(cancellationToken);
+        if (pending.IsCompletedSuccessfully)
+        {
+            return new ValueTask<Http3QuicStream>(new Http3QuicStream(pending.Result));
+        }
+
+        return AcceptInboundSlowAsync(pending);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<Http3QuicStream> AcceptInboundSlowAsync(ValueTask<ManagedQuicStream> pending)
+    {
+        ManagedQuicStream stream = await pending.ConfigureAwait(false);
         return new Http3QuicStream(stream);
     }
 

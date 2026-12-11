@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -249,7 +250,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">A token that cancels the wait.</param>
     /// <returns>The accepted stream.</returns>
-    public async ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default)
+    public ValueTask<ManagedQuicStream> AcceptPeerInitiatedStreamAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!HandshakeCompleted)
@@ -257,7 +258,24 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new QuicException(QuicError.InternalError, null, "The handshake is not complete.");
         }
 
-        ulong id = await _session.WaitPeerStreamAsync(cancellationToken).ConfigureAwait(false);
+        ValueTask<ulong> pending = _session.WaitPeerStreamAsync(cancellationToken);
+        if (pending.IsCompletedSuccessfully)
+        {
+            return new ValueTask<ManagedQuicStream>(MaterializePeerStream(pending.Result));
+        }
+
+        return AcceptPeerInitiatedSlowAsync(pending);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ManagedQuicStream> AcceptPeerInitiatedSlowAsync(ValueTask<ulong> pending)
+    {
+        ulong id = await pending.ConfigureAwait(false);
+        return MaterializePeerStream(id);
+    }
+
+    private ManagedQuicStream MaterializePeerStream(ulong id)
+    {
         var type = (id & 2) == 0 ? QuicStreamType.Bidirectional : QuicStreamType.Unidirectional;
         var stream = _session.RentStream((long)id, type);
         _session.AddStream(stream);

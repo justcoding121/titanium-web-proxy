@@ -164,6 +164,53 @@ public sealed class LinuxIoUringParkedReadTests
         }
     }
 
+    [TestMethod]
+    public async Task RegistrationKeepsOneCancelHookAcrossReads()
+    {
+        using var registration = OpenRegistration(out LinuxIoUringEngine.Shard shard);
+        try
+        {
+            using var first = new CancellationTokenSource();
+            var buffer = new byte[8];
+            ValueTask<int> parked = registration.ReadAsync(buffer, first.Token);
+            Assert.IsFalse(parked.IsCompleted);
+            int registered = registration.ReaderRegistrations;
+            Assert.AreEqual(1, registered);
+            registration.FinishPendingRead(4);
+            Assert.AreEqual(4, await parked);
+
+            ValueTask<int> again = registration.ReadAsync(buffer, first.Token);
+            Assert.AreEqual(registered, registration.ReaderRegistrations);
+            registration.FinishPendingRead(2);
+            Assert.AreEqual(2, await again);
+
+            ValueTask<int> third = registration.ReadAsync(buffer, first.Token);
+            await first.CancelAsync();
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await third);
+
+            using var other = new CancellationTokenSource();
+            ValueTask<int> swapped = registration.ReadAsync(buffer, other.Token);
+            Assert.AreEqual(registered + 1, registration.ReaderRegistrations);
+            registration.FinishPendingRead(1);
+            Assert.AreEqual(1, await swapped);
+
+            ValueTask<int> plain = registration.ReadAsync(buffer, CancellationToken.None);
+            Assert.AreEqual(registered + 1, registration.ReaderRegistrations);
+            registration.FinishPendingRead(3);
+            Assert.AreEqual(3, await plain);
+
+            using var failing = new CancellationTokenSource();
+            ValueTask<int> down = registration.ReadAsync(buffer, failing.Token);
+            Assert.IsFalse(down.IsCompleted);
+            registration.Fail(new IOException("down"));
+            await Assert.ThrowsExactlyAsync<IOException>(async () => await down);
+        }
+        finally
+        {
+            shard.Dispose();
+        }
+    }
+
     private static LinuxIoUringEngine.Registration OpenRegistration(out LinuxIoUringEngine.Shard shard)
     {
         shard = new LinuxIoUringEngine.Shard(0, 4, 2048, true);

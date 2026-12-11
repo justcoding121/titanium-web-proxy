@@ -5,6 +5,7 @@ global using Http3SettingsId = Titanium.Http3.Http3SettingsId;
 global using QpackStaticTable = Titanium.Http3.QpackStaticTable;
 global using QpackDynamicTable = Titanium.Http3.QpackDynamicTable;
 global using QpackContext = Titanium.Http3.QpackContext;
+global using Http3AuthorityCache = Titanium.Http3.Http3AuthorityCache;
 global using QpackDecoder = Titanium.Http3.QpackDecoder;
 global using QpackEncoderStreamReader = Titanium.Http3.QpackEncoderStreamReader;
 global using QpackDecoderStreamWriter = Titanium.Http3.QpackDecoderStreamWriter;

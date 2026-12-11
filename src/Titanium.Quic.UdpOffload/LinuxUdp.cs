@@ -18,7 +18,27 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
     private const int CmsgHeaderBytes = 16;
 
-    private const int MessageDontWait = 0x40;
+    internal const int MessageDontWait = 0x40;
+
+    internal const int AgainErrno = 11;
+
+    internal const int InterruptedErrno = 4;
+
+    [ThreadStatic]
+    internal static LinuxSendProbe? Probe;
+
+    [ThreadStatic]
+    internal static LinuxSendHook? SendHook;
+
+    [ThreadStatic]
+    internal static bool UseForcedErrno;
+
+    [ThreadStatic]
+    internal static int ForcedErrno;
+
+    internal delegate LinuxSendDisposition LinuxSendProbe(ReadOnlySpan<byte> datagram, IPEndPoint destination, out int sent);
+
+    internal delegate int LinuxSendHook(int flags);
 
     /// <summary>AF_INET.</summary>
     internal const int FamilyInet = 2;
@@ -46,6 +66,108 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
 
     [LibraryImport("libc", EntryPoint = "recvmmsg", SetLastError = true)]
     private static partial int ReceiveMany(int descriptor, MMsgHdr* messages, uint length, int flags, IntPtr timeout);
+
+    internal enum LinuxSendDisposition : byte
+    {
+        Sent = 0,
+        WouldBlock = 1,
+        Unsupported = 2,
+        Failed = 3,
+    }
+
+    internal static bool IsWouldBlock(int errno) => errno == AgainErrno;
+
+    internal static LinuxSendDisposition ClassifySend(int result, int errno, int length, out int sent)
+    {
+        if (result > 0)
+        {
+            sent = length;
+            return LinuxSendDisposition.Sent;
+        }
+
+        sent = 0;
+        if (result < 0 && IsWouldBlock(errno))
+            return LinuxSendDisposition.WouldBlock;
+        return LinuxSendDisposition.Failed;
+    }
+
+    /// <summary>
+    ///     One datagram with <c>MSG_DONTWAIT</c>. The socket's blocking mode is left alone, so a
+    ///     concurrent receive is not turned into a non-blocking socket. <see cref="LinuxSendDisposition.WouldBlock"/>,
+    ///     <see cref="LinuxSendDisposition.Unsupported"/>, and <see cref="LinuxSendDisposition.Failed"/>
+    ///     send nothing.
+    /// </summary>
+    internal static LinuxSendDisposition TrySendOne(Socket socket, ReadOnlySpan<byte> datagram, IPEndPoint destination, out int sent)
+    {
+        if (datagram.IsEmpty)
+        {
+            sent = 0;
+            return LinuxSendDisposition.Failed;
+        }
+
+        LinuxSendProbe? probe = Probe;
+        if (probe != null)
+            return probe(datagram, destination, out sent);
+
+        if (!OperatingSystem.IsLinux() && SendHook == null)
+        {
+            sent = 0;
+            return LinuxSendDisposition.Unsupported;
+        }
+
+        return SendOneDontWait(socket, datagram, destination, out sent);
+    }
+
+    private static unsafe LinuxSendDisposition SendOneDontWait(Socket socket, ReadOnlySpan<byte> datagram, IPEndPoint destination, out int sent)
+    {
+        sent = 0;
+        if (datagram.IsEmpty || !TryAddress(destination, out SockAddr address, out int nameLength))
+            return LinuxSendDisposition.Failed;
+
+        using DescriptorLease lease = DescriptorLease.Open(socket);
+        if (!lease.Held)
+            return LinuxSendDisposition.Unsupported;
+
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            int result;
+            fixed (byte* raw = datagram)
+            {
+                SockAddr name = address;
+                result = SendOneFlags(lease.Value, raw, datagram.Length, &name, nameLength, MessageDontWait);
+            }
+
+            if (result > 0)
+            {
+                sent = datagram.Length;
+                return LinuxSendDisposition.Sent;
+            }
+
+            int errno = CurrentErrno();
+            if (errno == InterruptedErrno)
+                continue;
+            return ClassifySend(result, errno, datagram.Length, out sent);
+        }
+
+        return LinuxSendDisposition.Failed;
+    }
+
+    private static int CurrentErrno() =>
+        UseForcedErrno ? ForcedErrno : Marshal.GetLastPInvokeError();
+
+    private static unsafe int SendOneFlags(int descriptor, byte* raw, int length, SockAddr* name, int nameLength, int flags)
+    {
+        IoVector vector = new() { Base = (IntPtr)raw, Length = (nuint)length };
+        MMsgHdr header = default;
+        header.Header.Name = (IntPtr)name;
+        header.Header.NameLength = (uint)nameLength;
+        header.Header.Iov = (IntPtr)(&vector);
+        header.Header.IovLength = 1;
+        LinuxSendHook? hook = SendHook;
+        if (hook != null)
+            return hook(flags);
+        return SendMany(descriptor, &header, 1, flags);
+    }
 
     internal static bool Send(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, bool segment, out int datagramsSent, out int bytes)    {
         datagramsSent = 0;

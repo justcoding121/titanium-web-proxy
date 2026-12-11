@@ -795,6 +795,14 @@ internal static class LinuxIoUringEngine
 
         private CancellationTokenRegistration _detachedReaderCancel;
 
+        private CancellationTokenRegistration _stickyReg;
+
+        private CancellationToken _stickyToken;
+
+        private int _readerRegistrations;
+
+        internal int ReaderRegistrations => _readerRegistrations;
+
         internal Registration(Shard shard, int slot, int descriptor, SafeSocketHandle handle, int buffers)
         {
             _shard = shard;
@@ -949,21 +957,49 @@ internal static class LinuxIoUringEngine
 
             if (cancellationToken.CanBeCanceled)
             {
-                CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
-                CancellationTokenRegistration stale = default;
+                bool reuse;
                 lock (_gate)
                 {
-                    if (_reads.IsCurrent(version))
-                    {
-                        _readerCancel = registration;
-                    }
-                    else
-                    {
-                        stale = registration;
-                    }
+                    reuse = _stickyToken.CanBeCanceled && _stickyToken.Equals(cancellationToken);
                 }
 
-                stale.Dispose();
+                if (!reuse)
+                {
+                    CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
+                    Interlocked.Increment(ref _readerRegistrations);
+                    CancellationTokenRegistration stale = default;
+                    CancellationTokenRegistration replaced = default;
+                    lock (_gate)
+                    {
+                        if (_reads.IsCurrent(version))
+                        {
+                            replaced = _stickyReg;
+                            _readerCancel = registration;
+                            _stickyReg = registration;
+                            _stickyToken = cancellationToken;
+                        }
+                        else
+                        {
+                            stale = registration;
+                        }
+                    }
+
+                    stale.Dispose();
+                    if (!stale.Equals(replaced))
+                    {
+                        replaced.Dispose();
+                    }
+                }
+                else
+                {
+                    lock (_gate)
+                    {
+                        if (_reads.IsCurrent(version))
+                        {
+                            _readerCancel = _stickyReg;
+                        }
+                    }
+                }
             }
 
             return new ValueTask<int>(_reads, version);
@@ -1172,6 +1208,7 @@ internal static class LinuxIoUringEngine
         {
             Ticket[] pending;
             CancellationTokenRegistration detached = default;
+            CancellationTokenRegistration sticky = default;
             lock (_gate)
             {
                 try
@@ -1186,10 +1223,12 @@ internal static class LinuxIoUringEngine
                 finally
                 {
                     detached = TakeDetachedReaderCancel();
+                    sticky = TakeSticky();
                 }
             }
 
             detached.Dispose();
+            sticky.Dispose();
             foreach (Ticket ticket in pending)
             {
                 ticket.Abandon(error);
@@ -1203,6 +1242,7 @@ internal static class LinuxIoUringEngine
             bool already = false;
             Ticket[] pending = [];
             CancellationTokenRegistration detached = default;
+            CancellationTokenRegistration sticky = default;
             lock (_gate)
             {
                 try
@@ -1231,10 +1271,12 @@ internal static class LinuxIoUringEngine
                 finally
                 {
                     detached = TakeDetachedReaderCancel();
+                    sticky = TakeSticky();
                 }
             }
 
             detached.Dispose();
+            sticky.Dispose();
             if (already)
             {
                 return;
@@ -1375,6 +1417,14 @@ internal static class LinuxIoUringEngine
             }
         }
 
+        internal void FinishPendingRead(int count)
+        {
+            lock (_gate)
+            {
+                CompleteReader(count);
+            }
+        }
+
         private void CompleteReader(int result)
         {
             if (!_reads.IsPending)
@@ -1383,12 +1433,7 @@ internal static class LinuxIoUringEngine
             }
 
             _readerBuffer = default;
-            CancellationTokenRegistration cancel = _readerCancel;
             _readerCancel = default;
-            if (cancel.Token.CanBeCanceled)
-            {
-                _detachedReaderCancel = cancel;
-            }
 
             if (result < 0)
             {
@@ -1418,16 +1463,28 @@ internal static class LinuxIoUringEngine
             CancellationTokenRegistration cancel;
             lock (_gate)
             {
-                _readerBuffer = default;
-                cancel = _readerCancel;
+                cancel = _stickyReg;
+                bool fail = _reads.IsPending && _readerCancel.Token.CanBeCanceled;
                 _readerCancel = default;
-                if (_reads.IsPending)
+                _stickyReg = default;
+                _stickyToken = default;
+                if (fail)
                 {
+                    _readerBuffer = default;
                     _reads.TryFail(new OperationCanceledException());
                 }
             }
 
             cancel.Dispose();
+        }
+
+        private CancellationTokenRegistration TakeSticky()
+        {
+            CancellationTokenRegistration sticky = _stickyReg;
+            _stickyReg = default;
+            _stickyToken = default;
+            _readerCancel = default;
+            return sticky;
         }
 
         private static IOException Io(int errno)

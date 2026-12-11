@@ -415,8 +415,8 @@ public class H3Commit9DTests
         var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var headers = new List<(string Name, string Value)> { ("content-length", "4") };
-        await Assert.ThrowsExceptionAsync<ProxyHttpException>(() =>
-            Http3OriginBridge.ForwardOverTcpFlatAsync(
+        await Assert.ThrowsExceptionAsync<ProxyHttpException>(async () =>
+            await Http3OriginBridge.ForwardOverTcpFlatAsync(
                 ep, "POST", $"127.0.0.1:{port}", "/", false, headers, "ping"u8.ToArray(),
                 proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port)));
         listener.Stop();
