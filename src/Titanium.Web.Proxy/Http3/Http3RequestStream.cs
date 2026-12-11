@@ -72,6 +72,7 @@ internal static partial class Http3RequestStream
             Http3StreamState? streamState = null;
             CancellationTokenSource? cts = null;
             CancellationTokenSource? linkedCts = null;
+            List<(string Name, string Value)>? headerScratch = null;
 
             try
             {
@@ -88,12 +89,12 @@ internal static partial class Http3RequestStream
 
                 // 2. Decode QPACK headers → extract HTTP/3 pseudo-headers and regular headers.
                 // Decoding is synchronous (SETTINGS_QPACK_BLOCKED_STREAMS = 0; missing inserts are errors).
-                var decodedHeaders = QpackDecoder.Decode( // NOSONAR S6966 -- sync decode by protocol design
-                    headersFrame.Payload, qpackContext, cancellationToken);
+                headerScratch = RentHeaderList();
+                QpackDecoder.DecodeInto(headersFrame.Payload, qpackContext, headerScratch, cancellationToken);
                 headersFrame.ReturnPayload();
                 qpackContext?.EnqueueSectionAck(stream.Id);
-                var (method, scheme, authority, path, protocol, regularHeaders) =
-                    ExtractPseudoHeaders(decodedHeaders);
+                var (method, scheme, authority, path, protocol) = ExtractPseudoHeaders(headerScratch);
+                var regularHeaders = headerScratch;
 
                 if (method is null || authority is null)
                     throw new Http3StreamException(Http3ErrorCode.MessageError,
@@ -668,6 +669,8 @@ internal static partial class Http3RequestStream
             }
             finally
             {
+                if (headerScratch != null)
+                    ReturnHeaderList(headerScratch);
                 linkedCts?.Dispose();
                 cts?.Dispose();
                 if (streamState != null &&
@@ -688,6 +691,115 @@ internal static partial class Http3RequestStream
                         sessionArgs.Dispose();
                     }
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     H3→H1 GET/HEAD/small-POST with no <see cref="Request"/>, <see cref="HeaderCollection"/>, or linked CTS.
+    /// </summary>
+    private static async Task HandleH3ToH1FlatAsync(
+        Http3QuicStream stream,
+        ProxyEndPoint endPoint,
+        BeforeQuicAuthenticateEventArgs authArgs,
+        ProxyServer server,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        Action<SessionEventArgs?, Http3StreamState> onSessionCreated,
+        QpackContext? qpackContext,
+        QuicClientConnection clientConnection,
+        string method,
+        string? scheme,
+        string authority,
+        string normalizedPath,
+        List<(string Name, string Value)> regularHeaders,
+        byte[]? requestBody)
+    {
+        var cts = server.RentSessionCancellation();
+        using var link = cancellationToken.CanBeCanceled
+            ? cancellationToken.UnsafeRegister(static state =>
+            {
+                var source = (CancellationTokenSource)state!;
+                try
+                {
+                    if (!source.IsCancellationRequested)
+                        source.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The stream CTS was already returned.
+                }
+            }, cts)
+            : default;
+        var streamToken = cts.Token;
+        var streamState = new Http3StreamState(stream.Id, sessionArgs: null, cts);
+        onSessionCreated(null, streamState);
+        var isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            if (requestBody == null && !stream.IsAtReadEnd)
+                await DrainClientFinOnlyAsync(stream, streamToken);
+            streamState.RequestClosed = true;
+
+            var flat = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                endPoint, method, authority, normalizedPath, isHttps, regularHeaders, requestBody,
+                server, logger, streamToken, qpackContext, clientConnection, authArgs);
+            try
+            {
+                if (flat.QpackHeaders == null)
+                {
+                    await SendPreencodedResponseAsync(stream, H3SessionlessDispatch.StatusBlock(503),
+                        ReadOnlyMemory<byte>.Empty, null, streamToken);
+                }
+                else
+                {
+                    var body = flat.Body;
+                    var bodyLen = flat.BodyLength;
+                    ReadOnlyMemory<byte> bodyMem = body is { Length: > 0 }
+                        ? body.AsMemory(0, Math.Min(bodyLen, body.Length))
+                        : ReadOnlyMemory<byte>.Empty;
+                    await SendPreencodedResponseAsync(stream, flat.QpackHeaders, bodyMem, flat.StreamBody,
+                        streamToken, qpackLength: flat.QpackLength);
+                }
+            }
+            finally
+            {
+                if (flat.BodyRented && flat.Body != null)
+                    server.BufferPool.ReturnBuffer(flat.Body);
+                if (flat.QpackRented && flat.QpackHeaders != null)
+                {
+                    var len = flat.QpackLength > 0 ? Math.Min(flat.QpackLength, flat.QpackHeaders.Length) : flat.QpackHeaders.Length;
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(flat.QpackHeaders.AsSpan(0, len));
+                    System.Buffers.ArrayPool<byte>.Shared.Return(flat.QpackHeaders);
+                }
+            }
+
+            qpackContext?.InFlightMinAbsoluteIndex.TryRemove(stream.Id, out _);
+            streamState.ResponseClosed = true;
+            if (stream.CanWrite)
+                stream.CompleteWrites();
+        }
+        catch (Exception ex) when (ex is QuicException || ex.GetBaseException() is QuicException)
+        {
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug(ex, "HTTP/3 flat H1 stream {StreamId} write aborted by peer", stream.Id);
+        }
+        finally
+        {
+            link.Dispose();
+            if (Interlocked.CompareExchange(ref streamState.FinalizedFlag, 1, 0) == 0)
+            {
+                try
+                {
+                    if (!cts.IsCancellationRequested)
+                        cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Already torn down.
+                }
+
+                server.ReturnSessionCancellation(cts);
             }
         }
     }
@@ -715,6 +827,16 @@ internal static partial class Http3RequestStream
         byte[]? requestBody = null,
         IPAddress? clientIp = null)
     {
+        if (authArgs.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
+            && server.ReverseProxy == null
+            && server.LiteAccessLogSink == null)
+        {
+            await HandleH3ToH1FlatAsync(stream, endPoint, authArgs, server, logger, cancellationToken,
+                onSessionCreated, qpackContext, clientConnection, method, scheme, authority, normalizedPath,
+                regularHeaders, requestBody);
+            return;
+        }
+
         var cts = server.RentSessionCancellation();
         // Link so connection teardown cancels stream waits even before FinalizeAllStreams runs.
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, cancellationToken);
@@ -752,7 +874,7 @@ internal static partial class Http3RequestStream
 
         try
         {
-            if (requestBody == null)
+            if (requestBody == null && !stream.IsAtReadEnd)
                 await DrainClientFinOnlyAsync(stream, streamToken);
             streamState.RequestClosed = true;
 
@@ -869,13 +991,14 @@ internal static partial class Http3RequestStream
 
                         await SendPreencodedResponseAsync(stream, fwd.PreencodedQpackHeaders,
                             bodyMem, fwd.PreencodedStreamBodyWriter, streamToken,
-                            fwd.TrailerQpack, fwd.TrailersAfterBody);
+                            fwd.TrailerQpack, fwd.TrailersAfterBody, fwd.PreencodedQpackLength);
                         fwd.TrailersAfterBody = null;
                     }
                     finally
                     {
                         if (fwd.PreencodedBodyRented && body != null)
                             server.BufferPool.ReturnBuffer(body);
+                        ReturnRentedQpack(fwd);
                     }
                 }
                 else
@@ -1084,6 +1207,7 @@ internal static partial class Http3RequestStream
         QpackContext? qpackContext,
         CancellationToken cancellationToken)
     {
+        MaterializeRentedQpack(fwd);
         var response = sessionArgs.HttpClient.Response;
         response.Headers.ArmMitmRelayBaseline();
         var respStatusBaseline = response.StatusCode;
@@ -1461,21 +1585,25 @@ internal static partial class Http3RequestStream
     /// <summary>
     ///     Writes a pre-encoded QPACK HEADERS block (+ optional DATA) from the H3→H1 one-pass path.
     /// </summary>
-    private static async ValueTask SendPreencodedResponseAsync(
+    internal static async ValueTask SendPreencodedResponseAsync(
         Http3QuicStream stream,
         byte[] qpackHeaders,
         ReadOnlyMemory<byte> body,
         Func<Stream, CancellationToken, Task>? streamBodyWriter,
         CancellationToken ct,
         byte[]? trailerQpack = null,
-        Func<CancellationToken, Task<byte[]?>>? trailersAfterBody = null)
+        Func<CancellationToken, Task<byte[]?>>? trailersAfterBody = null,
+        int qpackLength = 0)
     {
+        if (qpackLength <= 0 || qpackLength > qpackHeaders.Length)
+            qpackLength = qpackHeaders.Length;
+        ReadOnlyMemory<byte> headers = qpackHeaders.AsMemory(0, qpackLength);
         var scratch = Http3FrameScratch.Rent();
         try
         {
             if (streamBodyWriter != null)
             {
-                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, scratch: scratch);
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, scratch: scratch);
                 var bodyWriter = new Http3DataBodyWriter(stream, scratch);
                 await streamBodyWriter(bodyWriter, ct);
                 var lateTrailers = trailersAfterBody == null ? null : await trailersAfterBody(ct);
@@ -1488,23 +1616,37 @@ internal static partial class Http3RequestStream
             }
 
             var hasTrailers = trailerQpack is { Length: > 0 };
+            // HEADERS and a small DATA body share one STREAM write with FIN. A second write plus Flush
+            // was three schedule hops on the managed stack.
+            var packed = 16 + headers.Length + (body.Length > 0 ? 16 + body.Length : 0);
+            if (!hasTrailers && packed <= 16 * 1024)
+            {
+                if (body.Length > 0)
+                    await Http3Frame.WriteHeadersAndDataAsync(stream, headers, body, ct, completeWrites: true);
+                else
+                    await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, completeWrites: true);
+                if (stream.RequiresExplicitFlush)
+                    await stream.FlushAsync(ct);
+                return;
+            }
+
             if (body.Length >= 16 * 1024 && !hasTrailers)
             {
-                // Too big for the scratch. Keep the pooled coalesce path.
-                await Http3Frame.WriteHeadersAndDataAsync(stream, qpackHeaders, body, ct, completeWrites: true);
-                await stream.FlushAsync(ct);
+                await Http3Frame.WriteHeadersAndDataAsync(stream, headers, body, ct, completeWrites: true);
+                if (stream.RequiresExplicitFlush)
+                    await stream.FlushAsync(ct);
                 return;
             }
 
             if (body.Length > 0)
             {
-                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, scratch: scratch);
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, scratch: scratch);
                 await Http3Frame.WriteAsync(stream, Http3FrameType.Data, body, ct, completeWrites: !hasTrailers,
                     scratch: scratch);
             }
             else
             {
-                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, completeWrites: !hasTrailers,
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, headers, ct, completeWrites: !hasTrailers,
                     scratch: scratch);
             }
 
@@ -1816,16 +1958,15 @@ internal static partial class Http3RequestStream
     ///     Extracts HTTP/3 pseudo-headers from the decoded field section and returns them alongside
     ///     the remaining regular headers.
     /// </summary>
-    private static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol,
-        List<(string Name, string Value)> Regular)
+    private static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol)
         ExtractPseudoHeaders(List<(string Name, string Value)> fields)
     {
         string? method = null, scheme = null, authority = null, path = null, protocol = null;
-        var regular = new List<(string, string)>(fields.Count);
-
+        var write = 0;
         var sawRegularField = false;
-        foreach (var (name, value) in fields)
+        for (var i = 0; i < fields.Count; i++)
         {
+            var (name, value) = fields[i];
             // RFC 9114 §4.3: every pseudo-header precedes the regular fields, and none repeats. A repeated
             // :path/:authority/:method would otherwise be resolved last-wins here while another hop on the
             // path may pick the first, which is a request-smuggling / cache-poisoning primitive.
@@ -1844,14 +1985,68 @@ internal static partial class Http3RequestStream
                     if (!name.StartsWith(':'))
                     {
                         sawRegularField = true;
-                        regular.Add((name, value));
+                        fields[write++] = fields[i];
                     }
 
                     break;
             }
         }
 
-        return (method, scheme, authority, path, protocol, regular);
+        if (write < fields.Count)
+            fields.RemoveRange(write, fields.Count - write);
+        return (method, scheme, authority, path, protocol);
+    }
+
+    [ThreadStatic]
+    private static List<(string Name, string Value)>? headerListCache;
+
+    private static List<(string Name, string Value)> RentHeaderList()
+    {
+        var list = headerListCache;
+        if (list == null)
+            return new List<(string, string)>(8);
+        headerListCache = null;
+        list.Clear();
+        return list;
+    }
+
+    private static void ReturnHeaderList(List<(string Name, string Value)> list)
+    {
+        if (list.Capacity > 64)
+            return;
+        list.Clear();
+        headerListCache ??= list;
+    }
+
+    private static void MaterializeRentedQpack(H3H2FastForward fwd)
+    {
+        if (!fwd.PreencodedQpackRented || fwd.PreencodedQpackHeaders == null)
+            return;
+        var len = fwd.PreencodedQpackLength;
+        if (len <= 0 || len > fwd.PreencodedQpackHeaders.Length)
+            len = fwd.PreencodedQpackHeaders.Length;
+        if (len == fwd.PreencodedQpackHeaders.Length)
+            return;
+
+        var exact = GC.AllocateUninitializedArray<byte>(len);
+        fwd.PreencodedQpackHeaders.AsSpan(0, len).CopyTo(exact);
+        System.Buffers.ArrayPool<byte>.Shared.Return(fwd.PreencodedQpackHeaders);
+        fwd.PreencodedQpackHeaders = exact;
+        fwd.PreencodedQpackLength = len;
+        fwd.PreencodedQpackRented = false;
+    }
+
+    private static void ReturnRentedQpack(H3H2FastForward fwd)
+    {
+        if (!fwd.PreencodedQpackRented || fwd.PreencodedQpackHeaders == null)
+            return;
+        var len = fwd.PreencodedQpackLength > 0
+            ? Math.Min(fwd.PreencodedQpackLength, fwd.PreencodedQpackHeaders.Length)
+            : fwd.PreencodedQpackHeaders.Length;
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(fwd.PreencodedQpackHeaders.AsSpan(0, len));
+        System.Buffers.ArrayPool<byte>.Shared.Return(fwd.PreencodedQpackHeaders);
+        fwd.PreencodedQpackHeaders = null;
+        fwd.PreencodedQpackRented = false;
     }
 
     private static string SetOnce(string? current, string value, string name) =>

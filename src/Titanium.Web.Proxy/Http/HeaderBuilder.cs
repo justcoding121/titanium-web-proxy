@@ -160,6 +160,15 @@ internal class HeaderBuilder
         WriteHeader(header);
     }
 
+    public void WriteHeader(string name, string value)
+    {
+        HttpHeaderHygiene.ThrowIfForbidden(name, value);
+        Write(name);
+        WriteAscii(": ");
+        Write(value);
+        WriteLine();
+    }
+
     public void WriteHeader(HttpHeader header)
     {
         HttpHeaderHygiene.ThrowIfForbidden(header.NameData, header.ValueData);

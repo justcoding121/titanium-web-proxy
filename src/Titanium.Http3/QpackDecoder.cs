@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
@@ -42,6 +43,15 @@ internal static class QpackDecoder
     public static List<(string Name, string Value)> Decode(
         ReadOnlyMemory<byte> data, QpackContext? context, CancellationToken ct = default)
     {
+        var headers = new List<(string, string)>();
+        DecodeInto(data, context, headers, ct);
+        return headers;
+    }
+
+    /// <summary>Decodes into <paramref name="destination"/>, which the caller clears and may reuse.</summary>
+    public static void DecodeInto(
+        ReadOnlyMemory<byte> data, QpackContext? context, List<(string Name, string Value)> destination, CancellationToken ct = default)
+    {
         ct.ThrowIfCancellationRequested();
 
         if (context != null &&
@@ -60,7 +70,7 @@ internal static class QpackDecoder
                     "held open waiting for it to be satisfied.");
         }
 
-        return DecodeCore(data.Span, context);
+        DecodeInto(data.Span, context, destination);
     }
 
     /// <summary>
@@ -84,7 +94,14 @@ internal static class QpackDecoder
         return candidate;
     }
 
-    private static List<(string Name, string Value)> DecodeCore(ReadOnlySpan<byte> data, QpackContext? context) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private static List<(string Name, string Value)> DecodeCore(ReadOnlySpan<byte> data, QpackContext? context)
+    {
+        var headers = new List<(string, string)>();
+        DecodeInto(data, context, headers);
+        return headers;
+    }
+
+    private static void DecodeInto(ReadOnlySpan<byte> data, QpackContext? context, List<(string Name, string Value)> headers) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
         if (data.Length < 2)
             throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed,
@@ -131,8 +148,6 @@ internal static class QpackDecoder
                     $"QPACK Base underflow: RIC={resolvedRic}, S={sBit}, DeltaBase={deltaBase}.");
             @base = resolvedRic - subtract;
         }
-
-        var headers = new List<(string, string)>();
 
         while (!data.IsEmpty)
         {
@@ -260,8 +275,6 @@ internal static class QpackDecoder
                 headers.Add((nameFromDyn, value));
             }
         }
-
-        return headers;
     }
 
     /// <summary>RFC 9204 §4.5.2: absoluteIndex = Base − 1 − relativeIndex.</summary>
@@ -338,8 +351,19 @@ internal static class QpackDecoder
 
     private static string HuffmanDecode(ReadOnlySpan<byte> data)
     {
+        if (data.IsEmpty)
+            return string.Empty;
+
         // QPACK uses the same Huffman table as HPACK (RFC 7541 Appendix B, referenced by RFC 9204).
-        var decoded = Titanium.Http3.HuffmanDecoder.Instance.Decode(data.ToArray());
-        return Encoding.Latin1.GetString(decoded.Span);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Max(1, data.Length * 2));
+        try
+        {
+            int size = HuffmanDecoder.Instance.DecodeInto(data, rented);
+            return Encoding.Latin1.GetString(rented, 0, size);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 }

@@ -286,6 +286,52 @@ public sealed class QuicConnectionSessionTests
         return System.Text.Encoding.UTF8.GetString(chunk, 0, total);
     }
 
+    [TestMethod]
+    public void ClientBidiShellsReuseAndAHeldGateQueuesTheFlush()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(
+            QuicConnectionSession.PathOf(local, remote),
+            localId,
+            QuicConnectionSession.NewConnectionId(),
+            QuicConnectionSession.Parameters(client: true, localId));
+
+        var first = session.RentStream(0, QuicStreamType.Bidirectional);
+        session.AddStream(first);
+        first.Dispose();
+        Assert.AreEqual(1, session.PooledStreamShells);
+
+        var second = session.RentStream(4, QuicStreamType.Bidirectional);
+        Assert.AreSame(first, second);
+        Assert.AreEqual(4L, second.Id);
+        Assert.AreEqual(QuicStreamType.Bidirectional, second.Type);
+        Assert.IsTrue(second.CanWrite);
+        Assert.AreEqual(0, session.PooledStreamShells);
+
+        var serverBidi = session.RentStream(1, QuicStreamType.Bidirectional);
+        serverBidi.Dispose();
+        Assert.AreEqual(0, session.PooledStreamShells, "only client-initiated bidirectional shells are pooled");
+
+        var left = session.RentStream(8, QuicStreamType.Bidirectional);
+        var right = session.RentStream(12, QuicStreamType.Bidirectional);
+        session.AddStream(left);
+        session.AddStream(right);
+        session.EnableCoalesceForTest();
+        Assert.IsTrue(session.ActiveBidirectionalStreams > 1);
+        session.ScheduleFlush();
+        Assert.IsTrue(session.InlineFlushes >= 1, "an idle send gate seals on the calling thread");
+
+        int queued = session.QueuedFlushes;
+        session.RunWithGate(() => session.ScheduleFlush());
+        Assert.IsTrue(session.QueuedFlushes > queued, "a flush that already holds the gate must not re-enter");
+        session.Dispose();
+    }
+
     private static X509Certificate2 Certificate()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);

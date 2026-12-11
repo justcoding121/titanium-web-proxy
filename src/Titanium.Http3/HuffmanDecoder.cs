@@ -55,9 +55,17 @@ public sealed class HuffmanDecoder
     ///     throws IOException if an I/O error occurs. In particular, an <code>IOException</code> may
     ///     be thrown if the output stream has been closed.
     /// </exception>
-    public ReadOnlyMemory<byte> Decode(byte[] buf)
+    public ReadOnlyMemory<byte> Decode(byte[] buf) => Decode(buf.AsSpan());
+
+    internal ReadOnlyMemory<byte> Decode(ReadOnlySpan<byte> buf)
     {
-        var resultBuf = new byte[buf.Length * 2];
+        var resultBuf = new byte[Math.Max(1, buf.Length * 2)];
+        int resultSize = DecodeInto(buf, resultBuf);
+        return resultBuf.AsMemory(0, resultSize);
+    }
+
+    internal int DecodeInto(ReadOnlySpan<byte> buf, byte[] resultBuf)
+    {
         var resultSize = 0;
         var node = root;
         var current = 0;
@@ -75,7 +83,7 @@ public sealed class HuffmanDecoder
         var mask = (1 << bits) - 1;
         if ((current & mask) != mask) throw new IOException("Invalid Padding");
 
-        return resultBuf.AsMemory(0, resultSize);
+        return resultSize;
     }
 
     private void DecodeCompleteBytes(int current, ref int bits, ref Node node, byte[] result,

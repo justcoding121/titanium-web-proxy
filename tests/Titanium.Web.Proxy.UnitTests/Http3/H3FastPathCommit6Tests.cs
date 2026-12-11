@@ -227,7 +227,7 @@ public class H3FastPathCommit6Tests
         var parsed = await H3H1QpackResponseReader.TryReadAsync(stream, 200, null, CancellationToken.None, null, patch);
         Assert.IsTrue(parsed.HasValue);
         Assert.AreEqual(4, parsed.Value.ContentLength);
-        var headers = QpackDecoder.Decode(parsed.Value.QpackHeaders);
+        var headers = QpackDecoder.Decode(parsed.Value.QpackHeaders.AsSpan(0, parsed.Value.QpackLength));
         Assert.AreEqual("200", Value(headers, ":status"));
         Assert.AreEqual("yes", Value(headers, "x-out"));
         Assert.AreEqual("text/html", Value(headers, "content-type"));
@@ -263,7 +263,7 @@ public class H3FastPathCommit6Tests
         Assert.AreEqual(12, parsed.Value.ContentLength);
         Assert.IsTrue(parsed.Value.IsChunked);
         Assert.IsTrue(parsed.Value.ConnectionClose);
-        var headers = QpackDecoder.Decode(parsed.Value.QpackHeaders);
+        var headers = QpackDecoder.Decode(parsed.Value.QpackHeaders.AsSpan(0, parsed.Value.QpackLength));
         Assert.AreEqual("text/html", Value(headers, "content-type"));
         Assert.AreEqual("yes", Value(headers, "x-out"));
         Assert.IsFalse(Has(headers, "x-drop"));
@@ -282,7 +282,7 @@ public class H3FastPathCommit6Tests
             new DefaultBufferPool(), CancellationToken.None);
         var parsed = await H3H1QpackResponseReader.TryReadAsync(stream, 204, null, CancellationToken.None);
         Assert.IsTrue(parsed.HasValue);
-        Assert.AreEqual("text/plain", Value(QpackDecoder.Decode(parsed.Value.QpackHeaders), "content-type"));
+        Assert.AreEqual("text/plain", Value(QpackDecoder.Decode(parsed.Value.QpackHeaders.AsSpan(0, parsed.Value.QpackLength)), "content-type"));
     }
 
     [TestMethod]

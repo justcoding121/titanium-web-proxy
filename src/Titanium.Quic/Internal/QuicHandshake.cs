@@ -70,6 +70,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private readonly QuicPathMtu _mtu = new();
 
+    // One frame scratch per connection. StageReady used to rent and wipe a buffer on every packet.
+    private byte[]? _stageScratch;
+
+    private int _stageScratchBusy;
+
     private ulong? _probeNumber;
 
     private readonly List<(PathInfo Path, byte[] Data)> _challenges = [];
@@ -713,6 +718,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             ArrayPool<byte>.Shared.Return(_flight);
             _flight = null;
+        }
+
+        if (_stageScratch is not null)
+        {
+            CryptographicOperations.ZeroMemory(_stageScratch);
+            ArrayPool<byte>.Shared.Return(_stageScratch);
+            _stageScratch = null;
         }
         for (int i = 0; i < _heldApplication.Count; i++)
         {
@@ -1847,6 +1859,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [SkipLocalsInit]
     private bool TryRideApplicationAck(
         QuicPacketKind kind,
         QuicPacketProtector protector,
@@ -2808,7 +2821,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        byte[] frame = RentStageScratch(frameRoom, out bool sharedScratch);
         int dirty = 0;
         try
         {
@@ -2866,12 +2879,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(frame.AsSpan(0, dirty));
-            ArrayPool<byte>.Shared.Return(frame);
+            ReturnStageScratch(frame, sharedScratch, dirty);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void StageReady()
     {
         if (_applicationSend is null || IsClosed)
@@ -2911,7 +2924,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ackLength = 0;
         }
 
-        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        byte[] frame = RentStageScratch(frameRoom, out bool sharedScratch);
         StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held);
         try
         {
@@ -2925,9 +2938,45 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(frame.AsSpan(0, cursor.Dirty));
-            ArrayPool<byte>.Shared.Return(frame);
+            ReturnStageScratch(frame, sharedScratch, cursor.Dirty);
         }
+    }
+
+    private byte[] RentStageScratch(int frameRoom, out bool shared)
+    {
+        if (Interlocked.CompareExchange(ref _stageScratchBusy, 1, 0) == 0)
+        {
+            byte[] buf = _stageScratch ?? ArrayPool<byte>.Shared.Rent(Math.Max(frameRoom, 2048));
+            if (buf.Length < frameRoom)
+            {
+                CryptographicOperations.ZeroMemory(buf);
+                ArrayPool<byte>.Shared.Return(buf);
+                buf = ArrayPool<byte>.Shared.Rent(frameRoom);
+            }
+
+            _stageScratch = buf;
+            shared = true;
+            return buf;
+        }
+
+        shared = false;
+        return ArrayPool<byte>.Shared.Rent(frameRoom);
+    }
+
+    private void ReturnStageScratch(byte[] frame, bool shared, int dirty)
+    {
+        if (shared)
+        {
+            Volatile.Write(ref _stageScratchBusy, 0);
+            return;
+        }
+
+        if (dirty > 0)
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, Math.Min(dirty, frame.Length)));
+        }
+
+        ArrayPool<byte>.Shared.Return(frame);
     }
 
     private ref struct StageCursor
@@ -3393,6 +3442,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// inside the receive path: two peers that both hold data behind a closed window open each other's window only through
     /// acknowledgements.
     /// </summary>
+    [SkipLocalsInit]
     private void StageApplicationAckOnly()
     {
         if (_applicationSend is null)
@@ -3411,6 +3461,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private bool _applicationAckQueued;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void StageAck(QuicPacketKind kind)
     {
         QuicPacketProtector? protector = Protector(kind, send: true);

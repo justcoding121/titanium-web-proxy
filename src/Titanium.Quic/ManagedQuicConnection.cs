@@ -214,7 +214,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
         if (type == QuicStreamType.Bidirectional && _session.TryClaimClientBidirectional(out long claimed))
         {
-            var fast = new ManagedQuicStream(_session, claimed, type);
+            var fast = _session.RentStream(claimed, type);
             _session.AddStream(fast);
             return ValueTask.FromResult(fast);
         }
@@ -225,7 +225,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     private async ValueTask<ManagedQuicStream> OpenOutboundSlow(QuicStreamType type, CancellationToken cancellationToken)
     {
         long id = await _session.OpenLocalAsync(type, cancellationToken).ConfigureAwait(false);
-        var stream = new ManagedQuicStream(_session, id, type);
+        var stream = _session.RentStream(id, type);
         _session.AddStream(stream);
         _session.PullExistingInbound(stream);
         return stream;
@@ -259,7 +259,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
 
         ulong id = await _session.WaitPeerStreamAsync(cancellationToken).ConfigureAwait(false);
         var type = (id & 2) == 0 ? QuicStreamType.Bidirectional : QuicStreamType.Unidirectional;
-        var stream = new ManagedQuicStream(_session, (long)id, type);
+        var stream = _session.RentStream((long)id, type);
         _session.AddStream(stream);
         _session.PullExistingInbound(stream);
         return stream;
@@ -278,7 +278,7 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             throw new QuicException(QuicError.InternalError, null, "The local stream limit is exhausted.");
         }
 
-        var stream = new ManagedQuicStream(_session, id, type);
+        var stream = _session.RentStream(id, type);
         _session.AddStream(stream);
         _session.PullExistingInbound(stream);
         return ValueTask.FromResult(stream);
@@ -304,6 +304,9 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         _session.Close(errorCode);
         await _session.FlushAsync().ConfigureAwait(false);
     }
+
+    /// <summary>Scrubbed client-initiated bidirectional stream shells cached on this connection.</summary>
+    internal int PooledStreamShells => _session.PooledStreamShells;
 
     /// <summary>Closes the socket and releases the connection.</summary>
     /// <returns>A task that completes when the connection has stopped.</returns>

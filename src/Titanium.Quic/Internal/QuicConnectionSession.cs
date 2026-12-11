@@ -202,6 +202,22 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     internal int ActiveBidirectionalStreams => Volatile.Read(ref _activeBidi);
 
+    internal int InlineFlushes { get; private set; }
+
+    internal int QueuedFlushes { get; private set; }
+
+    /// <summary>Test hook. Turns on multiplexed write coalescing without starting the receive loop.</summary>
+    internal void EnableCoalesceForTest() => Volatile.Write(ref _coalesceWrites, 1);
+
+    /// <summary>Test hook. Runs <paramref name="action"/> while this session holds the send gate.</summary>
+    internal void RunWithGate(Action action)
+    {
+        lock (_gate)
+        {
+            action();
+        }
+    }
+
     internal void SetRemote(IPEndPoint remote) => RemoteEndPoint = remote;
 
     // The path of a datagram is this session's local and remote end points, which do not change between datagrams, so it is built once
@@ -1318,8 +1334,32 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool multiplex = !wait && CoalesceWrites && ActiveBidirectionalStreams > 1;
         if (multiplex)
         {
-            ScheduleActor();
-            return default;
+            // Another turn already owns the gate, or this thread is inside it. Queue instead of re-entering the drain.
+            if (Monitor.IsEntered(_gate) || !Monitor.TryEnter(_gate))
+            {
+                QueuedFlushes++;
+                ScheduleActor();
+                return default;
+            }
+
+            bool idle;
+            try
+            {
+                idle = Volatile.Read(ref _actorState) == ActorIdle;
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+
+            if (!idle)
+            {
+                QueuedFlushes++;
+                ScheduleActor();
+                return default;
+            }
+
+            InlineFlushes++;
         }
 
         return StartFlushExclusive(wait);
@@ -2265,6 +2305,66 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    private ManagedQuicStream[]? _streamShells;
+
+    private int _streamShellCount;
+
+    private const int StreamShellCap = 64;
+
+    internal int PooledStreamShells
+    {
+        get
+        {
+            lock (_streamsLock)
+            {
+                return _streamShellCount;
+            }
+        }
+    }
+
+    internal ManagedQuicStream RentStream(long id, QuicStreamType type)
+    {
+        if (ManagedQuicStream.IsClientBidirectional(id, type))
+        {
+            lock (_streamsLock)
+            {
+                if (_streamShellCount > 0)
+                {
+                    ManagedQuicStream shell = _streamShells![--_streamShellCount];
+                    _streamShells[_streamShellCount] = null!;
+                    shell.Rebind(id, type);
+                    return shell;
+                }
+            }
+        }
+
+        return new ManagedQuicStream(this, id, type);
+    }
+
+    internal void OfferStreamShell(ManagedQuicStream stream)
+    {
+        if (Volatile.Read(ref _disposedFlag) != 0 || !ManagedQuicStream.IsClientBidirectional(stream.Id, stream.Type))
+        {
+            return;
+        }
+
+        if (!stream.TryScrubForPool())
+        {
+            return;
+        }
+
+        lock (_streamsLock)
+        {
+            if (_disposed || _streamShellCount >= StreamShellCap)
+            {
+                return;
+            }
+
+            _streamShells ??= new ManagedQuicStream[StreamShellCap];
+            _streamShells[_streamShellCount++] = stream;
+        }
+    }
+
     /// <summary>Test hook. The number of streams a <see cref="NotifyStreams"/> pass would walk.</summary>
     internal int NotifyStreamCount
     {
@@ -2719,6 +2819,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 {
                     _streams[i].MarkConnectionClosed(wakes);
                 }
+
+                _streamShellCount = 0;
+                _streamShells = null;
             }
 
             FailPeerWaiter();
