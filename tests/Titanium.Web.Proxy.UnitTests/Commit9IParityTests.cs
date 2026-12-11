@@ -437,6 +437,43 @@ public class Commit9IParityTests
         Http2Helper.EnqueueCompressedDataWireFrame([1, 2, 3], false, 1, null, true, state, gate, output);
     }
 
+    [TestMethod]
+    public async Task DrainParkedCompressedData_FinalizesAClosedStreamAndMarksTheOpenHalf()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var drain = typeof(Http2Helper).GetMethod("DrainParkedCompressedData", flags)!;
+        Func<SessionEventArgs, Task> after = static _ => Task.CompletedTask;
+
+        using var closedCts = new CancellationTokenSource();
+        var closedState = new Http2ConnectionState(2, closedCts);
+        var closed = new Http2StreamState(3);
+        closed.RequestClosed = true;
+        closed.ResponseClosed = true;
+        Assert.IsTrue(closedState.Streams.TryAdd(3, closed));
+        await DrainOneAsync(drain, closedState, 3, isClient: false, endStream: true, after);
+        Assert.IsFalse(closedState.Streams.ContainsKey(3));
+
+        using var openCts = new CancellationTokenSource();
+        var openState = new Http2ConnectionState(3, openCts);
+        var open = new Http2StreamState(5);
+        Assert.IsTrue(openState.Streams.TryAdd(5, open));
+        await DrainOneAsync(drain, openState, 5, isClient: true, endStream: true, after);
+        Assert.IsTrue(open.RequestClosed);
+        Assert.IsFalse(open.ResponseClosed);
+    }
+
+    private static async Task DrainOneAsync(MethodInfo drain, Http2ConnectionState state, int streamId, bool isClient,
+        bool endStream, Func<SessionEventArgs, Task> after)
+    {
+        var deferred = new Http2DeferredOutboundData(64 * 1024);
+        var payload = ArrayPool<byte>.Shared.Rent(1);
+        Assert.IsTrue(deferred.TryEnqueue(streamId, payload, 0, 0, endStream));
+        await using var output = new MemoryStream();
+        await using var writer = new Http2FrameWriter(output);
+        var flow = new Http2FlowController(null);
+        drain.Invoke(null, [writer, deferred, flow, state, isClient, after, NullLogger.Instance, null]);
+    }
+
     private static byte[] IncrementalLiteral(string name, string value, bool huffman)
     {
         var nameBytes = huffman ? Huffman(name) : Encoding.ASCII.GetBytes(name);
