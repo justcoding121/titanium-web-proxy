@@ -12,7 +12,7 @@ namespace Titanium.Quic;
 internal sealed class QuicPacketProtector : IDisposable
 {
     // Either the managed cipher or the platform one, never both. The default is per platform (managed on Linux and macOS, platform on Windows); TITANIUM_MANAGED_AESGCM overrides it both ways, and FIPS mode or a CPU without the instructions always gives the platform cipher. FIPS is checked first.
-    private readonly QuicManagedAesGcm? _managed;
+    private readonly ManagedAesGcm? _managed;
     private readonly AesGcm? _aead;
     private readonly QuicHeaderProtection _header;
     private readonly byte[] _iv = new byte[12];
@@ -20,7 +20,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
     private QuicPacketProtector(ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
     {
-        _managed = QuicManagedAesGcm.TryCreate(key);
+        _managed = ManagedAesGcm.TryCreate(key);
         if (_managed is null)
         {
             _aead = new AesGcm(key, 16);

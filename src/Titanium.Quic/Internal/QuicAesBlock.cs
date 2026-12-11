@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using Titanium.Tls;
 using ArmAdvSimd = System.Runtime.Intrinsics.Arm.AdvSimd;
 using ArmAes = System.Runtime.Intrinsics.Arm.Aes;
 using X86Aes = System.Runtime.Intrinsics.X86.Aes;
@@ -10,7 +11,7 @@ namespace Titanium.Quic;
 
 /// <summary>
 /// One AES-128 block encryption. Header protection needs a single 16-byte block per packet, and a cipher context from the platform library costs more
-/// than the packet's AEAD. x86 uses AES-NI. Arm64 uses AESE and AESMC, with the SubWord key expansion <see cref="QuicManagedAesGcm"/> already implements.
+/// than the packet's AEAD. x86 uses AES-NI. Arm64 uses AESE and AESMC, with the SubWord key expansion <see cref="ManagedAesGcm"/> already implements.
 /// Both instruction paths are a fixed sequence: no table lookup and no branch on the key or the block. A CPU without the instructions keeps the platform path.
 /// </summary>
 internal sealed class QuicAesBlock
@@ -44,7 +45,7 @@ internal sealed class QuicAesBlock
             return block;
         }
 
-        QuicManagedAesGcm.WriteArmRoundKeys(key, block._round);
+        ManagedAesGcm.WriteArmRoundKeys(key, block._round);
         block.UsesArmInstructions = true;
         return block;
     }

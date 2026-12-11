@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Threading;
 using Titanium.Quic;
+using Titanium.Tls;
 using ArmAdvSimd = System.Runtime.Intrinsics.Arm.AdvSimd;
 using ArmAes = System.Runtime.Intrinsics.Arm.Aes;
 using X86Aes = System.Runtime.Intrinsics.X86.Aes;
@@ -30,7 +31,7 @@ internal static class GcmMicroProbe
 
     public static void Run()
     {
-        Console.WriteLine($"gcm-micro intrinsics X86Aes.IsSupported={X86Aes.IsSupported} X86Pclmulqdq.IsSupported={X86Pclmulqdq.IsSupported} X86Sse2.IsSupported={X86Sse2.IsSupported} ArmAes.IsSupported={ArmAes.IsSupported} ArmAdvSimd.IsSupported={ArmAdvSimd.IsSupported} QuicManagedAesGcm.IsSupported={QuicManagedAesGcm.IsSupported}");
+        Console.WriteLine($"gcm-micro intrinsics X86Aes.IsSupported={X86Aes.IsSupported} X86Pclmulqdq.IsSupported={X86Pclmulqdq.IsSupported} X86Sse2.IsSupported={X86Sse2.IsSupported} ArmAes.IsSupported={ArmAes.IsSupported} ArmAdvSimd.IsSupported={ArmAdvSimd.IsSupported} ManagedAesGcm.IsSupported={ManagedAesGcm.IsSupported}");
         Console.WriteLine($"gcm-micro host os={Environment.OSVersion} arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} runtime={Environment.Version} processors={Environment.ProcessorCount} TITANIUM_MANAGED_AESGCM={(Environment.GetEnvironmentVariable("TITANIUM_MANAGED_AESGCM") ?? "(unset)")}");
         Console.WriteLine($"gcm-micro env DOTNET_TieredCompilation={(Environment.GetEnvironmentVariable("DOTNET_TieredCompilation") ?? "(unset)")} DOTNET_ReadyToRun={(Environment.GetEnvironmentVariable("DOTNET_ReadyToRun") ?? "(unset)")} DOTNET_TieredPGO={(Environment.GetEnvironmentVariable("DOTNET_TieredPGO") ?? "(unset)")} coverage-profiler={(Environment.GetEnvironmentVariable("COR_ENABLE_PROFILING") ?? Environment.GetEnvironmentVariable("CORECLR_ENABLE_PROFILING") ?? "(none)")}");
 
@@ -38,12 +39,12 @@ internal static class GcmMicroProbe
         new Random(5).NextBytes(secret);
         using (QuicPacketProtector fresh = QuicPacketProtector.FromSecret(secret))
         {
-            Console.WriteLine($"gcm-micro policy fresh-protector-cipher={(fresh.UsesManagedAead ? "QuicManagedAesGcm" : "System.Security.Cryptography.AesGcm")} policy-enabled={QuicManagedAesGcm.Enabled}");
+            Console.WriteLine($"gcm-micro policy fresh-protector-cipher={(fresh.UsesManagedAead ? "ManagedAesGcm" : "System.Security.Cryptography.AesGcm")} policy-enabled={ManagedAesGcm.Enabled}");
         }
 
-        if (!QuicManagedAesGcm.IsSupported)
+        if (!ManagedAesGcm.IsSupported)
         {
-            Console.WriteLine("gcm-micro skipped: QuicManagedAesGcm.IsSupported is False on this CPU.");
+            Console.WriteLine("gcm-micro skipped: ManagedAesGcm.IsSupported is False on this CPU.");
             return;
         }
 
@@ -58,7 +59,7 @@ internal static class GcmMicroProbe
         random.NextBytes(plain);
 
         using var platform = new AesGcm(key, 16);
-        using QuicManagedAesGcm managed = QuicManagedAesGcm.Create(key);
+        using ManagedAesGcm managed = ManagedAesGcm.Create(key);
 
         // Both implementations must agree before a time means anything.
         byte[] cipherP = new byte[PayloadBytes];
@@ -153,7 +154,7 @@ internal static class GcmMicroProbe
     }
 
     // Microseconds per operation over Iterations calls.
-    private static double TimeDecrypt(QuicManagedAesGcm cipher, byte[] nonce, byte[] ciphertext, byte[] tag, byte[] output, byte[] aad)
+    private static double TimeDecrypt(ManagedAesGcm cipher, byte[] nonce, byte[] ciphertext, byte[] tag, byte[] output, byte[] aad)
     {
         var watch = Stopwatch.StartNew();
         for (int i = 0; i < Iterations; i++)
@@ -180,7 +181,7 @@ internal static class GcmMicroProbe
         return watch.Elapsed.TotalMicroseconds / Iterations;
     }
 
-    private static double TimeEncrypt(QuicManagedAesGcm cipher, byte[] nonce, byte[] plaintext, byte[] output, byte[] tag, byte[] aad)
+    private static double TimeEncrypt(ManagedAesGcm cipher, byte[] nonce, byte[] plaintext, byte[] output, byte[] tag, byte[] aad)
     {
         var watch = Stopwatch.StartNew();
         for (int i = 0; i < Iterations; i++)

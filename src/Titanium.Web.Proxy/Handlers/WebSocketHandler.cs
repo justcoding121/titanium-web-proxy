@@ -98,7 +98,9 @@ public partial class ProxyServer
         else
         {
             await TcpHelper.SendRaw(clientStream, serverConnection.Stream, BufferPool,
-                args.OnDataSent, args.OnDataReceived, cancellationTokenSource, logger);
+                args.HasDataSentHandler ? args.OnDataSent : null,
+                args.HasDataReceivedHandler ? args.OnDataReceived : null,
+                cancellationTokenSource, logger);
         }
     }
 }

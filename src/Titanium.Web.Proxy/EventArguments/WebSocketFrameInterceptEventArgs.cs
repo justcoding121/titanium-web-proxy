@@ -85,6 +85,15 @@ public class WebSocketFrameInterceptEventArgs : ProxyEventArgsBase
     /// <summary>
     ///     Convenience: drop this frame.
     /// </summary>
+    internal void Prepare(WebSocketFrame frame)
+    {
+        OpCode = frame.OpCode;
+        IsFinal = frame.IsFinal;
+        Data = frame.Data.ToArray();
+        Action = WebSocketFrameInterceptAction.Forward;
+        Delay = TimeSpan.Zero;
+    }
+
     public void Drop() => Action = WebSocketFrameInterceptAction.Drop;
 
     /// <summary>

@@ -316,8 +316,21 @@ internal static class TcpHelper
         CancellationTokenSource cancellationTokenSource,
         ILogger logger)
     {
+        if (onDataSend is null && onDataReceive is null)
+            return SendRawNoTap(clientStream, serverStream, cancellationTokenSource);
+
         // Preserve the legacy APM callback path for callers that still use Begin/End methods.
         return SendRawTap(clientStream, serverStream, bufferPool, onDataSend, onDataReceive,
             cancellationTokenSource);
+    }
+
+    private static async Task SendRawNoTap(Stream clientStream, Stream serverStream,
+        CancellationTokenSource cancellationTokenSource)
+    {
+        var sendRelay = clientStream.CopyToNoTapAsync(serverStream, cancellationTokenSource.Token).AsTask();
+        var receiveRelay = serverStream.CopyToNoTapAsync(clientStream, cancellationTokenSource.Token).AsTask();
+        await Task.WhenAny(sendRelay, receiveRelay).ConfigureAwait(false);
+        await cancellationTokenSource.CancelAsync().ConfigureAwait(false);
+        await Task.WhenAll(sendRelay, receiveRelay).ConfigureAwait(false);
     }
 }

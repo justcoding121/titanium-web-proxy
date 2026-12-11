@@ -141,6 +141,9 @@ internal static class WebSocketInterceptRelay
         var decoder = new WebSocketDecoder(bufferPool, maxFramePayloadBytes, relayOversizeFrames);
         var messageTracker = new WebSocketMessageTracker();
         var buffer = bufferPool.GetBuffer();
+        // One args object per direction. Handlers in this process read it before returning and do not keep the
+        // instance; the payload array is still a fresh copy, so retaining Data across frames stays valid.
+        WebSocketFrameInterceptEventArgs? reusable = null;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -221,8 +224,15 @@ internal static class WebSocketInterceptRelay
                             return 1002;
                         }
 
-                        var args = new WebSocketFrameInterceptEventArgs(session.Server, session.ClientConnection,
-                            session, direction, frame);
+                        WebSocketFrameInterceptEventArgs args;
+                        if (reusable is null)
+                            args = reusable = new WebSocketFrameInterceptEventArgs(session.Server, session.ClientConnection,
+                                session, direction, frame);
+                        else
+                        {
+                            reusable.Prepare(frame);
+                            args = reusable;
+                        }
 
                         if (session.HasWebSocketFrameInterceptHandler)
                             await session.InvokeBeforeWebSocketFrame(args).ConfigureAwait(false);

@@ -196,20 +196,23 @@ public partial class ProxyServer
                 return;
             }
 
-            // Create the inbound channel BEFORE dispatching the background tunnel task so that DATA
-            // frames arriving immediately after the HEADERS frame (before the task has had a chance
-            // to run) are still routed correctly by Http2Helper.CopyHttp2FrameAsync.
-            // Keep per-tunnel buffering bounded. Http2Helper uses TryWrite and resets only this
-            // stream if the origin cannot keep up, so one slow tunnel neither grows memory
+            // WebSocket DATA is written straight to the origin once the socket exists. Other extended
+            // CONNECT protocols keep a bounded channel. Either one is installed before the tunnel task
+            // so a DATA frame that arrives immediately after HEADERS is still routed. The bound resets
+            // only this stream when the origin cannot keep up, so one slow tunnel neither grows memory
             // without limit nor blocks the frame-reading loop for every multiplexed stream.
-            var inboundChannel = Channel.CreateBounded<ReadOnlyMemory<byte>>(
-                new BoundedChannelOptions(256)
-                {
-                    SingleReader = true,
-                    SingleWriter = true,
-                    FullMode = BoundedChannelFullMode.Wait
-                });
-            extStreamState.InboundTunnelChannel = inboundChannel;
+            if (ExtendedConnectProtocols.IsWebSocket(extStreamState.ExtendedConnectProtocol))
+                extStreamState.OriginSink = new ExtendedConnectOriginSink();
+            else
+            {
+                extStreamState.InboundTunnelChannel = Channel.CreateBounded<ReadOnlyMemory<byte>>(
+                    new BoundedChannelOptions(256)
+                    {
+                        SingleReader = true,
+                        SingleWriter = true,
+                        FullMode = BoundedChannelFullMode.Wait
+                    });
+            }
 
             if (!ctx.ConnectionState.Streams.TryGetValue(ctx.StreamId, out var tunnelStreamState))
                 return; // stream already reset while we were in BeforeRequest
@@ -1400,11 +1403,20 @@ public partial class ProxyServer
                 using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var relayCt = relayCts.Token;
 
-                // Task A: drains the inbound DATA-frame channel and forwards payloads to the
-                // origin. Cancelled via relayCt once the other direction finishes.
-                var toOriginTask = RelayChannelToStreamAsync(
-                    streamState.InboundTunnelChannel!.Reader, originStreamForRelay, sessionArgs, relayCt)
-                    .AsTask();
+                // Task A: writes inbound DATA to the origin, in order. The sink was installed before this
+                // task started, so payloads that arrived during the handshake are already queued.
+                Task toOriginTask;
+                if (streamState.OriginSink is { } originSink)
+                {
+                    originSink.Attach(originStreamForRelay, sessionArgs, relayCt);
+                    toOriginTask = originSink.Completed;
+                }
+                else
+                {
+                    toOriginTask = RelayChannelToStreamAsync(
+                        streamState.InboundTunnelChannel!.Reader, originStreamForRelay, sessionArgs, relayCt)
+                        .AsTask();
+                }
 
                 // Task B: reads the origin's raw TCP bytes and forwards them to the h2 client.
                 // Uses CancellationToken.None for the source read and closes the socket below to
@@ -1474,7 +1486,8 @@ public partial class ProxyServer
             if (connection != null)
                 await TcpConnectionFactory.Release(connection, close: true);
 
-            // Complete the inbound channel so any blocked channel-reader task can unblock and exit.
+            // Unblock whichever inbound path this tunnel used.
+            streamState.OriginSink?.CompleteInput();
             streamState.InboundTunnelChannel?.Writer.TryComplete();
 
             // Finalize this stream immediately (same as RunHttp2ToHttp11BridgeRoundTripAsync) because
@@ -1530,44 +1543,54 @@ public partial class ProxyServer
         SessionEventArgs sessionArgs,
         CancellationToken writeCancellationToken)
     {
-        var buf = new byte[16384];
-        while (true)
+        var buf = ArrayPool<byte>.Shared.Rent(16384);
+        try
         {
-            int read;
-            try
+            while (true)
             {
-                var readVt = source.ReadAsync(buf.AsMemory(), CancellationToken.None);
-                if (readVt.IsCompletedSuccessfully)
-                    read = readVt.Result;
-                else
-                    read = await readVt.ConfigureAwait(false);
-            }
-            catch (Exception readEx)
-            {
-                ProxyDiagnostics.ReportCaught(ProxyDiagnostics.Logger,
-                    "Http2ToHttp11Bridge relay read ended (socket closed or disposed)", readEx);
-                break; // socket closed or disposed while the read was pending
-            }
+                int read;
+                try
+                {
+                    var readVt = source.ReadAsync(buf.AsMemory(0, 16384), CancellationToken.None);
+                    if (readVt.IsCompletedSuccessfully)
+                        read = readVt.Result;
+                    else
+                        read = await readVt.ConfigureAwait(false);
+                }
+                catch (Exception readEx)
+                {
+                    ProxyDiagnostics.ReportCaught(ProxyDiagnostics.Logger,
+                        "Http2ToHttp11Bridge relay read ended (socket closed or disposed)", readEx);
+                    break; // socket closed or disposed while the read was pending
+                }
 
-            if (read == 0) break;
+                if (read == 0) break;
 
-            try
-            {
-                var writeVt = destination.WriteAsync(buf.AsMemory(0, read), writeCancellationToken);
-                if (!writeVt.IsCompletedSuccessfully)
-                    await writeVt.ConfigureAwait(false);
-                // Flush kept (measure-gated removal only — plan W2).
-                var flushVt = destination.FlushAsync(writeCancellationToken);
-                if (!flushVt.IsCompletedSuccessfully)
-                    await flushVt.ConfigureAwait(false);
-                sessionArgs.OnDataReceived(buf, 0, read);
+                try
+                {
+                    var writeVt = destination.WriteAsync(buf.AsMemory(0, read), writeCancellationToken);
+                    if (!writeVt.IsCompletedSuccessfully)
+                        await writeVt.ConfigureAwait(false);
+                    if (StreamExtensions.RequiresExplicitFlush(destination))
+                    {
+                        var flushVt = destination.FlushAsync(writeCancellationToken);
+                        if (!flushVt.IsCompletedSuccessfully)
+                            await flushVt.ConfigureAwait(false);
+                    }
+
+                    sessionArgs.OnDataReceived(buf, 0, read);
+                }
+                catch (Exception writeEx)
+                {
+                    ProxyDiagnostics.ReportCaught(ProxyDiagnostics.Logger,
+                        "Http2ToHttp11Bridge relay write ended (client disconnected or cancelled)", writeEx);
+                    break; // h2 client disconnected or write was cancelled
+                }
             }
-            catch (Exception writeEx)
-            {
-                ProxyDiagnostics.ReportCaught(ProxyDiagnostics.Logger,
-                    "Http2ToHttp11Bridge relay write ended (client disconnected or cancelled)", writeEx);
-                break; // h2 client disconnected or write was cancelled
-            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
         }
     }
 

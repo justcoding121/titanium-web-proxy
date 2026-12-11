@@ -156,6 +156,12 @@ internal sealed class Http2StreamState
     internal Channel<ReadOnlyMemory<byte>>? InboundTunnelChannel { get; set; }
 
     /// <summary>
+    ///     Direct origin writer for an h2→h1 WebSocket tunnel. Takes the place of <see cref="InboundTunnelChannel"/>
+    ///     so each DATA payload is not handed across a bounded channel.
+    /// </summary>
+    internal ExtendedConnectOriginSink? OriginSink { get; set; }
+
+    /// <summary>
     ///     Bounded channel of inbound request DATA payloads for <see cref="IsExternalBridge"/> streams
     ///     when the body was not buffered via <c>GetRequestBody</c>. Each item is an ArrayPool-rented
     ///     buffer; the bridge reader must <c>ArrayPool&lt;byte&gt;.Return</c> after writing to the origin.
@@ -287,6 +293,7 @@ internal sealed class Http2StreamState
         ExtendedConnectProtocol = null;
         ExtendedConnectEstablished = false;
         InboundTunnelChannel = null;
+        OriginSink = null;
         InboundRequestBodyChannel = null;
         RequestBodyReaderClaimed = 0;
         OriginHeadersFlushed = null;
