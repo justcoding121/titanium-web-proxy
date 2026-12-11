@@ -46,7 +46,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private readonly Queue<ulong> _pendingPeer = new();
 
-    private TaskCompletionSource<ulong>? _peerAccept;
+    private readonly PeerStreamWait _peerWait = new();
+
+    private readonly CancellationTokenRegistration _peerStopRegistration;
+
+    private TaskCompletionSource<ulong>? _peerFallback;
+
+    private bool _peerArmedStop;
 
     private Task? _loop;
 
@@ -126,6 +132,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             const int loopbackDatagramPacket = 2048;
             _core.UseDatagramPacketBudget(Math.Min(transport.MaximumDatagramSize, loopbackDatagramPacket));
         }
+
+        _peerStopRegistration = _stop.Token.UnsafeRegister(static state => ((QuicConnectionSession)state!).OnPeerConnectionStop(), this);
     }
 
     internal IPEndPoint LocalEndPoint { get; }
@@ -2937,6 +2945,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         _stop.Cancel();
+        _peerStopRegistration.Dispose();
         DisposeTransport();
         lock (_gate)
         {
@@ -3465,14 +3474,30 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    internal CancellationToken StopToken => _stop.Token;
+
+    internal int PendingPeerCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pendingPeer.Count;
+            }
+        }
+    }
+
     /// <summary>
     /// Waits until the peer opens a stream. Returns streams in the order their first frame arrived,
     /// bidirectional and unidirectional together. Does not allocate a stream the peer has not opened.
+    /// The steady state (no caller token, or the connection token) reuses one
+    /// <see cref="PeerStreamWait"/>. A different caller token, or a second waiter, uses the allocating
+    /// fallback. A second waiter while one is already parked is still rejected.
     /// </summary>
     internal ValueTask<ulong> WaitPeerStreamAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        TaskCompletionSource<ulong> waiter;
+        TaskCompletionSource<ulong>? fallback = null;
         lock (_gate)
         {
             if (_disposed || _core.IsClosed)
@@ -3485,21 +3510,23 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 return new ValueTask<ulong>(_pendingPeer.Dequeue());
             }
 
-            if (_peerAccept is not null)
+            if (_peerWait.IsArmed || _peerFallback is not null)
             {
                 throw new InvalidOperationException("A peer stream is already being accepted.");
             }
 
-            waiter = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _peerAccept = waiter;
+            bool connectionToken = cancellationToken.CanBeCanceled && cancellationToken.Equals(_stop.Token);
+            if (!cancellationToken.CanBeCanceled || connectionToken)
+            {
+                _peerArmedStop = connectionToken;
+                return _peerWait.Arm();
+            }
+
+            fallback = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _peerFallback = fallback;
         }
 
-        if (!cancellationToken.CanBeCanceled)
-        {
-            return new ValueTask<ulong>(waiter.Task);
-        }
-
-        return WaitPeerCancelledAsync(waiter, cancellationToken);
+        return WaitPeerCancelledAsync(fallback, cancellationToken);
     }
 
     private async ValueTask<ulong> WaitPeerCancelledAsync(TaskCompletionSource<ulong> waiter, CancellationToken cancellationToken)
@@ -3519,14 +3546,34 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         return await waiter.Task.ConfigureAwait(false);
     }
 
+    private void OnPeerConnectionStop()
+    {
+        lock (_gate)
+        {
+            if (!_peerArmedStop)
+            {
+                return;
+            }
+
+            _peerArmedStop = false;
+            _peerWait.TryCancel(_stop.Token);
+        }
+    }
+
     private void PublishPeerStreams()
     {
         while (_core.TryDequeuePeerOpened(out ulong id))
         {
-            TaskCompletionSource<ulong>? waiter = _peerAccept;
+            if (_peerWait.TryComplete(id))
+            {
+                _peerArmedStop = false;
+                continue;
+            }
+
+            TaskCompletionSource<ulong>? waiter = _peerFallback;
             if (waiter is not null && waiter.TrySetResult(id))
             {
-                _peerAccept = null;
+                _peerFallback = null;
                 continue;
             }
 
@@ -3541,13 +3588,19 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
     private void FailPeerWaiter()
     {
-        TaskCompletionSource<ulong>? waiter = _peerAccept;
+        _peerArmedStop = false;
+        if (_peerWait.IsArmed)
+        {
+            _peerWait.TryFail(PeerClosed());
+        }
+
+        TaskCompletionSource<ulong>? waiter = _peerFallback;
         if (waiter is null)
         {
             return;
         }
 
-        _peerAccept = null;
+        _peerFallback = null;
         waiter.TrySetException(PeerClosed());
     }
 
@@ -3555,12 +3608,12 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     {
         lock (_gate)
         {
-            if (!ReferenceEquals(_peerAccept, waiter))
+            if (!ReferenceEquals(_peerFallback, waiter))
             {
                 return;
             }
 
-            _peerAccept = null;
+            _peerFallback = null;
         }
 
         waiter.TrySetCanceled(_stop.Token);

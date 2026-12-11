@@ -44,13 +44,17 @@ internal static class QpackDecoder
         ReadOnlyMemory<byte> data, QpackContext? context, CancellationToken ct = default)
     {
         var headers = new List<(string, string)>();
-        DecodeInto(data, context, headers, ct);
+        DecodeInto(data, context, headers, null, ct);
         return headers;
     }
 
     /// <summary>Decodes into <paramref name="destination"/>, which the caller clears and may reuse.</summary>
     public static void DecodeInto(
-        ReadOnlyMemory<byte> data, QpackContext? context, List<(string Name, string Value)> destination, CancellationToken ct = default)
+        ReadOnlyMemory<byte> data,
+        QpackContext? context,
+        List<(string Name, string Value)> destination,
+        Http3AuthorityCache? authorityCache = null,
+        CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -70,7 +74,7 @@ internal static class QpackDecoder
                     "held open waiting for it to be satisfied.");
         }
 
-        DecodeInto(data.Span, context, destination);
+        DecodeInto(data.Span, context, destination, authorityCache ?? context?.AuthorityCache);
     }
 
     /// <summary>
@@ -97,11 +101,11 @@ internal static class QpackDecoder
     private static List<(string Name, string Value)> DecodeCore(ReadOnlySpan<byte> data, QpackContext? context)
     {
         var headers = new List<(string, string)>();
-        DecodeInto(data, context, headers);
+        DecodeInto(data, context, headers, context?.AuthorityCache);
         return headers;
     }
 
-    private static void DecodeInto(ReadOnlySpan<byte> data, QpackContext? context, List<(string Name, string Value)> headers) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private static void DecodeInto(ReadOnlySpan<byte> data, QpackContext? context, List<(string Name, string Value)> headers, Http3AuthorityCache? authorityCache) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
         if (data.Length < 2)
             throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed,
@@ -205,7 +209,7 @@ internal static class QpackDecoder
                             $"Dynamic table name index {absIndex} not found.");
                 }
 
-                if (!TryReadStringLiteral(data, out var value, out consumed))
+                if (!ReadStringLiteral(data, out var value, out consumed, authorityCache, name == ":authority"))
                     throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed, "Invalid literal value.");
                 data = data[consumed..];
 
@@ -234,7 +238,7 @@ internal static class QpackDecoder
                         "Invalid Huffman-coded literal name.");
                 }
 
-                if (!TryReadStringLiteral(data, out var value, out consumed))
+                if (!ReadStringLiteral(data, out var value, out consumed, authorityCache, name == ":authority"))
                     throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed, "Invalid literal value.");
                 data = data[consumed..];
                 headers.Add((name, value));
@@ -269,7 +273,7 @@ internal static class QpackDecoder
                     throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed,
                         $"Post-base dynamic name index {absIndex} not found.");
 
-                if (!TryReadStringLiteral(data, out var value, out consumed))
+                if (!ReadStringLiteral(data, out var value, out consumed, authorityCache, nameFromDyn == ":authority"))
                     throw new Http3ConnectionException(Http3ErrorCode.QpackDecompressionFailed, "Invalid post-base literal value.");
                 data = data[consumed..];
                 headers.Add((nameFromDyn, value));
@@ -329,7 +333,10 @@ internal static class QpackDecoder
         return false;
     }
 
-    private static bool TryReadStringLiteral(ReadOnlySpan<byte> data, out string result, out int consumed)
+    private static bool TryReadStringLiteral(ReadOnlySpan<byte> data, out string result, out int consumed) =>
+        ReadStringLiteral(data, out result, out consumed, null, false);
+
+    private static bool ReadStringLiteral(ReadOnlySpan<byte> data, out string result, out int consumed, Http3AuthorityCache? cache, bool rememberAuthority)
     {
         result = string.Empty;
         consumed = 0;
@@ -343,9 +350,14 @@ internal static class QpackDecoder
         if (consumed > data.Length) return false;
 
         var strData = data.Slice(headerLen, (int)length);
+        if (rememberAuthority && cache != null && cache.TryResolve(strData, huffman, out result, out _))
+            return true;
+
         result = huffman
             ? HuffmanDecode(strData)
             : Encoding.Latin1.GetString(strData);
+        if (rememberAuthority && cache != null)
+            cache.Remember(strData, huffman, result);
         return true;
     }
 

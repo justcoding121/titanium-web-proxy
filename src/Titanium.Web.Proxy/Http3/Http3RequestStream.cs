@@ -52,7 +52,8 @@ internal static partial class Http3RequestStream
     /// <param name="onBeforeRequest">Proxy BeforeRequest event dispatcher.</param>
     /// <param name="onBeforeResponse">Proxy BeforeResponse event dispatcher.</param>
     /// <param name="onAfterResponse">Proxy AfterResponse event dispatcher.</param>
-    public static async Task HandleAsync( // NOSONAR S3776, CA1068 -- Protocol flow and established token position are retained.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public static async ValueTask HandleAsync( // NOSONAR S3776, CA1068 -- Protocol flow and established token position are retained.
         Http3QuicStream stream,
         IHttp3QuicConnection connection,
         ProxyEndPoint endPoint,
@@ -66,7 +67,8 @@ internal static partial class Http3RequestStream
         Func<SessionEventArgs, Task> onAfterResponse,
         QpackContext? qpackContext = null,
         QuicClientConnection? clientConnection = null,
-        Http3DatagramRelay? datagrams = null)
+        Http3DatagramRelay? datagrams = null,
+        Http3AuthorityCache? authorityCache = null)
     {
         await using (stream)
         {
@@ -92,7 +94,7 @@ internal static partial class Http3RequestStream
                 // 2. Decode QPACK headers → extract HTTP/3 pseudo-headers and regular headers.
                 // Decoding is synchronous (SETTINGS_QPACK_BLOCKED_STREAMS = 0; missing inserts are errors).
                 headerScratch = RentHeaderList();
-                QpackDecoder.DecodeInto(headersFrame.Payload, qpackContext, headerScratch, cancellationToken);
+                QpackDecoder.DecodeInto(headersFrame.Payload, qpackContext, headerScratch, authorityCache ?? qpackContext?.AuthorityCache, cancellationToken);
                 headersFrame.ReturnPayload();
                 qpackContext?.EnqueueSectionAck(stream.Id);
                 var (method, scheme, authority, path, protocol) = ExtractPseudoHeaders(headerScratch);
@@ -724,7 +726,7 @@ internal static partial class Http3RequestStream
     ///     H3→H1 GET/HEAD/small-POST. Returns the origin exchange task directly so this hop does not
     ///     add its own state machine.
     /// </summary>
-    private static Task HandleH3ToH1FlatAsync(
+    private static ValueTask<Http3OriginBridge.FlatTcpResult> HandleH3ToH1FlatAsync(
         Http3QuicStream stream,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,

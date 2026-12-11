@@ -462,9 +462,33 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return SendSerializedAsync(datagram, destination, cancellationToken);
         }
 
+        if ((OperatingSystem.IsLinux() && !_syncSend) || LinuxUdp.Probe != null || LinuxUdp.SendHook != null)
+        {
+            return SendLinuxNow(datagram, destination, cancellationToken);
+        }
+
         if (_syncSend)
         {
             return SendWindowsNow(datagram, destination, cancellationToken);
+        }
+
+        return SendPortableAsync(datagram, destination, cancellationToken);
+    }
+
+    // Linux keeps the socket blocking so the posted receive still waits. One datagram is a MSG_DONTWAIT
+    // sendmmsg on this thread. A full buffer, or a host without that call, uses the portable send.
+    private ValueTask<int> SendLinuxNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        ThrowIfClosed();
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.Send(1);
+        }
+
+        LinuxUdp.LinuxSendDisposition kind = LinuxUdp.TrySendOne(_socket, datagram.Span, destination, out int nativeSent);
+        if (kind == LinuxUdp.LinuxSendDisposition.Sent)
+        {
+            return new ValueTask<int>(nativeSent);
         }
 
         return SendPortableAsync(datagram, destination, cancellationToken);

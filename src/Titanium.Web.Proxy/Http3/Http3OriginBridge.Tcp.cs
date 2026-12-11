@@ -432,7 +432,7 @@ internal static partial class Http3OriginBridge
         internal int? ConnectPort { get; init; }
     }
 
-    internal static FlatOriginTarget ResolveFlatOriginTarget(ProxyEndPoint endPoint, string authority, bool isHttps)
+    internal static FlatOriginTarget ResolveFlatOriginTarget(ProxyEndPoint endPoint, string authority, bool isHttps, Http3AuthorityCache? authorities = null)
     {
         var hostHeader = authority;
         string? connectHost = null;
@@ -450,7 +450,10 @@ internal static partial class Http3OriginBridge
             }
         }
 
-        var host = HostFromAuthority(string.IsNullOrEmpty(authority) ? hostHeader : authority);
+        var lookup = string.IsNullOrEmpty(authority) ? hostHeader : authority;
+        var host = authorities != null && authorities.TryGetHost(lookup, out var cachedHost)
+            ? cachedHost
+            : HostFromAuthority(lookup);
         var port = connectPort ?? PortFromAuthority(string.IsNullOrEmpty(authority) ? hostHeader : authority, isHttps ? 443 : 80);
         return new FlatOriginTarget
         {
@@ -647,7 +650,8 @@ internal static partial class Http3OriginBridge
     ///     H3→H1 exchange. The origin socket is rented from the connection's cached bucket.
     ///     No <see cref="SessionEventArgs"/>, <see cref="Request"/>, or <see cref="HeaderCollection"/> on the small-response path.
     /// </summary>
-    internal static async Task<FlatTcpResult> ForwardOverTcpFlatAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<FlatTcpResult> ForwardOverTcpFlatAsync(
         ProxyEndPoint endPoint,
         string method,
         string authority,
@@ -664,7 +668,7 @@ internal static partial class Http3OriginBridge
         Http3QuicStream? respondOn = null,
         Action<SessionEventArgs?, Http3StreamState>? onSessionCreated = null)
     {
-        var target = ResolveFlatOriginTarget(endPoint, authority, isHttps);
+        var target = ResolveFlatOriginTarget(endPoint, authority, isHttps, qpackContext?.AuthorityCache);
         CancellationTokenSource? cts = null;
         CancellationTokenRegistration link = default;
         Http3StreamState? streamState = null;
@@ -680,30 +684,22 @@ internal static partial class Http3OriginBridge
         {
             if (respondOn != null)
             {
-                cts = server.RentSessionCancellation();
-                if (cancellationToken.CanBeCanceled)
+                if (FlatOriginTimeoutActive(
+                        server.RequestTimeoutSeconds, server.IdleReadTimeoutSeconds, server.ResponseHeaderTimeoutSeconds))
                 {
-                    link = cancellationToken.UnsafeRegister(static state =>
-                    {
-                        var source = (CancellationTokenSource)state!;
-                        try
-                        {
-                            if (!source.IsCancellationRequested)
-                                source.Cancel();
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                            // The stream CTS was already returned.
-                        }
-                    }, cts);
+                    cts = BindFlatOriginTimeout(server, cancellationToken, out token, out link);
+                    streamState = new Http3StreamState(respondOn.Id, sessionArgs: null, cts);
+                    onSessionCreated?.Invoke(null, streamState);
+                }
+                else
+                {
+                    token = SharedFlatReadToken(cancellationToken);
                 }
 
-                token = cts.Token;
-                streamState = new Http3StreamState(respondOn.Id, sessionArgs: null, cts);
-                onSessionCreated?.Invoke(null, streamState);
                 if (smallBody == null && !respondOn.IsAtReadEnd)
                     await Http3RequestStream.DrainClientFinOnlyAsync(respondOn, token);
-                streamState.RequestClosed = true;
+                if (streamState != null)
+                    streamState.RequestClosed = true;
             }
 
             FlatTcpResult flat = default;
@@ -979,7 +975,7 @@ internal static partial class Http3OriginBridge
                 throw new RetryableServerConnectionException(
                     "Server connection was closed before any response was received.");
 
-            if (respondOn == null || streamState == null)
+            if (respondOn == null)
             {
                 transferred = true;
                 return flat;
@@ -1018,7 +1014,8 @@ internal static partial class Http3OriginBridge
             }
 
             qpackContext?.InFlightMinAbsoluteIndex.TryRemove(respondOn.Id, out _);
-            streamState.ResponseClosed = true;
+            if (streamState != null)
+                streamState.ResponseClosed = true;
             if (respondOn.CanWrite)
                 respondOn.CompleteWrites();
             return default;
@@ -1090,20 +1087,63 @@ internal static partial class Http3OriginBridge
         builder.WriteLine();
     }
 
-    private static string HostFromAuthority(string authority)
+    internal static bool FlatOriginTimeoutActive(int requestTimeoutSeconds, int idleReadTimeoutSeconds, int responseHeaderTimeoutSeconds) =>
+        PositiveTimeout(requestTimeoutSeconds) || PositiveTimeout(idleReadTimeoutSeconds) || PositiveTimeout(responseHeaderTimeoutSeconds);
+
+    internal static int FlatOriginTimeoutMilliseconds(int requestTimeoutSeconds, int idleReadTimeoutSeconds, int responseHeaderTimeoutSeconds)
     {
-        if (authority.Length > 0 && authority[0] == '[')
+        var chosen = 0;
+        Consider(requestTimeoutSeconds);
+        Consider(idleReadTimeoutSeconds);
+        Consider(responseHeaderTimeoutSeconds);
+        return chosen;
+
+        void Consider(int seconds)
         {
-            var closing = authority.IndexOf(']');
-            if (closing > 1)
-                return authority.Substring(1, closing - 1);
+            if (!PositiveTimeout(seconds))
+                return;
+            var ms = seconds > int.MaxValue / 1000 ? int.MaxValue : seconds * 1000;
+            if (chosen == 0 || ms < chosen)
+                chosen = ms;
+        }
+    }
+
+    internal static CancellationToken SharedFlatReadToken(CancellationToken caller) =>
+        caller.CanBeCanceled ? caller : CancellationToken.None;
+
+    internal static CancellationTokenSource BindFlatOriginTimeout(
+        ProxyServer server, CancellationToken caller, out CancellationToken token, out CancellationTokenRegistration link)
+    {
+        var cts = server.RentSessionCancellation();
+        var ms = FlatOriginTimeoutMilliseconds(
+            server.RequestTimeoutSeconds, server.IdleReadTimeoutSeconds, server.ResponseHeaderTimeoutSeconds);
+        if (ms > 0)
+            cts.CancelAfter(ms);
+        link = default;
+        if (caller.CanBeCanceled)
+        {
+            link = caller.UnsafeRegister(static state =>
+            {
+                var source = (CancellationTokenSource)state!;
+                try
+                {
+                    if (!source.IsCancellationRequested)
+                        source.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The stream CTS was already returned.
+                }
+            }, cts);
         }
 
-        var colon = authority.LastIndexOf(':');
-        if (colon > 0 && int.TryParse(authority.AsSpan(colon + 1), out _))
-            return authority[..colon];
-        return authority;
+        token = cts.Token;
+        return cts;
     }
+
+    private static bool PositiveTimeout(int seconds) => seconds > 0;
+
+    private static string HostFromAuthority(string authority) => Http3AuthorityCache.HostOf(authority);
 
     /// <summary>
     ///     Reads the origin's status and headers. This bridge has no response-header deadline of its own, so

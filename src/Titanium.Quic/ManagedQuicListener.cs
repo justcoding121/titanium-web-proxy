@@ -327,7 +327,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task<ListenerStep> WaitListenerAsync(
+    internal const int ListenerFairnessPackets = 8;
+
+    internal static bool YieldListenerBurst(bool pollThread, int packetsTaken) =>
+        pollThread && packetsTaken >= ListenerFairnessPackets;
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> WaitListenerAsync(
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> carried,
         int immediate,
@@ -386,7 +392,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(false, immediate, carried, true);
     }
 
-    private async Task<ListenerStep> ReceiveListenerPassAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> ReceiveListenerPassAsync(
         byte[] buffer,
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> pending,
@@ -458,7 +465,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(false, 0, carried, hasCarried);
     }
 
-    private async Task<ListenerStep> PumpListenerBatchAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> PumpListenerBatchAsync(
         byte[] buffer,
         List<Tracked> touched,
         bool backlog,
@@ -481,11 +489,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return new ListenerStep(false, taken, more, true);
         }
 
-        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+        if (YieldListenerBurst(OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread, taken))
         {
-            // Another datagram is already queued. Draining it on the shared poll thread holds every
-            // client socket behind this burst. One hop moves the rest of the burst onto the pool.
-            // An idle wake, with nothing else queued, does not take the hop.
+            // A short burst stays on this thread. Only a run that has already taken the fairness cap
+            // hops to the pool, so one packet does not pay for a yield.
             await Task.Yield();
         }
 
