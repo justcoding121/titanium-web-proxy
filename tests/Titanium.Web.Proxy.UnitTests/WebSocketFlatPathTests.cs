@@ -212,6 +212,68 @@ public sealed class WebSocketFlatPathTests
     }
 
     [TestMethod]
+    public async Task CopyToNoTap_AwaitsAnIncompleteWriteAndStopsWhenThatWriteIsCancelled()
+    {
+        await using var source = new MemoryStream(new byte[] { 9, 8, 7 });
+        await using var slow = new DelayWriteStream();
+        await source.CopyToNoTapAsync(slow, CancellationToken.None);
+        CollectionAssert.AreEqual(new byte[] { 9, 8, 7 }, slow.Written);
+
+        source.Position = 0;
+        await using var gated = new GateStream();
+        using var cts = new CancellationTokenSource();
+        var copy = source.CopyToNoTapAsync(gated, cts.Token).AsTask();
+        await gated.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await cts.CancelAsync();
+        await copy.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [TestMethod]
+    public async Task OriginSink_KickBeforeAttachAndAnIncompleteFlushStillComplete()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        SessionEventArgs session = TestSessions.Create(proxy);
+        var sink = new ExtendedConnectOriginSink();
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        await using var idle = new MemoryStream();
+        sink.Attach(idle, session, cancelled.Token);
+        sink.CompleteInput();
+        await sink.Completed.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await using var delayed = new DelayWriteStream();
+        var flushing = new ExtendedConnectOriginSink();
+        flushing.Attach(delayed, session, CancellationToken.None);
+        Assert.IsTrue(flushing.TryWrite(new byte[] { 4, 5 }));
+        flushing.CompleteInput();
+        await flushing.Completed.WaitAsync(TimeSpan.FromSeconds(2));
+        CollectionAssert.AreEqual(new byte[] { 4, 5 }, delayed.Written);
+        Assert.IsTrue(delayed.Flushes > 0);
+
+        var empty = new Http2StreamState(9);
+        Assert.IsFalse(ExtendedConnectIngress.TryWrite(empty, new byte[] { 1 }));
+        Assert.IsFalse(ExtendedConnectIngress.IsClosed(empty));
+        ExtendedConnectIngress.Complete(empty);
+    }
+
+    [TestMethod]
+    public async Task RelayStreamToClient_ReportsAFailedReadAndAFailedWrite()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        SessionEventArgs session = TestSessions.Create(proxy);
+        await ProxyServer.RelayStreamToClientAsync(new ThrowingReadStream(), new MemoryStream(), session, CancellationToken.None);
+
+        await using var source = new MemoryStream(new byte[] { 1, 2, 3, 4 });
+        await using var destination = new DelayWriteStream { ThrowOnWrite = true };
+        await ProxyServer.RelayStreamToClientAsync(source, destination, session, CancellationToken.None);
+
+        await using var okSource = new MemoryStream(new byte[] { 6 });
+        await using var okDestination = new DelayWriteStream();
+        await ProxyServer.RelayStreamToClientAsync(okSource, okDestination, session, CancellationToken.None);
+        CollectionAssert.AreEqual(new byte[] { 6 }, okDestination.Written);
+    }
+
+    [TestMethod]
     public void Prepare_ResetsActionAndReplacesPayload()
     {
         using var proxy = new ProxyServer(false, false, false);
@@ -256,6 +318,35 @@ public sealed class WebSocketFlatPathTests
         left.CopyTo(both, 0);
         right.CopyTo(both, left.Length);
         return both;
+    }
+
+    private sealed class DelayWriteStream : MemoryStream
+    {
+        public int Flushes { get; private set; }
+
+        public bool ThrowOnWrite { get; init; }
+
+        public byte[] Written => ToArray();
+
+        public override async Task FlushAsync(CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            Flushes++;
+        }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            if (ThrowOnWrite)
+                throw new IOException("origin reset");
+            Write(buffer.Span);
+        }
+    }
+
+    private sealed class ThrowingReadStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(new IOException("origin closed"));
     }
 
     private sealed class PlainFlushStream : MemoryStream

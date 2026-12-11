@@ -1537,7 +1537,7 @@ public partial class ProxyServer
     ///         cancellation alone can race with arriving data that still needs to be echoed.
     ///     </para>
     /// </summary>
-    private static async ValueTask RelayStreamToClientAsync(
+    internal static async ValueTask RelayStreamToClientAsync(
         Stream source,
         Stream destination,
         SessionEventArgs sessionArgs,
