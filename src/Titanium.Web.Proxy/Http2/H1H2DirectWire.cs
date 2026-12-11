@@ -21,6 +21,8 @@ namespace Titanium.Web.Proxy.Http2;
 /// </summary>
 internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<bool>
 {
+    /// <inheritdoc />
+    public bool RetainsHeaderBuffers => false;
     internal const int InlineCap = 64 * 1024;
     private const int PoolCapacity = 128;
 
@@ -29,7 +31,7 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
     private static int pooled;
     private static int created;
 
-    private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = false };
+    private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
     private byte[]? _wire;
     private int _length;
     private int _bodyStart;
@@ -91,7 +93,7 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
     internal void Prepare(bool noBody, bool clientClose = false)
     {
         _core.Reset();
-        _core.RunContinuationsAsynchronously = false;
+        _core.RunContinuationsAsynchronously = true;
         _length = 0;
         _bodyStart = 0;
         _contentLength = -1;

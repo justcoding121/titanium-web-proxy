@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -20,7 +19,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
 {
     private readonly List<OriginLeg> legs = new();
     private readonly object gate = new();
-    private readonly ConcurrentDictionary<int, StreamAssignment> clientToOrigin = new();
+    private readonly FastStreamTable<StreamAssignment> clientToOrigin = new();
     private readonly Func<CancellationToken, Task<TcpServerConnection>> openOriginAsync;
     private readonly ProxyResourceLimits resourceLimits;
     private readonly int maxDecodedHeaderListBytes;
@@ -332,7 +331,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         public object IdLock { get; } = new();
         public int NextStreamId;
         public int ActiveStreams;
-        public ConcurrentDictionary<int, int> OriginToClient { get; } = new();
+        public FastStreamTable<int> OriginToClient { get; } = new();
         public Http2FlowController SendFlow { get; }
         /// <summary>DATA waiting on <see cref="SendFlow" /> so the client frame loop never parks.</summary>
         public Http2DeferredOutboundData OutboundDeferred { get; }

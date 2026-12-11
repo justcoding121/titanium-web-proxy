@@ -226,44 +226,8 @@ namespace Titanium.Web.Proxy.Http2
 
             // Stream WINDOW_UPDATE for parked bytes, sent on the source frame writer. Does not take
             // the other direction's write lock: Http2FrameWriter.EnqueueWindowUpdate only queues.
-            void EnqueueDeferredStreamCredit(Http2DeferredOutboundData queue, int queueStreamId, int bytes)
-            {
-                if (bytes <= 0 || queueStreamId <= 0)
-                    return;
-
-                // Sticky route wins: multi-origin response DATA parks on ClientOutboundDeferred but must
-                // credit the reading origin leg (ServerFrameWriter is null when the pool is on).
-                if (queue.TryEnqueueRoutedCredit(queueStreamId, bytes,
-                        id => connectionState.Streams.ContainsKey(id),
-                        static (w, sid, n) => Http2Helper.EnqueueWindowUpdate(w, sid, n)))
-                    return;
-
-                Http2FrameWriter? creditWriter;
-                var creditStreamId = queueStreamId;
-                if (ReferenceEquals(queue, connectionState.ClientOutboundDeferred))
-                {
-                    // Response DATA parked toward the client. Credit the origin.
-                    creditWriter = connectionState.ServerFrameWriter;
-                }
-                else if (originReceiveLeg != null && ReferenceEquals(queue, originReceiveLeg.OutboundDeferred))
-                {
-                    // Request DATA parked on an extra origin leg. Credit the client stream.
-                    creditWriter = connectionState.ClientFrameWriter;
-                    if (!originReceiveLeg.OriginToClient.TryGetValue(queueStreamId, out creditStreamId))
-                        return;
-                }
-                else
-                {
-                    // Request DATA parked toward the origin. Queue key is the client stream id.
-                    creditWriter = connectionState.ClientFrameWriter;
-                }
-
-                if (creditWriter == null || creditStreamId <= 0
-                    || !connectionState.Streams.ContainsKey(creditStreamId))
-                    return;
-
-                Http2Helper.EnqueueWindowUpdate(creditWriter, creditStreamId, bytes);
-            }
+            void EnqueueDeferredStreamCredit(Http2DeferredOutboundData queue, int queueStreamId, int bytes) =>
+                EnqueueDeferredStreamCreditCore(connectionState, originReceiveLeg, queue, queueStreamId, bytes);
 
             ValueTask AccountReceiveCreditAsync(int streamId, int connectionCredit, int streamCredit, bool forceFlush)
             {
@@ -787,100 +751,6 @@ namespace Titanium.Web.Proxy.Http2
                             continue;
                         }
 
-                        void MarkCompressedClosedIfFullySent()
-                        {
-                            if (!dataEndStream)
-                                return;
-                            if (!connectionState.Streams.TryGetValue(dataStreamId, out var closingCompressed))
-                                return;
-                            if (isClient)
-                                closingCompressed.RequestClosed = true;
-                            else
-                                closingCompressed.ResponseClosed = true;
-
-                            if (closingCompressed.IsClosed)
-                            {
-                                connectionState.OriginRelayPool?.ReleaseStream(dataStreamId);
-                                connectionState.RemoveStream(dataStreamId);
-                                ScheduleFinalize(closingCompressed, onAfterResponse, logger, connectionState);
-                            }
-                        }
-
-                        // Lost-wakeup guard: the peer's WINDOW_UPDATE is handled by the *other* frame loop and
-                        // may drain this queue between TryReservePartial/PendingCount and TryEnqueue, parking
-                        // the bytes with no further WINDOW_UPDATE ever coming. Re-drain once they are queued.
-                        // Known gap (pre-existing, opt-in pool): originReceiveLeg != null skips redrain. A
-                        // WINDOW_UPDATE that lands between enqueue and the next peer update can leave remapped
-                        // or overflow-leg DATA parked until another update arrives.
-                        void RedrainIfParked()
-                        {
-                            if (originReceiveLeg != null || dedicatedWriter == null || wireStreamId != dataStreamId
-                                || sendDeferred.PendingCount(wireStreamId) == 0)
-                                return;
-
-                            sendDeferred.TryDrain(sendFlow, dedicatedWriter,
-                                sentId =>
-                                {
-                                    if (connectionState.Streams.TryGetValue(sentId, out var st) && st.IsClosed)
-                                    {
-                                        connectionState.OriginRelayPool?.ReleaseStream(sentId);
-                                        connectionState.RemoveStream(sentId);
-                                        ScheduleFinalize(st, onAfterResponse, logger, connectionState);
-                                    }
-                                },
-                                queuedId =>
-                                {
-                                    if (!connectionState.Streams.TryGetValue(queuedId, out var st))
-                                        return;
-                                    if (isClient)
-                                        st.RequestClosed = true;
-                                    else
-                                        st.ResponseClosed = true;
-                                },
-                                (sid, bytes) => EnqueueDeferredStreamCredit(sendDeferred, sid, bytes));
-                        }
-
-                        // reservedNow is the payload slice written now. Parked bytes withhold stream credit
-                        // until TryDrain forwards them. Padding is not parked, so it is credited now.
-                        async ValueTask NoteCompressedStreamCreditAsync(int reservedNow, bool parked)
-                        {
-                            if (dataEndStream)
-                                return;
-
-                            var immediate = (length - forwardLength) + reservedNow;
-                            if (immediate > 0)
-                                await GrantStreamCreditAsync(creditStreamId, immediate);
-                            if (!parked)
-                                return;
-
-                            var withheld = forwardLength - reservedNow;
-                            if (withheld <= 0)
-                                return;
-                            if (!sendDeferred.TryWithholdStreamCredit(wireStreamId, withheld,
-                                    deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId))
-                                await GrantStreamCreditAsync(creditStreamId, withheld);
-                        }
-
-                        void EnqueueWireFrame(ReadOnlySpan<byte> payload, bool endStream)
-                        {
-                            var wireLen = 9 + payload.Length;
-                            var rented = ArrayPool<byte>.Shared.Rent(wireLen);
-                            var hdr = new Http2FrameHeader
-                            {
-                                Length = payload.Length,
-                                Type = Http2FrameType.Data,
-                                Flags = endStream ? Http2FrameFlag.EndStream : 0,
-                                StreamId = wireStreamId
-                            };
-                            hdr.CopyToBuffer(rented);
-                            payload.CopyTo(rented.AsSpan(9));
-                            if (dedicatedWriter != null)
-                                dedicatedWriter.EnqueueRented(rented, wireLen);
-                            else
-                                connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
-                                    rented, wireLen);
-                        }
-
                         // Padding was stripped above, so the forwarded frame is plain DATA and may be split freely.
                         var reserveBytes = forwardLength;
 
@@ -929,8 +799,15 @@ namespace Titanium.Web.Proxy.Http2
 
                             if (length > 0 && payloadRented.Length > 0)
                                 ArrayPool<byte>.Shared.Return(payloadRented);
-                            await NoteCompressedStreamCreditAsync(0, parked);
-                            RedrainIfParked();
+                            var immediateCredit = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (immediateCredit > 0)
+                                await GrantStreamCreditAsync(creditStreamId, immediateCredit);
+                            var fallbackCredit = CompressedStreamFallbackCredit(dataEndStream, parked, forwardLength, 0,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (fallbackCredit > 0)
+                                await GrantStreamCreditAsync(creditStreamId, fallbackCredit);
+                            RedrainIfParked(originReceiveLeg, dedicatedWriter, wireStreamId, dataStreamId,
+                                sendDeferred, sendFlow, connectionState, isClient, onAfterResponse, logger);
                             continue;
                         }
 
@@ -939,7 +816,8 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             if (forwardLength == 0)
                             {
-                                EnqueueWireFrame(ReadOnlySpan<byte>.Empty, dataEndStream);
+                                EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, dataEndStream, wireStreamId,
+                                    dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             }
                             else
                             {
@@ -957,12 +835,19 @@ namespace Titanium.Web.Proxy.Http2
 
                             if (length > 0 && payloadRented.Length > 0)
                                 ArrayPool<byte>.Shared.Return(payloadRented);
-                            MarkCompressedClosedIfFullySent();
-                            await NoteCompressedStreamCreditAsync(forwardLength, parked: false);
+                            MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
+                            var fullImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, forwardLength);
+                            if (fullImmediate > 0)
+                                await GrantStreamCreditAsync(creditStreamId, fullImmediate);
+                            var fullFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, forwardLength,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (fullFallback > 0)
+                                await GrantStreamCreditAsync(creditStreamId, fullFallback);
                         }
                         else if (reserved > 0)
                         {
-                            EnqueueWireFrame(payloadRented.AsSpan(framePrefix, reserved), endStream: false);
+                            EnqueueCompressedDataWireFrame(payloadRented.AsSpan(framePrefix, reserved), false, wireStreamId,
+                                dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             var rem = forwardLength - reserved;
                             var parked = false;
                             if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, framePrefix + reserved, rem, dataEndStream))
@@ -980,22 +865,35 @@ namespace Titanium.Web.Proxy.Http2
                                 parked = true;
                             }
 
-                            await NoteCompressedStreamCreditAsync(reserved, parked);
+                            var partialImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, reserved);
+                            if (partialImmediate > 0)
+                                await GrantStreamCreditAsync(creditStreamId, partialImmediate);
+                            var partialFallback = CompressedStreamFallbackCredit(dataEndStream, parked, forwardLength, reserved,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (partialFallback > 0)
+                                await GrantStreamCreditAsync(creditStreamId, partialFallback);
                         }
                         else if (forwardLength == 0 && dataEndStream)
                         {
                             // Empty (or all-padding) END_STREAM DATA — still needs a frame on the wire (no window cost).
-                            EnqueueWireFrame(ReadOnlySpan<byte>.Empty, endStream: true);
+                            EnqueueCompressedDataWireFrame(ReadOnlySpan<byte>.Empty, true, wireStreamId,
+                                dedicatedWriter, isClient, connectionState, outputWriteLock, output);
                             if (length > 0)
                                 ArrayPool<byte>.Shared.Return(payloadRented);
-                            MarkCompressedClosedIfFullySent();
+                            MarkCompressedClosedIfFullySent(dataEndStream, connectionState, dataStreamId, isClient, onAfterResponse, logger);
                         }
                         else if (forwardLength == 0)
                         {
                             // Empty (or all-padding) non-END_STREAM DATA — nothing to forward.
                             if (length > 0)
                                 ArrayPool<byte>.Shared.Return(payloadRented);
-                            await NoteCompressedStreamCreditAsync(0, parked: false);
+                            var emptyImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (emptyImmediate > 0)
+                                await GrantStreamCreditAsync(creditStreamId, emptyImmediate);
+                            var emptyFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, 0,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (emptyFallback > 0)
+                                await GrantStreamCreditAsync(creditStreamId, emptyFallback);
                         }
                         else if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, framePrefix, forwardLength, dataEndStream))
                         {
@@ -1006,14 +904,27 @@ namespace Titanium.Web.Proxy.Http2
                                 new byte[9], peerStreamId != 0 ? peerStreamId : dataStreamId,
                                 Http2ErrorCode.EnhanceYourCalm, input));
                             connectionState.RemoveStream(dataStreamId);
-                            await NoteCompressedStreamCreditAsync(0, parked: false);
+                            var rejectedImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (rejectedImmediate > 0)
+                                await GrantStreamCreditAsync(creditStreamId, rejectedImmediate);
+                            var rejectedFallback = CompressedStreamFallbackCredit(dataEndStream, false, forwardLength, 0,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (rejectedFallback > 0)
+                                await GrantStreamCreditAsync(creditStreamId, rejectedFallback);
                         }
                         else
                         {
-                            await NoteCompressedStreamCreditAsync(0, parked: true);
+                            var parkedImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, 0);
+                            if (parkedImmediate > 0)
+                                await GrantStreamCreditAsync(creditStreamId, parkedImmediate);
+                            var parkedFallback = CompressedStreamFallbackCredit(dataEndStream, true, forwardLength, 0,
+                                wireStreamId, sendDeferred, deferredCreditWriter, deferredCreditStreamId, deferredCreditGuardId);
+                            if (parkedFallback > 0)
+                                await GrantStreamCreditAsync(creditStreamId, parkedFallback);
                         }
 
-                        RedrainIfParked();
+                        RedrainIfParked(originReceiveLeg, dedicatedWriter, wireStreamId, dataStreamId,
+                            sendDeferred, sendFlow, connectionState, isClient, onAfterResponse, logger);
                         continue;
                     }
 
@@ -1290,6 +1201,7 @@ namespace Titanium.Web.Proxy.Http2
                             else
                             {
                                 byte[] fragment;
+                                var pooledFragment = false;
                                 if (directHeader != null)
                                 {
                                     fragment = new byte[fragmentLength];
@@ -1300,15 +1212,30 @@ namespace Titanium.Web.Proxy.Http2
                                 }
                                 else
                                 {
-                                    fragment = new byte[fragmentLength];
-                                    Buffer.BlockCopy(buffer, offset, fragment, 0, fragmentLength);
+                                    fragment = ArrayPool<byte>.Shared.Rent(fragmentLength == 0 ? 1 : fragmentLength);
+                                    if (fragmentLength > 0)
+                                        Buffer.BlockCopy(buffer, offset, fragment, 0, fragmentLength);
+                                    pooledFragment = true;
                                 }
 
-                                relayTask = RelayCompressedHeaderBlockAsync(
+                                try
+                                {
+                                    relayTask = RelayCompressedHeaderBlockAsync(
                             connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
             compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
             maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
-                            streamId, fragment, endStreamFlag);
+                            streamId, fragment, endStreamFlag,
+                            compressedLength: pooledFragment ? fragmentLength : -1);
+                                }
+                                catch
+                                {
+                                    if (pooledFragment)
+                                        ArrayPool<byte>.Shared.Return(fragment);
+                                    throw;
+                                }
+
+                                if (pooledFragment)
+                                    relayTask = ReleaseRentedBufferWhenDone(fragment, relayTask);
                             }
                             // Warm assign / verbatim enqueue completes inline. Cold origin open must
                             // not HOL this frame reader — DATA awaits PendingOriginAssignments.

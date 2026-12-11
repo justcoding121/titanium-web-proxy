@@ -1532,6 +1532,8 @@ namespace Titanium.Web.Proxy.Http2
         {
             public static readonly NoOpHeaderListener Instance = new(); // NOSONAR S1144 -- reserved singleton for compressed-relay decode
 
+            public bool RetainsHeaderBuffers => false;
+
             public void AddHeader(ByteString name, ByteString value, bool sensitive)
             {
             }
