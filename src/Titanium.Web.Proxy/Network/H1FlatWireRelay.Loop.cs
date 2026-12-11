@@ -152,6 +152,7 @@ internal static partial class H1FlatWireRelay
         var clientCache = FlatClientCache.Capture(server, client);
         TcpServerConnection? origin = null;
         string? poolKey = null;
+        var poolCache = new LanePool();
         string? poolHost = null;
         var poolPort = 0;
         var poolHttps = false;
@@ -195,7 +196,7 @@ internal static partial class H1FlatWireRelay
                 {
                     var exchanged = await ExchangeOnceAsync(
                         server, endPoint, client, request, destination, origin, poolKey, poolHost, poolPort, poolHttps,
-                        clientCache, cancellationToken).ConfigureAwait(false);
+                        clientCache, poolCache, cancellationToken).ConfigureAwait(false);
                     origin = exchanged.Origin;
                     poolKey = exchanged.PoolKey;
                     poolHost = destination.Host;
@@ -486,6 +487,7 @@ internal static partial class H1FlatWireRelay
         var scratch = ArrayPool<byte>.Shared.Rent(16 * 1024);
         var clientCache = FlatClientCache.Capture(server, client);
         var poolKey = lane.PoolKey;
+        var poolCache = new LanePool();
         TcpServerConnection? origin = null;
         try
         {
@@ -572,7 +574,7 @@ internal static partial class H1FlatWireRelay
                     }
 
                     var fromPool = false;
-                    if (!TryTakePooled(server, poolKey, out origin))
+                    if (!TryRentLane(server, poolKey, poolCache, out origin))
                     {
                         origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
                             .ConfigureAwait(false);
@@ -674,7 +676,9 @@ internal static partial class H1FlatWireRelay
                         }
                         origin.Stream.ConsumeUnread(responseLength);
                         var canPool = !response.CloseAfter && origin.Stream.UnreadCount == 0 && !origin.Stream.IsClosed;
-                        _ = server.TcpConnectionFactory.Release(origin, !canPool);
+                        var returned = origin;
+                        _ = server.TcpConnectionFactory.Release(returned, !canPool);
+                        poolCache.Remember(returned);
                         origin = null;
                         NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
                             accessStarted, prefix + tailLength, responseLength, client, head, hop, clientCache.ClientIp);
@@ -683,9 +687,11 @@ internal static partial class H1FlatWireRelay
                     }
                     else
                     {
+                        var handed = origin;
                         var stop = await FinishSlowResponseAsync(
                             server, client, origin, response, head, cancellationToken, responsePatch,
                             accessStarted, prefix + tailLength, hop, clientCache.ClientIp).ConfigureAwait(false);
+                        poolCache.Remember(handed);
                         origin = null;
                         if (stop != null)
                             return stop.Value;
@@ -760,21 +766,77 @@ internal static partial class H1FlatWireRelay
         return rewrite;
     }
 
-    private static bool TryTakePooled(ProxyServer server, string? poolKey, out TcpServerConnection? origin)
+    internal sealed class LanePool
+    {
+        private string? _key;
+        private TcpConnectionFactory.ConnectionBucket? _bucket;
+
+        internal void Remember(TcpServerConnection? connection)
+        {
+            var bucket = connection?.PoolBucket;
+            if (bucket == null || bucket.IsRemoved || connection == null)
+            {
+                return;
+            }
+
+            _key = connection.CacheKey;
+            _bucket = bucket;
+        }
+
+        internal bool TryGet(string? poolKey, out TcpConnectionFactory.ConnectionBucket? bucket)
+        {
+            if (_bucket != null && _bucket.IsRemoved)
+            {
+                _bucket = null;
+            }
+
+            if (_bucket != null && poolKey != null && string.Equals(_key, poolKey, StringComparison.Ordinal))
+            {
+                bucket = _bucket;
+                return true;
+            }
+
+            if (!string.Equals(_key, poolKey, StringComparison.Ordinal))
+            {
+                _bucket = null;
+                _key = poolKey;
+            }
+
+            bucket = null;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Rents a keep-alive socket. A cached bucket for this key skips the pool dictionary.
+    /// </summary>
+    internal static bool TryRentLane(ProxyServer server, string? poolKey, LanePool poolCache, out TcpServerConnection? origin)
     {
         origin = null;
-        if (poolKey == null
-            || !server.TcpConnectionFactory.TryRentPooled(server, poolKey, SslExtensions.Http11ProtocolAsList, out var rented)
-            || rented == null)
+        if (poolKey == null)
+        {
             return false;
+        }
 
+        var factory = server.TcpConnectionFactory;
+        TcpServerConnection? rented;
+        bool found = poolCache.TryGet(poolKey, out var bucket) && bucket != null
+            ? factory.TryRentFromBucket(server, bucket, SslExtensions.Http11ProtocolAsList, out rented)
+            : factory.TryRentPooled(server, poolKey, SslExtensions.Http11ProtocolAsList, out rented);
+        if (!found || rented == null)
+        {
+            return false;
+        }
+
+        poolCache.Remember(rented);
         if (rented.Stream.UnreadCount == 0 && !rented.IsClosed)
         {
             origin = rented;
             return true;
         }
 
-        _ = server.TcpConnectionFactory.Release(rented, true);
+        _ = factory.Release(rented, true);
+        poolCache.Remember(rented);
         return false;
     }
 
@@ -1022,6 +1084,7 @@ internal static partial class H1FlatWireRelay
         int poolPort,
         bool poolHttps,
         FlatClientCache clientCache,
+        LanePool poolCache,
         CancellationToken cancellationToken)
     {
         var fromPool = false;
@@ -1041,7 +1104,7 @@ internal static partial class H1FlatWireRelay
             if (origin == null)
             {
                 (origin, fromPool) = await AcquireOriginAsync(
-                    server, endPoint, client, destination, poolKey, attempt > 0, cancellationToken).ConfigureAwait(false);
+                    server, endPoint, client, destination, poolKey, attempt > 0, poolCache, cancellationToken).ConfigureAwait(false);
                 if (origin == null)
                 {
                     await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
@@ -1095,7 +1158,9 @@ internal static partial class H1FlatWireRelay
                            && !outcome.CloseClient
                            && origin.Stream.UnreadCount == 0
                            && !origin.Stream.IsClosed;
-                await server.TcpConnectionFactory.Release(origin, !pool).ConfigureAwait(false);
+                var returned = origin;
+                await server.TcpConnectionFactory.Release(returned, !pool).ConfigureAwait(false);
+                poolCache.Remember(returned);
                 origin = null;
                 if (outcome.Kind != OriginReadKind.Ready)
                 {
@@ -1165,16 +1230,12 @@ internal static partial class H1FlatWireRelay
         FlatDestination destination,
         string? poolKey,
         bool noCache,
+        LanePool poolCache,
         CancellationToken cancellationToken)
     {
-        if (!noCache && poolKey != null
-            && server.TcpConnectionFactory.TryRentPooled(server, poolKey, SslExtensions.Http11ProtocolAsList, out var rented)
-            && rented != null)
+        if (!noCache && TryRentLane(server, poolKey, poolCache, out var rented) && rented != null)
         {
-            if (rented.Stream.UnreadCount == 0 && !rented.IsClosed)
-                return (rented, true);
-
-            await server.TcpConnectionFactory.Release(rented, true).ConfigureAwait(false);
+            return (rented, true);
         }
 
         var dialed = await DialOriginAsync(server, endPoint, client, destination, noCache, cancellationToken)

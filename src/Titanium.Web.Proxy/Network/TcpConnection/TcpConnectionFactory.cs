@@ -50,7 +50,7 @@ internal partial class TcpConnectionFactory : IDisposable
     private static readonly string[] UpstreamProxyAuthenticationSchemes = { "Negotiate", "NTLM", "Kerberos" };
 
     // Tcp server connection pool. Hot rent and release touch only the per-key bucket.
-    private readonly ConcurrentDictionary<string, PoolBucket> cache = new();
+    private readonly ConcurrentDictionary<string, ConnectionBucket> cache = new();
 
     // Present only for pool keys whose cluster set MaxConnectionsPerServer.
     private readonly ConcurrentDictionary<string, ConnectionBudget> budgets = new();
@@ -86,7 +86,7 @@ internal partial class TcpConnectionFactory : IDisposable
     ///     Guards bucket creation and removal. Hot rent and release do not take it.
     ///     <see cref="ClearPools" /> and <see cref="Dispose(bool)" /> take the write side, mark every
     ///     bucket removed, and drain it. A release that loses that race sees
-    ///     <see cref="PoolBucket.IsRemoved" /> after the push and pulls the socket back out.
+    ///     <see cref="ConnectionBucket.IsRemoved" /> after the push and pulls the socket back out.
     /// </summary>
     private readonly ReaderWriterLockSlim poolLock = new(LockRecursionPolicy.NoRecursion);
 
@@ -803,6 +803,19 @@ internal partial class TcpConnectionFactory : IDisposable
             return false;
         }
 
+        return TryRentFromBucket(proxyServer, bucket, applicationProtocols, out connection);
+    }
+
+    /// <summary>Pops one usable socket from a bucket the caller already resolved.</summary>
+    internal bool TryRentFromBucket(ProxyServer proxyServer, ConnectionBucket bucket,
+        List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
+    {
+        connection = null;
+        if (!proxyServer.EnableConnectionPool || bucket.IsRemoved)
+        {
+            return false;
+        }
+
         long now = Environment.TickCount64;
         while (bucket.TryPop(out var recentConnection) && recentConnection != null)
         {
@@ -811,12 +824,24 @@ internal partial class TcpConnectionFactory : IDisposable
                 continue;
             }
 
+            RememberBucket(recentConnection, bucket);
             ProxyMetrics.PoolReused();
             connection = recentConnection;
             return true;
         }
 
         return false;
+    }
+
+    private static ConnectionBucket RememberBucket(TcpServerConnection connection, ConnectionBucket bucket)
+    {
+        var current = connection.PoolBucket;
+        if (current == null || current.IsRemoved)
+        {
+            connection.PoolBucket = bucket;
+        }
+
+        return bucket;
     }
 
     /// <summary>
@@ -2041,9 +2066,12 @@ internal partial class TcpConnectionFactory : IDisposable
                 return;
             }
 
-            var result = cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved
-                ? PushAndConfirm(hot, connection)
-                : PushCold(connection);
+            var cached = connection.PoolBucket;
+            var result = cached != null && !cached.IsRemoved
+                ? PushAndConfirm(cached, connection)
+                : cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved
+                    ? PushAndConfirm(RememberBucket(connection, hot), connection)
+                    : PushCold(connection);
             if (result == PoolPut.Retry)
             {
                 continue;
@@ -2075,12 +2103,13 @@ internal partial class TcpConnectionFactory : IDisposable
                 return PoolPut.Drop;
             }
 
-            var bucket = cache.GetOrAdd(connection.CacheKey, static _ => new PoolBucket());
+            var bucket = cache.GetOrAdd(connection.CacheKey, static _ => new ConnectionBucket());
             if (bucket.IsRemoved)
             {
                 return PoolPut.Retry;
             }
 
+            RememberBucket(connection, bucket);
             return PushAndConfirm(bucket, connection);
         }
         finally
@@ -2089,7 +2118,7 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
-    private PoolPut PushAndConfirm(PoolBucket bucket, TcpServerConnection connection)
+    private PoolPut PushAndConfirm(ConnectionBucket bucket, TcpServerConnection connection)
     {
         var limit = connection.PoolSizeLimit ?? Server.MaxCachedConnections;
         bucket.PushBounded(connection, limit, disposalBag);
@@ -2106,7 +2135,7 @@ internal partial class TcpConnectionFactory : IDisposable
         return _shuttingDown ? PoolPut.Drop : PoolPut.Retry;
     }
 
-    private bool TryDetach(PoolBucket bucket, TcpServerConnection target)
+    private bool TryDetach(ConnectionBucket bucket, TcpServerConnection target)
     {
         var held = new List<TcpServerConnection>();
         var found = false;
@@ -2125,7 +2154,7 @@ internal partial class TcpConnectionFactory : IDisposable
         return found;
     }
 
-    private void RestoreHeld(PoolBucket bucket, List<TcpServerConnection> held)
+    private void RestoreHeld(ConnectionBucket bucket, List<TcpServerConnection> held)
     {
         foreach (var item in held)
         {
@@ -2143,7 +2172,7 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
-    private void SweepBucket(string key, PoolBucket bucket, long staleBefore)
+    private void SweepBucket(string key, ConnectionBucket bucket, long staleBefore)
     {
         var keep = new List<TcpServerConnection>();
         while (bucket.TryPop(out var connection) && connection != null)
@@ -2189,7 +2218,7 @@ internal partial class TcpConnectionFactory : IDisposable
         RemoveBucketIfEmpty(key, bucket);
     }
 
-    private void DrainRemoved(PoolBucket bucket)
+    private void DrainRemoved(ConnectionBucket bucket)
     {
         while (bucket.TryPop(out var item) && item != null)
         {
@@ -2200,7 +2229,7 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
-    private void RemoveBucketIfEmpty(string key, PoolBucket bucket)
+    private void RemoveBucketIfEmpty(string key, ConnectionBucket bucket)
     {
         poolLock.EnterWriteLock();
         try
@@ -2212,7 +2241,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
             bucket.MarkRemoved();
             DrainRemoved(bucket);
-            cache.TryRemove(new KeyValuePair<string, PoolBucket>(key, bucket));
+            cache.TryRemove(new KeyValuePair<string, ConnectionBucket>(key, bucket));
         }
         finally
         {
@@ -2262,7 +2291,7 @@ internal partial class TcpConnectionFactory : IDisposable
     /// Lock-free LIFO of idle sockets for one cache key. <see cref="_removed" /> is set before the
     /// bucket leaves <see cref="cache" />. A push that observes it afterwards drains the socket back out.
     /// </summary>
-    private sealed class PoolBucket
+    internal sealed class ConnectionBucket
     {
         private readonly ConcurrentStack<TcpServerConnection> _stack = new();
 

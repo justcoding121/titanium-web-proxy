@@ -230,6 +230,9 @@ public sealed class LinuxTransportModeTests
     [TestMethod]
     public void AutoUsesTheSocketStreamWhenEpollIsDisabled()
     {
+        // Auto probes io_uring unless TITANIUM_IO_URING=0, then epoll, then the socket stream.
+        // This test was written before Auto selected io_uring, so epoll opt-out alone was enough
+        // to land on NetworkStream. A live reactor still wins. Both opt-outs are the socket stream.
         string? epoll = Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL");
         string? ioUring = Environment.GetEnvironmentVariable("TITANIUM_IO_URING");
         try
@@ -239,11 +242,26 @@ public sealed class LinuxTransportModeTests
             Assert.IsTrue(LinuxEpollEngine.IsEnvDisabled());
             Assert.IsFalse(LinuxEpollEngine.EnabledFor("0"));
             Assert.AreEqual(OperatingSystem.IsLinux(), LinuxEpollEngine.EnabledFor("1"));
+            Assert.IsFalse(LinuxIoUringProbe.IsEnvDisabled());
             if (!OperatingSystem.IsLinux())
             {
                 return;
             }
 
+            bool disabled = LinuxIoUringProbe.IsEnvDisabled();
+            bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
+            bool started = probe && LinuxIoUringEngine.EnsureStarted(4, 256);
+            LinuxTransportMode selected = TcpTransportFactory.SelectAuto(disabled, probe, started, LinuxEpollEngine.IsEnabled);
+            Type expected = selected switch
+            {
+                LinuxTransportMode.IoUring => typeof(LinuxIoUringStream),
+                LinuxTransportMode.Epoll => typeof(LinuxEpollStream),
+                _ => typeof(NetworkStream),
+            };
+            AssertStream(LinuxTransportMode.Auto, expected);
+
+            Environment.SetEnvironmentVariable("TITANIUM_IO_URING", "0");
+            Assert.IsTrue(LinuxIoUringProbe.IsEnvDisabled());
             AssertStream(LinuxTransportMode.Auto, typeof(NetworkStream));
         }
         finally

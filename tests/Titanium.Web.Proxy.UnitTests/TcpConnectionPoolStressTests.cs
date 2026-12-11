@@ -427,7 +427,7 @@ public sealed class TcpConnectionPoolStressTests
 
     private static object NewBucket()
     {
-        var type = typeof(TcpConnectionFactory).GetNestedType("PoolBucket", BindingFlags.NonPublic);
+        var type = typeof(TcpConnectionFactory).GetNestedType("ConnectionBucket", BindingFlags.Public | BindingFlags.NonPublic);
         Assert.IsNotNull(type);
         return Activator.CreateInstance(type, true)!;
     }

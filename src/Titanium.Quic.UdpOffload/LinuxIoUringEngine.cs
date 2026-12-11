@@ -56,7 +56,7 @@ internal static class LinuxIoUringEngine
 
     internal static Shard? StartPrivate(int buffers, int bufferBytes)
     {
-        if (!LinuxIoUringProbe.IsEnvRequested() || !LinuxIoUringProbe.TryProbeTcp())
+        if (LinuxIoUringProbe.IsEnvDisabled() || !LinuxIoUringProbe.TryProbeTcp())
         {
             return null;
         }
@@ -787,7 +787,7 @@ internal static class LinuxIoUringEngine
 
         private Exception? _error;
 
-        private IoSignal? _reader;
+        private readonly ParkedRead _reads = new();
 
         private Memory<byte> _readerBuffer;
 
@@ -910,7 +910,7 @@ internal static class LinuxIoUringEngine
             }
 
             EnsureArmed();
-            IoSignal? signal = null;
+            short version;
             lock (_gate)
             {
                 if (_disposed != 0)
@@ -939,13 +939,34 @@ internal static class LinuxIoUringEngine
                     return ValueTask.FromException<int>(_error);
                 }
 
-                signal = new IoSignal();
-                _reader = signal;
+                if (!_reads.TryBegin(out version))
+                {
+                    return ValueTask.FromException<int>(new InvalidOperationException("Overlapping reads are not supported."));
+                }
+
                 _readerBuffer = buffer;
-                _readerCancel = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
             }
 
-            return new ValueTask<int>(signal, signal.Version);
+            if (cancellationToken.CanBeCanceled)
+            {
+                CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
+                CancellationTokenRegistration stale = default;
+                lock (_gate)
+                {
+                    if (_reads.IsCurrent(version))
+                    {
+                        _readerCancel = registration;
+                    }
+                    else
+                    {
+                        stale = registration;
+                    }
+                }
+
+                stale.Dispose();
+            }
+
+            return new ValueTask<int>(_reads, version);
         }
 
         public void Write(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
@@ -1259,7 +1280,7 @@ internal static class LinuxIoUringEngine
 
         private void Accept(ushort bid, int length)
         {
-            if (_reader != null && _count == 0)
+            if (_reads.IsPending && _count == 0)
             {
                 Span<byte> dest = _readerBuffer.Span;
                 int n = Math.Min(dest.Length, length);
@@ -1278,7 +1299,7 @@ internal static class LinuxIoUringEngine
             }
 
             Enqueue(bid, 0, length);
-            if (_reader != null)
+            if (_reads.IsPending)
             {
                 int filled = Fill(_readerBuffer.Span);
                 if (filled > 0 || _eof)
@@ -1356,8 +1377,11 @@ internal static class LinuxIoUringEngine
 
         private void CompleteReader(int result)
         {
-            IoSignal? signal = _reader;
-            _reader = null;
+            if (!_reads.IsPending)
+            {
+                return;
+            }
+
             _readerBuffer = default;
             CancellationTokenRegistration cancel = _readerCancel;
             _readerCancel = default;
@@ -1366,18 +1390,13 @@ internal static class LinuxIoUringEngine
                 _detachedReaderCancel = cancel;
             }
 
-            if (signal == null)
-            {
-                return;
-            }
-
             if (result < 0)
             {
-                signal.Fail(_error ?? new IOException("The receive failed."));
+                _reads.TryFail(_error ?? new IOException("The receive failed."));
             }
             else
             {
-                signal.Succeed(result);
+                _reads.TrySucceed(result);
             }
         }
 
@@ -1396,18 +1415,18 @@ internal static class LinuxIoUringEngine
 
         private void CancelRead()
         {
-            IoSignal? signal;
             CancellationTokenRegistration cancel;
             lock (_gate)
             {
-                signal = _reader;
-                _reader = null;
                 _readerBuffer = default;
                 cancel = _readerCancel;
                 _readerCancel = default;
+                if (_reads.IsPending)
+                {
+                    _reads.TryFail(new OperationCanceledException());
+                }
             }
 
-            signal?.Fail(new OperationCanceledException());
             cancel.Dispose();
         }
 
@@ -1566,6 +1585,79 @@ internal static class LinuxIoUringEngine
             Registration.Dispose();
             Registration = default;
             _shard.ReleaseTicket(this);
+        }
+    }
+
+    /// <summary>
+    /// One parked read for a registration. The core is reset and reused, so a steady-state read does not allocate.
+    /// A second waiter is rejected. Completion is single-shot.
+    /// </summary>
+    internal sealed class ParkedRead : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core;
+        private int _state;
+        private int _gate;
+
+        internal bool IsPending => Volatile.Read(ref _state) == 1 && Volatile.Read(ref _gate) == 0;
+
+        internal bool IsCurrent(short version) => IsPending && version == _core.Version;
+
+        internal bool TryBegin(out short version)
+        {
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            {
+                version = 0;
+                return false;
+            }
+
+            _core.Reset();
+            _core.RunContinuationsAsynchronously = true;
+            Volatile.Write(ref _gate, 0);
+            version = _core.Version;
+            return true;
+        }
+
+        internal bool TrySucceed(int value) => Finish(value, null);
+
+        internal bool TryFail(Exception error) => Finish(0, error);
+
+        public int GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                if (token == _core.Version)
+                {
+                    Interlocked.Exchange(ref _state, 0);
+                }
+            }
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+
+        private bool Finish(int value, Exception? error)
+        {
+            if (Volatile.Read(ref _state) != 1 || Interlocked.Exchange(ref _gate, 1) != 0)
+            {
+                return false;
+            }
+
+            if (error != null)
+            {
+                _core.SetException(error);
+            }
+            else
+            {
+                _core.SetResult(value);
+            }
+
+            return true;
         }
     }
 
