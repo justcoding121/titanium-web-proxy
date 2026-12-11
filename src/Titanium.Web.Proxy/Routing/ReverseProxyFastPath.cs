@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using Titanium.Web.Proxy.Abstractions;
@@ -214,6 +215,25 @@ public static class ReverseProxyFastPath
         ClusterConfig cluster,
         ImmutableClusterSnapshot snapshot,
         Func<string, long>? activeRequests,
+        ref int roundRobin) =>
+        SelectFlatCore(cluster, snapshot, activeRequests, inFlight: null, ref roundRobin);
+
+    /// <summary>
+    ///     Least-requests lookup against a live map. Passing the dictionary avoids a capturing delegate
+    ///     on the per-request pick.
+    /// </summary>
+    internal static DestinationConfig? SelectFlatInFlight(
+        ClusterConfig cluster,
+        ImmutableClusterSnapshot snapshot,
+        ConcurrentDictionary<string, long> inFlight,
+        ref int roundRobin) =>
+        SelectFlatCore(cluster, snapshot, activeRequests: null, inFlight, ref roundRobin);
+
+    private static DestinationConfig? SelectFlatCore(
+        ClusterConfig cluster,
+        ImmutableClusterSnapshot snapshot,
+        Func<string, long>? activeRequests,
+        ConcurrentDictionary<string, long>? inFlight,
         ref int roundRobin)
     {
         Span<int> eligible = stackalloc int[cluster.Destinations.Count];
@@ -232,7 +252,9 @@ public static class ReverseProxyFastPath
         return cluster.Algorithm switch
         {
             LoadBalanceAlgorithm.Random => PickWeighted(cluster, eligible.Slice(0, count), Random.Shared.Next(WeightSum(cluster, eligible.Slice(0, count)))),
-            LoadBalanceAlgorithm.LeastRequests => PickLeastRequests(cluster, eligible.Slice(0, count), activeRequests),
+            LoadBalanceAlgorithm.LeastRequests => inFlight != null
+                ? PickLeastRequests(cluster, eligible.Slice(0, count), inFlight)
+                : PickLeastRequests(cluster, eligible.Slice(0, count), activeRequests),
             LoadBalanceAlgorithm.RoundRobin => PickWeighted(
                 cluster,
                 eligible.Slice(0, count),
@@ -318,6 +340,30 @@ public static class ReverseProxyFastPath
         {
             var dest = cluster.Destinations[eligible[i]];
             var count = activeRequests?.Invoke(dest.Id) ?? 0;
+            var weight = WeightOf(dest);
+            if (count * bestWeight < bestCount * weight)
+            {
+                best = dest;
+                bestCount = count;
+                bestWeight = weight;
+            }
+        }
+
+        return best;
+    }
+
+    private static DestinationConfig PickLeastRequests(
+        ClusterConfig cluster,
+        ReadOnlySpan<int> eligible,
+        ConcurrentDictionary<string, long> inFlight)
+    {
+        var best = cluster.Destinations[eligible[0]];
+        var bestCount = inFlight.TryGetValue(best.Id, out var first) ? first : 0L;
+        var bestWeight = WeightOf(best);
+        for (var i = 1; i < eligible.Length; i++)
+        {
+            var dest = cluster.Destinations[eligible[i]];
+            var count = inFlight.TryGetValue(dest.Id, out var next) ? next : 0L;
             var weight = WeightOf(dest);
             if (count * bestWeight < bestCount * weight)
             {

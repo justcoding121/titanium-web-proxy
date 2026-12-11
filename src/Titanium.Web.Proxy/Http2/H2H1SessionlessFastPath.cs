@@ -34,7 +34,7 @@ namespace Titanium.Web.Proxy.Http2;
 ///     H2→H1 reverse exchanges that never allocate a session, a response, or a header collection.
 ///     The frame loop calls <see cref="TryStart"/> and continues; the returned task owns origin I/O.
 /// </summary>
-internal static class H2H1SessionlessFastPath
+internal static partial class H2H1SessionlessFastPath
 {
     internal static long FastRequests;
     internal static long FallbackRequests;
@@ -241,6 +241,13 @@ internal static class H2H1SessionlessFastPath
         // The reader loop only needs the connection drain. Enter before the state machine starts and
         // Exit in its finally so a pooled ValueTask is not boxed into a Task.
         connectionState.PendingSynthetics.Enter();
+        if (endStream && work.HasTarget && work.Idempotent && work.Wire != null
+            && BodilessFastRunner.TryTake(out var runner))
+        {
+            runner.Begin(context, connectionState, logger, syntheticStreams, state, work, cancellationToken);
+            return Task.CompletedTask;
+        }
+
         var started = RunAsync(context, connectionState, logger, syntheticStreams, streamId, state, work, cancellationToken);
         connectionState.PendingSynthetics.Consume(started);
         return Task.CompletedTask;
@@ -255,7 +262,9 @@ internal static class H2H1SessionlessFastPath
         int streamId,
         Http2StreamState state,
         FastWork work,
-        CancellationToken connectionToken)
+        CancellationToken connectionToken,
+        TcpServerConnection? resumeOrigin = null,
+        bool resumeBuffered = false)
     {
         Interlocked.Increment(ref FastRequests);
         Interlocked.Increment(ref context.Server.SessionlessH2H1Requests);
@@ -327,27 +336,43 @@ internal static class H2H1SessionlessFastPath
                     return;
                 }
 
-                origin = TryRent(context, work.Target, attempt > 0);
-                if (origin == null)
+                var skipWrite = false;
+                var skipRead = false;
+                if (resumeOrigin != null)
                 {
-                    origin = await DialAsync(context, work.Target, ResolvePoolKey(context, work.Target), attempt > 0,
-                            connectionToken).ConfigureAwait(false)
-                        ?? throw new IOException("HTTP/1 origin connection was not established.");
-                    RememberPoolKey(context, work.Target, origin);
+                    origin = resumeOrigin;
+                    skipWrite = true;
+                    skipRead = resumeBuffered;
+                    resumeOrigin = null;
+                    resumeBuffered = false;
+                }
+                else
+                {
+                    origin = TryRent(context, work.Target, attempt > 0);
+                    if (origin == null)
+                    {
+                        origin = await DialAsync(context, work.Target, ResolvePoolKey(context, work.Target), attempt > 0,
+                                connectionToken).ConfigureAwait(false)
+                            ?? throw new IOException("HTTP/1 origin connection was not established.");
+                        RememberPoolKey(context, work.Target, origin);
+                    }
                 }
 
                 var stale = false;
-                try
+                if (!skipWrite)
                 {
-                    await origin.Stream.Transport.WriteAsync(wire.AsMemory(0, wireLen), connectionToken)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception ex) when (CanRetry(ex, work.Idempotent, attempt, responseStarted, state, connectionToken))
-                {
-                    stale = true;
+                    try
+                    {
+                        await origin.Stream.Transport.WriteAsync(wire.AsMemory(0, wireLen), connectionToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (CanRetry(ex, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                    {
+                        stale = true;
+                    }
                 }
 
-                if (!stale)
+                if (!stale && !skipRead)
                 {
                     var read = origin.Stream.UnreadCount;
                     if (read == 0)
@@ -475,23 +500,45 @@ internal static class H2H1SessionlessFastPath
         }
         finally
         {
-            try
-            {
-                state.SessionlessBody?.Return();
-                state.SessionlessBody = null;
-                if (wire != null)
-                    ArrayPool<byte>.Shared.Return(wire);
-                if (origin != null)
-                    _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
-                if (destId != null)
-                    context.InFlight.AddOrUpdate(destId, 0, static (_, n) => n > 0 ? n - 1 : 0);
-                Record(context, work.Method, work.Path, status, error, started, bytesIn, bytesOut, routeId, clusterId, destId);
-                FinishStream(connectionState, state, syntheticStreams);
-            }
-            finally
-            {
-                connectionState.PendingSynthetics.Exit();
-            }
+            FinishExchange(context, connectionState, syntheticStreams, state, wire, origin, closeOrigin, destId, work,
+                status, error, started, bytesIn, bytesOut, routeId, clusterId);
+        }
+    }
+
+    private static void FinishExchange(
+        H2H1BridgeContext context,
+        Http2ConnectionState connectionState,
+        ConcurrentDictionary<int, byte> syntheticStreams,
+        Http2StreamState state,
+        byte[]? wire,
+        TcpServerConnection? origin,
+        bool closeOrigin,
+        string? destId,
+        FastWork work,
+        int status,
+        string error,
+        long started,
+        long bytesIn,
+        long bytesOut,
+        string? routeId,
+        string? clusterId)
+    {
+        try
+        {
+            state.SessionlessBody?.Return();
+            state.SessionlessBody = null;
+            if (wire != null)
+                ArrayPool<byte>.Shared.Return(wire);
+            if (origin != null)
+                _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
+            if (destId != null)
+                context.InFlight.AddOrUpdate(destId, 0, static (_, n) => n > 0 ? n - 1 : 0);
+            Record(context, work.Method, work.Path, status, error, started, bytesIn, bytesOut, routeId, clusterId, destId);
+            FinishStream(connectionState, state, syntheticStreams);
+        }
+        finally
+        {
+            connectionState.PendingSynthetics.Exit();
         }
     }
 
@@ -881,8 +928,8 @@ internal static class H2H1SessionlessFastPath
             var snapshot = reverse.ClusterManager?.Snapshot;
             if (snapshot != null)
             {
-                var picked = ReverseProxyFastPath.SelectFlatDestination(cluster, snapshot,
-                    id => context.InFlight.TryGetValue(id, out var n) ? n : 0, ref context.RoundRobin);
+                var picked = ReverseProxyFastPath.SelectFlatInFlight(cluster, snapshot,
+                    context.InFlight, ref context.RoundRobin);
                 if (picked != null)
                 {
                     target = new Target

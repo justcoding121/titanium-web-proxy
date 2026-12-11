@@ -54,6 +54,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             // draining synchronously under that lock measured slower.
             AllowSynchronousContinuations = false
         });
+        // A cancelable token makes SingleConsumerUnboundedChannel allocate a WaitingReadAsyncOperation
+        // on every empty wake. Complete the writer once; the drain waits with CancellationToken.None
+        // and reuses the cached waiter. Dispose still cancels in-flight writes via cts.Token.
+        cts.Token.UnsafeRegister(static state => ((ChannelWriter<FrameItem>)state!).TryComplete(), channel.Writer);
         drainTask = Task.Run(() => DrainAsync(cts.Token), cts.Token);
     }
 
@@ -141,7 +145,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         var reader = channel.Reader;
         try
         {
-            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
             {
                 // With one shared origin connection the writeLock serializes EnqueueRented then Release,
                 // so the drain often wakes after a single HEADERS. A brief spin lets the next producer

@@ -356,6 +356,7 @@ namespace Titanium.Web.Proxy.Http2
             // completion (e.g. the connection was torn down mid-request) must still get exactly one
             // AfterResponse + Dispose, matching HTTP/1.x's `finally { OnAfterResponse(args); args.Dispose(); }`
             // for every session regardless of how it ended.
+            connectionState.CancelAllBodiless();
             foreach (var leftover in connectionState.Streams.Values)
             {
                 // Same rationale as the RST_STREAM case above: a stream still in-flight when the whole

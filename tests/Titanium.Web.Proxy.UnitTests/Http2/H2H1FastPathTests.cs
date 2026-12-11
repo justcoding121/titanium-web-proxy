@@ -471,6 +471,21 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task BodilessRunner_ReusesAWarmKeepAliveOrigin()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var before = H2H1SessionlessFastPath.BodilessRunnerCompletions;
+        await DrainFast(harness, 1);
+        await DrainFast(harness, 3);
+        Assert.IsTrue(H2H1SessionlessFastPath.BodilessRunnerCompletions > before);
+        Assert.AreEqual(0, harness.State.BodilessActive);
+    }
+
+    [TestMethod]
     public async Task ResponseWaitsUntilTheConnectionPrefaceIsRelayed()
     {
         await using var origin = new ScriptedOrigin();
@@ -792,6 +807,8 @@ public class H2H1FastPathTests
 
         public void Enqueue(string response) => _responses.Enqueue(Encoding.ASCII.GetBytes(response));
 
+        public bool KeepOpen { get; set; }
+
         public void Start()
         {
             _listener.Start();
@@ -818,19 +835,29 @@ public class H2H1FastPathTests
                 using (var stream = client.GetStream())
                 {
                     var buffer = new byte[4096];
-                    var got = 0;
-                    while (true)
+                    while (!token.IsCancellationRequested)
                     {
-                        var n = await stream.ReadAsync(buffer.AsMemory(got), token);
-                        if (n == 0)
+                        var got = 0;
+                        while (true)
+                        {
+                            var n = await stream.ReadAsync(buffer.AsMemory(got), token);
+                            if (n == 0)
+                            {
+                                got = -1;
+                                break;
+                            }
+                            got += n;
+                            if (Encoding.ASCII.GetString(buffer, 0, got).Contains("\r\n\r\n", StringComparison.Ordinal))
+                                break;
+                        }
+
+                        if (got < 0)
                             break;
-                        got += n;
-                        if (Encoding.ASCII.GetString(buffer, 0, got).Contains("\r\n\r\n", StringComparison.Ordinal))
+                        if (_responses.TryDequeue(out var response))
+                            await stream.WriteAsync(response, token);
+                        if (!KeepOpen)
                             break;
                     }
-
-                    if (_responses.TryDequeue(out var response))
-                        await stream.WriteAsync(response, token);
                 }
             }
         }

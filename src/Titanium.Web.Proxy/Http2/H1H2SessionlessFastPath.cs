@@ -117,8 +117,7 @@ internal static class H1H2SessionlessFastPath
         if (!await ReadHeadAsync(client, cancellationToken).ConfigureAwait(false))
             return client.UnreadCount == 0 ? H1H2FastResult.Closed : H1H2FastResult.Fallback;
 
-        var message = client.UnreadSpan;
-        var head = H1FlatWireRelay.TryScanRequestHead(message);
+        var head = H1FlatWireRelay.TryScanRequestHead(client.UnreadSpan);
         if (head.Kind != H1FlatHeadKind.Ready)
         {
             NoteFallback();
@@ -135,7 +134,6 @@ internal static class H1H2SessionlessFastPath
         if (!await ReadBodyAsync(client, head.HeadLength + bodyLength, cancellationToken).ConfigureAwait(false))
             return H1H2FastResult.Closed;
 
-        message = client.UnreadSpan;
         if (!TrySelect(server, endPoint, remoteHostName, remotePort, connectHost, connectPort, state, out var target))
         {
             await WriteStatusAsync(client, 503, "Service Unavailable", head, cancellationToken).ConfigureAwait(false);
@@ -144,7 +142,32 @@ internal static class H1H2SessionlessFastPath
         }
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var request = BuildRequest(message, head, bodyLength, target, server, client, endPoint, out var responsePatch);
+        if (CanUseDirectWire(target, bodyLength))
+        {
+            try
+            {
+                Request? logged = server.LiteAccessLogSink == null
+                    ? null
+                    : BuildRequest(client.UnreadSpan, head, 0, target, server, client, endPoint, out _);
+                var direct = await SendDirectAsync(server, logger, client, endPoint, client.UnreadMemory, head, bodyLength, target,
+                    cancellationToken).ConfigureAwait(false);
+                await WriteDirectAsync(client, head, direct, cancellationToken).ConfigureAwait(false);
+                if (logged != null)
+                    NoteAccess(server, logged, head, target, direct.Status, started, null, client);
+
+                NoteExchange();
+                return head.CloseAfter || direct.CloseAfter ? H1H2FastResult.Closed : H1H2FastResult.Continue;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException
+                                           or ProxyHttpException or Http2OriginGoAwayException)
+            {
+                await WriteStatusAsync(client, 502, "Bad Gateway", head, cancellationToken).ConfigureAwait(false);
+                NoteExchange();
+                return H1H2FastResult.Closed;
+            }
+        }
+
+        var request = BuildRequest(client.UnreadSpan, head, bodyLength, target, server, client, endPoint, out var responsePatch);
         client.ConsumeUnread(head.HeadLength + bodyLength);
 
         try
@@ -166,6 +189,9 @@ internal static class H1H2SessionlessFastPath
             return H1H2FastResult.Closed;
         }
     }
+
+    private static bool CanUseDirectWire(Target target, int bodyLength) =>
+        bodyLength <= DirectH1PendingStream.InlineCap && (target.Transforms == null || target.Transforms.Count == 0);
 
     private static void NoteExchange() => Interlocked.Increment(ref Exchanges);
 
@@ -264,7 +290,7 @@ internal static class H1H2SessionlessFastPath
             var snapshot = reverse.ClusterManager?.Snapshot;
             if (snapshot != null)
             {
-                var picked = ReverseProxyFastPath.SelectFlatDestination(cluster, snapshot, _ => 0, ref endPoint.FlatRoundRobin);
+                var picked = ReverseProxyFastPath.SelectFlatDestination(cluster, snapshot, null, ref endPoint.FlatRoundRobin);
                 if (picked == null)
                 {
                     target = default;
@@ -483,7 +509,76 @@ internal static class H1H2SessionlessFastPath
         public List<(int Code, HeaderCollection Headers)>? Interims { get; init; }
     }
 
-    private static async Task<Sent> SendAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<DirectH1Send> SendDirectAsync(
+        ProxyServer server,
+        ILogger logger,
+        HttpClientStream client,
+        ProxyEndPoint endPoint,
+        ReadOnlyMemory<byte> message,
+        H1FlatRequestHead head,
+        int bodyLength,
+        Target target,
+        CancellationToken cancellationToken)
+    {
+        var key = PoolKey(server, endPoint, target);
+        var bytes = head.HeadLength + Math.Max(bodyLength, 0);
+        var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(bytes, 1));
+        message.Span.Slice(0, bytes).CopyTo(rented);
+        client.ConsumeUnread(bytes);
+        var copy = rented.AsMemory(0, bytes);
+        var origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
+        ReadOnlyMemory<byte> authority = head.HostValueLength > 0
+            ? ReadOnlyMemory<byte>.Empty
+            : Http2OriginConnection.AuthorityBytes(target.Host, target.Port, target.Https);
+        try
+        {
+            try
+            {
+                return await origin.SendDirectH1Async(copy, head, bodyLength, target.Https, authority, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (head.IsIdempotent && IsRetryable(ex, origin))
+            {
+                server.Http2OriginConnectionPool.Invalidate(key, origin);
+                origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
+                return await origin.SendDirectH1Async(copy, head, bodyLength, target.Https, authority, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static async ValueTask WriteDirectAsync(
+        HttpClientStream client,
+        H1FlatRequestHead head,
+        DirectH1Send direct,
+        CancellationToken cancellationToken)
+    {
+        if (direct.UsedWire && direct.Wire != null)
+        {
+            try
+            {
+                await client.WriteAsync(direct.Wire, 0, direct.WireLength, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(direct.Wire);
+            }
+
+            return;
+        }
+
+        if (direct.Exchange == null)
+            throw new IOException("The origin HTTP/2 response was empty.");
+        await WriteClientAsync(client, head, direct.Exchange, default, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<Sent> SendAsync(
         ProxyServer server,
         ILogger logger,
         HttpClientStream client,
@@ -499,7 +594,7 @@ internal static class H1H2SessionlessFastPath
         var origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
         try
         {
-            var exchange = await origin.SendAsync(request, state.On1xx, cancellationToken).ConfigureAwait(false);
+            var exchange = await origin.SendAsync(request, on1xx: null, cancellationToken).ConfigureAwait(false);
             return new Sent { Exchange = exchange, Interims = state.Interims };
         }
         catch (Exception ex) when (idempotent && IsRetryable(ex, origin))
@@ -507,7 +602,7 @@ internal static class H1H2SessionlessFastPath
             state.Interims.Clear();
             server.Http2OriginConnectionPool.Invalidate(key, origin);
             origin = await RentAsync(server, logger, client, endPoint, target, key, cancellationToken).ConfigureAwait(false);
-            var exchange = await origin.SendAsync(request, state.On1xx, cancellationToken).ConfigureAwait(false);
+            var exchange = await origin.SendAsync(request, on1xx: null, cancellationToken).ConfigureAwait(false);
             return new Sent { Exchange = exchange, Interims = state.Interims };
         }
     }
@@ -576,7 +671,8 @@ internal static class H1H2SessionlessFastPath
         }
     }
 
-    private static async Task WriteClientAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask WriteClientAsync(
         HttpClientStream client,
         H1FlatRequestHead head,
         Http2OriginExchange exchange,
