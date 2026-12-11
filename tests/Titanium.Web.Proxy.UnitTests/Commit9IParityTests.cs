@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -10,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
@@ -368,6 +370,71 @@ public class Commit9IParityTests
         var core = field.GetValue(pending);
         core!.GetType().GetProperty("RunContinuationsAsynchronously")!.SetValue(core, value);
         field.SetValue(pending, core);
+    }
+
+    [TestMethod]
+    public void FastStreamTable_NonGenericEnumerator_YieldsOccupiedSlots()
+    {
+        var table = new FastStreamTable<int>(1);
+        Assert.IsTrue(table.TryAdd(7, 11));
+        System.Collections.IEnumerable raw = table;
+        var it = raw.GetEnumerator();
+        Assert.IsTrue(it.MoveNext());
+        var pair = (KeyValuePair<int, int>)it.Current;
+        Assert.AreEqual(7, pair.Key);
+        Assert.AreEqual(11, pair.Value);
+    }
+
+    [TestMethod]
+    public void HpackSkip_CoversContinuationAndOutIntegerOverloads()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var skipLit = typeof(Http2Helper).GetMethod("TrySkipHpackLiteral", flags,
+            binder: null, [typeof(byte[]), typeof(int).MakeByRefType()], modifiers: null)!;
+        object?[] lit = [new byte[] { 0x7F }, 0];
+        Assert.IsFalse((bool)skipLit.Invoke(null, lit)!);
+
+        var skipStr = typeof(Http2Helper).GetMethod("TrySkipHpackString", flags,
+            binder: null, [typeof(byte[]), typeof(int).MakeByRefType()], modifiers: null)!;
+        object?[] str = [new byte[] { 0x7F }, 0];
+        Assert.IsFalse((bool)skipStr.Invoke(null, str)!);
+
+        var skipIntOut = typeof(Http2Helper).GetMethods(flags)
+            .First(m => m.Name == "TrySkipHpackIntegerContinuation"
+                        && m.GetParameters().Length == 3
+                        && m.GetParameters()[2].IsOut);
+        object?[] cont = [Array.Empty<byte>(), 0, 0];
+        Assert.IsFalse((bool)skipIntOut.Invoke(null, cont)!);
+    }
+
+    [TestMethod]
+    public void CompressedRelayHelpers_CoverCreditMissAndUnwrittenFrame()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts);
+        var deferred = new Http2DeferredOutboundData(1024);
+        Func<SessionEventArgs, Task> after = static _ => Task.CompletedTask;
+
+        typeof(Http2Helper).GetMethod("MarkCompressedClosedIfFullySent", flags)!
+            .Invoke(null, [true, state, 9, false, after, NullLogger.Instance]);
+
+        var fallback = typeof(Http2Helper).GetMethod("CompressedStreamFallbackCredit", flags,
+            binder: null,
+            [
+                typeof(bool), typeof(bool), typeof(int), typeof(int), typeof(int),
+                typeof(Http2DeferredOutboundData), typeof(Http2FrameWriter), typeof(int), typeof(int)
+            ],
+            modifiers: null)!;
+        Assert.AreEqual(0, (int)fallback.Invoke(null, [false, true, 5, 5, 1, deferred, null, 1, 1])!);
+        Assert.AreEqual(4, (int)fallback.Invoke(null, [false, true, 8, 4, 1, deferred, null, 1, 1])!);
+
+        typeof(Http2Helper).GetMethod("EnqueueDeferredStreamCreditCore", flags)!
+            .Invoke(null, [state, null, deferred, 1, 0]);
+
+        using var output = new MemoryStream();
+        using var gate = new SemaphoreSlim(1, 1);
+        Http2Helper.EnqueueCompressedDataWireFrame([1, 2, 3], false, 1, null, true, state, gate, output);
     }
 
     private static byte[] IncrementalLiteral(string name, string value, bool huffman)

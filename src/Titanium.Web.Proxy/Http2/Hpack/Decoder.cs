@@ -561,8 +561,6 @@ internal class Decoder
             _nameFromScratch = false;
         else
             _valueFromScratch = false;
-        if (length == 0)
-            return ByteString.Empty;
         if (retain)
         {
             var owned = literal.ToArray();
