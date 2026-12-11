@@ -56,7 +56,12 @@ internal static partial class Http3OriginBridge
         var isHttps = request.IsHttps;
         string? connectHost = null;
         int? connectPort = null;
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint ep)
+        if (fwd.FlatConnectHost is { Length: > 0 } flatHost)
+        {
+            connectHost = flatHost;
+            connectPort = fwd.FlatConnectPort;
+        }
+        else if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint ep)
         {
             if (ep.ForwardCleartext)
                 isHttps = false;
@@ -67,8 +72,12 @@ internal static partial class Http3OriginBridge
             }
         }
 
+        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint clearEp && clearEp.ForwardCleartext)
+            isHttps = false;
+
         string? poolKey = null;
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint poolEp
+        if (fwd.FlatConnectHost == null
+            && fwd.ProxyEndPoint is TransparentBaseProxyEndPoint poolEp
             && poolEp.CachedHttp11PoolKey != null
             && poolEp.CachedHttp11PoolIsHttps == isHttps)
             poolKey = poolEp.CachedHttp11PoolKey;
@@ -112,7 +121,8 @@ internal static partial class Http3OriginBridge
                     ?? throw new InvalidOperationException(
                         $"Failed to establish an HTTP/1.1 origin connection to '{host}:{port}'.");
 
-                if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint store
+                if (fwd.FlatConnectHost == null
+                    && fwd.ProxyEndPoint is TransparentBaseProxyEndPoint store
                     && fwd.CustomUpStreamProxy == null
                     && (fwd.UpStreamEndPoint ?? server.UpStreamEndPoint) == null)
                 {
@@ -124,13 +134,28 @@ internal static partial class Http3OriginBridge
             // Inline H1 exchange — skip HttpWebClient + InternalDataStore on the warm path.
             request.Headers.RemoveHeader(KnownHeaders.Connection);
             var headerBuilder = HeaderBuilder.Rent();
+            var bodyWritten = false;
             try
             {
                 headerBuilder.WriteRequestLine(request.Method, request.RequestUriString8,
                     HttpHeader.Version11);
                 headerBuilder.WriteHeaders(request.Headers, sendProxyAuthorization: false,
                     hostHeaderOverride: request.UpstreamCleartextHostOverride);
-                await connection.Stream.WriteHeadersAsync(headerBuilder, cancellationToken);
+                var smallBody = fwd.SmallBody;
+                if (smallBody is { Length: > 0 } && connection.Stream.TryDeferHeaders(headerBuilder))
+                {
+                    await connection.Stream.WriteAsync(smallBody, cancellationToken);
+                    bodyWritten = true;
+                }
+                else
+                {
+                    await connection.Stream.WriteHeadersAsync(headerBuilder, cancellationToken);
+                    if (smallBody is { Length: > 0 })
+                    {
+                        await connection.Stream.WriteAsync(smallBody, cancellationToken);
+                        bodyWritten = true;
+                    }
+                }
             }
             finally
             {
@@ -138,12 +163,18 @@ internal static partial class Http3OriginBridge
             }
 
             var httpStatus = await connection.Stream.ReadResponseStatus(cancellationToken);
-            if (httpStatus == null)
-            {
-                // Stale pooled keep-alive: no request body on this fast path → retryable.
-                throw new RetryableServerConnectionException(
-                    "Server connection was closed before any response was received.");
-            }
+                if (httpStatus == null)
+                {
+                    // A non-idempotent body is already on the wire. Do not classify that as retryable.
+                    if (bodyWritten && request.Method is "POST" or "PUT")
+                    {
+                        throw new ProxyHttpException(
+                            "Server connection was closed after the request body was written.", null, null);
+                    }
+
+                    throw new RetryableServerConnectionException(
+                        "Server connection was closed before any response was received.");
+                }
 
             // One-pass H1 headers → QPACK (no Response/HeaderCollection) for the interception-off
             // path. When fwd.Response is set (MITM unchanged-after-handlers), also seed that graph
@@ -151,7 +182,7 @@ internal static partial class Http3OriginBridge
             var populate = fwd.Response?.Headers;
             var parsed = await H3H1QpackResponseReader.TryReadAsync(
                 connection.Stream, httpStatus.Value.StatusCode, qpackContext, cancellationToken,
-                populate);
+                populate, fwd.ResponsePatch);
             if (parsed is null)
                 throw new OperationCanceledException(cancellationToken);
 
@@ -165,6 +196,7 @@ internal static partial class Http3OriginBridge
             }
 
             var method = request.Method;
+            fwd.OriginStatus = statusCode;
             var contentLength = parsed.Value.ContentLength;
             var isChunked = parsed.Value.IsChunked;
             var connectionClose = parsed.Value.ConnectionClose;

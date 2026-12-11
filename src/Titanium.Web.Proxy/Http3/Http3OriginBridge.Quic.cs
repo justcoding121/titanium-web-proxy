@@ -784,7 +784,12 @@ internal static partial class Http3OriginBridge
 
         string connectHost = sniHost;
         var port = request.IsHttps ? 443 : 80;
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint
+        if (fwd.FlatConnectHost is { Length: > 0 } flatHost && fwd.FlatConnectPort > 0)
+        {
+            connectHost = flatHost;
+            port = fwd.FlatConnectPort;
+        }
+        else if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint
             {
                 ForwardHost: { Length: > 0 } forwardHost,
                 ForwardPort: { } forwardPort
@@ -844,8 +849,22 @@ internal static partial class Http3OriginBridge
                     originStream = await quicConn.OpenRequestStreamAsync(cancellationToken);
 
                     var encodedHeaders = EncodeOriginRequestHeaders(quicConn, request, sniHost);
-                    await Http3Frame.WriteAsync(originStream, Http3FrameType.Headers, encodedHeaders,
-                        cancellationToken, completeWrites: true);
+                    // POST/PUT are not replayed once the origin write has started, including a throw
+                    // from the write itself. GET/HEAD still retry a stale connection that fails first.
+                    if (request.Method is "POST" or "PUT")
+                        requestSent = true;
+                    var smallBody = fwd.SmallBody;
+                    if (smallBody is { Length: > 0 })
+                    {
+                        await Http3Frame.WriteHeadersAndDataAsync(
+                            originStream, encodedHeaders, smallBody, cancellationToken, completeWrites: true);
+                    }
+                    else
+                    {
+                        await Http3Frame.WriteAsync(originStream, Http3FrameType.Headers, encodedHeaders,
+                            cancellationToken, completeWrites: true);
+                    }
+
                     requestSent = true;
                     // Http3QuicStream WriteAsync may buffer; without Flush the peer can stall indefinitely under
                     // multiplex load on Linux and Windows, and skipping it on macOS lowered RPS. Keep Flush on
@@ -894,7 +913,7 @@ internal static partial class Http3OriginBridge
                                 // Still forward/capture the first HEADERS block and any trailers.
                                 if (!sawFinalHeaders)
                                 {
-                                    var headersPayload = frame.Payload;
+                                    var headersPayload = AdjustFirstResponseHeaders(fwd, frame.Payload);
                                     var nextHeader = await Http3Frame.ReadFrameHeaderAsync(originStream,
                                         cancellationToken);
                                     if (nextHeader is { } streamed
@@ -976,6 +995,14 @@ internal static partial class Http3OriginBridge
                                         next.ReturnPayload();
                                         continue;
                                     }
+
+                                    if (captureForMitm)
+                                        CaptureMitmQuicResponse(fwd, headersPayload, ReadOnlyMemory<byte>.Empty);
+                                    else
+                                        await Http3Frame.WriteAsync(clientStream!, Http3FrameType.Headers,
+                                            headersPayload, cancellationToken);
+                                    sawFinalHeaders = true;
+                                    continue;
                                 }
 
                                 if (captureForMitm)
@@ -1096,6 +1123,23 @@ internal static partial class Http3OriginBridge
     ///     Warm keep-alive still pools origin sockets. Does not allocate <see cref="HttpWebClient"/> —
     ///     the socket is already leased; only a <see cref="Response"/> is needed for QPACK.
     /// </summary>
+    private static ReadOnlyMemory<byte> AdjustFirstResponseHeaders(H3H2FastForward fwd, ReadOnlyMemory<byte> headers)
+    {
+        if (fwd.ResponsePatch.IsEmpty && !fwd.CaptureOriginStatus)
+            return headers;
+
+        if (!fwd.ResponsePatch.IsEmpty)
+        {
+            var patched = H3SessionlessDispatch.PatchQpack(headers, fwd.ResponsePatch);
+            if (fwd.CaptureOriginStatus)
+                fwd.OriginStatus = H3SessionlessDispatch.ReadStatus(patched);
+            return patched;
+        }
+
+        fwd.OriginStatus = H3SessionlessDispatch.ReadStatus(headers.Span);
+        return headers;
+    }
+
     private static void CaptureMitmQuicResponse(H3H2FastForward fwd, ReadOnlyMemory<byte> headersPayload,
         ReadOnlyMemory<byte> bodyPayload)
     {

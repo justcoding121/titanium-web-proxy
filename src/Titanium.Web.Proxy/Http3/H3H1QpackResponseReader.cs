@@ -34,21 +34,23 @@ internal static class H3H1QpackResponseReader
         int statusCode,
         QpackContext? qpackContext,
         CancellationToken cancellationToken,
-        HeaderCollection? alsoPopulate = null)
+        HeaderCollection? alsoPopulate = null,
+        HeaderWirePatch responsePatch = default)
     {
         using var builder = QpackEncoder.RentResponseBlockBuilder(statusCode, qpackContext);
         long contentLength = -1;
         var isChunked = false;
         var connectionClose = false;
+        var used = responsePatch.Count == 0 ? null : new bool[responsePatch.Count];
 
         if (TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
-                alsoPopulate, out var buffered))
+                alsoPopulate, responsePatch, used, out var buffered))
             return buffered;
 
         while (true)
         {
             if (TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
-                    alsoPopulate, out buffered))
+                    alsoPopulate, responsePatch, used, out buffered))
                 return buffered;
 
             // Prefer byte-buffer fill + TryConsume on the hot path. When the buffer is full without
@@ -60,15 +62,15 @@ internal static class H3H1QpackResponseReader
                 continue;
 
             if (reader.Available == 0)
-                return Finish(builder, contentLength, isChunked, connectionClose);
+                return Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
 
             var (tmpLine, cancelled) = await reader.ReadLineWithResultAsync(cancellationToken);
             if (cancelled)
                 return null;
             if (string.IsNullOrEmpty(tmpLine))
-                return Finish(builder, contentLength, isChunked, connectionClose);
+                return Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
             ConsumeLine(tmpLine, builder, ref contentLength, ref isChunked, ref connectionClose,
-                alsoPopulate);
+                alsoPopulate, responsePatch, used);
         }
     }
 
@@ -79,18 +81,20 @@ internal static class H3H1QpackResponseReader
         ref bool isChunked,
         ref bool connectionClose,
         HeaderCollection? alsoPopulate,
+        HeaderWirePatch responsePatch,
+        bool[]? used,
         out Result? result)
     {
         while (reader.TryConsumeHeaderLineFromBuffer(out var emptyLine, out var lineBytes))
         {
             if (emptyLine)
             {
-                result = Finish(builder, contentLength, isChunked, connectionClose);
+                result = Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
                 return true;
             }
 
             ConsumeLine(lineBytes, builder, ref contentLength, ref isChunked, ref connectionClose,
-                alsoPopulate);
+                alsoPopulate, responsePatch, used);
         }
 
         result = null;
@@ -101,14 +105,20 @@ internal static class H3H1QpackResponseReader
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
         long contentLength,
         bool isChunked,
-        bool connectionClose) =>
-        new()
+        bool connectionClose,
+        in HeaderWirePatch responsePatch,
+        bool[]? used)
+    {
+        if (used != null)
+            AppendUnseenResponseOps(builder, responsePatch, used);
+        return new Result
         {
             QpackHeaders = builder.Finish(),
             ContentLength = contentLength,
             IsChunked = isChunked,
             ConnectionClose = connectionClose
         };
+    }
 
     private static void ConsumeLine(
         ReadOnlySpan<byte> tmpLine,
@@ -116,7 +126,9 @@ internal static class H3H1QpackResponseReader
         ref long contentLength,
         ref bool isChunked,
         ref bool connectionClose,
-        HeaderCollection? alsoPopulate)
+        HeaderCollection? alsoPopulate,
+        in HeaderWirePatch responsePatch,
+        bool[]? used)
     {
         var colonIndex = tmpLine.IndexOf((byte)':');
         if (colonIndex == -1)
@@ -144,6 +156,9 @@ internal static class H3H1QpackResponseReader
             && Utf8Parser.TryParse(valueSpan, out long cl, out _) && cl >= 0)
             contentLength = cl;
 
+        if (used != null && TryApplyResponsePatch(responsePatch, used, lowerName, valueSpan, builder, ref contentLength))
+            return;
+
         builder.AddHeader(lowerName, valueSpan);
         if (alsoPopulate != null)
         {
@@ -158,7 +173,9 @@ internal static class H3H1QpackResponseReader
         ref long contentLength,
         ref bool isChunked,
         ref bool connectionClose,
-        HeaderCollection? alsoPopulate)
+        HeaderCollection? alsoPopulate,
+        in HeaderWirePatch responsePatch,
+        bool[]? used)
     {
         var colonIndex = tmpLine.IndexOf(':');
         if (colonIndex == -1)
@@ -188,8 +205,113 @@ internal static class H3H1QpackResponseReader
             contentLength = cl;
 
         var value = valueSpan.ToString();
+        if (used != null
+            && TryApplyResponsePatch(responsePatch, used, lowerName, value, builder, ref contentLength))
+            return;
+
         builder.AddHeader(lowerName, value);
         alsoPopulate?.AddHeader(new HttpHeader(lowerName, value));
+    }
+
+    private static bool TryApplyResponsePatch(
+        in HeaderWirePatch patch,
+        bool[] used,
+        string lowerName,
+        ReadOnlySpan<byte> value,
+        Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
+        ref long contentLength)
+    {
+        for (var i = 0; i < patch.Count && i < used.Length; i++)
+        {
+            var op = patch.OpAt(i);
+            if (used[i] || !string.Equals(op.Name, lowerName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            used[i] = true;
+            if (op.Kind == HeaderWireOpKind.Remove)
+                return true;
+
+            if (op.Kind == HeaderWireOpKind.Set)
+            {
+                if (!string.IsNullOrEmpty(op.Value))
+                {
+                    builder.AddHeader(lowerName, op.Value);
+                    NotePatchedLength(lowerName, op.Value, ref contentLength);
+                }
+
+                return true;
+            }
+
+            builder.AddHeader(lowerName, value);
+            if (op.Kind == HeaderWireOpKind.Append && !string.IsNullOrEmpty(op.Value))
+                builder.AddHeader(lowerName, op.Value);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryApplyResponsePatch(
+        in HeaderWirePatch patch,
+        bool[] used,
+        string lowerName,
+        string value,
+        Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
+        ref long contentLength)
+    {
+        for (var i = 0; i < patch.Count && i < used.Length; i++)
+        {
+            var op = patch.OpAt(i);
+            if (used[i] || !string.Equals(op.Name, lowerName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            used[i] = true;
+            if (op.Kind == HeaderWireOpKind.Remove)
+                return true;
+
+            if (op.Kind == HeaderWireOpKind.Set)
+            {
+                if (!string.IsNullOrEmpty(op.Value))
+                {
+                    builder.AddHeader(lowerName, op.Value);
+                    NotePatchedLength(lowerName, op.Value, ref contentLength);
+                }
+
+                return true;
+            }
+
+            builder.AddHeader(lowerName, value);
+            if (op.Kind == HeaderWireOpKind.Append && !string.IsNullOrEmpty(op.Value))
+                builder.AddHeader(lowerName, op.Value);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void AppendUnseenResponseOps(
+        Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
+        in HeaderWirePatch patch,
+        bool[] used)
+    {
+        for (var i = 0; i < patch.Count && i < used.Length; i++)
+        {
+            if (used[i])
+                continue;
+            var op = patch.OpAt(i);
+            if (op.Kind is not (HeaderWireOpKind.Set or HeaderWireOpKind.Append)
+                || string.IsNullOrEmpty(op.Value))
+                continue;
+            builder.AddHeader(op.Name, op.Value);
+        }
+    }
+
+    private static void NotePatchedLength(string name, string value, ref long contentLength)
+    {
+        if (!string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (long.TryParse(value, out var parsed) && parsed >= 0)
+            contentLength = parsed;
     }
 
     private static string LowerAsciiName(ReadOnlySpan<byte> name)

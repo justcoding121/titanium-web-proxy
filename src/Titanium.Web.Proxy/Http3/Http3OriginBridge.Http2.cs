@@ -55,10 +55,13 @@ internal static partial class Http3OriginBridge
             var origin = ResolveFastHttp2Origin(fwd, request, server);
             var target = new Http2OriginTarget(
                 origin.Host, origin.Port, origin.ConnectHost, origin.ConnectPort, origin.PoolKey);
+            var direct = fwd.Response == null;
             var exchange = await SendHttp2OriginFastWithGoAwayRetryAsync(
                 server, logger, fwd, target, coldOpenSessionFactory, cancellationToken);
 
-            StampForwardedHttp2Response(fwd, request, exchange);
+            // Direct HPACK→QPACK already filled Preencoded* and never built a header collection.
+            if (exchange != null && (!direct || fwd.PreencodedQpackHeaders == null))
+                StampForwardedHttp2Response(fwd, request, exchange);
         }
         finally
         {
@@ -74,14 +77,20 @@ internal static partial class Http3OriginBridge
     {
         string? connectHost = null;
         int? connectPort = null;
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint transparent
+        if (fwd.FlatConnectHost is { Length: > 0 } flatHost)
+        {
+            connectHost = flatHost;
+            connectPort = fwd.FlatConnectPort;
+        }
+        else if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint transparent
             && !string.IsNullOrEmpty(transparent.ForwardHost))
         {
             connectHost = transparent.ForwardHost;
             connectPort = transparent.ForwardPort;
         }
 
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint fastEp
+        if (fwd.FlatConnectHost == null
+            && fwd.ProxyEndPoint is TransparentBaseProxyEndPoint fastEp
             && fastEp.CachedH2OriginPoolKey != null
             && request.Authority.Equals(fastEp.CachedH2OriginAuthority))
         {
@@ -94,7 +103,7 @@ internal static partial class Http3OriginBridge
         var poolKey = Http2OriginConnectionPool.BuildPoolKey(
             server, fwd.ProxyEndPoint, fwd.CustomUpStreamProxy, fwd.UpStreamEndPoint,
             host, port, connectHost, connectPort);
-        if (fwd.ProxyEndPoint is TransparentBaseProxyEndPoint cacheEp)
+        if (fwd.FlatConnectHost == null && fwd.ProxyEndPoint is TransparentBaseProxyEndPoint cacheEp)
         {
             cacheEp.CachedH2OriginAuthority = request.Authority;
             cacheEp.CachedH2OriginHost = host;
@@ -142,18 +151,19 @@ internal static partial class Http3OriginBridge
         fwd.Response = response;
     }
 
-    private static async Task<Http2OriginExchange> SendHttp2OriginFastWithGoAwayRetryAsync(
+    private static async Task<Http2OriginExchange?> SendHttp2OriginFastWithGoAwayRetryAsync(
         ProxyServer server, ILogger logger, H3H2FastForward fwd,
         Http2OriginTarget target,
         Func<SessionEventArgs> coldOpenSessionFactory,
         CancellationToken cancellationToken)
     {
         Http2OriginConnection? h2 = null;
+        var mark = new H3SessionlessDispatch.OriginWriteMark();
         try
         {
             h2 = await LeaseHttp2OriginFastAsync(server, logger, fwd, target, coldOpenSessionFactory,
                 cancellationToken);
-            return await h2.SendAsync(fwd.Request, on1xx: null, cancellationToken);
+            return await SendFastOriginAsync(h2, fwd, mark, cancellationToken);
         }
         catch (Exception ex) when (ex is Http2OriginGoAwayException
                                    || (ex is IOException && h2 is { IsUsable: false }))
@@ -161,13 +171,38 @@ internal static partial class Http3OriginBridge
             if (h2 != null)
                 server.Http2OriginConnectionPool.Invalidate(target.PoolKey, h2);
 
+            if (!H3SessionlessDispatch.ReplayAfterOriginWrite(fwd.Request.Method, mark.Written))
+                throw;
             if (!CanReplayHttp2OriginRequest(fwd.Request, copyRequestBody: null))
                 throw;
 
+            mark = new H3SessionlessDispatch.OriginWriteMark();
             h2 = await LeaseHttp2OriginFastAsync(server, logger, fwd, target, coldOpenSessionFactory,
                 cancellationToken);
-            return await h2.SendAsync(fwd.Request, on1xx: null, cancellationToken);
+            return await SendFastOriginAsync(h2, fwd, mark, cancellationToken);
         }
+    }
+
+    private static async Task<Http2OriginExchange?> SendFastOriginAsync(
+        Http2OriginConnection h2,
+        H3H2FastForward fwd,
+        H3SessionlessDispatch.OriginWriteMark mark,
+        CancellationToken cancellationToken)
+    {
+        // MITM unchanged-lite already seeded Response for BeforeResponse. Keep that graph.
+        if (fwd.Response != null)
+            return await h2.SendAsync(fwd.Request, on1xx: null, cancellationToken);
+
+        var direct = await h2.SendDirectQpackAsync(fwd.Request, fwd.ResponsePatch, mark, cancellationToken);
+        fwd.PreencodedQpackHeaders = direct.QpackHeaders;
+        fwd.PreencodedBody = direct.Body;
+        fwd.PreencodedBodyLength = direct.BodyLength;
+        fwd.PreencodedStreamBodyWriter = direct.StreamBody;
+        fwd.InterimQpack = direct.Interims;
+        fwd.TrailerQpack = direct.TrailerQpack;
+        fwd.TrailersAfterBody = direct.TrailersAfterBody;
+        fwd.OriginStatus = direct.StatusCode;
+        return null;
     }
 
     private static async Task<Http2OriginConnection> LeaseHttp2OriginFastAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
