@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic;
 using Titanium.Quic.UdpOffload;
 
 namespace Titanium.Quic.Tests;
@@ -302,6 +303,83 @@ public sealed class MacUdpTests
             Span<byte> buffer = stackalloc byte[8];
             Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
             Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+        }
+        finally
+        {
+            MacUdp.ReceiveProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task SendMacNowCountsWhenTheProbeAcceptsTheDatagram()
+    {
+        using UdpSocketTransport sender = Open(AddressFamily.InterNetwork);
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        byte[] payload = [1, 2, 3, 4];
+        QuicPathCounters.Snapshot before = QuicPathCounters.Read();
+        QuicPathCounters.Enabled = true;
+        try
+        {
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = 0;
+                return 4;
+            };
+            ValueTask<int> inline = sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
+            Assert.IsTrue(inline.IsCompletedSuccessfully);
+            Assert.AreEqual(4, inline.Result);
+            QuicPathCounters.Snapshot delta = QuicPathCounters.Read().Since(before);
+            Assert.IsTrue(delta.SendCalls >= 1);
+            Assert.IsTrue(delta.SentDatagrams >= 1);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+            QuicPathCounters.Enabled = false;
+        }
+    }
+
+    [TestMethod]
+    public async Task MacDrainStopsWhenEmptyAndFillsExactlyToTheLimit()
+    {
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.40"), 4500);
+        byte[] payload = [4, 4, 4, 4];
+        using var cancel = new CancellationTokenSource();
+        try
+        {
+            MacUdp.ReceiveProbe = static (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+            {
+                addressLength = 0;
+                error = MacUdp.Again;
+                return -1;
+            };
+            Assert.AreEqual(0, receiver.ReceiveQueued(4));
+
+            MacUdp.ReceiveProbe = (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+            {
+                cancel.Cancel();
+                addressLength = 0;
+                error = MacUdp.Again;
+                return -1;
+            };
+            var buffer = new byte[16];
+            await AssertCanceled(receiver.ReceiveAsync(buffer, cancel.Token));
+
+            int produced = 0;
+            MacUdp.ReceiveProbe = (Span<byte> buffer2, Span<byte> rawAddress, out int addressLength, out int error) =>
+            {
+                produced++;
+                payload.AsSpan().CopyTo(buffer2);
+                Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out addressLength));
+                error = 0;
+                return payload.Length;
+            };
+            Assert.AreEqual(1, receiver.ReceiveQueued(1));
+            Assert.AreEqual(1, produced);
+            CollectionAssert.AreEqual(payload, receiver.QueuedDatagram(0).ToArray());
+            Assert.AreEqual(peer.Port, receiver.QueuedRemote(0).Port);
+            receiver.ReleaseQueued();
         }
         finally
         {

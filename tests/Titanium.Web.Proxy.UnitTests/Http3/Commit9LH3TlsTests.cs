@@ -41,6 +41,12 @@ public sealed class Commit9LH3TlsTests
         await using var origin = await HttpsOrigin.Start(certificate);
         using var proxy = new ProxyServer(false, false, false);
         Assert.IsFalse(proxy.IgnoreServerCertificateErrors);
+        Assert.IsFalse(proxy.HasClientCertificateSelectionCallback);
+        Task SelectClient(object sender, CertificateSelectionEventArgs args) => Task.CompletedTask;
+        proxy.ClientCertificateSelectionCallback += SelectClient;
+        Assert.IsTrue(proxy.HasClientCertificateSelectionCallback);
+        proxy.ClientCertificateSelectionCallback -= SelectClient;
+        Assert.IsFalse(proxy.HasClientCertificateSelectionCallback);
         var callbacks = 0;
         SslPolicyErrors seen = SslPolicyErrors.None;
         proxy.ServerCertificateValidationCallback += (_, args) =>
