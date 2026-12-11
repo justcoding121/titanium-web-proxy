@@ -705,7 +705,7 @@ internal static partial class Http3RequestStream
             stream, onSessionCreated);
     }
 
-    private static void InstallRequestBodyPumps(
+    internal static void InstallRequestBodyPumps(
         SessionEventArgs sessionArgs,
         Http3QuicStream stream,
         Http3StreamState streamState,
@@ -729,7 +729,7 @@ internal static partial class Http3RequestStream
         };
     }
 
-    private static void BindColdForwardCallbacks(
+    internal static void BindColdForwardCallbacks(
         SessionEventArgs sessionArgs,
         Http3QuicStream stream,
         Http3StreamState streamState,

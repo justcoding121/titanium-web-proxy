@@ -48,6 +48,14 @@ public sealed class QuicCommit9HTests
         half.NoteLocalSendClosed(0);
         Assert.IsTrue(half.TryPeekMaxStreams(out _, out ulong halfLimit));
         Assert.AreEqual(101UL, halfLimit);
+
+        var capped = ServerFlow(QuicFrameReader.MaxStreamsLimit);
+        RetirePeer(capped, 0);
+        Assert.IsFalse(capped.TryPeekMaxStreams(out _, out _), "a limit already at the cap does not grow");
+        Assert.IsTrue(capped.AcceptStream(2, 0, [1], out _, fin: true));
+        Assert.AreEqual(1, capped.Queue(2, [2], out _));
+        capped.NoteLocalSendClosed(2);
+        Assert.IsFalse(capped.TryPeekMaxStreams(out _, out _));
     }
 
     [TestMethod]
@@ -100,6 +108,12 @@ public sealed class QuicCommit9HTests
         IPEndPoint v6 = transport.EndpointFor(realV6, 443);
         Assert.AreEqual(AddressFamily.InterNetworkV6, v6.AddressFamily);
         Assert.AreNotSame(first, v6);
+
+        Span<byte> nonZeroPrefix = stackalloc byte[16];
+        nonZeroPrefix[0] = 0x20;
+        nonZeroPrefix[15] = 1;
+        IPEndPoint prefixed = transport.EndpointFor(nonZeroPrefix, 443);
+        Assert.AreEqual(AddressFamily.InterNetworkV6, prefixed.AddressFamily);
     }
 
     private static QuicFlow ServerFlow(ulong bidi)
