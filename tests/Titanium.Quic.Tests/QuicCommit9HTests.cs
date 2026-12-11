@@ -114,6 +114,10 @@ public sealed class QuicCommit9HTests
         IPEndPoint v6 = transport.EndpointFor(realV6, 443);
         IPEndPoint v6Again = transport.EndpointFor(realV6, 443);
         Assert.AreSame(v6, v6Again);
+        IPEndPoint otherPort = transport.EndpointFor(realV6, 444);
+        Assert.AreEqual(444, otherPort.Port);
+        Assert.AreNotSame(v6, otherPort);
+        Assert.AreEqual(AddressFamily.InterNetworkV6, otherPort.AddressFamily);
         Assert.AreEqual(AddressFamily.InterNetworkV6, v6.AddressFamily);
         Assert.AreEqual(IPAddress.IPv6Loopback, v6.Address);
         Assert.AreNotSame(first, v6);
@@ -165,6 +169,10 @@ public sealed class QuicCommit9HTests
         var remote = new IPEndPoint(IPAddress.Loopback, 9);
         var core = new QuicConnectionCore();
         var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var unopened = session.RentStream(0, QuicStreamType.Bidirectional);
+        var rejected = Assert.ThrowsException<QuicException>(() =>
+            unopened.WriteAsync(new byte[] { 9 }, completeWrites: true).AsTask().GetAwaiter().GetResult());
+        Assert.AreEqual(QuicError.InternalError, rejected.QuicError);
         session.Close(1);
         var stream = session.RentStream(4, QuicStreamType.Bidirectional);
         Assert.ThrowsException<QuicException>(() =>

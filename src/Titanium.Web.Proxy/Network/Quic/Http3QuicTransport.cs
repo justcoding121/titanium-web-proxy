@@ -105,6 +105,11 @@ internal sealed class Http3QuicStream : Stream
         if (!ReferenceEquals(wrapped, again))
             throw new InvalidOperationException("The managed stream wrapper was not reused.");
         again.Dispose();
+        var third = new ManagedQuicStream(session, 8, QuicStreamType.Bidirectional);
+        var direct = new Http3QuicStream(third);
+        direct.Unread(ReadOnlySpan<byte>.Empty);
+        _ = direct.IsAtReadEnd;
+        direct.Dispose();
     }
 
     private void Arm(ManagedQuicStream stream)
