@@ -1611,6 +1611,10 @@ public partial class ProxyServer : IDisposable
     /// </summary>
     public event AsyncEventHandler<CertificateSelectionEventArgs>? ClientCertificateSelectionCallback; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
 
+    internal bool HasServerCertificateValidationCallback => ServerCertificateValidationCallback != null;
+
+    internal bool HasClientCertificateSelectionCallback => ClientCertificateSelectionCallback != null;
+
     /// <summary>
     ///     Intercept request event to server.
     /// </summary>

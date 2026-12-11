@@ -106,6 +106,7 @@ public sealed class QuicUdpOffloadTests
 
         found.Sort(StringComparer.Ordinal);
         // UDP batch calls, the Linux epoll reactor, and the opt-in io_uring reactor (one syscall, mmap, munmap).
+        // Darwin sendto and recvfrom use the same entry points as the Windows imports, so each name appears twice.
         string[] expected =
         [
             "WSAGetLastError",
@@ -119,9 +120,11 @@ public sealed class QuicUdpOffloadTests
             "read",
             "recv",
             "recvfrom",
+            "recvfrom",
             "recvmmsg",
             "send",
             "sendmmsg",
+            "sendto",
             "sendto",
             "syscall",
             "write",

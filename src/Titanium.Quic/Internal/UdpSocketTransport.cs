@@ -85,8 +85,8 @@ internal interface IUdpPacketTransport : IDisposable
 }
 
 /// <summary>
-/// UDP socket. Addresses are pooled. On Windows a datagram already queued is copied with a non-blocking <c>recvfrom</c> on the calling thread.
-/// An empty queue, and every other host, waits on one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.
+/// UDP socket. Addresses are pooled. On Windows and macOS a datagram already queued is copied with a non-blocking receive on the calling thread.
+/// An empty queue waits on one <see cref="Socket.ReceiveFromAsync(Memory{byte}, SocketFlags, SocketAddress, CancellationToken)"/>.
 /// </summary>
 internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdpTransport
 {
@@ -190,7 +190,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             _cutSendUsable = false;
         }
 
-        // macOS sends with the ordinary portable socket. The search needs the don't-fragment flag on this socket, so a probe above the interface MTU is
+        // macOS sends one datagram with sendto(MSG_DONTWAIT). The search still needs the don't-fragment flag on this socket, so a probe above the interface MTU is
         // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
         _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, local.AddressFamily);
     }
@@ -470,6 +470,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return SendLinuxNow(datagram, destination, cancellationToken);
         }
 
+        // A test probe stands in for sendto so this path runs on every operating system.
+        if (OperatingSystem.IsMacOS() || MacUdp.SendProbe != null)
+        {
+            return SendMacNow(datagram, destination, cancellationToken);
+        }
+
         if (_syncSend)
         {
             return SendWindowsNow(datagram, destination, cancellationToken);
@@ -490,6 +496,24 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         LinuxUdp.LinuxSendDisposition kind = LinuxUdp.TrySendOne(_socket, datagram.Span, destination, out int nativeSent);
         if (kind == LinuxUdp.LinuxSendDisposition.Sent)
+        {
+            return new ValueTask<int>(nativeSent);
+        }
+
+        return SendPortableAsync(datagram, destination, cancellationToken);
+    }
+
+    // macOS keeps the socket blocking so the posted receive still waits. One datagram is a MSG_DONTWAIT
+    // sendto on this thread. A full buffer, or a host without that call, uses the portable send.
+    private ValueTask<int> SendMacNow(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        ThrowIfClosed();
+        if (QuicPathCounters.Enabled)
+        {
+            QuicPathCounters.Send(1);
+        }
+
+        if (MacUdp.TrySendOne(_socket, datagram.Span, destination, out int nativeSent, out _))
         {
             return new ValueTask<int>(nativeSent);
         }
@@ -1093,9 +1117,18 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // A datagram already sitting in the socket buffer is copied on this thread. Posting ReceiveFromAsync for it pays an IOCP
         // wakeup and a thread-pool hop for bytes the kernel has already delivered. An empty queue, a cancelled token, and a
         // refused call leave the overlapped wait in place, which is also what observes cancellation.
-        if (InlineReceive && _syncReceive && !cancellationToken.IsCancellationRequested && TryReceiveWindows(buffer.Span, out UdpReceived ready))
+        if (InlineReceive && !cancellationToken.IsCancellationRequested)
         {
-            return new ValueTask<UdpReceived>(ready);
+            if (_syncReceive && TryReceiveWindows(buffer.Span, out UdpReceived ready))
+            {
+                return new ValueTask<UdpReceived>(ready);
+            }
+
+            // A test probe stands in for recvfrom so this drain runs on every operating system.
+            if ((OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null) && TryReceiveMac(buffer.Span, out UdpReceived macReady))
+            {
+                return new ValueTask<UdpReceived>(macReady);
+            }
         }
 
         if (!_gro && !(_bulk && StartCoalescing()))
@@ -1215,6 +1248,31 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         return true;
     }
 
+    // One MSG_DONTWAIT recvfrom. True when a datagram was copied. An empty queue returns false and leaves the
+    // socket blocking, so the caller posts the kqueue receive.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool TryReceiveMac(Span<byte> buffer, out UdpReceived received)
+    {
+        received = default;
+        Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+        if (!MacUdp.TryReceiveOne(_socket, buffer, raw, out int addressLength, out int count) || count < 0)
+        {
+            return false;
+        }
+
+        NoteReceived(count);
+        Span<byte> address = stackalloc byte[16];
+        if (!MacUdp.TryUnpackAddress(raw, addressLength, address, out int addressBytes, out int port) || addressBytes == 0)
+        {
+            bool v6 = _family == AddressFamily.InterNetworkV6;
+            received = new UdpReceived(count, new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+            return true;
+        }
+
+        received = new UdpReceived(count, EndpointFor(address.Slice(0, addressBytes), port));
+        return true;
+    }
+
     public int ReceiveQueued(int limit)
     {
         if (_gro || (_bulk && StartCoalescing()))
@@ -1257,14 +1315,20 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// <summary>
     /// Takes datagrams the socket already holds on Windows and macOS. The socket is non-blocking for the read (it already is when the Windows send
     /// offload is on), and the read stops at <see cref="SocketError.WouldBlock"/>, so an empty queue does not wait. <c>ReceiveFrom</c> rejects
-    /// <c>MSG_DONTWAIT</c>, so a socket that is still blocking is switched for the drain and put back. Linux keeps the <c>recvmmsg</c> path,
+    /// <c>MSG_DONTWAIT</c>, so a Windows socket that is still blocking is switched for the drain and put back. macOS uses
+    /// <c>recvfrom(MSG_DONTWAIT)</c> and leaves the socket blocking. Linux keeps the <c>recvmmsg</c> path,
     /// and anywhere else this returns zero, which is the portable path the caller already has.
     /// </summary>
     private int ReceiveQueuedPlain(int limit)
     {
-        if (limit <= 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()))
+        if (limit <= 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS() && MacUdp.ReceiveProbe == null))
         {
             return 0;
+        }
+
+        if (OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null)
+        {
+            return DrainPlain(limit, SocketFlags.None);
         }
 
         bool restoreBlocking = false;
@@ -1943,6 +2007,12 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             // A blocking socket still asks whether anything is queued. A non-blocking one, which is every Windows send socket and
             // this drain after it has cleared the flag, stops on WouldBlock. Available is FIONREAD and takes the UDP queue lock.
             bool probeFirst = socket.Blocking;
+            if ((OperatingSystem.IsMacOS() || MacUdp.ReceiveProbe != null) && flags == SocketFlags.None)
+            {
+                FillMac(socket, limit, out reads, out stops);
+                return _count;
+            }
+
             if (OperatingSystem.IsWindows() && !probeFirst && flags == SocketFlags.None && UdpOffloadBatch.WindowsFastPathEnabled)
             {
                 FillWindows(socket, limit, addressLength, v6, out reads, out stops);
@@ -2101,6 +2171,36 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 _ports[_count] = (raw[2] << 8) | raw[3];
                 raw.Slice(v6 ? 8 : 4, addressLength).CopyTo(_addresses.AsSpan(_count * 16, addressLength));
                 _addressLengths[_count] = addressLength;
+                _lengths[_count] = read;
+                _count++;
+            }
+        }
+
+        // The same drain as the Windows recvfrom loop, through Darwin recvfrom(MSG_DONTWAIT). An empty queue is a bool.
+        private void FillMac(Socket socket, int limit, out int reads, out int stops)
+        {
+            reads = 0;
+            stops = 0;
+            Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+            Span<byte> address = stackalloc byte[16];
+            while (_count < limit)
+            {
+                if (!MacUdp.TryReceiveOne(socket, _storage.AsSpan(_count * SliceBytes, SliceBytes), raw, out int addressLength, out int read))
+                {
+                    stops++;
+                    break;
+                }
+
+                if (!MacUdp.TryUnpackAddress(raw, addressLength, address, out int unpacked, out int port) || unpacked == 0)
+                {
+                    stops++;
+                    break;
+                }
+
+                reads++;
+                _ports[_count] = port;
+                address.Slice(0, unpacked).CopyTo(_addresses.AsSpan(_count * 16, unpacked));
+                _addressLengths[_count] = unpacked;
                 _lengths[_count] = read;
                 _count++;
             }

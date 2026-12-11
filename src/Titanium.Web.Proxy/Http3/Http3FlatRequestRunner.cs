@@ -410,7 +410,8 @@ internal sealed class H3FlatRequestRunner
         }
 
         var dial = Http3OriginBridge.DialFlatOriginAsync(
-            _connection.ServerForRunner, _connection.ClientConnection, _target, _connection.AuthForRunner, _token);
+            _connection.ServerForRunner, _connection.ClientConnection, _target, _connection.AuthForRunner, _token,
+            _connection.EndPointForRunner);
         if (dial.IsCompletedSuccessfully)
         {
             OnDial(dial.GetAwaiter().GetResult());
