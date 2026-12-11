@@ -1038,9 +1038,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
-        // Concurrent response streams share one actor turn, the same way a client packs several requests.
-        // A single response still sends on the writer that produced it.
-        session.EnableCoalescedWrites();
+        // A server response sends on the writer that produced it. Packing several responses into one actor
+        // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
         return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
 

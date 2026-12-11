@@ -244,6 +244,9 @@ internal sealed class Http3Connection
     ///     shared QPACK dynamic table, or the control-stream state machine itself - so no other stream
     ///     on this connection can be trusted to continue either.
     /// </summary>
+    internal void TrackAbort(Http3ConnectionException ex) =>
+        _backgroundTasks.Track(AbortConnectionAsync(ex.ErrorCode, ex));
+
     private async Task AbortConnectionAsync(Http3ErrorCode errorCode, Exception ex)
     {
         ProxyMetrics.ParserError("http3");
@@ -358,8 +361,7 @@ internal sealed class Http3Connection
             // (including its finally Exit) must not run before the counter is incremented.
             if (stream.Type == QuicStreamType.Bidirectional)
             {
-                _backgroundTasks.Enter();
-                _backgroundTasks.Consume(HandleRequestStreamAsync(stream, ct));
+                DispatchBidirectional(stream, ct);
             }
             else
             {
@@ -509,10 +511,66 @@ internal sealed class Http3Connection
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask HandleRequestStreamAsync(Http3QuicStream stream, CancellationToken ct)
+    private void DispatchBidirectional(Http3QuicStream stream, CancellationToken ct)
     {
-        var streamId = stream.Id;
+        NoteHighestStream(stream.Id);
+        _backgroundTasks.Enter();
+        if (H3FlatRequestRunner.CanAttempt(_server, _endPoint, _authArgs)
+            && H3FlatRequestRunner.TryTake(out var runner))
+        {
+            runner.Begin(this, stream, ct);
+            return;
+        }
+
+        _backgroundTasks.Consume(HandleRequestStreamAsync(stream, ct));
+    }
+
+    internal void HandoffRequest(Http3QuicStream stream, Http3Frame? prefetched, CancellationToken ct) =>
+        _backgroundTasks.Consume(HandleRequestStreamAsync(stream, ct, prefetched));
+
+    internal void ExitBackground() => _backgroundTasks.Exit();
+
+    internal Task DrainBackgroundForTest() => _backgroundTasks.DrainAsync();
+
+    internal void RegisterActiveStream(long streamId, Http3StreamState state) => _activeStreams[streamId] = state;
+
+    internal void UnregisterActiveStream(long streamId) => _activeStreams.TryRemove(streamId, out _);
+
+    internal int ActiveStreamCountForTest => _activeStreams.Count;
+
+    internal Http3AuthorityCache AuthorityCache => _authorityCache;
+
+    internal QpackContext? QpackContext => _qpackContext;
+
+    internal QuicClientConnection ClientConnection => _clientConnection!;
+
+    internal ProxyServer ServerForRunner => _server;
+
+    internal ProxyEndPoint EndPointForRunner => _endPoint;
+
+    internal BeforeQuicAuthenticateEventArgs AuthForRunner => _authArgs;
+
+    internal ILogger LoggerForRunner => _logger;
+
+    internal static Http3Connection CreateForTest(
+        IHttp3QuicConnection connection,
+        ProxyEndPoint endPoint,
+        BeforeQuicAuthenticateEventArgs authArgs,
+        ProxyServer server,
+        ILogger logger,
+        CancellationToken shutdownToken,
+        QuicClientConnection client)
+    {
+        var conn = new Http3Connection(connection, endPoint, authArgs, server, logger, shutdownToken,
+            static _ => Task.CompletedTask, static _ => Task.CompletedTask, static _ => Task.CompletedTask);
+        conn._clientConnection = client;
+        return conn;
+    }
+
+    internal void DispatchForTest(Http3QuicStream stream, CancellationToken ct) => DispatchBidirectional(stream, ct);
+
+    private void NoteHighestStream(long streamId)
+    {
         // Atomically track the highest stream ID seen (used for GOAWAY payload).
         // Simple Interlocked.Exchange on Math.Max is not atomic: another thread could update the
         // field between the Math.Max read and the Exchange write, causing a lower ID to overwrite a
@@ -520,22 +578,25 @@ internal sealed class Http3Connection
         long prev;
         do { prev = Interlocked.Read(ref _highestStreamIdSeen); }
         while (streamId > prev && Interlocked.CompareExchange(ref _highestStreamIdSeen, streamId, prev) != prev);
+    }
 
-        Http3StreamState? streamState = null;
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask HandleRequestStreamAsync(Http3QuicStream stream, CancellationToken ct, Http3Frame? prefetched = null)
+    {
+        var streamId = stream.Id;
+        NoteHighestStream(streamId);
 
         try
         {
             await Http3RequestStream.HandleAsync(
                 stream, _connection, _endPoint, _authArgs, _server, _logger, ct,
-                onSessionCreated: (args, state) =>
-                {
-                    streamState = state;
-                    _activeStreams[streamId] = state;
-                },
+                onSessionCreated: null,
                 _onBeforeRequest, _onBeforeResponse, _onAfterResponse,
                 qpackContext: _qpackContext,
                 clientConnection: _clientConnection!,
-                authorityCache: _authorityCache);
+                authorityCache: _authorityCache,
+                prefetchedHeaders: prefetched,
+                streamOwner: this);
         }
         catch (OperationCanceledException)
         {
@@ -556,8 +617,6 @@ internal sealed class Http3Connection
         }
         finally
         {
-            if (streamState != null)
-                _activeStreams.TryRemove(streamId, out _);
             _backgroundTasks.Exit();
         }
     }

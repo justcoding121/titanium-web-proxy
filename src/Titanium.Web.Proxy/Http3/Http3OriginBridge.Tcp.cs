@@ -538,7 +538,7 @@ internal static partial class Http3OriginBridge
         return true;
     }
 
-    private static bool TryRentFlatOrigin(
+    internal static bool TryRentFlatOrigin(
         QuicClientConnection client, ProxyServer server, FlatOriginTarget target, out TcpServerConnection? connection)
     {
         connection = null;
@@ -571,7 +571,7 @@ internal static partial class Http3OriginBridge
         return false;
     }
 
-    private static void RememberFlatOrigin(QuicClientConnection client, FlatOriginTarget target, TcpServerConnection connection)
+    internal static void RememberFlatOrigin(QuicClientConnection client, FlatOriginTarget target, TcpServerConnection connection)
     {
         var cache = client.FlatOriginCache ??= new H3FlatOriginCache();
         cache.Host = target.Host;
@@ -585,7 +585,7 @@ internal static partial class Http3OriginBridge
             cache.Bucket = connection.PoolBucket;
     }
 
-    private static void RememberEndpointPoolKey(
+    internal static void RememberEndpointPoolKey(
         ProxyEndPoint endPoint, BeforeQuicAuthenticateEventArgs authArgs, ProxyServer server,
         FlatOriginTarget target, TcpServerConnection connection)
     {
@@ -597,7 +597,7 @@ internal static partial class Http3OriginBridge
         store.CachedHttp11PoolIsHttps = target.IsHttps;
     }
 
-    private static void ReleaseFlatOrigin(ProxyServer server, TcpServerConnection? connection, bool close)
+    internal static void ReleaseFlatOrigin(ProxyServer server, TcpServerConnection? connection, bool close)
     {
         if (connection == null)
             return;
@@ -606,7 +606,7 @@ internal static partial class Http3OriginBridge
             pending.GetAwaiter().GetResult();
     }
 
-    private static async Task<TcpServerConnection?> DialFlatOriginAsync(
+    internal static async Task<TcpServerConnection?> DialFlatOriginAsync(
         ProxyServer server, QuicClientConnection client, FlatOriginTarget target,
         BeforeQuicAuthenticateEventArgs authArgs, CancellationToken cancellationToken)
     {
@@ -666,7 +666,8 @@ internal static partial class Http3OriginBridge
         QuicClientConnection clientConnection,
         BeforeQuicAuthenticateEventArgs authArgs,
         Http3QuicStream? respondOn = null,
-        Action<SessionEventArgs?, Http3StreamState>? onSessionCreated = null)
+        Action<SessionEventArgs?, Http3StreamState>? onSessionCreated = null,
+        Http3Connection? streamOwner = null)
     {
         var target = ResolveFlatOriginTarget(endPoint, authority, isHttps, qpackContext?.AuthorityCache);
         CancellationTokenSource? cts = null;
@@ -689,6 +690,7 @@ internal static partial class Http3OriginBridge
                 {
                     cts = BindFlatOriginTimeout(server, cancellationToken, out token, out link);
                     streamState = new Http3StreamState(respondOn.Id, sessionArgs: null, cts);
+                    streamOwner?.RegisterActiveStream(respondOn.Id, streamState);
                     onSessionCreated?.Invoke(null, streamState);
                 }
                 else

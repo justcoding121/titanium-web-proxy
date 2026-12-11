@@ -36,6 +36,26 @@ internal static class H3H1QpackResponseReader
         public bool ConnectionClose { get; init; }
     }
 
+    /// <summary>
+    ///     Parses a header block that is already in the unread window. False when another read is required,
+    ///     so the caller does not enter the async fill path.
+    /// </summary>
+    internal static bool TryReadBuffered(HttpStream reader, int statusCode, QpackContext? qpackContext, out Result? result)
+    {
+        using var builder = QpackEncoder.RentResponseBlockBuilder(statusCode, qpackContext);
+        long contentLength = -1;
+        var isChunked = false;
+        var connectionClose = false;
+        if (!TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
+                alsoPopulate: null, responsePatch: default, used: null, out result))
+        {
+            result = null;
+            return false;
+        }
+
+        return result is not null;
+    }
+
     internal static async ValueTask<Result?> TryReadAsync(
         HttpStream reader,
         int statusCode,

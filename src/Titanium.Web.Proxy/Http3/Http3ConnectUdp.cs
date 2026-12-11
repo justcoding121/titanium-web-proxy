@@ -102,7 +102,7 @@ internal static partial class Http3RequestStream
         }
     }
 
-    private static bool DeclaresDecompressibleBody(ProxyServer server,
+    internal static bool DeclaresDecompressibleBody(ProxyServer server,
         List<(string Name, string Value)> headers)
     {
         if (server.RequestDecompressionPolicy is null)

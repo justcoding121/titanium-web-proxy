@@ -1324,6 +1324,93 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    /// <summary>
+    /// Queues a write and starts the send under one acquisition of the connection gate. A non-coalesced response
+    /// otherwise queues under the gate, drops it, and takes it again to start the flush.
+    /// <paramref name="writesCompleted"/> and <paramref name="written"/> move only after the bytes are queued, so a
+    /// flush that then fails still reports the send side as finished.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal void SendAndScheduleFlush(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites, ref bool writesCompleted, ref ulong written)
+    {
+        ExclusiveFlush flush = default;
+        WriteSignal[]? writeSignals = null;
+        try
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    try
+                    {
+                        if (_core.IsClosed)
+                        {
+                            string why = _core.ClosedByStatelessReset
+                                ? "a stateless reset"
+                                : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+                            throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                        }
+
+                        _core.ObserveTime(TimeProvider.System.GetUtcNow());
+                        int queued = _core.SendStream(streamId, data, completeWrites);
+                        _pathProbeBytes += queued;
+                        if (queued != data.Length && !_core.StreamSendBlocked)
+                        {
+                            throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                        }
+
+                        PublishNextTimeoutLocked();
+                        written += (ulong)data.Length;
+                        if (completeWrites)
+                        {
+                            writesCompleted = true;
+                        }
+
+                        TryStartExclusiveTurn(wait: false, ref flush);
+                    }
+                    finally
+                    {
+                        writeSignals = TakeWriteSignalsLocked();
+                    }
+                }
+            }
+            finally
+            {
+                DispatchWriteSignals(writeSignals);
+            }
+        }
+        catch (Exception error)
+        {
+            if (flush.Inline)
+            {
+                ReturnDrainBuffers(flush.Buffer, flush.Slices!, 0);
+                FailFlush(flush.FlightHeld, error);
+            }
+
+            throw;
+        }
+
+        if (!flush.Inline)
+        {
+            return;
+        }
+
+        ValueTask pending = FinishPump(flush.Slices!, flush.Buffer, flush.Count, flush.More, flush.FlightHeld, wait: false);
+        if (pending.IsCompletedSuccessfully)
+        {
+            pending.GetAwaiter().GetResult();
+            return;
+        }
+
+        if (pending.IsCompleted)
+        {
+            pending.GetAwaiter().GetResult();
+            return;
+        }
+
+        ObserveFlush(pending);
+    }
+
     // A flush with nothing queued returns before any buffer is rented. When a send is already in flight this only sets the
     // request bit, so a concurrent writer does not rent, stage, or wait. Close and the receive loop wait until the actor has
     // sent what was queued for them.

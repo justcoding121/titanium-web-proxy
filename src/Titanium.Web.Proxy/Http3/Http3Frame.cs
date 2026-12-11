@@ -59,6 +59,9 @@ internal sealed class Http3Frame
     public ulong Type { get; }
     public ReadOnlyMemory<byte> Payload { get; }
 
+    internal static Http3Frame FromRented(ulong type, byte[] rented, int length) =>
+        new(type, rented.AsMemory(0, length), rented);
+
     private Http3Frame(ulong type, ReadOnlyMemory<byte> payload, byte[]? rented)
     {
         Type = type;
