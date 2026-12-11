@@ -140,6 +140,9 @@ internal sealed class H3FlatRequestRunner
         return true;
     }
 
+    /// <summary>Returns a runner <see cref="TryTake"/> handed out but never started.</summary>
+    internal static void ReturnUnused(H3FlatRequestRunner runner) => runner.ReturnToPool();
+
     internal void Begin(Http3Connection connection, Http3QuicStream stream, CancellationToken cancellationToken)
     {
         _connection = connection;
