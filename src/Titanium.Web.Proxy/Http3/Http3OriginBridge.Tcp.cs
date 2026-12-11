@@ -608,7 +608,8 @@ internal static partial class Http3OriginBridge
 
     internal static async Task<TcpServerConnection?> DialFlatOriginAsync(
         ProxyServer server, QuicClientConnection client, FlatOriginTarget target,
-        BeforeQuicAuthenticateEventArgs authArgs, CancellationToken cancellationToken)
+        BeforeQuicAuthenticateEventArgs authArgs, CancellationToken cancellationToken,
+        ProxyEndPoint endPoint)
     {
         var cache = client.FlatOriginCache;
         string? key = cache != null
@@ -617,10 +618,45 @@ internal static partial class Http3OriginBridge
             : null;
         var external = authArgs.CustomUpStreamProxy
             ?? (target.IsHttps ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy);
+        // A null session skips ServerCertificateValidationCallback, so an untrusted origin fails
+        // the handshake and the HTTP/3 stream ends as H3_INTERNAL_ERROR. The stub exists only so
+        // that callback runs. target.Host stays the SNI name; ConnectHost and ConnectPort stay the
+        // TCP target (ForwardHost 127.0.0.1 with SNI localhost).
+        if (target.IsHttps
+            && (server.HasServerCertificateValidationCallback || server.HasClientCertificateSelectionCallback))
+        {
+            return await DialFlatOriginWithCertificateCallbacksAsync(
+                server, client, endPoint, target, external, key, cancellationToken);
+        }
+
         return await server.TcpConnectionFactory.GetServerConnection(
             server, target.Host, target.Port, target.IsHttps,
             SslExtensions.Http11ProtocolAsList, server.UpStreamEndPoint, external, cancellationToken,
             target.ConnectHost, target.ConnectPort, key);
+    }
+
+    private static async Task<TcpServerConnection?> DialFlatOriginWithCertificateCallbacksAsync(
+        ProxyServer server, QuicClientConnection client, ProxyEndPoint endPoint, FlatOriginTarget target,
+        IExternalProxy? external, string? poolKey, CancellationToken cancellationToken)
+    {
+        var stub = new CancellationTokenSource();
+        var placeholder = new HttpClientStream(server, client, Stream.Null, server.BufferPool,
+            CancellationToken.None, rentReadBuffer: false);
+        var session = new SessionEventArgs(server, endPoint, placeholder, null, stub) { IsFastPath = true };
+        try
+        {
+            return await server.TcpConnectionFactory.GetServerConnection(
+                server, target.Host, target.Port, HttpHeader.Version11, target.IsHttps,
+                SslExtensions.Http11ProtocolAsList, false, session, server.UpStreamEndPoint, external,
+                false, false, cancellationToken, target.ConnectHost, target.ConnectPort,
+                server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6, null, poolKey);
+        }
+        finally
+        {
+            session.Dispose();
+            stub.Dispose();
+            await placeholder.DisposeAsync();
+        }
     }
 
     private static bool CanRetryFlatOrigin(string method, int attempt, bool bodyCommitted) =>
@@ -715,7 +751,7 @@ internal static partial class Http3OriginBridge
                           && TryRentFlatOrigin(clientConnection, server, target, out var rented)
                           && rented != null))
                     {
-                        connection = await DialFlatOriginAsync(server, clientConnection, target, authArgs, token)
+                        connection = await DialFlatOriginAsync(server, clientConnection, target, authArgs, token, endPoint)
                             ?? throw new InvalidOperationException(
                                 $"Failed to establish an HTTP/1.1 origin connection to '{target.Host}:{target.Port}'.");
                         RememberFlatOrigin(clientConnection, target, connection);

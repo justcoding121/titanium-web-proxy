@@ -1,0 +1,523 @@
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Quic.UdpOffload;
+
+namespace Titanium.Quic.Tests;
+
+/// <summary>Darwin sockaddr layout and the non-blocking UDP fast path.</summary>
+[TestClass]
+public sealed class MacUdpTests
+{
+    [TestMethod]
+    public void PackAndUnpackRoundTripIpv4()
+    {
+        var endpoint = new IPEndPoint(IPAddress.Parse("192.0.2.10"), 443);
+        Span<byte> raw = stackalloc byte[32];
+        raw[16] = 0xAB;
+        Assert.IsTrue(MacUdp.TryPackAddress(endpoint, raw, out int length));
+        Assert.AreEqual(MacUdp.AddressLengthV4, length);
+        Assert.AreEqual(16, raw[0]);
+        Assert.AreEqual(MacUdp.FamilyInet, raw[1]);
+        Assert.AreEqual(0x01, raw[2]);
+        Assert.AreEqual(0xBB, raw[3]);
+        Assert.IsTrue(raw.Slice(4, 4).SequenceEqual(new byte[] { 192, 0, 2, 10 }));
+        Assert.IsTrue(raw.Slice(8, 8).SequenceEqual(new byte[8]));
+        Assert.AreEqual(0xAB, raw[16]);
+
+        Span<byte> address = stackalloc byte[16];
+        Assert.IsTrue(MacUdp.TryUnpackAddress(raw, length, address, out int addressLength, out int port));
+        Assert.AreEqual(4, addressLength);
+        Assert.AreEqual(443, port);
+        Assert.IsTrue(address.Slice(0, 4).SequenceEqual(endpoint.Address.GetAddressBytes()));
+
+        Span<byte> shortRaw = stackalloc byte[15];
+        Assert.IsFalse(MacUdp.TryPackAddress(endpoint, shortRaw, out int rejected));
+        Assert.AreEqual(0, rejected);
+        Span<byte> shortAddress = stackalloc byte[3];
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, length, shortAddress, out _, out _));
+    }
+
+    [TestMethod]
+    public void PackAndUnpackRoundTripIpv6MappedAndScope()
+    {
+        var mapped = new IPEndPoint(IPAddress.Parse("::ffff:192.0.2.10"), 65535);
+        Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+        Assert.IsTrue(MacUdp.TryPackAddress(mapped, raw, out int length));
+        Assert.AreEqual(MacUdp.AddressLengthV6, length);
+        Assert.AreEqual(28, raw[0]);
+        Assert.AreEqual(MacUdp.FamilyInet6, raw[1]);
+        Assert.AreEqual(0xFF, raw[2]);
+        Assert.AreEqual(0xFF, raw[3]);
+        Assert.IsTrue(raw.Slice(4, 4).SequenceEqual(new byte[4]));
+        byte[] mappedBytes = mapped.Address.GetAddressBytes();
+        Assert.IsTrue(raw.Slice(8, 16).SequenceEqual(mappedBytes));
+        Assert.IsTrue(raw.Slice(24, 4).SequenceEqual(new byte[4]));
+
+        Span<byte> address = stackalloc byte[16];
+        Assert.IsTrue(MacUdp.TryUnpackAddress(raw, length, address, out int addressLength, out int port));
+        Assert.AreEqual(16, addressLength);
+        Assert.AreEqual(65535, port);
+        Assert.IsTrue(address.SequenceEqual(mappedBytes));
+
+        var scopedAddress = new IPAddress(IPAddress.Parse("fe80::1").GetAddressBytes(), 0x01020304);
+        var scoped = new IPEndPoint(scopedAddress, 53);
+        Assert.IsTrue(MacUdp.TryPackAddress(scoped, raw, out length));
+        Assert.IsTrue(raw.Slice(8, 16).SequenceEqual(scopedAddress.GetAddressBytes()));
+        Assert.IsTrue(raw.Slice(24, 4).SequenceEqual(new byte[] { 0x04, 0x03, 0x02, 0x01 }));
+        Assert.IsTrue(MacUdp.TryUnpackAddress(raw, length, address, out addressLength, out port));
+        Assert.AreEqual(16, addressLength);
+        Assert.AreEqual(53, port);
+
+        Span<byte> shortRaw = stackalloc byte[27];
+        Assert.IsFalse(MacUdp.TryPackAddress(scoped, shortRaw, out _));
+        Span<byte> shortAddress = stackalloc byte[15];
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, length, shortAddress, out _, out _));
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, 16, address, out _, out _));
+    }
+
+    [TestMethod]
+    public void UnpackRejectsAnUnknownFamilyAndAShortLength()
+    {
+        Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+        raw[0] = 16;
+        raw[1] = 1;
+        Span<byte> address = stackalloc byte[16];
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, 16, address, out _, out _));
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, 0, address, out _, out _));
+        Assert.IsFalse(MacUdp.TryUnpackAddress(raw, 40, address, out _, out _));
+    }
+
+    [TestMethod]
+    public void TrySendAndReceiveWithoutAProbeFallBackOffMac()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        byte[] payload = [1, 2, 3];
+        if (!OperatingSystem.IsMacOS())
+        {
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out int sent, out bool wouldBlock));
+            Assert.AreEqual(0, sent);
+            Assert.IsFalse(wouldBlock);
+            Span<byte> buffer = stackalloc byte[8];
+            Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+            Assert.IsFalse(MacUdp.TrySendOne(socket, ReadOnlySpan<byte>.Empty, destination, out _, out _));
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, Span<byte>.Empty, raw, out _, out _));
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, Span<byte>.Empty, out _, out _));
+            return;
+        }
+
+        Assert.IsTrue(MacUdp.TrySendOne(socket, payload, destination, out int nativeSent, out bool blocked) || blocked);
+        Assert.IsTrue(nativeSent == payload.Length || blocked);
+    }
+
+    [TestMethod]
+    public void SendProbeCoversSuccessWouldBlockInterruptAndAClosedSocket()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        byte[] payload = [9, 8, 7, 6];
+        try
+        {
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = 0;
+                return 4;
+            };
+            Assert.IsTrue(MacUdp.TrySendOne(socket, payload, destination, out int sent, out bool wouldBlock));
+            Assert.AreEqual(4, sent);
+            Assert.IsFalse(wouldBlock);
+
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = 0;
+                return 0;
+            };
+            Assert.IsTrue(MacUdp.TrySendOne(socket, payload, destination, out sent, out wouldBlock));
+            Assert.AreEqual(0, sent);
+            Assert.IsFalse(wouldBlock);
+
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = MacUdp.Again;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out sent, out wouldBlock));
+            Assert.AreEqual(0, sent);
+            Assert.IsTrue(wouldBlock);
+
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = 1;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out _, out wouldBlock));
+            Assert.IsFalse(wouldBlock);
+
+            int interrupts = 0;
+            MacUdp.SendProbe = (out int error) =>
+            {
+                interrupts++;
+                if (interrupts < 3)
+                {
+                    error = MacUdp.Interrupted;
+                    return -1;
+                }
+
+                error = 0;
+                return 4;
+            };
+            Assert.IsTrue(MacUdp.TrySendOne(socket, payload, destination, out sent, out _));
+            Assert.AreEqual(4, sent);
+            Assert.AreEqual(3, interrupts);
+
+            interrupts = 0;
+            MacUdp.SendProbe = (out int error) =>
+            {
+                interrupts++;
+                error = MacUdp.Interrupted;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out _, out wouldBlock));
+            Assert.IsFalse(wouldBlock);
+            Assert.AreEqual(5, interrupts);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+
+        socket.Dispose();
+        MacUdp.SendProbe = static (out int error) =>
+        {
+            error = 0;
+            return 1;
+        };
+        try
+        {
+            Assert.IsFalse(MacUdp.TrySendOne(socket, payload, destination, out _, out _));
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public void ReceiveProbeCoversSuccessWouldBlockInterruptAndAClosedSocket()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.8"), 4400);
+        byte[] payload = [4, 5, 6];
+        try
+        {
+            MacUdp.ReceiveProbe = (Span<byte> buffer, Span<byte> rawAddress, out int addressLength, out int error) =>
+            {
+                payload.CopyTo(buffer);
+                Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out addressLength));
+                error = 0;
+                return payload.Length;
+            };
+            Span<byte> buffer = stackalloc byte[16];
+            Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+            Assert.IsTrue(MacUdp.TryReceiveOne(socket, buffer, raw, out int addressLength, out int received));
+            Assert.AreEqual(payload.Length, received);
+            Assert.AreEqual(MacUdp.AddressLengthV4, addressLength);
+            Assert.IsTrue(buffer.Slice(0, payload.Length).SequenceEqual(payload));
+
+            MacUdp.ReceiveProbe = static (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+            {
+                addressLength = 0;
+                error = 0;
+                return 0;
+            };
+            Assert.IsTrue(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out received));
+            Assert.AreEqual(0, received);
+
+            MacUdp.ReceiveProbe = static (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+            {
+                addressLength = 0;
+                error = MacUdp.Again;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+
+            MacUdp.ReceiveProbe = static (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+            {
+                addressLength = 0;
+                error = 13;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+
+            int interrupts = 0;
+            MacUdp.ReceiveProbe = (Span<byte> buffer2, Span<byte> rawAddress, out int fromLength, out int error) =>
+            {
+                interrupts++;
+                if (interrupts < 2)
+                {
+                    fromLength = 0;
+                    error = MacUdp.Interrupted;
+                    return -1;
+                }
+
+                payload.CopyTo(buffer2);
+                Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out fromLength));
+                error = 0;
+                return payload.Length;
+            };
+            Assert.IsTrue(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out received));
+            Assert.AreEqual(payload.Length, received);
+            Assert.AreEqual(2, interrupts);
+
+            interrupts = 0;
+            MacUdp.ReceiveProbe = (Span<byte> _, Span<byte> _, out int fromLength, out int error) =>
+            {
+                interrupts++;
+                fromLength = 0;
+                error = MacUdp.Interrupted;
+                return -1;
+            };
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+            Assert.AreEqual(5, interrupts);
+        }
+        finally
+        {
+            MacUdp.ReceiveProbe = null;
+        }
+
+        socket.Dispose();
+        MacUdp.ReceiveProbe = static (Span<byte> _, Span<byte> _, out int addressLength, out int error) =>
+        {
+            addressLength = 0;
+            error = 0;
+            return 1;
+        };
+        try
+        {
+            Span<byte> buffer = stackalloc byte[8];
+            Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+            Assert.IsFalse(MacUdp.TryReceiveOne(socket, buffer, raw, out _, out _));
+        }
+        finally
+        {
+            MacUdp.ReceiveProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task SendAsyncCompletesInlineOrFallsBackThroughTheProbe()
+    {
+        using UdpSocketTransport sender = Open(AddressFamily.InterNetwork);
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        byte[] payload = [1, 2, 3, 4];
+        try
+        {
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = 0;
+                return 4;
+            };
+            ValueTask<int> inline = sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
+            Assert.IsTrue(inline.IsCompletedSuccessfully);
+            Assert.AreEqual(4, inline.IsCompleted ? inline.Result : await inline);
+
+            MacUdp.SendProbe = static (out int error) =>
+            {
+                error = MacUdp.Again;
+                return -1;
+            };
+            int sent = await sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
+            Assert.AreEqual(payload.Length, sent);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task ReceiveAsyncAndQueuedDrainUseTheMacProbe()
+    {
+        await AssertProbeReceive(AddressFamily.InterNetwork, new IPEndPoint(IPAddress.Parse("192.0.2.20"), 4500));
+        await AssertProbeReceive(AddressFamily.InterNetworkV6, new IPEndPoint(IPAddress.Parse("2001:db8::2"), 4501));
+    }
+
+    [TestMethod]
+    public void DarwinSyscallIsAbsentOffMac()
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var payload = new byte[] { 1 };
+        var address = new byte[MacUdp.AddressLengthV4];
+        var buffer = new byte[8];
+        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Send(1, payload, address, MacUdp.MessageDontWait, out _));
+        Assert.ThrowsException<DllNotFoundException>(() => MacUdpNative.Receive(1, buffer, address, MacUdp.MessageDontWait, out _, out _));
+    }
+
+    [TestMethod]
+    public void SocketRoundTripOnMacOrTheSafeFallback()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            using Socket idle = Bind(AddressFamily.InterNetwork, out _);
+            Span<byte> buffer = stackalloc byte[8];
+            Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+            Assert.IsFalse(MacUdp.TryReceiveOne(idle, buffer, raw, out int addressLength, out int received));
+            Assert.AreEqual(0, addressLength);
+            Assert.AreEqual(0, received);
+            return;
+        }
+
+        RoundTrip(AddressFamily.InterNetwork);
+        RoundTrip(AddressFamily.InterNetworkV6);
+    }
+
+    private static async Task AssertProbeReceive(AddressFamily family, IPEndPoint peer)
+    {
+        using UdpSocketTransport receiver = Open(family);
+        byte[] payload = [7, 7, 7];
+        int calls = 0;
+        MacUdp.ReceiveProbe = (Span<byte> buffer, Span<byte> rawAddress, out int addressLength, out int error) =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                payload.CopyTo(buffer);
+                Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out addressLength));
+                error = 0;
+                return payload.Length;
+            }
+
+            if (calls == 2)
+            {
+                buffer[0] = 1;
+                rawAddress[0] = 16;
+                rawAddress[1] = 1;
+                addressLength = 16;
+                error = 0;
+                return 1;
+            }
+
+            addressLength = 0;
+            error = MacUdp.Again;
+            return -1;
+        };
+        try
+        {
+            var buffer = new byte[32];
+            using var cancel = new CancellationTokenSource();
+            cancel.Cancel();
+            ValueTask<UdpReceived> blocked = receiver.ReceiveAsync(buffer, cancel.Token);
+            Assert.IsFalse(blocked.IsCompletedSuccessfully);
+            await AssertCanceled(blocked);
+
+            ValueTask<UdpReceived> inline = receiver.ReceiveAsync(buffer, CancellationToken.None);
+            Assert.IsTrue(inline.IsCompletedSuccessfully, family.ToString());
+            UdpReceived received = inline.IsCompleted ? inline.Result : await inline;
+            Assert.AreEqual(payload.Length, received.Count);
+            CollectionAssert.AreEqual(payload, buffer.AsSpan(0, received.Count).ToArray());
+            Assert.AreEqual(peer.Port, received.Remote.Port);
+            Assert.AreEqual(peer.Address, received.Remote.Address);
+
+            ValueTask<UdpReceived> malformed = receiver.ReceiveAsync(buffer, CancellationToken.None);
+            Assert.IsTrue(malformed.IsCompletedSuccessfully);
+            UdpReceived broken = malformed.IsCompleted ? malformed.Result : await malformed;
+            Assert.AreEqual(1, broken.Count);
+            Assert.AreEqual(0, broken.Remote.Port);
+
+            calls = 0;
+            MacUdp.ReceiveProbe = (Span<byte> buffer2, Span<byte> rawAddress, out int addressLength, out int error) =>
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    payload.CopyTo(buffer2);
+                    Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out addressLength));
+                    error = 0;
+                    return payload.Length;
+                }
+
+                if (calls == 2)
+                {
+                    rawAddress[1] = 99;
+                    addressLength = 16;
+                    error = 0;
+                    return 1;
+                }
+
+                addressLength = 0;
+                error = MacUdp.Again;
+                return -1;
+            };
+            int drained = receiver.ReceiveQueued(4);
+            Assert.AreEqual(1, drained, family.ToString());
+            CollectionAssert.AreEqual(payload, receiver.QueuedDatagram(0).ToArray());
+            Assert.AreEqual(peer.Port, receiver.QueuedRemote(0).Port);
+            receiver.ReleaseQueued();
+        }
+        finally
+        {
+            MacUdp.ReceiveProbe = null;
+        }
+    }
+
+    private static void RoundTrip(AddressFamily family)
+    {
+        using Socket sender = Bind(family, out IPEndPoint senderLocal);
+        using Socket receiver = Bind(family, out _);
+        var destination = (IPEndPoint)receiver.LocalEndPoint!;
+        byte[] payload = family == AddressFamily.InterNetworkV6 ? [1, 2, 3, 4, 5] : [9, 8, 7];
+        Assert.IsTrue(MacUdp.TrySendOne(sender, payload, destination, out int sent, out bool wouldBlock));
+        Assert.IsFalse(wouldBlock);
+        Assert.AreEqual(payload.Length, sent);
+        Assert.IsTrue(receiver.Poll(1_000_000, SelectMode.SelectRead));
+
+        Span<byte> buffer = stackalloc byte[64];
+        Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
+        Assert.IsTrue(MacUdp.TryReceiveOne(receiver, buffer, raw, out int addressLength, out int received));
+        Assert.AreEqual(payload.Length, received);
+        Assert.IsTrue(buffer.Slice(0, received).SequenceEqual(payload));
+        Span<byte> address = stackalloc byte[16];
+        Assert.IsTrue(MacUdp.TryUnpackAddress(raw, addressLength, address, out int addressBytes, out int port));
+        Assert.AreEqual(senderLocal.Port, port);
+        Assert.IsTrue(address.Slice(0, addressBytes).SequenceEqual(senderLocal.Address.GetAddressBytes()));
+    }
+
+    private static async Task AssertCanceled(ValueTask<UdpReceived> pending)
+    {
+        var finished = pending.AsTask();
+        Task completed = await Task.WhenAny(finished, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.AreSame(finished, completed, "receive did not observe cancellation");
+        try
+        {
+            await finished;
+            Assert.Fail("receive completed after cancellation");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private static UdpSocketTransport Open(AddressFamily family)
+    {
+        IPAddress loopback = family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        return new UdpSocketTransport(new IPEndPoint(loopback, 0));
+    }
+
+    private static Socket Bind(AddressFamily family, out IPEndPoint local)
+    {
+        IPAddress loopback = family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        var socket = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
+        socket.Bind(new IPEndPoint(loopback, 0));
+        local = (IPEndPoint)socket.LocalEndPoint!;
+        return socket;
+    }
+}
