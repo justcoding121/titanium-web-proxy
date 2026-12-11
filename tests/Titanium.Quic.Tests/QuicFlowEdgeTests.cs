@@ -441,6 +441,85 @@ public sealed class QuicFlowEdgeTests
         Assert.AreEqual(QuicFlow.StreamLimitError, error);
     }
 
+    [TestMethod]
+    public void RetiredFinalSizesStayBoundedAcrossTenThousandStreams()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 20000, 16));
+
+        const int requests = 10000;
+        ulong last = 0;
+        for (var i = 0; i < requests; i++)
+        {
+            Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out last), "allocation {0}", i);
+            RetireClean(flow, last);
+        }
+
+        Assert.IsTrue(flow.LiveStreamCount <= 2, "live {0}", flow.LiveStreamCount);
+        Assert.IsTrue(flow.RetiredStreamsRecorded > 0);
+        Assert.IsTrue(flow.RetiredStreamsRecorded <= 4, "retired records {0}", flow.RetiredStreamsRecorded);
+
+        var live = flow.LiveStreamCount;
+        Assert.IsTrue(flow.AcceptStream(0, 0, [9], out var ignored, fin: true), "watermark duplicate error 0x{0:x}", ignored);
+        Assert.AreEqual(live, flow.LiveStreamCount, "a frame below the watermark reopened a stream");
+
+        Assert.IsFalse(flow.AcceptStream(last, 1, [7, 7], out var error, fin: true));
+        Assert.AreEqual(QuicFlow.FinalSizeError, error);
+    }
+
+    [TestMethod]
+    public void OutOfOrderRetirementKeepsTheGapAndStillChecksFinalSize()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var first));
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var middle));
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var gap));
+        Assert.AreEqual(0UL, first);
+        Assert.AreEqual(4UL, middle);
+        Assert.AreEqual(8UL, gap);
+
+        RetireClean(flow, gap);
+        Assert.IsTrue(flow.RetiredStreamsRecorded >= 1);
+        Assert.IsFalse(flow.AcceptStream(gap, 1, [7, 7], out var error, fin: true));
+        Assert.AreEqual(QuicFlow.FinalSizeError, error);
+
+        RetireClean(flow, first);
+        RetireClean(flow, middle);
+        Assert.IsTrue(flow.RetiredStreamsRecorded <= 2, "records after the gap closed {0}", flow.RetiredStreamsRecorded);
+        Assert.AreEqual(0, flow.LiveStreamCount);
+    }
+
+    [TestMethod]
+    public void AnActiveStreamStillRejectsAFinalSizeChange()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16));
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var streamId));
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [7], out _, fin: true));
+        Assert.IsTrue(flow.LiveStreamCount >= 1, "the send side is still open");
+        Assert.IsFalse(flow.AcceptStream(streamId, 1, [8, 9], out var error, fin: true));
+        Assert.AreEqual(QuicFlow.FinalSizeError, error);
+        Assert.IsTrue(flow.LiveStreamCount >= 1);
+    }
+
+    private static void RetireClean(QuicFlow flow, ulong streamId)
+    {
+        Assert.AreEqual(1, flow.Queue(streamId, [1], out _));
+        Assert.AreEqual(1, flow.TakeReady().Count);
+        flow.NoteLocalSendClosed(streamId);
+        Assert.IsTrue(flow.AcceptStream(streamId, 0, [9], out _, fin: true));
+        var reply = new byte[1];
+        Assert.AreEqual(1, flow.CopyDelivered(streamId, 0, reply));
+        flow.TryExtendReadWindow(streamId, 1, out _, out _);
+    }
+
     private static QuicTransportParameters Parameters(ulong maxData, ulong bidiLocal, ulong bidiRemote, ulong uni, ulong maxBidi, ulong maxUni)
     {
         return new QuicTransportParameters

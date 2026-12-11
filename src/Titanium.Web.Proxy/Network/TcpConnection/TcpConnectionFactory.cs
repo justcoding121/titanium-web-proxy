@@ -845,6 +845,48 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     Opens an origin socket without a <see cref="SessionEventArgs" />.
+    ///     A cached key skips the cache-key builder. Pool hits return before any connect.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnection(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        bool isHttps,
+        List<SslApplicationProtocol>? applicationProtocols,
+        IPEndPoint? upStreamEndPoint,
+        IExternalProxy? externalProxy,
+        CancellationToken cancellationToken,
+        string? connectHost,
+        int? connectPort,
+        string? precomputedCacheKey)
+    {
+        string cacheKey;
+        IExternalProxy? effective = externalProxy;
+        if (precomputedCacheKey != null)
+        {
+            cacheKey = precomputedCacheKey;
+        }
+        else
+        {
+            effective = GetEffectiveUpstreamProxy(externalProxy, remoteHostName, remotePort);
+            cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, isHttps, applicationProtocols,
+                upStreamEndPoint, effective, connectHost, connectPort,
+                proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+        }
+
+        if (TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out var pooled))
+        {
+            return pooled;
+        }
+
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, isHttps, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, upStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, connectHost, connectPort,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+    }
+
+    /// <summary>
     /// Hot keep-alive sockets returned within 2s skip the non-blocking poll.
     /// A failed lease means another renter already owns the socket; do not dispose it.
     /// </summary>
@@ -891,7 +933,7 @@ internal partial class TcpConnectionFactory : IDisposable
     private async Task<TcpServerConnection?> CreateServerConnection(string remoteHostName, int remotePort, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Version httpVersion, bool isHttps, SslProtocols sslProtocol, List<SslApplicationProtocol>? applicationProtocols,
         bool isConnect,
-        ProxyServer proxyServer, SessionEventArgsBase sessionArgs, IPEndPoint? upStreamEndPoint,
+        ProxyServer proxyServer, SessionEventArgsBase? sessionArgs, IPEndPoint? upStreamEndPoint,
         IExternalProxy? externalProxy, string cacheKey,
         bool prefetch, CancellationToken cancellationToken,
         string? connectHost = null, int? connectPort = null,
@@ -926,7 +968,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
         // Fail closed: a configured client certificate or CA file that cannot be used must never fall back to the machine
         // store or an anonymous handshake. The reverse-proxy path answers this as 502 (AuthenticationException).
-        if (isHttps && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
+        if (isHttps && sessionArgs != null && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
         {
             if (faultedTls.TryClaimErrorLog())
                 ProxyLog.UpstreamTlsMaterialFaulted(proxyServer.Logger, faultedTls.Error);
@@ -967,7 +1009,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
         // Captured before the retry loop: nullable flow analysis treats sessionArgs as maybe-null
         // across a restarted attempt combined with later sessionArgs?. / sessionArgs != null checks.
-        var sessionHttpClient = sessionArgs.HttpClient;
+        var sessionHttpClient = sessionArgs?.HttpClient;
 
         while (true)
         {
@@ -1088,8 +1130,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
                 // Select local bind after destination resolution so IPv4/IPv6 adapters can coexist (#951).
                 var resolvedBind = UpStreamEndPointSelector.Resolve(ipAddress.AddressFamily,
-                    sessionHttpClient.UpStreamEndPoint, sessionHttpClient.UpStreamEndPointIPv4,
-                    sessionHttpClient.UpStreamEndPointIPv6,
+                    sessionHttpClient?.UpStreamEndPoint, sessionHttpClient?.UpStreamEndPointIPv4,
+                    sessionHttpClient?.UpStreamEndPointIPv6,
                     proxyServer.UpStreamEndPoint, proxyServer.UpStreamEndPointIPv4,
                     proxyServer.UpStreamEndPointIPv6);
                 // Prefer selector result; fall back to the legacy single endpoint only when families match.

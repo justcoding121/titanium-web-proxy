@@ -160,6 +160,18 @@ internal static partial class Http3RequestStream
                         requestBody = await ReadSmallRequestBodyAsync(stream, smallBodyLength, server, cancellationToken);
 
                     IPAddress? clientIp = connection.RemoteEndPoint is IPEndPoint remote ? remote.Address : null;
+                    if (authArgs.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
+                        && server.ReverseProxy == null
+                        && server.LiteAccessLogSink == null)
+                    {
+                        await HandleH3ToH1FlatAsync(
+                            stream, endPoint, authArgs, server, logger, cancellationToken,
+                            onSessionCreated, qpackContext, clientConnection,
+                            method, scheme, authority, normalizedPath, regularHeaders,
+                            requestBody);
+                        return;
+                    }
+
                     await HandleH3OriginFastPathAsync(
                         stream, endPoint, authArgs, server, logger, cancellationToken,
                         onSessionCreated, qpackContext, clientConnection,
@@ -696,9 +708,10 @@ internal static partial class Http3RequestStream
     }
 
     /// <summary>
-    ///     H3→H1 GET/HEAD/small-POST with no <see cref="Request"/>, <see cref="HeaderCollection"/>, or linked CTS.
+    ///     H3→H1 GET/HEAD/small-POST. Returns the origin exchange task directly so this hop does not
+    ///     add its own state machine.
     /// </summary>
-    private static async Task HandleH3ToH1FlatAsync(
+    private static Task HandleH3ToH1FlatAsync(
         Http3QuicStream stream,
         ProxyEndPoint endPoint,
         BeforeQuicAuthenticateEventArgs authArgs,
@@ -715,93 +728,11 @@ internal static partial class Http3RequestStream
         List<(string Name, string Value)> regularHeaders,
         byte[]? requestBody)
     {
-        var cts = server.RentSessionCancellation();
-        using var link = cancellationToken.CanBeCanceled
-            ? cancellationToken.UnsafeRegister(static state =>
-            {
-                var source = (CancellationTokenSource)state!;
-                try
-                {
-                    if (!source.IsCancellationRequested)
-                        source.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // The stream CTS was already returned.
-                }
-            }, cts)
-            : default;
-        var streamToken = cts.Token;
-        var streamState = new Http3StreamState(stream.Id, sessionArgs: null, cts);
-        onSessionCreated(null, streamState);
         var isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
-        try
-        {
-            if (requestBody == null && !stream.IsAtReadEnd)
-                await DrainClientFinOnlyAsync(stream, streamToken);
-            streamState.RequestClosed = true;
-
-            var flat = await Http3OriginBridge.ForwardOverTcpFlatAsync(
-                endPoint, method, authority, normalizedPath, isHttps, regularHeaders, requestBody,
-                server, logger, streamToken, qpackContext, clientConnection, authArgs);
-            try
-            {
-                if (flat.QpackHeaders == null)
-                {
-                    await SendPreencodedResponseAsync(stream, H3SessionlessDispatch.StatusBlock(503),
-                        ReadOnlyMemory<byte>.Empty, null, streamToken);
-                }
-                else
-                {
-                    var body = flat.Body;
-                    var bodyLen = flat.BodyLength;
-                    ReadOnlyMemory<byte> bodyMem = body is { Length: > 0 }
-                        ? body.AsMemory(0, Math.Min(bodyLen, body.Length))
-                        : ReadOnlyMemory<byte>.Empty;
-                    await SendPreencodedResponseAsync(stream, flat.QpackHeaders, bodyMem, flat.StreamBody,
-                        streamToken, qpackLength: flat.QpackLength);
-                }
-            }
-            finally
-            {
-                if (flat.BodyRented && flat.Body != null)
-                    server.BufferPool.ReturnBuffer(flat.Body);
-                if (flat.QpackRented && flat.QpackHeaders != null)
-                {
-                    var len = flat.QpackLength > 0 ? Math.Min(flat.QpackLength, flat.QpackHeaders.Length) : flat.QpackHeaders.Length;
-                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(flat.QpackHeaders.AsSpan(0, len));
-                    System.Buffers.ArrayPool<byte>.Shared.Return(flat.QpackHeaders);
-                }
-            }
-
-            qpackContext?.InFlightMinAbsoluteIndex.TryRemove(stream.Id, out _);
-            streamState.ResponseClosed = true;
-            if (stream.CanWrite)
-                stream.CompleteWrites();
-        }
-        catch (Exception ex) when (ex is QuicException || ex.GetBaseException() is QuicException)
-        {
-            if (logger.IsEnabled(LogLevel.Debug))
-                logger.LogDebug(ex, "HTTP/3 flat H1 stream {StreamId} write aborted by peer", stream.Id);
-        }
-        finally
-        {
-            link.Dispose();
-            if (Interlocked.CompareExchange(ref streamState.FinalizedFlag, 1, 0) == 0)
-            {
-                try
-                {
-                    if (!cts.IsCancellationRequested)
-                        cts.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Already torn down.
-                }
-
-                server.ReturnSessionCancellation(cts);
-            }
-        }
+        return Http3OriginBridge.ForwardOverTcpFlatAsync(
+            endPoint, method, authority, normalizedPath, isHttps, regularHeaders, requestBody,
+            server, logger, cancellationToken, qpackContext, clientConnection, authArgs,
+            stream, onSessionCreated);
     }
 
     /// <summary>
@@ -827,16 +758,6 @@ internal static partial class Http3RequestStream
         byte[]? requestBody = null,
         IPAddress? clientIp = null)
     {
-        if (authArgs.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
-            && server.ReverseProxy == null
-            && server.LiteAccessLogSink == null)
-        {
-            await HandleH3ToH1FlatAsync(stream, endPoint, authArgs, server, logger, cancellationToken,
-                onSessionCreated, qpackContext, clientConnection, method, scheme, authority, normalizedPath,
-                regularHeaders, requestBody);
-            return;
-        }
-
         var cts = server.RentSessionCancellation();
         // Link so connection teardown cancels stream waits even before FinalizeAllStreams runs.
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, cancellationToken);
@@ -1320,11 +1241,14 @@ internal static partial class Http3RequestStream
         }
     }
 
+    internal static bool IsQuicAbort(Exception ex) =>
+        ex is QuicException || ex.GetBaseException() is QuicException;
+
     /// <summary>
     ///     Consumes remaining client DATA until END_STREAM without exposing a body (bodiless GET/HEAD).
     ///     Used on the interception-off fast path so we never allocate Http3RequestBodyPump closures.
     /// </summary>
-    private static async Task DrainClientFinOnlyAsync(Http3QuicStream stream, CancellationToken ct)
+    internal static async Task DrainClientFinOnlyAsync(Http3QuicStream stream, CancellationToken ct)
     {
         while (true)
         {
@@ -1997,25 +1921,35 @@ internal static partial class Http3RequestStream
         return (method, scheme, authority, path, protocol);
     }
 
-    [ThreadStatic]
-    private static List<(string Name, string Value)>? headerListCache;
+    private static readonly Stack<List<(string Name, string Value)>> HeaderListPool = new();
 
-    private static List<(string Name, string Value)> RentHeaderList()
+    private static readonly object HeaderListGate = new();
+
+    internal static List<(string Name, string Value)> RentHeaderList()
     {
-        var list = headerListCache;
-        if (list == null)
-            return new List<(string, string)>(8);
-        headerListCache = null;
-        list.Clear();
-        return list;
+        lock (HeaderListGate)
+        {
+            if (HeaderListPool.Count > 0)
+            {
+                var pooled = HeaderListPool.Pop();
+                pooled.Clear();
+                return pooled;
+            }
+        }
+
+        return new List<(string, string)>(8);
     }
 
-    private static void ReturnHeaderList(List<(string Name, string Value)> list)
+    internal static void ReturnHeaderList(List<(string Name, string Value)> list)
     {
         if (list.Capacity > 64)
             return;
         list.Clear();
-        headerListCache ??= list;
+        lock (HeaderListGate)
+        {
+            if (HeaderListPool.Count < 64)
+                HeaderListPool.Push(list);
+        }
     }
 
     internal static void MaterializeRentedQpack(H3H2FastForward fwd)

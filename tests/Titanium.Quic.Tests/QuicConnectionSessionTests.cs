@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -360,6 +361,50 @@ public sealed class QuicConnectionSessionTests
         Assert.AreEqual(0, connection.PooledStreamShells);
         stream.Dispose();
         Assert.AreEqual(1, connection.PooledStreamShells);
+        session.Dispose();
+    }
+
+    [TestMethod]
+    public void ACompletedStreamDisposeDoesNotThrowOrAllocateAQuicException()
+    {
+        using var core = new QuicConnectionCore();
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        var session = new QuicConnectionSession(core, new FakeTransport(), local, remote, ownsTransport: false);
+        var warmup = session.RentStream(0, QuicStreamType.Bidirectional);
+        warmup.CompleteWrites();
+        warmup.Dispose();
+
+        var stream = session.RentStream(4, QuicStreamType.Bidirectional);
+        stream.CompleteWrites();
+        var thrown = 0;
+        void OnFirst(object? sender, FirstChanceExceptionEventArgs args)
+        {
+            if (args.Exception is QuicException)
+                thrown++;
+        }
+
+        AppDomain.CurrentDomain.FirstChanceException += OnFirst;
+        long delta;
+        try
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            stream.Dispose();
+            delta = GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= OnFirst;
+        }
+
+        Assert.AreEqual(0, thrown, "a completed stream dispose threw");
+        Assert.IsTrue(delta < 80, "completed dispose allocated {0} bytes", delta);
+
+        var aborted = session.RentStream(8, QuicStreamType.Bidirectional);
+        aborted.Abort(QuicAbortDirection.Write, 9);
+        Assert.ThrowsException<QuicException>(() =>
+            aborted.WriteAsync(new byte[] { 1 }, completeWrites: false).AsTask().GetAwaiter().GetResult());
+        aborted.Dispose();
         session.Dispose();
     }
 

@@ -1,4 +1,5 @@
 #pragma warning disable CA1416
+using System;
 using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
@@ -26,5 +27,33 @@ internal sealed class QuicClientConnection : TcpClientConnection
         SslProtocol = SslProtocols.Tls13;
         NegotiatedApplicationProtocol = SslApplicationProtocol.Http3;
     }
+
+    /// <summary>Last H3→H1 origin pool slot rented on this connection. The bucket is reused without rebuilding a cache key.</summary>
+    internal H3FlatOriginCache? FlatOriginCache { get; set; }
+}
+
+/// <summary>One kept-alive HTTP/1.1 origin bucket for an HTTP/3 connection.</summary>
+internal sealed class H3FlatOriginCache
+{
+    internal string Host = "";
+
+    internal int Port;
+
+    internal bool IsHttps;
+
+    internal string? ConnectHost;
+
+    internal int ConnectPort;
+
+    internal string? PoolKey;
+
+    internal TcpConnectionFactory.ConnectionBucket? Bucket;
+
+    internal bool Matches(string host, int port, bool isHttps, string? connectHost, int? connectPort) =>
+        Port == port
+        && IsHttps == isHttps
+        && ConnectPort == (connectPort ?? 0)
+        && string.Equals(Host, host, StringComparison.Ordinal)
+        && string.Equals(ConnectHost, connectHost, StringComparison.Ordinal);
 }
 #pragma warning restore CA1416
