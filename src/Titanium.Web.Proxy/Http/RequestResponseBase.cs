@@ -522,6 +522,10 @@ public abstract class RequestResponseBase
                 includedBody = true;
             }
 
+            // WriteResponseAsync / WriteRequestAsync already staged the start line. The splice
+            // rewrites that same line from the captured bytes, so leaving both produces
+            // "HTTP/1.1 200 OK" as the next header.
+            builder.Clear();
             builder.WriteRaw(buffer.AsSpan(0, written));
             return true;
         }

@@ -133,8 +133,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
             int result;
             fixed (byte* raw = datagram)
             {
-                SockAddr name = address;
-                result = SendOneFlags(lease.Value, raw, datagram.Length, &name, nameLength, MessageDontWait);
+                result = SendOneFlags(lease.Value, raw, datagram.Length, &address, nameLength, MessageDontWait);
             }
 
             if (result > 0)
@@ -839,12 +838,18 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
         return new IPEndPoint(new IPAddress(raw[..(name.Family == FamilyInet6 ? 16 : 4)]), port);
     }
 
-    private static bool TryAddress(IPEndPoint destination, out SockAddr address, out int nameLength)
+    internal static bool TryAddress(IPEndPoint destination, out SockAddr address, out int nameLength)
     {
         address = default;
         if (destination.AddressFamily == AddressFamily.InterNetwork)
         {
-            byte[] ip = destination.Address.GetAddressBytes();
+            Span<byte> ip = stackalloc byte[16];
+            if (!destination.Address.TryWriteBytes(ip, out int written) || written != 4)
+            {
+                nameLength = 0;
+                return false;
+            }
+
             address.Family = FamilyInet;
             address.Port = (ushort)((destination.Port >> 8) | (destination.Port << 8));
             address.Address = (uint)ip[0] | ((uint)ip[1] << 8) | ((uint)ip[2] << 16) | ((uint)ip[3] << 24);
@@ -950,7 +955,7 @@ internal static unsafe partial class LinuxUdp // NOSONAR S6640 -- recvmmsg and s
     /// with its scope id at offset 24, which is exactly <c>sockaddr_in</c> and <c>sockaddr_in6</c>.
     /// </summary>
     [StructLayout(LayoutKind.Explicit, Size = 28)]
-    private struct SockAddr
+    internal struct SockAddr
     {
         [FieldOffset(FamilyOffset)]
         internal ushort Family;

@@ -3,15 +3,18 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Abstractions.Routing;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
@@ -618,8 +621,17 @@ internal static partial class H1FlatWireRelay
                     var fromPool = origin != null;
                     if (origin == null && !TryRentLane(server, poolKey, poolCache, out origin))
                     {
-                        origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (IsOriginDialFault(ex))
+                        {
+                            await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+                            return H1FlatLoopResult.Closed;
+                        }
+
                         if (origin == null)
                         {
                             await FailOriginAsync(server, client, cancellationToken).ConfigureAwait(false);
@@ -1168,8 +1180,19 @@ internal static partial class H1FlatWireRelay
         {
             if (origin == null)
             {
-                (origin, fromPool) = await AcquireOriginAsync(
-                    server, endPoint, client, destination, poolKey, attempt > 0, poolCache, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    (origin, fromPool) = await AcquireOriginAsync(
+                        server, endPoint, client, destination, poolKey, attempt > 0, poolCache, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsOriginDialFault(ex))
+                {
+                    // Dial throws (refused, DNS, TLS) instead of returning null. Answering here keeps
+                    // the client from seeing a bare close (ResponseEnded) on an explicit or MITM tunnel.
+                    await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+                    return new ExchangeStep { Result = H1FlatLoopResult.Closed };
+                }
+
                 if (origin == null)
                 {
                     await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
@@ -1801,17 +1824,43 @@ internal static partial class H1FlatWireRelay
         }
     }
 
+    private static readonly byte[] Status400 =
+        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+
+    private static readonly byte[] Status503 =
+        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+
+    private static readonly byte[] Status502 = BuildPlainStatus(
+        "HTTP/1.1 502 Bad Gateway",
+        "502 Bad Gateway: the origin could not be reached.");
+
+    internal static bool IsOriginDialFault(Exception ex) =>
+        ex is IOException or SocketException or AuthenticationException or RetryableServerConnectionException;
+
+    private static byte[] BuildPlainStatus(string statusLine, string body)
+    {
+        var payload = Encoding.ASCII.GetBytes(body);
+        var head = Encoding.ASCII.GetBytes(
+            statusLine + "\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
+            payload.Length.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n");
+        var all = new byte[head.Length + payload.Length];
+        Buffer.BlockCopy(head, 0, all, 0, head.Length);
+        Buffer.BlockCopy(payload, 0, all, head.Length, payload.Length);
+        return all;
+    }
+
     private static async ValueTask WriteStatusAsync(Stream destination, int status, CancellationToken cancellationToken)
     {
         ReadOnlyMemory<byte> bytes = status switch
         {
-            400 => "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
-            503 => "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
-            _ => "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
+            400 => Status400,
+            503 => Status503,
+            _ => Status502,
         };
         try
         {
             await destination.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {

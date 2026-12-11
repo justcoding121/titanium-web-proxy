@@ -1582,8 +1582,31 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // current address and port, so one that a caller changed no longer matches. The cache is small and replaced round-robin, so a flood
     // of spoofed sources costs the allocations it cost before and holds no more than RemoteCacheSize endpoints.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
+    private static bool IsIpv4Mapped(ReadOnlySpan<byte> address)
     {
+        if (address.Length != 16)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            if (address[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        return address[10] == 0xFF && address[11] == 0xFF;
+    }
+
+    internal IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
+    {
+        if (address.Length == 16 && IsIpv4Mapped(address))
+        {
+            address = address.Slice(12, 4);
+        }
+
         if (address.Length == 4)
         {
             IPEndPoint? last = Volatile.Read(ref _lastV4);

@@ -124,6 +124,20 @@ internal sealed class QuicFlow
 
     private ulong _sentLocalUni;
 
+    private ulong _initialLocalBidi;
+
+    private ulong _initialLocalUni;
+
+    // Retired peer streams not yet folded into the advertised MAX_STREAMS limit. A busy connection
+    // advertises a batch instead of one frame (and one datagram) per finished stream.
+    private ulong _pendingRetiredBidi;
+
+    private ulong _pendingRetiredUni;
+
+    private ulong _peerOpenedBidi;
+
+    private ulong _peerOpenedUni;
+
     private ulong _dataSent;
 
     private ulong _dataReceived;
@@ -182,6 +196,8 @@ internal sealed class QuicFlow
         _localUni = parameters.InitialMaxStreamDataUni;
         _localMaxBidi = parameters.InitialMaxStreamsBidi;
         _localMaxUni = parameters.InitialMaxStreamsUni;
+        _initialLocalBidi = _localMaxBidi;
+        _initialLocalUni = _localMaxUni;
         _sentLocalBidi = _localMaxBidi;
         _sentLocalUni = _localMaxUni;
     }
@@ -447,13 +463,55 @@ internal sealed class QuicFlow
             || stream.Retired
             || stream.LocalSendClosed
             || (!stream.PeerFinished && !stream.Reset)
-            || _localMaxBidi >= QuicFrameReader.MaxStreamsLimit)
+            || _localMaxBidi >= QuicFrameReader.MaxStreamsLimit
+            || _localMaxBidi + _pendingRetiredBidi >= QuicFrameReader.MaxStreamsLimit)
         {
             return false;
         }
 
-        limit = _localMaxBidi + 1;
+        ulong pending = _pendingRetiredBidi + 1;
+        if (!ShouldAdvertiseStreams(_initialLocalBidi, pending, _sentLocalBidi, _peerOpenedBidi))
+        {
+            return false;
+        }
+
+        limit = _localMaxBidi + pending;
+        if (limit > QuicFrameReader.MaxStreamsLimit)
+        {
+            limit = QuicFrameReader.MaxStreamsLimit;
+        }
+
         return true;
+    }
+
+    /// <summary>
+    /// A small initial limit (1–7) advertises on every retirement. A larger limit waits until a quarter of
+    /// that limit has retired (capped at 32) or the peer has at most half of its original credit left.
+    /// </summary>
+    internal static bool ShouldAdvertiseStreams(ulong initial, ulong pending, ulong sent, ulong opened)
+    {
+        if (pending == 0)
+        {
+            return false;
+        }
+
+        ulong quarter = initial / 4;
+        if (quarter < 1)
+        {
+            quarter = 1;
+        }
+        else if (quarter > 32)
+        {
+            quarter = 32;
+        }
+
+        if (pending >= quarter)
+        {
+            return true;
+        }
+
+        ulong remaining = sent > opened ? sent - opened : 0;
+        return remaining <= initial / 2;
     }
 
     internal void NoteLocalSendClosed(ulong streamId)
@@ -1065,18 +1123,11 @@ internal sealed class QuicFlow
 
         if ((streamId & 2) != 0)
         {
-            if (_localMaxUni < QuicFrameReader.MaxStreamsLimit)
-            {
-                _localMaxUni++;
-            }
-
+            HoldPeerStreamCredit(unidirectional: true);
             return;
         }
 
-        if (_localMaxBidi < QuicFrameReader.MaxStreamsLimit)
-        {
-            _localMaxBidi++;
-        }
+        HoldPeerStreamCredit(unidirectional: false);
     }
 
     // The application still owns the bytes that arrived. A stream whose receive side was ended but not read stays in the
@@ -1629,7 +1680,59 @@ internal sealed class QuicFlow
 
         stream = RentFlow(streamId);
         _streams.Add(streamId, stream);
+        if (!LocallyInitiated(streamId))
+        {
+            if ((streamId & 2) != 0)
+            {
+                _peerOpenedUni++;
+            }
+            else
+            {
+                _peerOpenedBidi++;
+            }
+        }
+
         return stream;
+    }
+
+    private void HoldPeerStreamCredit(bool unidirectional)
+    {
+        if (unidirectional)
+        {
+            if (_localMaxUni >= QuicFrameReader.MaxStreamsLimit
+                || _localMaxUni + _pendingRetiredUni >= QuicFrameReader.MaxStreamsLimit)
+            {
+                return;
+            }
+
+            _pendingRetiredUni++;
+            if (ShouldAdvertiseStreams(_initialLocalUni, _pendingRetiredUni, _sentLocalUni, _peerOpenedUni))
+            {
+                ApplyPendingStreamCredit(ref _localMaxUni, ref _pendingRetiredUni);
+            }
+
+            return;
+        }
+
+        if (_localMaxBidi >= QuicFrameReader.MaxStreamsLimit
+            || _localMaxBidi + _pendingRetiredBidi >= QuicFrameReader.MaxStreamsLimit)
+        {
+            return;
+        }
+
+        _pendingRetiredBidi++;
+        if (ShouldAdvertiseStreams(_initialLocalBidi, _pendingRetiredBidi, _sentLocalBidi, _peerOpenedBidi))
+        {
+            ApplyPendingStreamCredit(ref _localMaxBidi, ref _pendingRetiredBidi);
+        }
+    }
+
+    private static void ApplyPendingStreamCredit(ref ulong limit, ref ulong pending)
+    {
+        ulong room = QuicFrameReader.MaxStreamsLimit - limit;
+        ulong grant = pending < room ? pending : room;
+        limit += grant;
+        pending -= grant;
     }
 
     private StreamFlow RentFlow(ulong streamId)
