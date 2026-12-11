@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -33,6 +34,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return WriteAsync(data, cancellationToken: cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask CopyBodyAsync(RequestResponseBase requestResponse, bool useOriginalHeaderValues,
         IHttpStreamWriter writer, TransformationMode transformation, bool isRequest, SessionEventArgs args,
         CancellationToken cancellationToken)
@@ -142,6 +144,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         var originalContentLength = requestResponse.OriginalContentLength;
         var originalIsChunked = requestResponse.OriginalIsChunked;
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         async ValueTask writeFramed(byte[] data)
         {
             if (data.Length == 0) return;
@@ -158,6 +161,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         async ValueTask writeTerminator()
         {
             if (isChunked)
@@ -349,6 +353,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="trailingHeaders">Optional trailer headers to emit after the terminating zero-length chunk.</param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteBodyChunkedAsync(byte[] data, HeaderCollection? trailingHeaders,
         CancellationToken cancellationToken)
     {
@@ -369,6 +374,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="writer"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask CopyBodyChunkedAsync(IHttpStreamWriter writer, bool isRequest, SessionEventArgs args,
         CancellationToken cancellationToken)
     {
@@ -417,6 +423,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="count"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask CopyBytesToStream(IHttpStreamWriter writer, long count, bool isRequest, SessionEventArgs args, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         CancellationToken cancellationToken)
     {
@@ -639,6 +646,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask MarkBodySentAfterWriteAsync(ValueTask writeVt,
         RequestResponseBase requestResponse)
     {
@@ -646,6 +654,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         requestResponse.IsBodySent = true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteHeadersThenBodyAsync(ValueTask headersVt, byte[] body,
         RequestResponseBase requestResponse, CancellationToken cancellationToken)
     {

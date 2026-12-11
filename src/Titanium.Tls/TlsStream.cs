@@ -440,6 +440,7 @@ public sealed class TlsStream : Stream
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -534,6 +535,7 @@ public sealed class TlsStream : Stream
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FlushReadControlAsync(CancellationToken cancellationToken)
     {
         if (_pull.Bytes.Length > 0)
@@ -648,6 +650,7 @@ public sealed class TlsStream : Stream
         return WriteAsyncSlow(buffer, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FinishWriteAsync(ValueTask write)
     {
         try
@@ -666,6 +669,7 @@ public sealed class TlsStream : Stream
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteAsyncSlow(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -715,7 +719,8 @@ public sealed class TlsStream : Stream
         }
     }
 
-    private async Task WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask WriteBatchedAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         byte[] batch = ArrayPool<byte>.Shared.Rent(BatchCapacity);
         int used = 0;
@@ -748,6 +753,7 @@ public sealed class TlsStream : Stream
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> FlushBatchAsync(byte[] batch, int used, CancellationToken cancellationToken)
     {
         if (used > 0)
@@ -786,6 +792,7 @@ public sealed class TlsStream : Stream
     public override void SetLength(long value) => throw new NotSupportedException();
 
     /// <inheritdoc />
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public override async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)

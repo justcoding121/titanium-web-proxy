@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -237,12 +238,16 @@ internal static class H2H1SessionlessFastPath
                 AllowsStaleRetry(decoded.Method), target, pathLog, true);
         }
 
-        var task = RunAsync(context, connectionState, logger, syntheticStreams, streamId, state, work, cancellationToken);
-        state.SyntheticTask = task;
-        return task;
+        // The reader loop only needs the connection drain. Enter before the state machine starts and
+        // Exit in its finally so a pooled ValueTask is not boxed into a Task.
+        connectionState.PendingSynthetics.Enter();
+        var started = RunAsync(context, connectionState, logger, syntheticStreams, streamId, state, work, cancellationToken);
+        connectionState.PendingSynthetics.Consume(started);
+        return Task.CompletedTask;
     }
 
-    private static async Task RunAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask RunAsync(
         H2H1BridgeContext context,
         Http2ConnectionState connectionState,
         ILogger logger,
@@ -470,16 +475,23 @@ internal static class H2H1SessionlessFastPath
         }
         finally
         {
-            state.SessionlessBody?.Return();
-            state.SessionlessBody = null;
-            if (wire != null)
-                ArrayPool<byte>.Shared.Return(wire);
-            if (origin != null)
-                _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
-            if (destId != null)
-                context.InFlight.AddOrUpdate(destId, 0, static (_, n) => n > 0 ? n - 1 : 0);
-            Record(context, work.Method, work.Path, status, error, started, bytesIn, bytesOut, routeId, clusterId, destId);
-            FinishStream(connectionState, state, syntheticStreams);
+            try
+            {
+                state.SessionlessBody?.Return();
+                state.SessionlessBody = null;
+                if (wire != null)
+                    ArrayPool<byte>.Shared.Return(wire);
+                if (origin != null)
+                    _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
+                if (destId != null)
+                    context.InFlight.AddOrUpdate(destId, 0, static (_, n) => n > 0 ? n - 1 : 0);
+                Record(context, work.Method, work.Path, status, error, started, bytesIn, bytesOut, routeId, clusterId, destId);
+                FinishStream(connectionState, state, syntheticStreams);
+            }
+            finally
+            {
+                connectionState.PendingSynthetics.Exit();
+            }
         }
     }
 

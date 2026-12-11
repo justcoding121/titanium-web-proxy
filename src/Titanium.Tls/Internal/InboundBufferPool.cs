@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Threading;
 
 namespace Titanium.Tls;
@@ -8,8 +7,8 @@ namespace Titanium.Tls;
 ///     Receive and encrypt buffers for <see cref="TlsStream"/>. One exact-size slab
 ///     (<see cref="BufferLength"/> bytes) is shared by ciphertext reads and record encryption so a
 ///     stream does not keep a rounded 32 KiB array for its whole life. The free list is a
-///     <see cref="ConcurrentStack{T}"/> plus a thread-local slot, so returning a buffer between
-///     writes does not take a lock. Callers only consume the prefix they read or wrote.
+///     thread-local slot plus a fixed array stack, so a return does not allocate a node.
+///     Callers only consume the prefix they read or wrote.
 /// </summary>
 internal static class InboundBufferPool
 {
@@ -20,9 +19,11 @@ internal static class InboundBufferPool
     [ThreadStatic]
     private static byte[]? ThreadBuffer;
 
-    private static readonly ConcurrentStack<byte[]> Free = new();
+    private static readonly byte[]?[] Free = new byte[]?[MaxPooled];
 
-    private static int pooled;
+    private static readonly Lock Gate = new();
+
+    private static int count;
 
     internal static byte[] Rent()
     {
@@ -33,10 +34,15 @@ internal static class InboundBufferPool
             return local;
         }
 
-        if (Free.TryPop(out byte[]? rented))
+        lock (Gate)
         {
-            Interlocked.Decrement(ref pooled);
-            return rented;
+            if (count > 0)
+            {
+                int index = --count;
+                byte[] rented = Free[index]!;
+                Free[index] = null;
+                return rented;
+            }
         }
 
         return new byte[BufferLength];
@@ -55,16 +61,14 @@ internal static class InboundBufferPool
             return;
         }
 
-        int observed = Volatile.Read(ref pooled);
-        while (observed < MaxPooled)
+        lock (Gate)
         {
-            if (Interlocked.CompareExchange(ref pooled, observed + 1, observed) == observed)
+            if (count >= MaxPooled)
             {
-                Free.Push(buffer);
                 return;
             }
 
-            observed = Volatile.Read(ref pooled);
+            Free[count++] = buffer;
         }
     }
 }
