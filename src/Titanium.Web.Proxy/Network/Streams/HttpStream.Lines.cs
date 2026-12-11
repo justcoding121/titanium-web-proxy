@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -29,6 +30,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return ReadLineAsyncSlow(lineVt, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<string?> ReadLineAsyncSlow(
         ValueTask<(string? Line, bool Cancelled)> lineVt, CancellationToken cancellationToken)
     {
@@ -283,6 +285,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     ///     Scans <see cref="streamBuffer" /> with <c>IndexOf('\n')</c> instead of copying one byte at a
     ///     time into a scratch array. A scratch buffer is only rented when a line spans multiple fills.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(string? Line, bool Cancelled)> ReadLineFromStreamBufferAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         CancellationToken cancellationToken)
     {
@@ -374,6 +377,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     ///     Exceeding the cap throws <see cref="ProxyHttpException" /> rather than growing without bound.
     /// </param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<string?> ReadLineInternalAsync(ILineStream reader, IBufferPool bufferPool,
         CancellationToken cancellationToken = default, long maxLineBytes = -1)
     {

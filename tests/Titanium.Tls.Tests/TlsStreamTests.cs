@@ -218,6 +218,39 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
+    public async Task SlowPathWriteAndReadRoundTripThenCancelRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null);
+        await using TlsStream client = pair.Client;
+        await using TlsStream server = pair.Server;
+        byte[] payload = new byte[TlsRecordProtector.MaxPlaintext + 64];
+        payload[0] = 9;
+        payload[^1] = 7;
+        byte[] got = new byte[payload.Length];
+        Task reader = Task.Run(async () =>
+        {
+            int total = 0;
+            while (total < got.Length)
+            {
+                int n = await server.ReadAsync(got.AsMemory(total));
+                Assert.IsTrue(n > 0, "the slow read path returned no plaintext");
+                total += n;
+            }
+        });
+        await client.WriteAsync(payload);
+        await reader;
+        CollectionAssert.AreEqual(payload, got);
+
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            int read = await client.ReadAsync(new byte[8], cancellation.Token);
+            Assert.AreEqual(-1, read);
+        });
+    }
+
+    [TestMethod]
     public async Task KeyUpdateSurvivesConcurrentTraffic()
     {
         using X509Certificate2 certificate = Certificate();

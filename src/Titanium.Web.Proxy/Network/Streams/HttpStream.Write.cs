@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -90,6 +91,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteAsyncInternalAwaitPoolBuffer(ValueTask writeVt, byte[] buffer)
     {
         try
@@ -102,6 +104,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask WriteAsyncInternalAwaitArrayPool(ValueTask writeVt, byte[] rented)
     {
         try
@@ -276,6 +279,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return AwaitHeldWriteAsync(writeVt, combined);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteHeldHeadersThenBodyAsync(ValueTask headVt, byte[] held, ReadOnlyMemory<byte> body,
         CancellationToken cancellationToken)
     {
@@ -291,6 +295,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         await WriteToBaseStreamCoreAsync(body, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask AwaitHeldWriteAsync(ValueTask writeVt, byte[] rented)
     {
         try
@@ -368,12 +373,14 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return AwaitWriteAndHandleFailure(new ValueTask(flushTask));
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteThenFlushAsync(ValueTask writeVt, CancellationToken cancellationToken)
     {
         await AwaitWriteAndHandleFailure(writeVt);
         await FlushBaseStreamAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitWriteAndHandleFailure(ValueTask writeVt)
     {
         try

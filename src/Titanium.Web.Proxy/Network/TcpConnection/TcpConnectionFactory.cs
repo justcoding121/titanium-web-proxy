@@ -2330,12 +2330,15 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
-    /// Lock-free LIFO of idle sockets for one cache key. <see cref="_removed" /> is set before the
+    /// Array-backed LIFO of idle sockets for one cache key. <see cref="_removed" /> is set before the
     /// bucket leaves <see cref="cache" />. A push that observes it afterwards drains the socket back out.
+    /// The stack grows under <see cref="_gate" /> and nulls a slot when it is popped.
     /// </summary>
     internal sealed class ConnectionBucket
     {
-        private readonly ConcurrentStack<TcpServerConnection> _stack = new();
+        private readonly Lock _gate = new();
+
+        private TcpServerConnection?[] _slots = new TcpServerConnection?[8];
 
         private int _count;
 
@@ -2343,49 +2346,70 @@ internal partial class TcpConnectionFactory : IDisposable
 
         internal bool IsRemoved => _removed;
 
-        internal bool IsEmpty => _stack.IsEmpty;
+        internal bool IsEmpty
+        {
+            get
+            {
+                lock (_gate)
+                    return _count == 0;
+            }
+        }
 
         internal void MarkRemoved() => _removed = true;
 
         internal void Push(TcpServerConnection connection)
         {
-            _stack.Push(connection);
-            Interlocked.Increment(ref _count);
+            lock (_gate)
+                PushLocked(connection);
         }
 
         internal bool TryPop(out TcpServerConnection? connection)
         {
-            if (!_stack.TryPop(out connection!))
+            lock (_gate)
             {
-                connection = null;
-                return false;
-            }
+                if (_count == 0)
+                {
+                    connection = null;
+                    return false;
+                }
 
-            var left = Interlocked.Decrement(ref _count);
-            if (left < 0)
-            {
-                Interlocked.CompareExchange(ref _count, 0, left);
+                var index = --_count;
+                connection = _slots[index];
+                _slots[index] = null;
+                return connection != null;
             }
-
-            return true;
         }
 
         internal void PushBounded(TcpServerConnection connection, int limit, ConcurrentBag<TcpServerConnection> disposal)
         {
-            while (Volatile.Read(ref _count) >= limit)
+            lock (_gate)
             {
-                if (!TryPop(out var stale) || stale == null)
+                while (_count >= limit)
                 {
-                    break;
+                    if (_count == 0)
+                        break;
+
+                    var index = --_count;
+                    var stale = _slots[index];
+                    _slots[index] = null;
+                    if (stale != null && stale.TryScheduleDisposal())
+                        disposal.Add(stale);
                 }
 
-                if (stale.TryScheduleDisposal())
-                {
-                    disposal.Add(stale);
-                }
+                PushLocked(connection);
+            }
+        }
+
+        private void PushLocked(TcpServerConnection connection)
+        {
+            if (_count == _slots.Length)
+            {
+                var grown = new TcpServerConnection[_slots.Length * 2];
+                Array.Copy(_slots, grown, _count);
+                _slots = grown;
             }
 
-            Push(connection);
+            _slots[_count++] = connection;
         }
     }
 

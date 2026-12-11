@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -1305,6 +1306,7 @@ internal static partial class Http3OriginBridge
                     var trailing = request.HasTrailingHeaders ? request.TrailingHeaders : null;
                     uploadTask = PumpUploadAsync().AsTask();
 
+                    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
                     async ValueTask PumpUploadAsync()
                     {
                         try
@@ -1451,6 +1453,7 @@ internal static partial class Http3OriginBridge
 
                 response.StreamBodyWriter = async (clientBodyStream, ct) =>
                 {
+                    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
                     async ValueTask CopyResponseAsync()
                     {
                         IHttpStreamReader reader = originConnection.Stream;

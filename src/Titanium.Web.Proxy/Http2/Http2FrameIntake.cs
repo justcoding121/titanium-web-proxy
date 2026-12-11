@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -51,6 +52,7 @@ internal sealed class Http2FrameIntake
     ///     Returns <see langword="false"/> on EOF, or when <paramref name="count"/> exceeds capacity
     ///     (caller must fall back to <see cref="ReadExactAsync"/>).
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> EnsureAsync(int count, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(count);
@@ -81,6 +83,7 @@ internal sealed class Http2FrameIntake
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> ReadExactAsync(byte[] dest, int destOffset, int count,
         CancellationToken cancellationToken)
     {
@@ -127,6 +130,7 @@ internal sealed class Http2FrameIntake
         return ReadExactAsync(dest, FrameHeaderPrefix, payloadLength, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DiscardAsync(int length, CancellationToken cancellationToken)
     {
         var remaining = length;
@@ -147,6 +151,7 @@ internal sealed class Http2FrameIntake
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
     {
         if (start == end)

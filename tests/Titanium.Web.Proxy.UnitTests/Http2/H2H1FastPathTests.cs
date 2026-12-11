@@ -460,10 +460,10 @@ public class H2H1FastPathTests
         Assert.IsNotNull(tunnel);
         await tunnel!;
 
-        await harness.Try(GetBlock(), 11, true)!;
-        await harness.Try(GetBlock(), 13, true)!;
-        await harness.Try(GetBlock(), 15, true)!;
-        await harness.Try(GetBlock(), 17, true)!;
+        await DrainFast(harness, 11);
+        await DrainFast(harness, 13);
+        await DrainFast(harness, 15);
+        await DrainFast(harness, 17);
 
         var first = harness.State.RegisterSessionless(31);
         var again = harness.State.RegisterSessionless(31);
@@ -480,9 +480,9 @@ public class H2H1FastPathTests
         var task = harness.Try(GetBlock(), 1, true);
         Assert.IsNotNull(task);
         await Task.Delay(80);
-        Assert.IsFalse(task!.IsCompleted, "a response must not be written before the connection preface");
+        Assert.IsFalse(harness.State.PendingSynthetics.IsEmpty, "a response must not be written before the connection preface");
         harness.State.ServerSettingsRelayed.TrySetResult(true);
-        await task.WaitAsync(TimeSpan.FromSeconds(5));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [TestMethod]
@@ -499,10 +499,10 @@ public class H2H1FastPathTests
         Assert.AreEqual(1, harness.State.BodilessActive);
         Assert.AreEqual(0, harness.State.ClientSendFlow.TrackedStreamCount);
         Assert.AreEqual(0, harness.State.ServerSendFlow.TrackedStreamCount);
-        Assert.IsFalse(task!.IsCompleted);
+        Assert.IsFalse(harness.State.PendingSynthetics.IsEmpty);
 
         harness.State.ServerSettingsRelayed.TrySetResult(true);
-        await task.WaitAsync(TimeSpan.FromSeconds(5));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(0, harness.State.BodilessActive);
         Assert.AreEqual(0, harness.State.Streams.Count);
         Assert.AreEqual(0, harness.State.ClientSendFlow.TrackedStreamCount);
@@ -605,6 +605,14 @@ public class H2H1FastPathTests
     };
 
     private static byte[] GetBlock() => Encode((":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "localhost"));
+
+    private static async Task DrainFast(FastHarness harness, int streamId)
+    {
+        var task = harness.Try(GetBlock(), streamId, true);
+        Assert.IsNotNull(task);
+        await task!;
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
 
     private static byte[] Encode(params (string Name, string Value)[] headers)
     {

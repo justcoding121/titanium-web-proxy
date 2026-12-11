@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Security;
@@ -425,6 +426,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return ReadFromBuffer(buffer.AsSpan(offset, count));
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         // A held header block must reach the peer before this stream waits on it.
@@ -529,6 +531,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="index">The index.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> PeekByteAsync(int index, CancellationToken cancellationToken = default)
     {
         // When index is greater than the buffer size
@@ -555,6 +558,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="count">The count.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> PeekBytesAsync(byte[] buffer, int offset, int index, int count,
         CancellationToken cancellationToken = default)
     {

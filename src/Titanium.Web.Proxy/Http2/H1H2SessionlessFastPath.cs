@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -84,6 +85,7 @@ internal static class H1H2SessionlessFastPath
         return endPoint is TransparentBaseProxyEndPoint { ForwardHost.Length: > 0 };
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask ReleaseSeedAsync(ProxyServer server, Task<TcpServerConnection?> seed)
     {
         try
@@ -99,6 +101,7 @@ internal static class H1H2SessionlessFastPath
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<H1H2FastResult> TryRelayAsync(
         ProxyServer server,
         ILogger logger,
@@ -177,6 +180,7 @@ internal static class H1H2SessionlessFastPath
         return head.IsIdempotent ? 0 : -1;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> ReadHeadAsync(HttpClientStream client, CancellationToken cancellationToken)
     {
         while (true)
@@ -191,6 +195,7 @@ internal static class H1H2SessionlessFastPath
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> ReadBodyAsync(HttpClientStream client, int need, CancellationToken cancellationToken)
     {
         while (client.UnreadCount < need)
@@ -202,6 +207,7 @@ internal static class H1H2SessionlessFastPath
         return true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> TryFillAsync(HttpClientStream client, CancellationToken cancellationToken)
     {
         if (client.HasPendingHeaders)

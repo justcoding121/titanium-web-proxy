@@ -1,6 +1,7 @@
 #pragma warning disable CA1416
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using System.IO;
 using System.Net;
@@ -1509,6 +1510,7 @@ internal static partial class Http3RequestStream
     /// <summary>
     ///     Writes a pre-encoded QPACK HEADERS block (+ optional DATA) from the H3→H1 one-pass path.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask SendPreencodedResponseAsync(
         Http3QuicStream stream,
         byte[] qpackHeaders,
