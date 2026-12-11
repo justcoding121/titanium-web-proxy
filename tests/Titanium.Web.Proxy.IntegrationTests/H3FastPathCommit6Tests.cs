@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Quic;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -376,6 +377,108 @@ public class H3FastPathCommit6Tests
         finally
         {
             proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(90_000)]
+    public async Task FlatConnect_ReachesH1AndH3_AndDoesNotReplayADroppedPost()
+    {
+        RequireQuic();
+        using var suite = new TestSuite();
+        var server = suite.GetServer();
+        server.HandleRequest(async ctx => await ctx.Response.WriteAsync("h1"));
+        var h1 = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11, ResponseOut("yes"));
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var dropPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var postHits = 0;
+        var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var getAccepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            while (Volatile.Read(ref postHits) < 1)
+            {
+                using var tcp = await listener.AcceptTcpClientAsync();
+                using var net = tcp.GetStream();
+                var buf = new byte[8192];
+                var read = 0;
+                var text = string.Empty;
+                while (read < buf.Length)
+                {
+                    var n = await net.ReadAsync(buf.AsMemory(read));
+                    if (n == 0)
+                        break;
+                    read += n;
+                    text = Encoding.ASCII.GetString(buf, 0, read);
+                    if (text.Contains("\r\n\r\n", StringComparison.Ordinal))
+                        break;
+                }
+
+                if (text.StartsWith("POST ", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref postHits);
+                    accepted.TrySetResult();
+                }
+                else
+                    getAccepted.TrySetResult();
+            }
+        });
+        var drop = StartQuicProxy(dropPort, UpstreamHttpProtocol.Http11, ResponseOut("yes"), cleartext: true);
+
+        await using var origin = new QuicHttp3OriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleRequest(_ => Task.FromResult(new QuicHttp3Response(200, "h3")));
+        var h3 = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http3, ResponseOut("yes"));
+        try
+        {
+            await using var c1 = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, h1.Port), "localhost");
+            var ok = await c1.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/flat");
+            Assert.AreEqual(200, ok.StatusCode, ok.TextBody);
+            Assert.AreEqual("yes", Header(ok.ExtraHeaders, "x-out"));
+            var empty = await c1.SendAsync(
+                "POST", $"localhost:{server.HttpsListeningPort}", "/empty",
+                extraRequestHeaders: [("content-length", "0")]);
+            Assert.AreEqual(200, empty.StatusCode, empty.TextBody);
+
+            await using var c2 = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, drop.Port), "localhost");
+            try
+            {
+                await c2.SendAsync("GET", $"127.0.0.1:{dropPort}", "/drop");
+            }
+            catch (Exception)
+            {
+                // The origin closed before a status line. Idempotent GET may retry once.
+            }
+
+            await getAccepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Exception? dropped = null;
+            try
+            {
+                await c2.SendAsync("POST", $"127.0.0.1:{dropPort}", "/drop", "gone"u8.ToArray());
+            }
+            catch (Exception ex)
+            {
+                dropped = ex;
+            }
+
+            await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(1, Volatile.Read(ref postHits), dropped?.ToString());
+
+            await using var c3 = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, h3.Port), "localhost");
+            var viaQuic = await c3.SendAsync("GET", $"localhost:{origin.Port}", "/flat");
+            Assert.AreEqual(200, viaQuic.StatusCode, viaQuic.TextBody);
+            Assert.AreEqual("yes", Header(viaQuic.ExtraHeaders, "x-out"));
+        }
+        finally
+        {
+            h1.Dispose();
+            drop.Dispose();
+            h3.Dispose();
+            listener.Stop();
         }
     }
 

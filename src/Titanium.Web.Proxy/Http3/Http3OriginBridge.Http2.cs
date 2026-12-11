@@ -69,10 +69,10 @@ internal static partial class Http3OriginBridge
         }
     }
 
-    private readonly record struct FastHttp2Origin(
+    internal readonly record struct FastHttp2Origin(
         string Host, int Port, string PoolKey, string? ConnectHost, int? ConnectPort);
 
-    private static FastHttp2Origin ResolveFastHttp2Origin(
+    internal static FastHttp2Origin ResolveFastHttp2Origin(
         H3H2FastForward fwd, Request request, ProxyServer server)
     {
         string? connectHost = null;
