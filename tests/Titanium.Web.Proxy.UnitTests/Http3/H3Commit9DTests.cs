@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Http3.Qpack;
@@ -294,6 +295,209 @@ public class H3Commit9DTests
         }
     }
 
+    [TestMethod]
+    public async Task AuthorityPortsAndABareLineFeedHeaderBlockResolve()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+        var v6 = Http3OriginBridge.ResolveFlatOriginTarget(ep, "[::1]:9", false);
+        Assert.AreEqual("::1", v6.Host);
+        Assert.AreEqual(9, v6.Port);
+        var plain = Http3OriginBridge.ResolveFlatOriginTarget(ep, "example.com", false);
+        Assert.AreEqual("example.com", plain.Host);
+        Assert.AreEqual(80, plain.Port);
+
+        var lf = "HTTP/1.1 200 OK\nContent-Length: 0\n\n"u8.ToArray();
+        var stream = new HttpServerStream(proxy, new ScriptedStream(lf), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(stream.TryPrepareFill(out var window));
+        stream.CommitDirectFill(await stream.Transport.ReadAsync(window));
+        Assert.IsTrue(Http3OriginBridge.HeaderBlockReady(stream));
+    }
+
+    [TestMethod]
+    public async Task FillUntilStopsOnEofAndOnAFullWindow()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var eof = new HttpServerStream(
+            proxy, new ScriptedStream("HTTP/1.1 200 "u8.ToArray()), proxy.BufferPool, CancellationToken.None);
+        Assert.IsTrue(eof.TryPrepareFill(out var eofWindow));
+        eof.CommitDirectFill(await eof.Transport.ReadAsync(eofWindow));
+        Assert.IsFalse(await Http3OriginBridge.FillUntilHeaderBlockAsync(eof, CancellationToken.None));
+
+        var stuffed = new byte[64 * 1024];
+        Array.Fill(stuffed, (byte)'A');
+        var full = new HttpServerStream(proxy, new ScriptedStream(stuffed), proxy.BufferPool, CancellationToken.None);
+        while (full.TryPrepareFill(out var fullWindow))
+        {
+            var read = await full.Transport.ReadAsync(fullWindow);
+            if (read == 0)
+                break;
+            full.CommitDirectFill(read);
+        }
+
+        Assert.IsFalse(await Http3OriginBridge.FillUntilHeaderBlockAsync(full, CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task FlatOriginDiscardsADirtyPooledSocketAndReadsASplitHeader()
+    {
+        var dirty = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npingEXTRA"u8.ToArray();
+        var clean = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var accepts = 0;
+        var served = Task.Run(async () =>
+        {
+            using (var first = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref accepts);
+                await using var stream = first.GetStream();
+                var buffer = new byte[2048];
+                _ = await ReadHeadersAsync(stream, buffer);
+                await stream.WriteAsync(dirty);
+            }
+
+            using var second = await listener.AcceptTcpClientAsync();
+            Interlocked.Increment(ref accepts);
+            await using var secondStream = second.GetStream();
+            var secondBuffer = new byte[2048];
+            _ = await ReadHeadersAsync(secondStream, secondBuffer);
+            var head = "HTTP/1.1 200 OK\r\nCont"u8.ToArray();
+            var tail = "ent-Length: 4\r\n\r\nping"u8.ToArray();
+            await secondStream.WriteAsync(head);
+            await secondStream.FlushAsync();
+            await Task.Delay(200);
+            await secondStream.WriteAsync(tail);
+            _ = clean;
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var client = Client(proxy, port);
+            var authority = $"127.0.0.1:{port}";
+            var first = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", authority, "/", false, [], null,
+                proxy, NullLogger.Instance, cts.Token, null, client, Auth(proxy, port));
+            ReturnFlat(proxy, first);
+            var second = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", authority, "/split", false, [], null,
+                proxy, NullLogger.Instance, cts.Token, null, client, Auth(proxy, port));
+            Assert.AreEqual(4, second.BodyLength);
+            ReturnFlat(proxy, second);
+            await served.WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(2, accepts);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task FlatPostDoesNotRetryAfterTheBodyAndAResetReadDoes()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var buffer = new byte[2048];
+            _ = await ReadHeadersAsync(stream, buffer);
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var headers = new List<(string Name, string Value)> { ("content-length", "4") };
+        await Assert.ThrowsExceptionAsync<ProxyHttpException>(() =>
+            Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "POST", $"127.0.0.1:{port}", "/", false, headers, "ping"u8.ToArray(),
+                proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port)));
+        listener.Stop();
+
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        using var resetListener = new TcpListener(IPAddress.Loopback, 0);
+        resetListener.Start();
+        var resetPort = ((IPEndPoint)resetListener.LocalEndpoint).Port;
+        var accepts = 0;
+        var served = Task.Run(async () =>
+        {
+            using (var dead = await resetListener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref accepts);
+                var buffer = new byte[1024];
+                _ = await ReadHeadersAsync(dead.GetStream(), buffer);
+                dead.Client.LingerState = new LingerOption(true, 0);
+                dead.Close();
+            }
+
+            using var live = await resetListener.AcceptTcpClientAsync();
+            Interlocked.Increment(ref accepts);
+            await using var stream = live.GetStream();
+            var liveBuffer = new byte[1024];
+            _ = await ReadHeadersAsync(stream, liveBuffer);
+            await stream.WriteAsync(ok);
+        });
+
+        try
+        {
+            using var resetProxy = new ProxyServer(false, false, false);
+            var resetEp = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var resetCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var recovered = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                resetEp, "GET", $"127.0.0.1:{resetPort}", "/", false, [], null,
+                resetProxy, NullLogger.Instance, resetCts.Token, null, Client(resetProxy, resetPort), Auth(resetProxy, resetPort));
+            Assert.AreEqual(4, recovered.BodyLength);
+            ReturnFlat(resetProxy, recovered);
+            await served.WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(2, accepts);
+        }
+        finally
+        {
+            resetListener.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task FlatRespondDrainsAClientThatIsNotAtReadEnd()
+    {
+        var ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"u8.ToArray();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var buffer = new byte[1024];
+            _ = await ReadHeadersAsync(stream, buffer);
+            await stream.WriteAsync(ok);
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false);
+            var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await using var respond = new Http3QuicStream(Stream.Null, requiresExplicitFlush: false, atReadEnd: false);
+            var flat = await Http3OriginBridge.ForwardOverTcpFlatAsync(
+                ep, "GET", $"127.0.0.1:{port}", "/", false, [], null,
+                proxy, NullLogger.Instance, cts.Token, null, Client(proxy, port), Auth(proxy, port),
+                respond, (_, _) => { });
+            Assert.IsNull(flat.QpackHeaders);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
     private static QuicClientConnection Client(ProxyServer proxy, int port) =>
         new(proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, port));
 
@@ -339,6 +543,7 @@ public class H3Commit9DTests
         private readonly byte[][] _chunks;
         private readonly bool _throwOnLaterReads;
         private int _index;
+        private int _offset;
 
         public ScriptedStream(params byte[][] chunks)
             : this(false, chunks)
@@ -386,11 +591,17 @@ public class H3Commit9DTests
                 return new ValueTask<int>(0);
             }
 
-            var chunk = _chunks[_index++];
-            if (chunk.Length > buffer.Length)
-                throw new InvalidOperationException("The scripted chunk does not fit the wire window.");
-            chunk.CopyTo(buffer.Span);
-            return new ValueTask<int>(chunk.Length);
+            var chunk = _chunks[_index];
+            var count = Math.Min(buffer.Length, chunk.Length - _offset);
+            chunk.AsSpan(_offset, count).CopyTo(buffer.Span);
+            _offset += count;
+            if (_offset >= chunk.Length)
+            {
+                _offset = 0;
+                _index++;
+            }
+
+            return new ValueTask<int>(count);
         }
     }
 

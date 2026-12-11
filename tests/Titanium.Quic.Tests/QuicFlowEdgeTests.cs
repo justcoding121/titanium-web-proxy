@@ -466,6 +466,43 @@ public sealed class QuicFlowEdgeTests
 
         Assert.IsFalse(flow.AcceptStream(last, 1, [7, 7], out var error, fin: true));
         Assert.AreEqual(QuicFlow.FinalSizeError, error);
+
+        flow.PeekDelivery(0, out var available, out var fin, out var reset);
+        Assert.AreEqual(0, available);
+        Assert.IsTrue(fin);
+        Assert.IsFalse(reset);
+        Assert.AreEqual(0, flow.TakeNewDelivery(0, new byte[4], out fin, out reset));
+        Assert.IsTrue(fin);
+        Assert.IsTrue(flow.IsStreamReadClosed(0, 0));
+    }
+
+    [TestMethod]
+    public void AResetTailIsKeptAndGapsPastTheCapAreDropped()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Parameters(1 << 20, 1 << 20, 1 << 20, 1 << 20, 16, 16), client: true);
+        flow.SetPeer(Parameters(1 << 22, 1 << 20, 1 << 20, 1 << 20, 20000, 16));
+
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var resetId));
+        flow.NoteLocalSendClosed(resetId);
+        Assert.IsTrue(flow.NoteReset(resetId, 0, 7, out _));
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var next));
+        RetireClean(flow, next);
+        flow.PeekDelivery(resetId, out _, out var fin, out var reset);
+        Assert.IsTrue(fin);
+        Assert.IsTrue(reset);
+
+        // Stream 0 stays open, so every later retirement is a gap and the cap has to drop the oldest.
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var held));
+        for (var i = 0; i < QuicFlow.RetiredLimit + 2; i++)
+        {
+            Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out var gap), "gap {0}", i);
+            RetireClean(flow, gap);
+        }
+
+        Assert.IsTrue(flow.RetiredStreamsRecorded <= QuicFlow.RetiredLimit + 2, "records {0}", flow.RetiredStreamsRecorded);
+        Assert.IsTrue(flow.LiveStreamCount >= 1, "the held stream is still live");
+        _ = held;
     }
 
     [TestMethod]
