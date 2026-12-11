@@ -171,6 +171,12 @@ internal sealed class Http2StreamState
     /// <summary>Session-less H2→H1 reverse stream. No <see cref="SessionEventArgs"/> is attached.</summary>
     internal bool IsSessionlessH2H1 { get; set; }
 
+    /// <summary>Bodiless H2→H1 stream kept off <see cref="Http2ConnectionState.Streams"/> and both flow maps.</summary>
+    internal bool SessionlessUntracked { get; set; }
+
+    /// <summary>Client send-flow was registered later because the response did not fit the initial window.</summary>
+    internal bool SessionlessFlowRegistered { get; set; }
+
     /// <summary>Set synchronously when RST_STREAM wins the stream, before the token is cancelled.</summary>
     internal bool IsReset;
 
@@ -309,5 +315,7 @@ internal sealed class Http2StreamState
         IsSessionlessH2H1 = false;
         IsReset = false;
         SessionlessBody = null;
+        SessionlessUntracked = false;
+        SessionlessFlowRegistered = false;
     }
 }

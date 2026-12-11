@@ -64,9 +64,16 @@ internal sealed class TitaniumCliHost : IDisposable
     public static bool Tls12Requested =>
         string.Equals(Environment.GetEnvironmentVariable(Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
 
-    /// <summary>TLS 1.2 when requested, otherwise the probe's TLS 1.3 default.</summary>
+    /// <summary>
+    ///     TLS 1.2 when requested. macOS Secure Transport cannot complete a TLS 1.3-only handshake for this
+    ///     probe, so macOS offers TLS 1.2 and TLS 1.3. Linux and Windows stay on TLS 1.3.
+    /// </summary>
     public static SslProtocols ProbeSslProtocol =>
-        Tls12Requested ? SslProtocols.Tls12 : SslProtocols.Tls13;
+        Tls12Requested
+            ? SslProtocols.Tls12
+            : OperatingSystem.IsMacOS()
+                ? SslProtocols.Tls12 | SslProtocols.Tls13
+                : SslProtocols.Tls13;
 
     private readonly Process process;
     private readonly string workDir;

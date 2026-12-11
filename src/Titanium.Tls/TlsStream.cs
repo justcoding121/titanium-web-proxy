@@ -25,10 +25,10 @@ public sealed class TlsStream : Stream
     private readonly SingleFlightGate _readGate = new();
     private readonly SingleFlightGate _writeGate = new();
     private byte[]? _encryptStorage;
-    private byte[] _encrypt => _encryptStorage ??= ArrayPool<byte>.Shared.Rent(MaxRecordLength);
+    private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
     private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
-    private const int RecordsPerTransportWrite = 4;
-    private const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
+    internal const int RecordsPerTransportWrite = 3;
+    internal const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;
     private TlsEngine? _engine;
@@ -439,22 +439,6 @@ public sealed class TlsStream : Stream
         return BufferedRead.Continue;
     }
 
-    private readonly record struct SlowReadStep
-    {
-        internal readonly bool Yield;
-        internal readonly int Count;
-
-        private SlowReadStep(bool yield, int count)
-        {
-            Yield = yield;
-            Count = count;
-        }
-
-        internal static SlowReadStep Continue() => new(false, 0);
-
-        internal static SlowReadStep Return(int count) => new(true, count);
-    }
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
     {
@@ -467,10 +451,72 @@ public sealed class TlsStream : Stream
             ThrowIfBroken();
             while (_engine!.PlaintextAvailable == 0 && !_readClosed && _engine.State != TlsEngineState.Closed)
             {
-                SlowReadStep step = await ReadOneAsync(buffer, cancellationToken).ConfigureAwait(false);
-                if (step.Yield)
+                if (NeedsMoreSocketBytes())
                 {
-                    return step.Count;
+                    CompactInbound();
+                    if (_inboundCount == _inbound.Length)
+                    {
+                        throw new IOException("The TLS record is larger than the receive buffer.");
+                    }
+
+                    int read;
+                    try
+                    {
+                        read = await _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
+                }
+
+                if (TryConsumeBuffered(buffer.Span, out int produced, out bool control))
+                {
+                    if (control)
+                    {
+                        await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (produced > 0)
+                    {
+                        return produced;
+                    }
+
+                    if (_engine.PlaintextAvailable > 0)
+                    {
+                        return _engine.ReadPlaintext(buffer.Span);
+                    }
+
+                    continue;
+                }
+
+                _pull.Clear();
+                _engine.Advance(Unconsumed(), out int consumed, _pull);
+                _inboundUsed += consumed;
+                await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
+                if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
+                {
+                    CompactInbound();
+                    if (_inboundCount == _inbound.Length)
+                    {
+                        throw new IOException("The TLS record is larger than the receive buffer.");
+                    }
+
+                    int read;
+                    try
+                    {
+                        read = await _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _broken = true;
+                        throw;
+                    }
+
+                    NoteSocketRead(read);
                 }
             }
 
@@ -486,42 +532,6 @@ public sealed class TlsStream : Stream
             ReleaseInboundIfDrained();
             _readGate.Exit();
         }
-    }
-
-    private async ValueTask<SlowReadStep> ReadOneAsync(Memory<byte> buffer, CancellationToken cancellationToken)
-    {
-        if (NeedsMoreSocketBytes())
-        {
-            await ReadSocketAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (TryConsumeBuffered(buffer.Span, out int produced, out bool control))
-        {
-            return await FinishBufferedReadAsync(buffer, produced, control, cancellationToken).ConfigureAwait(false);
-        }
-
-        await AdvanceReadAsync(cancellationToken).ConfigureAwait(false);
-        return SlowReadStep.Continue();
-    }
-
-    private async ValueTask<SlowReadStep> FinishBufferedReadAsync(Memory<byte> buffer, int produced, bool control, CancellationToken cancellationToken)
-    {
-        if (control)
-        {
-            await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (produced > 0)
-        {
-            return SlowReadStep.Return(produced);
-        }
-
-        if (_engine!.PlaintextAvailable > 0)
-        {
-            return SlowReadStep.Return(_engine.ReadPlaintext(buffer.Span));
-        }
-
-        return SlowReadStep.Continue();
     }
 
     private async ValueTask FlushReadControlAsync(CancellationToken cancellationToken)
@@ -541,45 +551,6 @@ public sealed class TlsStream : Stream
         {
             await TrySendKeyUpdateFromReaderAsync(cancellationToken).ConfigureAwait(false);
         }
-    }
-
-    private async ValueTask AdvanceReadAsync(CancellationToken cancellationToken)
-    {
-        _pull.Clear();
-        _engine!.Advance(Unconsumed(), out int consumed, _pull);
-        _inboundUsed += consumed;
-        await FlushReadControlAsync(cancellationToken).ConfigureAwait(false);
-        if (consumed == 0 && _engine.PlaintextAvailable == 0 && !_readClosed && NeedsMoreSocketBytes())
-        {
-            await ReadSocketAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private async ValueTask ReadSocketAsync(CancellationToken cancellationToken)
-    {
-        int read;
-        try
-        {
-            read = await BeginSocketRead(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            _broken = true;
-            throw;
-        }
-
-        NoteSocketRead(read);
-    }
-
-    private ValueTask<int> BeginSocketRead(CancellationToken cancellationToken)
-    {
-        CompactInbound();
-        if (_inboundCount == _inbound.Length)
-        {
-            throw new IOException("The TLS record is larger than the receive buffer.");
-        }
-
-        return _inner.ReadAsync(_inbound.AsMemory(_inboundCount), cancellationToken);
     }
 
     private void NoteSocketRead(int read)
@@ -1591,7 +1562,7 @@ public sealed class TlsStream : Stream
         _encryptStorage = null;
         if (storage is not null)
         {
-            ArrayPool<byte>.Shared.Return(storage, clearArray: true);
+            InboundBufferPool.Return(storage);
         }
     }
 

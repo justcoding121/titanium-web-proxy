@@ -175,13 +175,15 @@ internal static class StreamExtensions
     }
 
     /// <summary>
-    ///     A socket stream and a syscall transport already push each write. An extra <see cref="Stream.FlushAsync"/>
-    ///     only adds a round trip. <see cref="HttpStream"/> is unwrapped to the transport it writes.
+    ///     A socket stream, a syscall transport, and <see cref="TlsStream"/> already push each write.
+    ///     <see cref="TlsStream"/> seals records straight onto its transport and does not buffer them.
+    ///     An extra <see cref="Stream.FlushAsync"/> only adds a round trip.
+    ///     <see cref="HttpStream"/> is unwrapped to the transport it writes.
     /// </summary>
     internal static bool RequiresExplicitFlush(Stream stream)
     {
         if (stream is HttpStream http)
             stream = http.Transport;
-        return stream is not NetworkStream and not ISyscallTransport;
+        return stream is not NetworkStream and not ISyscallTransport and not TlsStream;
     }
 }

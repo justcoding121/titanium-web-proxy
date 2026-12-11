@@ -17,6 +17,55 @@ namespace Titanium.Tls.Tests;
 public sealed class TlsStreamTests
 {
     [TestMethod]
+    public async Task OneByteTransportReadsStillReturnThePlaintext()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using TcpListener listener = Listen();
+        byte[] payload = [4, 5, 6, 7];
+        Task server = Task.Run(async () =>
+        {
+            using TcpClient accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = new TlsStream(new OneByteTransport(accepted.GetStream()));
+            await stream.AuthenticateAsServerAsync(ServerOptions(certificate));
+            var buffer = new byte[payload.Length];
+            Assert.AreEqual(payload.Length, await stream.ReadAsync(buffer));
+            CollectionAssert.AreEqual(payload, buffer);
+        });
+
+        using TcpClient clientTcp = Connect(listener);
+        await using var client = new TlsStream(new OneByteTransport(clientTcp.GetStream()));
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await client.WriteAsync(payload);
+        await server;
+    }
+
+    [TestMethod]
+    public async Task ByteAtATimeReadReturnsTheSamePlaintext()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using TcpListener listener = Listen();
+        byte[] payload = [9, 8, 7, 6, 5];
+        Task server = Task.Run(async () =>
+        {
+            using TcpClient accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = new TlsStream(accepted.GetStream());
+            await stream.AuthenticateAsServerAsync(ServerOptions(certificate));
+            var buffer = new byte[1];
+            for (var i = 0; i < payload.Length; i++)
+            {
+                Assert.AreEqual(1, await stream.ReadAsync(buffer));
+                Assert.AreEqual(payload[i], buffer[0]);
+            }
+        });
+
+        using TcpClient clientTcp = Connect(listener);
+        await using var client = new TlsStream(clientTcp.GetStream());
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await client.WriteAsync(payload);
+        await server;
+    }
+
+    [TestMethod]
     public void SynchronousAuthenticationMovesOneRecord()
     {
         using X509Certificate2 certificate = Certificate();
@@ -405,6 +454,37 @@ public sealed class TlsStreamTests
         configure?.Invoke(options);
         await stream.AuthenticateAsServerAsync(options);
         return stream;
+    }
+
+    private sealed class OneByteTransport : Stream
+    {
+        private readonly Stream inner;
+        public OneByteTransport(Stream inner) => this.inner = inner;
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0)
+                return new ValueTask<int>(0);
+            return inner.ReadAsync(buffer.Slice(0, 1), cancellationToken);
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(buffer, cancellationToken);
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static TcpListener Listen()

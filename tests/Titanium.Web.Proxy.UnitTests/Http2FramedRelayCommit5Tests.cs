@@ -206,6 +206,135 @@ public class Http2FramedRelayCommit5Tests
         Assert.AreEqual(0, Http2FrameWriter.ExtraCoalesceYields(new ArraySegment<byte>(large, 0, large.Length)));
     }
 
+    [TestMethod]
+    public async Task TruncatedUnchangedHeaders_ReleasesTheBufferAndLeaves()
+    {
+        var bytes = new byte[18];
+        bytes[3] = (byte)Http2FrameType.Settings;
+        bytes[11] = 4;
+        bytes[12] = (byte)Http2FrameType.Headers;
+        bytes[13] = (byte)Http2FrameFlag.EndHeaders;
+        bytes[17] = 1;
+        using var input = new MemoryStream(bytes, writable: false);
+        using var output = new MemoryStream();
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts);
+        await Http2Helper.CopyHttp2FrameAsync(
+            input,
+            output,
+            state,
+            static () => throw new InvalidOperationException("no session"),
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask,
+            null,
+            true,
+            CancellationToken.None,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(output.Length >= 9);
+    }
+
+    [TestMethod]
+    public async Task Dispose_ReturnsAFrameStillQueuedBehindABlockedWrite()
+    {
+        await using var hold = new HoldWriteStream();
+        var writer = new Http2FrameWriter(hold);
+        var first = ArrayPool<byte>.Shared.Rent(16);
+        var second = ArrayPool<byte>.Shared.Rent(16);
+        writer.EnqueueRented(first, 16, flushImmediately: true);
+        var until = DateTime.UtcNow.AddSeconds(2);
+        while (writer.PendingFrameCount != 0 && DateTime.UtcNow < until)
+            await Task.Delay(10);
+        writer.EnqueueRented(second, 16, flushImmediately: true);
+        await writer.DisposeAsync();
+    }
+
+    [TestMethod]
+    public async Task PreCoalescedHeaders_FlushWithoutWaitingForASibling()
+    {
+        await using var capture = new CaptureStream();
+        await using var writer = new Http2FrameWriter(capture);
+        var rented = ArrayPool<byte>.Shared.Rent(32);
+        rented[3] = (byte)Http2FrameType.Headers;
+        writer.EnqueueRented(rented, 32, flushImmediately: true);
+        var written = await capture.WaitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(32, written.Count);
+        Assert.AreEqual((byte)Http2FrameType.Headers, written.Array![written.Offset + 3]);
+    }
+
+    [TestMethod]
+    public void UnchangedHeaderFrame_AcceptsOnlyASingleCompleteHeadersFrame()
+    {
+        var flags = Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream;
+        Assert.IsTrue(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, flags, 4, 16384, false, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Data, flags, 4, 16384, false, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(
+            Http2FrameType.Headers, flags | Http2FrameFlag.Padded, 4, 16384, false, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(
+            Http2FrameType.Headers, flags | Http2FrameFlag.Priority, 4, 16384, false, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, Http2FrameFlag.EndStream, 4, 16384, false, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, flags, 4, 16384, true, false));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, flags, 4, 16384, false, true));
+        Assert.IsFalse(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, flags, 16385, 16384, false, false));
+        Assert.IsTrue(Http2UnchangedHeaderFrame.IsEligible(Http2FrameType.Headers, flags, 16384, 0, false, false));
+    }
+
+    [TestMethod]
+    public async Task ReadFramedPayload_KeepsTheHeaderSlotForTheStamp()
+    {
+        var payload = new byte[] { 0x82, 0x87 };
+        var intake = new Http2FrameIntake(new MemoryStream(payload), capacity: 32);
+        var dest = new byte[Http2FrameIntake.FrameHeaderPrefix + payload.Length];
+        Assert.IsTrue(await intake.ReadFramedPayloadAsync(dest, payload.Length, CancellationToken.None));
+        Assert.AreEqual(0, dest[0]);
+        Assert.AreEqual(0x82, dest[9]);
+        Assert.AreEqual(0x87, dest[10]);
+
+        Http2UnchangedHeaderFrame.Stamp(dest, payload.Length, Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream, 7);
+        Assert.AreEqual(2, (dest[0] << 16) | (dest[1] << 8) | dest[2]);
+        Assert.AreEqual((byte)Http2FrameType.Headers, dest[3]);
+        Assert.AreEqual((byte)(Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), dest[4]);
+        Assert.AreEqual(7, dest[8]);
+        Assert.AreEqual(0x82, dest[9]);
+    }
+
+    [TestMethod]
+    public async Task TryEnqueueUnchangedHeaderFrame_WritesTheStampedBuffer()
+    {
+        await using var capture = new CaptureStream();
+        await using var writer = new Http2FrameWriter(capture);
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts);
+        state.ClientFrameWriter = writer;
+        var framed = ArrayPool<byte>.Shared.Rent(11);
+        framed[9] = 0x82;
+        framed[10] = 0x87;
+        using var gate = new SemaphoreSlim(1, 1);
+        Assert.IsTrue(Http2Helper.TryEnqueueUnchangedHeaderFrame(
+            state, false, 1, framed, 2, Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream, gate, Stream.Null));
+        var written = await capture.WaitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(11, written.Count);
+        Assert.AreEqual((byte)Http2FrameType.Headers, written.Array![written.Offset + 3]);
+        Assert.AreEqual(0x82, written.Array[written.Offset + 9]);
+        Assert.AreEqual(0x87, written.Array[written.Offset + 10]);
+    }
+
+    private sealed class HoldWriteStream : Stream
+    {
+        private readonly TaskCompletionSource hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(hold.Task.WaitAsync(cancellationToken));
+    }
+
     private sealed class OneByteStream : Stream
     {
         private readonly byte[] data;

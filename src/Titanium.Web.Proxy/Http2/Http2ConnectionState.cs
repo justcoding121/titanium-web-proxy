@@ -23,7 +23,7 @@ namespace Titanium.Web.Proxy.Http2;
 internal sealed class Http2ConnectionState
 {
     public Http2ConnectionState(long connectionId, CancellationTokenSource cancellationTokenSource,
-        int maxPooledStreamStates = 256, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0)
+        int maxPooledStreamStates = 64, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0)
     {
         ConnectionId = connectionId;
         CancellationTokenSource = cancellationTokenSource;
@@ -497,4 +497,45 @@ internal sealed class Http2ConnectionState
 
     /// <summary>Returns a stream state shell to the connection pool after finalization.</summary>
     public void ReturnStreamState(Http2StreamState state) => StreamStatePool.Return(state);
+
+    private ConcurrentDictionary<int, Http2StreamState>? bodilessInFlight;
+    private int bodilessActive;
+
+    /// <summary>Bodiless H2→H1 streams that skipped the stream dictionary and both flow maps.</summary>
+    internal int BodilessActive => Volatile.Read(ref bodilessActive);
+
+    /// <summary>
+    ///     Tracks a bodiless stream for RST and completion without inserting it into <see cref="Streams"/>
+    ///     or either send-flow map. Returns false when the id is already tracked.
+    /// </summary>
+    internal bool TrackBodiless(Http2StreamState state)
+    {
+        var map = bodilessInFlight;
+        if (map == null)
+        {
+            var created = new ConcurrentDictionary<int, Http2StreamState>();
+            map = Interlocked.CompareExchange(ref bodilessInFlight, created, null) ?? created;
+        }
+
+        if (!map.TryAdd(state.StreamId, state))
+            return false;
+
+        Interlocked.Increment(ref bodilessActive);
+        return true;
+    }
+
+    internal bool TryRemoveBodiless(int streamId, out Http2StreamState? state)
+    {
+        var map = bodilessInFlight;
+        if (map == null || !map.TryRemove(streamId, out state!))
+        {
+            state = null;
+            return false;
+        }
+
+        Interlocked.Decrement(ref bodilessActive);
+        return true;
+    }
+
+    internal void ReleaseBodiless(int streamId) => TryRemoveBodiless(streamId, out _);
 }

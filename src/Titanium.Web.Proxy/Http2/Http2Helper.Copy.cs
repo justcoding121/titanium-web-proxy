@@ -40,7 +40,7 @@ namespace Titanium.Web.Proxy.Http2
             "te"
         };
 
-        private static async Task CopyHttp2FrameAsync(Stream input, Stream output, // NOSONAR S3776, CA1068 -- Protocol flow and established token position are retained.
+        internal static async Task CopyHttp2FrameAsync(Stream input, Stream output, // NOSONAR S3776, CA1068 -- Protocol flow and established token position are retained.
             Http2ConnectionState connectionState,
             Func<SessionEventArgs> sessionFactory,
             Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequestResponse,
@@ -527,6 +527,9 @@ namespace Titanium.Web.Proxy.Http2
 
             while (true)
             {
+                byte[]? directHeader = null;
+                try
+                {
                 if (!await intake.ReadExactAsync(frameHeaderBuffer, 0, 9, cancellationToken))
                 {
                     await TrySendGracefulGoAwayAsync();
@@ -1020,7 +1023,22 @@ namespace Titanium.Web.Proxy.Http2
                         streamId = peerStreamId;
                 }
 
-                if (length > 0 && !await intake.ReadExactAsync(buffer, 0, length, cancellationToken))
+                var unchangedHeaders = originReceiveLeg == null
+                    && Http2UnchangedHeaderFrame.IsEligible(type, flags, length, remoteSettings.MaxFrameSize,
+                        compressedRelaySchemeOverride.Length > 0, pendingHeaderBlock != null);
+                if (unchangedHeaders)
+                {
+                    var rented = ArrayPool<byte>.Shared.Rent(Http2FrameIntake.FrameHeaderPrefix + length);
+                    if (!await intake.ReadFramedPayloadAsync(rented, length, cancellationToken))
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                        await TrySendGracefulGoAwayAsync();
+                        return;
+                    }
+
+                    directHeader = rented;
+                }
+                else if (length > 0 && !await intake.ReadExactAsync(buffer, 0, length, cancellationToken))
                 {
                     await TrySendGracefulGoAwayAsync();
                     return;
@@ -1160,6 +1178,14 @@ namespace Titanium.Web.Proxy.Http2
                             connectionState.Http2RelayValidationSampleStride)
                         && (existingStreamState == null || existingStreamState.IsCompressedRelay);
 
+                    if (directHeader != null && !compressedRelayHeaders)
+                    {
+                        if (length > 0)
+                            Buffer.BlockCopy(directHeader, Http2FrameIntake.FrameHeaderPrefix, buffer, 0, length);
+                        ArrayPool<byte>.Shared.Return(directHeader);
+                        directHeader = null;
+                    }
+
                     if (compressedRelayHeaders)
                     {
                         if (existingStreamState == null)
@@ -1253,13 +1279,37 @@ namespace Titanium.Web.Proxy.Http2
 
                         if (endHeaders)
                         {
-                            var fragment = new byte[fragmentLength];
-                            Buffer.BlockCopy(buffer, offset, fragment, 0, fragmentLength);
-                            var relayTask = RelayCompressedHeaderBlockAsync(
+                            Task relayTask;
+                            if (directHeader != null
+                                && TryEnqueueUnchangedHeaderFrame(connectionState, isClient, streamId, directHeader,
+                                    fragmentLength, flags, outputWriteLock, output))
+                            {
+                                directHeader = null;
+                                relayTask = Task.CompletedTask;
+                            }
+                            else
+                            {
+                                byte[] fragment;
+                                if (directHeader != null)
+                                {
+                                    fragment = new byte[fragmentLength];
+                                    if (fragmentLength > 0)
+                                        directHeader.AsSpan(Http2FrameIntake.FrameHeaderPrefix, fragmentLength).CopyTo(fragment);
+                                    ArrayPool<byte>.Shared.Return(directHeader);
+                                    directHeader = null;
+                                }
+                                else
+                                {
+                                    fragment = new byte[fragmentLength];
+                                    Buffer.BlockCopy(buffer, offset, fragment, 0, fragmentLength);
+                                }
+
+                                relayTask = RelayCompressedHeaderBlockAsync(
                             connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
             compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
             maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
                             streamId, fragment, endStreamFlag);
+                            }
                             // Warm assign / verbatim enqueue completes inline. Cold origin open must
                             // not HOL this frame reader — DATA awaits PendingOriginAssignments.
                             if (!relayTask.IsCompletedSuccessfully)
@@ -2908,6 +2958,26 @@ namespace Titanium.Web.Proxy.Http2
                             }
                         }
                     }
+                    else if (isClient && H2H1SessionlessFastPath.CancelBodiless(connectionState, streamId, out _))
+                    {
+                        if (resourceLimits.MaxPeerInitiatedIncompleteStreamResets.HasValue &&
+                            !connectionState.ClientResetBudgetExceeded)
+                        {
+                            var resetCount = Interlocked.Increment(ref connectionState.ClientIncompleteStreamResetCount);
+                            if (resetCount > resourceLimits.MaxPeerInitiatedIncompleteStreamResets.Value)
+                            {
+                                ProxyMetrics.PolicyBreach(PolicyFamily.Http2AbuseBudget, PolicyMode.Enforce);
+                                connectionState.ClientResetBudgetExceeded = true;
+                                connectionState.ClientResetBudgetLastStreamId = connectionState.LastClientStreamId;
+                                ReportException(logger, new ProxyHttpException(
+                                    "HTTP/2 abuse budget exceeded: too many client-initiated resets of " +
+                                    "incomplete streams (possible Rapid Reset / CVE-2023-44487).", null, null));
+                                await lockedOwnLegWrite(() => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
+                                    connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm,
+                                    input));
+                            }
+                        }
+                    }
 
                     // NO_ERROR (0) from the origin is a normal post-response cleanup; CANCEL is the usual
                     // client abort. REFUSED_STREAM is also expected under origin load-shedding / GOAWAY
@@ -3516,6 +3586,12 @@ namespace Titanium.Web.Proxy.Http2
                 if (cancellationToken.IsCancellationRequested)
                 {
                     return;
+                }
+                }
+                finally
+                {
+                    if (directHeader != null)
+                        ArrayPool<byte>.Shared.Return(directHeader);
                 }
 
             }

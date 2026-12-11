@@ -205,6 +205,36 @@ internal sealed class Http2FlowController
     ///     when the peer window already has room. Does not register unknown streams: a DATA path
     ///     that races <see cref="RemoveStream"/> must not leak a window entry or consume connection credit.
     /// </summary>
+    /// <summary>Streams currently registered on this send window. Tests use this to see a bodiless skip.</summary>
+    internal int TrackedStreamCount
+    {
+        get
+        {
+            lock (gate)
+                return streamWindows.Count;
+        }
+    }
+
+    /// <summary>
+    ///     Reserves connection-window credit for a response that fits the peer's initial stream window
+    ///     without inserting a per-stream entry. Returns false when the body is larger than that window
+    ///     or the connection window is short; the caller then registers the stream and reserves normally.
+    /// </summary>
+    internal bool TryReserveEphemeral(int bytes)
+    {
+        if (bytes <= 0)
+            return true;
+
+        lock (gate)
+        {
+            if (bytes > initialStreamWindow || connectionWindow < bytes)
+                return false;
+
+            connectionWindow -= bytes;
+            return true;
+        }
+    }
+
     public bool TryReserve(int streamId, int bytes)
     {
         if (bytes <= 0) return true;
