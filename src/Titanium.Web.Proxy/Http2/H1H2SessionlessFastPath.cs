@@ -228,7 +228,7 @@ internal static class H1H2SessionlessFastPath
         }
     }
 
-    private readonly struct Target
+    internal readonly struct Target
     {
         public string Host { get; init; }
         public int Port { get; init; }
@@ -242,7 +242,7 @@ internal static class H1H2SessionlessFastPath
         public IReadOnlyList<TransformConfig>? Transforms { get; init; }
     }
 
-    private static bool TrySelect(
+    internal static bool TrySelect(
         ProxyServer server,
         ProxyEndPoint endPoint,
         string remoteHostName,
@@ -311,13 +311,13 @@ internal static class H1H2SessionlessFastPath
     internal static bool ListenerOriginHttps(ProxyEndPoint endPoint) =>
         endPoint is not TransparentBaseProxyEndPoint { ForwardCleartext: true };
 
-    private static Request BuildRequest(
+    internal static Request BuildRequest(
         ReadOnlySpan<byte> message,
         H1FlatRequestHead head,
         int bodyLength,
         Target target,
         ProxyServer server,
-        HttpClientStream client,
+        HttpClientStream? client,
         ProxyEndPoint endPoint,
         out HeaderWirePatch responsePatch)
     {
@@ -775,8 +775,14 @@ internal static class H1H2SessionlessFastPath
             null));
     }
 
-    private static IPAddress? TryClientAddress(HttpClientStream client)
+    private static IPAddress? TryClientAddress(HttpClientStream? client)
     {
+        if (client == null)
+        {
+            IPAddress? absent = null;
+            return absent;
+        }
+
         try
         {
             return (client.Connection.RemoteEndPoint as IPEndPoint)?.Address;

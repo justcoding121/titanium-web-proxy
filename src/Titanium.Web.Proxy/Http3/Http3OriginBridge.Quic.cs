@@ -1123,7 +1123,7 @@ internal static partial class Http3OriginBridge
     ///     Warm keep-alive still pools origin sockets. Does not allocate <see cref="HttpWebClient"/> —
     ///     the socket is already leased; only a <see cref="Response"/> is needed for QPACK.
     /// </summary>
-    private static ReadOnlyMemory<byte> AdjustFirstResponseHeaders(H3H2FastForward fwd, ReadOnlyMemory<byte> headers)
+    internal static ReadOnlyMemory<byte> AdjustFirstResponseHeaders(H3H2FastForward fwd, ReadOnlyMemory<byte> headers)
     {
         if (fwd.ResponsePatch.IsEmpty && !fwd.CaptureOriginStatus)
             return headers;
