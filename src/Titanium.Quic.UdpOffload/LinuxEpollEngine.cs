@@ -774,37 +774,11 @@ internal static partial class LinuxEpollEngine
             }
         }
 
-        private bool EnterIo()
-        {
-            if (Interlocked.Increment(ref _inFlight) == 1)
-            {
-                _idle.Reset();
-            }
+        private bool EnterIo() => IoFlight.Enter(ref _disposed, ref _inFlight, _idle);
 
-            if (Volatile.Read(ref _disposed) == 0)
-            {
-                return true;
-            }
+        private void ExitIo() => IoFlight.Exit(ref _disposed, ref _inFlight, _idle);
 
-            ExitIo();
-            return false;
-        }
-
-        private void ExitIo()
-        {
-            if (Interlocked.Decrement(ref _inFlight) == 0)
-            {
-                _idle.Set();
-            }
-        }
-
-        private void WaitIdle()
-        {
-            while (Volatile.Read(ref _inFlight) != 0)
-            {
-                _idle.Wait(50);
-            }
-        }
+        private void WaitIdle() => IoFlight.Drain(ref _inFlight, _idle);
 
         private static int Remaining(long deadline)
         {
@@ -1076,6 +1050,12 @@ internal static partial class LinuxEpollEngine
         /// </summary>
         internal bool TryRearm(Registration registration)
         {
+            // Already watched: the steady-state read must not take the table lock.
+            if (IoFlight.IsAlreadyArmed(Volatile.Read(ref registration.WatchFlag)))
+            {
+                return false;
+            }
+
             lock (_tableGate)
             {
                 if (registration.IsDisposed
@@ -1276,6 +1256,58 @@ internal static partial class LinuxEpollEngine
         {
             long value = 1;
             LinuxEpollNative.Write(_wake, (byte*)&value, 8);
+        }
+    }
+
+    /// <summary>
+    /// In-flight count for dispose. The idle event is touched only while a dispose drains the count.
+    /// </summary>
+    internal static class IoFlight
+    {
+        internal static bool IsAlreadyArmed(int watchFlag) => watchFlag == 1;
+
+        internal static bool Enter(ref int disposed, ref int inFlight, ManualResetEventSlim idle)
+        {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref inFlight);
+            return Keep(ref disposed, ref inFlight, idle);
+        }
+
+        internal static bool Keep(ref int disposed, ref int inFlight, ManualResetEventSlim? idle)
+        {
+            if (Volatile.Read(ref disposed) == 0)
+            {
+                return true;
+            }
+
+            Exit(ref disposed, ref inFlight, idle);
+            return false;
+        }
+
+        internal static void Exit(ref int disposed, ref int inFlight, ManualResetEventSlim? idle)
+        {
+            if (Interlocked.Decrement(ref inFlight) == 0 && Volatile.Read(ref disposed) != 0)
+            {
+                idle?.Set();
+            }
+        }
+
+        internal static void Drain(ref int inFlight, ManualResetEventSlim idle)
+        {
+            while (true)
+            {
+                idle.Reset();
+                if (Volatile.Read(ref inFlight) == 0)
+                {
+                    break;
+                }
+
+                idle.Wait(50);
+            }
         }
     }
 }
