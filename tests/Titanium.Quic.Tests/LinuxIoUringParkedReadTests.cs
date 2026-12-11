@@ -96,6 +96,64 @@ public sealed class LinuxIoUringParkedReadTests
     }
 
     [TestMethod]
+    public void InlineContinuationStopsAtDepthTwo()
+    {
+        var first = new LinuxIoUringEngine.ParkedRead();
+        var second = new LinuxIoUringEngine.ParkedRead();
+        var third = new LinuxIoUringEngine.ParkedRead();
+        Assert.IsTrue(first.TryBegin(out short firstToken));
+        Assert.IsTrue(second.TryBegin(out short secondToken));
+        Assert.IsTrue(third.TryBegin(out short thirdToken));
+        var thirdRan = new int[1];
+        third.OnCompleted(
+            static state => Interlocked.Exchange(ref ((int[])state!)[0], 1),
+            thirdRan,
+            thirdToken,
+            ValueTaskSourceOnCompletedFlags.None);
+        second.OnCompleted(
+            static state => ((LinuxIoUringEngine.ParkedRead)state!).TrySucceed(2),
+            third,
+            secondToken,
+            ValueTaskSourceOnCompletedFlags.None);
+        first.OnCompleted(
+            static state => ((LinuxIoUringEngine.ParkedRead)state!).TrySucceed(1),
+            second,
+            firstToken,
+            ValueTaskSourceOnCompletedFlags.None);
+        Assert.IsTrue(first.TrySucceed(7));
+        Assert.AreEqual(0, Volatile.Read(ref thirdRan[0]));
+        Assert.AreEqual(7, first.GetResult(firstToken));
+        Assert.AreEqual(1, second.GetResult(secondToken));
+        var saw = SpinWait.SpinUntil(() => Volatile.Read(ref thirdRan[0]) == 1, TimeSpan.FromSeconds(2));
+        Assert.IsTrue(saw);
+        Assert.AreEqual(2, third.GetResult(thirdToken));
+    }
+
+    [TestMethod]
+    public async Task WriteProbeSkipsTheLockWhenNothingIsQueued()
+    {
+        using var registration = OpenRegistration(out LinuxIoUringEngine.Shard shard);
+        try
+        {
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            ValueTask full = registration.WriteAsync(new byte[] { 1, 2, 3 }, CancellationToken.None);
+            Assert.IsTrue(full.IsCompletedSuccessfully);
+
+            registration.SendProbeForTests = static _ => 1;
+            ValueTask queued = registration.WriteAsync(new byte[] { 4, 5, 6, 7 }, CancellationToken.None);
+            Assert.IsFalse(queued.IsCompletedSuccessfully);
+            registration.Dispose();
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await queued);
+            ValueTask closed = registration.WriteAsync(new byte[] { 9 }, CancellationToken.None);
+            Assert.IsTrue(closed.IsFaulted);
+        }
+        finally
+        {
+            shard.Dispose();
+        }
+    }
+
+    [TestMethod]
     [Timeout(15000)]
     public async Task RegistrationParkReusesCancelEofErrorAndDispose()
     {

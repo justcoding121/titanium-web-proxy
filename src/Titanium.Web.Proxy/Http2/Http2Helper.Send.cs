@@ -14,6 +14,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2.Hpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Encoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
 
 namespace Titanium.Web.Proxy.Http2
@@ -792,6 +793,33 @@ namespace Titanium.Web.Proxy.Http2
         ///     nested <c>settings.Sync</c>, which would otherwise nest a second lock and the encode inside
         ///     the writeLock and convoy multiplexed streams.
         /// </summary>
+        internal static void EnqueueDirectRequest(Http2Settings settings, Http2FrameHeader frameHeader,
+            byte[] frameHeaderBuffer, int streamId, bool endStream, Http2FrameWriter writer,
+            ReadOnlyMemory<byte> message, in H1FlatRequestHead head, bool https, ReadOnlyMemory<byte> authority)
+        {
+            var encoder = settings.Encoder;
+            if (encoder == null)
+            {
+                encoder = new Encoder(RfcDefaultHeaderTableSize);
+                settings.Encoder = encoder;
+            }
+
+            var ms = settings.GetEncodeStream();
+            var encodeWriter = settings.GetEncodeWriter();
+            var minSize = settings.MinHeaderTableSizeSinceLastEncode;
+            var curSize = settings.HeaderTableSize;
+            if (encoder.MaxHeaderTableSize != minSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, minSize);
+            if (encoder.MaxHeaderTableSize != curSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, curSize);
+            settings.NotifyHeaderBlockEncoded();
+            H1H2DirectWire.EncodeRequest(encoder, encodeWriter, message, head, https, authority);
+            encodeWriter.Flush();
+            var framed = RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, Http2FrameType.Headers,
+                endStream, false, GetMemoryStreamMemory(ms), settings.MaxFrameSize);
+            writer.EnqueueRented(framed.Array!, framed.Count);
+        }
+
         internal static void EnqueueHeader(Http2Settings settings, Http2FrameHeader frameHeader, // NOSONAR S107 -- Frame-writing state is kept explicit for this low-level helper.
             byte[] frameHeaderBuffer, RequestResponseBase rr, bool endStream, Http2FrameWriter writer,
             bool pushPromise = false, bool encoderAlreadyExclusive = false)

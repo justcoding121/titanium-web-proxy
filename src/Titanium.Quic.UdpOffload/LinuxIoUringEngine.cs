@@ -767,6 +767,16 @@ internal static class LinuxIoUringEngine
 
         private readonly List<Ticket> _writes = new();
 
+        private int _sendQueued;
+
+        private bool _readerStaged;
+
+        private int _readerStagedResult;
+
+        internal delegate int SendProbeDelegate(ReadOnlySpan<byte> buffer);
+
+        internal SendProbeDelegate? SendProbeForTests;
+
         private readonly int _slot;
 
         private readonly int _descriptor;
@@ -897,6 +907,7 @@ internal static class LinuxIoUringEngine
 
             // Dispose waits for an in-flight callback. CancelRead takes _gate, so disposing here deadlocks the reactor.
             detached.Dispose();
+            PublishStagedReader();
         }
 
         public int Read(Memory<byte> buffer, CancellationToken cancellationToken)
@@ -1035,16 +1046,16 @@ internal static class LinuxIoUringEngine
                 return ValueTask.FromCanceled(cancellationToken);
             }
 
-            // One writer. An accepted send stays off the ring. EAGAIN is posted as a send.
+            // One writer. A full send with nothing queued skips the registration lock.
             lock (_sendGate)
             {
-                if (SendBusy(out bool closed))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
-                    if (closed)
-                    {
-                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
-                    }
+                    return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
+                }
 
+                if (Volatile.Read(ref _sendQueued) != 0)
+                {
                     return QueueWrite(buffer, cancellationToken);
                 }
 
@@ -1082,13 +1093,13 @@ internal static class LinuxIoUringEngine
 
             lock (_sendGate)
             {
-                if (SendBusy(out bool closed))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
-                    if (closed)
-                    {
-                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
-                    }
+                    return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
+                }
 
+                if (Volatile.Read(ref _sendQueued) != 0)
+                {
                     return QueueWrite(buffer.ToArray(), cancellationToken);
                 }
 
@@ -1112,18 +1123,22 @@ internal static class LinuxIoUringEngine
             }
         }
 
-        private bool SendBusy(out bool closed)
-        {
-            lock (_gate)
-            {
-                closed = _disposed != 0;
-                return closed || _writes.Count != 0;
-            }
-        }
-
         private int DirectSend(ReadOnlySpan<byte> buffer, out Exception? error)
         {
             error = null;
+            if (SendProbeForTests != null)
+            {
+                try
+                {
+                    return SendProbeForTests(buffer);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                    return 0;
+                }
+            }
+
             int sent = 0;
             fixed (byte* pointer = &MemoryMarshal.GetReference(buffer))
             {
@@ -1193,6 +1208,7 @@ internal static class LinuxIoUringEngine
                 }
 
                 _writes.Add(ticket);
+                Volatile.Write(ref _sendQueued, _sendQueued + 1);
             }
 
             if (cancellationToken.CanBeCanceled)
@@ -1215,9 +1231,10 @@ internal static class LinuxIoUringEngine
                 {
                     _disposed = 1;
                     _error = error;
-                    CompleteReader(-1);
+                    StageReader(-1);
                     pending = _writes.ToArray();
                     _writes.Clear();
+                    Volatile.Write(ref _sendQueued, 0);
                     ReleaseHeld();
                 }
                 finally
@@ -1229,6 +1246,7 @@ internal static class LinuxIoUringEngine
 
             detached.Dispose();
             sticky.Dispose();
+            PublishStagedReader();
             foreach (Ticket ticket in pending)
             {
                 ticket.Abandon(error);
@@ -1262,9 +1280,10 @@ internal static class LinuxIoUringEngine
                             _recvArmed = 0;
                         }
 
-                        CompleteReader(-1);
+                        StageReader(-1);
                         pending = _writes.ToArray();
                         _writes.Clear();
+                        Volatile.Write(ref _sendQueued, 0);
                         ReleaseHeld();
                     }
                 }
@@ -1277,6 +1296,7 @@ internal static class LinuxIoUringEngine
 
             detached.Dispose();
             sticky.Dispose();
+            PublishStagedReader();
             if (already)
             {
                 return;
@@ -1301,7 +1321,10 @@ internal static class LinuxIoUringEngine
         {
             lock (_gate)
             {
-                _writes.Remove(ticket);
+                if (_writes.Remove(ticket))
+                {
+                    Volatile.Write(ref _sendQueued, Math.Max(0, _sendQueued - 1));
+                }
             }
         }
 
@@ -1421,11 +1444,13 @@ internal static class LinuxIoUringEngine
         {
             lock (_gate)
             {
-                CompleteReader(count);
+                StageReader(count);
             }
+
+            PublishStagedReader();
         }
 
-        private void CompleteReader(int result)
+        private void StageReader(int result)
         {
             if (!_reads.IsPending)
             {
@@ -1434,7 +1459,19 @@ internal static class LinuxIoUringEngine
 
             _readerBuffer = default;
             _readerCancel = default;
+            _readerStagedResult = result;
+            _readerStaged = true;
+        }
 
+        private void PublishStagedReader()
+        {
+            if (!_readerStaged)
+            {
+                return;
+            }
+
+            int result = _readerStagedResult;
+            _readerStaged = false;
             if (result < 0)
             {
                 _reads.TryFail(_error ?? new IOException("The receive failed."));
@@ -1444,6 +1481,8 @@ internal static class LinuxIoUringEngine
                 _reads.TrySucceed(result);
             }
         }
+
+        private void CompleteReader(int result) => StageReader(result);
 
         private CancellationTokenRegistration TakeDetachedReaderCancel()
         {
@@ -1461,21 +1500,25 @@ internal static class LinuxIoUringEngine
         private void CancelRead()
         {
             CancellationTokenRegistration cancel;
+            bool fail;
             lock (_gate)
             {
                 cancel = _stickyReg;
-                bool fail = _reads.IsPending && _readerCancel.Token.CanBeCanceled;
+                fail = _reads.IsPending && _readerCancel.Token.CanBeCanceled;
                 _readerCancel = default;
                 _stickyReg = default;
                 _stickyToken = default;
                 if (fail)
                 {
                     _readerBuffer = default;
-                    _reads.TryFail(new OperationCanceledException());
                 }
             }
 
             cancel.Dispose();
+            if (fail)
+            {
+                _reads.TryFail(new OperationCanceledException());
+            }
         }
 
         private CancellationTokenRegistration TakeSticky()
@@ -1668,7 +1711,7 @@ internal static class LinuxIoUringEngine
             }
 
             _core.Reset();
-            _core.RunContinuationsAsynchronously = true;
+            _core.RunContinuationsAsynchronously = InlineDepth >= 2;
             Volatile.Write(ref _gate, 0);
             version = _core.Version;
             return true;
@@ -1698,6 +1741,9 @@ internal static class LinuxIoUringEngine
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _core.OnCompleted(continuation, state, token, flags);
 
+        [ThreadStatic]
+        private static int InlineDepth;
+
         private bool Finish(int value, Exception? error)
         {
             if (Volatile.Read(ref _state) != 1 || Interlocked.Exchange(ref _gate, 1) != 0)
@@ -1705,13 +1751,27 @@ internal static class LinuxIoUringEngine
                 return false;
             }
 
-            if (error != null)
+            int previous = InlineDepth;
+            _core.RunContinuationsAsynchronously = previous >= 2;
+            if (previous < 2)
             {
-                _core.SetException(error);
+                InlineDepth = previous + 1;
             }
-            else
+
+            try
             {
-                _core.SetResult(value);
+                if (error != null)
+                {
+                    _core.SetException(error);
+                }
+                else
+                {
+                    _core.SetResult(value);
+                }
+            }
+            finally
+            {
+                InlineDepth = previous;
             }
 
             return true;

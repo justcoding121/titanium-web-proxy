@@ -498,7 +498,8 @@ internal sealed class Http2ConnectionState
     /// <summary>Returns a stream state shell to the connection pool after finalization.</summary>
     public void ReturnStreamState(Http2StreamState state) => StreamStatePool.Return(state);
 
-    private ConcurrentDictionary<int, Http2StreamState>? bodilessInFlight;
+    private readonly Lock bodilessGate = new();
+    private (int Id, Http2StreamState? State)[] bodilessSlots = new (int, Http2StreamState?)[32];
     private int bodilessActive;
 
     /// <summary>Bodiless H2→H1 streams that skipped the stream dictionary and both flow maps.</summary>
@@ -507,35 +508,102 @@ internal sealed class Http2ConnectionState
     /// <summary>
     ///     Tracks a bodiless stream for RST and completion without inserting it into <see cref="Streams"/>
     ///     or either send-flow map. Returns false when the id is already tracked.
+    ///     The slot array grows only when every slot is live, and a removal clears the reference.
     /// </summary>
     internal bool TrackBodiless(Http2StreamState state)
     {
-        var map = bodilessInFlight;
-        if (map == null)
+        lock (bodilessGate)
         {
-            var created = new ConcurrentDictionary<int, Http2StreamState>();
-            map = Interlocked.CompareExchange(ref bodilessInFlight, created, null) ?? created;
+            var slots = bodilessSlots;
+            var id = state.StreamId;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State != null && slots[i].Id == id)
+                    return false;
+            }
+
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null)
+                {
+                    slots[i] = (id, state);
+                    bodilessActive++;
+                    return true;
+                }
+            }
+
+            var grown = new (int Id, Http2StreamState? State)[slots.Length * 2];
+            Array.Copy(slots, grown, slots.Length);
+            grown[slots.Length] = (id, state);
+            bodilessSlots = grown;
+            bodilessActive++;
+            return true;
         }
-
-        if (!map.TryAdd(state.StreamId, state))
-            return false;
-
-        Interlocked.Increment(ref bodilessActive);
-        return true;
     }
 
     internal bool TryRemoveBodiless(int streamId, out Http2StreamState? state)
     {
-        var map = bodilessInFlight;
-        if (map == null || !map.TryRemove(streamId, out state!))
+        lock (bodilessGate)
         {
-            state = null;
-            return false;
+            var slots = bodilessSlots;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null || slots[i].Id != streamId)
+                    continue;
+                state = slots[i].State;
+                slots[i] = default;
+                bodilessActive--;
+                return true;
+            }
         }
 
-        Interlocked.Decrement(ref bodilessActive);
-        return true;
+        state = null;
+        return false;
     }
 
     internal void ReleaseBodiless(int streamId) => TryRemoveBodiless(streamId, out _);
+
+    /// <summary>
+    ///     Cancels every bodiless stream and drops the slot references. Connection teardown calls this
+    ///     so a reset shell is not retained after the socket is gone. Each stream's round-trip still
+    ///     returns its shell to the pool.
+    /// </summary>
+    internal int CancelAllBodiless()
+    {
+        Http2StreamState[] taken;
+        lock (bodilessGate)
+        {
+            if (bodilessActive == 0)
+                return 0;
+            taken = new Http2StreamState[bodilessActive];
+            var write = 0;
+            var slots = bodilessSlots;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null)
+                    continue;
+                taken[write++] = slots[i].State!;
+                slots[i] = default;
+            }
+
+            bodilessActive = 0;
+        }
+
+        for (var i = 0; i < taken.Length; i++)
+        {
+            var state = taken[i];
+            state.IsReset = true;
+            state.CompleteAndDrainRequestBodyChannel();
+            try
+            {
+                state.Cancellation.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The shell was already returned to the pool.
+            }
+        }
+
+        return taken.Length;
+    }
 }

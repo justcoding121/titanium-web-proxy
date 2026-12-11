@@ -160,6 +160,12 @@ internal static partial class H1FlatWireRelay
         {
             while (true)
             {
+                if (client.UnreadCount == 0 && BlockedByServerPolicy(server, endPoint, null))
+                {
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
                 var request = await ReadRequestAsync(client, cancellationToken).ConfigureAwait(false);
                 if (request.Closed)
                     return H1FlatLoopResult.Closed;
@@ -192,6 +198,14 @@ internal static partial class H1FlatWireRelay
                 request.PrefixLength = buffered.PrefixLength;
                 request.Tail = buffered.Tail;
                 request.TailLength = buffered.TailLength;
+                if (BlockedByServerPolicy(server, endPoint, null))
+                {
+                    if (request.Tail != null)
+                        ArrayPool<byte>.Shared.Return(request.Tail);
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
                 try
                 {
                     var exchanged = await ExchangeOnceAsync(
@@ -489,10 +503,18 @@ internal static partial class H1FlatWireRelay
         var poolKey = lane.PoolKey;
         var poolCache = new LanePool();
         TcpServerConnection? origin = null;
+        TcpServerConnection? stickyOrigin = null;
+        var idleTimeout = server.ConnectionTimeOutSeconds;
         try
         {
             while (true)
             {
+                if (client.UnreadCount == 0 && BlockedByServerPolicy(server, endPoint, null))
+                {
+                    NoteHandoff();
+                    return H1FlatLoopResult.Handoff;
+                }
+
                 if (client.UnreadCount == 0)
                 {
                     if (client.HasPendingHeaders)
@@ -560,10 +582,24 @@ internal static partial class H1FlatWireRelay
                         tailLength = buffered.TailLength;
                     }
 
+                    if (BlockedByServerPolicy(server, endPoint, null))
+                    {
+                        if (tail != null)
+                            ArrayPool<byte>.Shared.Return(tail);
+                        NoteHandoff();
+                        return H1FlatLoopResult.Handoff;
+                    }
+
                     var hop = lane.Destination;
                     Http.HeaderWirePatch requestPatch = default;
                     Http.HeaderWirePatch responsePatch = default;
                     var accessStarted = server.LiteAccessLogSink == null ? 0L : Stopwatch.GetTimestamp();
+                    if (stickyOrigin != null)
+                    {
+                        origin = stickyOrigin;
+                        stickyOrigin = null;
+                    }
+
                     if (lane.Dynamic && !TryBindDynamic(
                             server, endPoint, client, ref lane, ref hop, ref origin, ref poolKey, head, clientCache,
                             out requestPatch, out responsePatch))
@@ -573,8 +609,14 @@ internal static partial class H1FlatWireRelay
                         return H1FlatLoopResult.Closed;
                     }
 
-                    var fromPool = false;
-                    if (!TryRentLane(server, poolKey, poolCache, out origin))
+                    if (origin != null && !StickyReusable(origin, idleTimeout))
+                    {
+                        _ = server.TcpConnectionFactory.Release(origin, true);
+                        origin = null;
+                    }
+
+                    var fromPool = origin != null;
+                    if (origin == null && !TryRentLane(server, poolKey, poolCache, out origin))
                     {
                         origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
                             .ConfigureAwait(false);
@@ -677,9 +719,17 @@ internal static partial class H1FlatWireRelay
                         origin.Stream.ConsumeUnread(responseLength);
                         var canPool = !response.CloseAfter && origin.Stream.UnreadCount == 0 && !origin.Stream.IsClosed;
                         var returned = origin;
-                        _ = server.TcpConnectionFactory.Release(returned, !canPool);
-                        poolCache.Remember(returned);
                         origin = null;
+                        if (canPool && !head.CloseAfter && !client.IsWriteClosed && StickyReusable(returned, idleTimeout))
+                        {
+                            returned.MarkPoolAccess();
+                            stickyOrigin = returned;
+                        }
+                        else
+                        {
+                            _ = server.TcpConnectionFactory.Release(returned, !canPool);
+                            poolCache.Remember(returned);
+                        }
                         NoteFlatExchange(server, response.StatusCode, nameof(Abstractions.Diagnostics.ForwarderError.None),
                             accessStarted, prefix + tailLength, responseLength, client, head, hop, clientCache.ClientIp);
                         if (response.CloseAfter)
@@ -724,6 +774,8 @@ internal static partial class H1FlatWireRelay
         finally
         {
             ArrayPool<byte>.Shared.Return(scratch);
+            if (stickyOrigin != null)
+                _ = server.TcpConnectionFactory.Release(stickyOrigin, !StickyReusable(stickyOrigin, idleTimeout));
             if (origin != null)
                 _ = server.TcpConnectionFactory.Release(origin, true);
         }
@@ -805,6 +857,19 @@ internal static partial class H1FlatWireRelay
             bucket = null;
             return false;
         }
+    }
+
+    /// <summary>
+    ///     A sticky keep-alive socket can be reused when it is still open and younger than the idle timeout.
+    /// </summary>
+    internal static bool StickyReusable(TcpServerConnection origin, int timeoutSeconds)
+    {
+        if (origin.IsClosed || origin.Stream.IsClosed || origin.Stream.IsWriteClosed)
+            return false;
+        if (timeoutSeconds <= 0)
+            return true;
+        var age = Environment.TickCount64 - origin.LastAccessTick64;
+        return age >= 0 && age < timeoutSeconds * 1000L;
     }
 
     /// <summary>
@@ -1891,7 +1956,7 @@ internal static partial class H1FlatWireRelay
         if (origin != null && (!string.Equals(hop.Host, picked.Address, StringComparison.OrdinalIgnoreCase) ||
                                 hop.Port != port || hop.OriginHttps != https))
         {
-            _ = server.TcpConnectionFactory.Release(origin, true);
+            _ = server.TcpConnectionFactory.Release(origin, !StickyReusable(origin, server.ConnectionTimeOutSeconds));
             origin = null;
             poolKey = null;
         }

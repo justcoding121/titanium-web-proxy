@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -78,6 +79,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
     // Client-initiated stream ids are odd (1,3,5,…). Index = streamId >> 1.
     // Volatile slot publishes replace ConcurrentDictionary on the origin ReadLoop / SendAsync path.
     private PendingStream?[] streamTable = new PendingStream?[64];
+    private DirectH1PendingStream?[] directTable = new DirectH1PendingStream?[64];
     private readonly CancellationTokenSource connectionCts = new();
     private readonly TaskCompletionSource<bool> initialSettingsReceived =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -266,6 +268,13 @@ internal sealed partial class Http2OriginConnection : IDisposable
         var next = new PendingStream?[newLen];
         Array.Copy(table, next, table.Length);
         Volatile.Write(ref streamTable, next);
+        var direct = directTable;
+        if ((uint)idx >= (uint)direct.Length)
+        {
+            var grown = new DirectH1PendingStream?[newLen];
+            Array.Copy(direct, grown, direct.Length);
+            Volatile.Write(ref directTable, grown);
+        }
     }
 
     private IEnumerable<PendingStream> EnumerateLiveStreams()
@@ -346,7 +355,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
     ///     body was not buffered), request DATA is streamed; the response body is delivered via
     ///     <see cref="Response.StreamBodyWriter"/> instead of a fully materialized <c>byte[]</c>.
     /// </summary>
-    internal async Task<Http2OriginExchange> SendAsync(Request request, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<Http2OriginExchange> SendAsync(Request request, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Func<int, HeaderCollection, CancellationToken, Task>? on1xx,
         CancellationToken cancellationToken,
         Func<Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask>, CancellationToken, Task>? copyRequestBody =
@@ -1237,6 +1247,34 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
                     case Http2FrameType.Data:
                         {
+                            if (TryGetDirect(streamId, out var directData))
+                            {
+                                var directBody = StripDataFramingSpan(payloadSpan, flags);
+                                intake.Advance(length);
+                                if (!directBody.IsEmpty)
+                                    directData.AppendData(directBody);
+                                if ((flags & Http2FrameFlag.EndStream) != 0)
+                                {
+                                    directData.Complete();
+                                    ReleaseDirect(streamId);
+                                    if (length > 0)
+                                        pendingConnectionReceiveCredit += length;
+                                    pendingStreamReceiveCredit.Remove(streamId);
+                                    if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+                                    {
+                                        await GrantReceiveCreditAsync(0, 0, forceFlush: true, cancellationToken)
+                                            .ConfigureAwait(false);
+                                    }
+                                }
+                                else
+                                {
+                                    await GrantReceiveCreditAsync(streamId, length, forceFlush: false, cancellationToken)
+                                        .ConfigureAwait(false);
+                                }
+
+                                continue;
+                            }
+
                             byte[]? rented = null;
                             var withholdStreamCredit = false;
                             try
@@ -1418,6 +1456,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
                                     FailPending(pendingGoAway, goAwayEx);
                                 }
                             }
+
+                            FailDirectAbove(lastId, errorCode);
                         }
                         else
                         {
@@ -1653,6 +1693,12 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     private void ProcessHeaderBlock(int streamId, ReadOnlySpan<byte> compressed, bool endStream) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
+        if (TryGetDirect(streamId, out var directWire))
+        {
+            DecodeDirectHeaders(streamId, directWire, compressed, endStream);
+            return;
+        }
+
         if (TryGetStream(streamId, out var direct) && direct.QpackCapture != null)
         {
             ProcessDirectQpackBlock(streamId, direct, compressed, endStream);
@@ -1790,6 +1836,9 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     private void FailStream(int streamId, Exception ex)
     {
+        if (TryUnregisterDirect(streamId, out var directWire) && directWire != null)
+            directWire.Fail(ex);
+
         // Use TryRemove so subsequent DATA frames for this stream are ignored in the read loop.
         if (TryUnregisterStream(streamId, out var pending) && pending != null)
             FailPending(pending, ex);
@@ -1837,6 +1886,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
         foreach (var pendingFail in EnumerateLiveStreams())
             FailPending(pendingFail, ex);
+        FailAllDirect(ex);
 
         initialSettingsReceived.TrySetException(ex);
     }
@@ -1899,6 +1949,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
         return new ValueTask(writeLock.WaitAsync(cancellationToken));
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask EnqueueDataWithFlowAsync(int streamId, ReadOnlyMemory<byte> data, bool endStream,
         CancellationToken cancellationToken)
     {
