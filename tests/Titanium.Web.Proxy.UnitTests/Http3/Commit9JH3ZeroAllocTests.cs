@@ -162,41 +162,79 @@ public sealed class Commit9JH3ZeroAllocTests
     public async Task ColdFramesAndAFullRunnerPoolStillFinish()
     {
         Assert.IsTrue(H3FlatRequestRunner.Pooled >= 0);
-        var held = new System.Collections.Generic.List<H3FlatRequestRunner>();
+        using var listener = StartOrigin(out int port, chunked: false);
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
         try
         {
-            while (H3FlatRequestRunner.TryTake(out var runner))
-                held.Add(runner);
-            Assert.IsFalse(H3FlatRequestRunner.TryTake(out _));
+            Assert.IsNull(connection.QpackContext);
+            string warmed = await Exchange(connection, port, "GET", atReadEnd: true, cts.Token);
+            StringAssert.Contains(warmed, "hello-flat");
 
-            using var listener = StartOrigin(out int port, chunked: false);
-            using var proxy = new ProxyServer(false, false, false);
-            var connection = Connection(proxy, port, out var cts);
+            var held = new System.Collections.Generic.List<H3FlatRequestRunner>();
             try
             {
-                Assert.IsNull(connection.QpackContext);
+                while (H3FlatRequestRunner.TryTake(out var runner))
+                    held.Add(runner);
+                Assert.IsFalse(H3FlatRequestRunner.TryTake(out _));
                 string body = await Exchange(connection, port, "GET", atReadEnd: true, cts.Token);
                 StringAssert.Contains(body, "hello-flat");
-                string head = await Exchange(connection, port, "HEAD", atReadEnd: true, cts.Token);
-                Assert.IsTrue(head.Length > 0);
-                await DispatchBytes(connection, Array.Empty<byte>(), atReadEnd: true, cts.Token);
-                await DispatchBytes(connection, Frame(0x0, new byte[] { 1, 2, 3 }), atReadEnd: true, cts.Token);
-                await DispatchBytes(connection, Frame(0x1, new byte[] { 0xFF, 0xFF, 0xFF }), atReadEnd: true, cts.Token);
-                await Exchange(connection, port, "POST", atReadEnd: true, cts.Token);
-                await Exchange(connection, port, "POST", atReadEnd: true, cts.Token, body: null, contentLength: 1);
-                await Exchange(connection, port, "GET", atReadEnd: true, cts.Token, pad: 5000);
             }
             finally
             {
-                cts.Dispose();
-                listener.Stop();
-                listener.Close();
+                foreach (var runner in held)
+                    H3FlatRequestRunner.ReturnUnused(runner);
+            }
+
+            byte[] split = await Framed("GET", port, null, 0);
+            await DispatchScripted(connection, new[] { split.AsSpan(0, 1).ToArray(), split.AsSpan(1).ToArray() }, cts.Token);
+            string head = await Exchange(connection, port, "HEAD", atReadEnd: true, cts.Token);
+            Assert.IsTrue(head.Length > 0);
+            var separate = Connection(proxy, port, out var separateCts);
+            try
+            {
+                await Exchange(separate, port, "POST", atReadEnd: true, separateCts.Token);
+                await Exchange(separate, port, "POST", atReadEnd: true, separateCts.Token, body: null, contentLength: 1);
+            }
+            finally
+            {
+                separateCts.Dispose();
             }
         }
         finally
         {
-            foreach (var runner in held)
-                H3FlatRequestRunner.ReturnUnused(runner);
+            cts.Dispose();
+            listener.Stop();
+            listener.Close();
+        }
+    }
+
+    [TestMethod]
+    public async Task MalformedFramesFailWithoutSticking()
+    {
+        await OneShot(Array.Empty<byte>());
+        await OneShot(Frame(0x0, new byte[] { 1, 2, 3 }));
+        await OneShot(Frame(0x1, new byte[] { 0xFF, 0xFF, 0xFF }));
+        await OneShot(new byte[] { 0x01 }, scripted: true);
+        var wide = new byte[5000];
+        wide[0] = 0xFF;
+        await OneShot(Frame(0x1, wide));
+    }
+
+    private static async Task OneShot(byte[] bytes, bool scripted = false)
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, 9, out var cts);
+        try
+        {
+            if (scripted)
+                await DispatchScripted(connection, new[] { bytes }, cts.Token);
+            else
+                await DispatchBytes(connection, bytes, atReadEnd: true, cts.Token);
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 
@@ -267,6 +305,8 @@ public sealed class Commit9JH3ZeroAllocTests
                 try
                 {
                     using var client = await listener.AcceptTcpClientAsync(acceptCts.Token);
+                    var seen = new byte[2048];
+                    _ = await client.GetStream().ReadAsync(seen, acceptCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -386,6 +426,54 @@ public sealed class Commit9JH3ZeroAllocTests
         return Encoding.ASCII.GetString(sink.ToArray());
     }
 
+    [TestMethod]
+    public async Task AShortBodyAndAChunkedBodyBothFinish()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            connection.DispatchForTest(await Request("GET", port, atReadEnd: true), cts.Token);
+            await Answer(listener, cts.Token, "HTTP/1.1 200 OK\r\n", "Content-Length: 4\r\nConnection: close\r\n\r\n", "ping");
+            await connection.DrainBackgroundForTest();
+
+            connection.DispatchForTest(await Request("GET", port, atReadEnd: true), cts.Token);
+            await Answer(listener, cts.Token, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n", "short");
+            await connection.DrainBackgroundForTest();
+
+            connection.DispatchForTest(await Request("GET", port, atReadEnd: true), cts.Token);
+            await Answer(listener, cts.Token, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "5\r\nhello\r\n0\r\n\r\n");
+            await connection.DrainBackgroundForTest();
+        }
+        finally
+        {
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static async Task Answer(System.Net.Sockets.TcpListener listener, CancellationToken token, params string[] parts)
+    {
+        using var origin = await listener.AcceptTcpClientAsync(token);
+        var request = new byte[4096];
+        _ = await origin.GetStream().ReadAsync(request, token);
+        foreach (var part in parts)
+        {
+            await origin.GetStream().WriteAsync(Encoding.ASCII.GetBytes(part), token);
+            await Task.Delay(30, token);
+        }
+    }
+
+    private static async Task DispatchScripted(Http3Connection connection, byte[][] reads, CancellationToken token)
+    {
+        var scripted = new ScriptedStream(reads);
+        connection.DispatchForTest(new Http3QuicStream(scripted, requiresExplicitFlush: false, atReadEnd: true), token);
+        await connection.DrainBackgroundForTest();
+    }
+
     private static async Task DispatchBytes(Http3Connection connection, byte[] bytes, bool atReadEnd, CancellationToken token)
     {
         var sink = new System.IO.MemoryStream(bytes);
@@ -458,6 +546,53 @@ public sealed class Commit9JH3ZeroAllocTests
         int port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
         return port;
+    }
+
+    private sealed class ScriptedStream : System.IO.Stream
+    {
+        private readonly byte[][] _reads;
+        private int _index;
+
+        public ScriptedStream(byte[][] reads) => _reads = reads;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_index >= _reads.Length)
+                return new ValueTask<int>(0);
+            var chunk = _reads[_index++];
+            chunk.CopyTo(buffer.Span);
+            return new ValueTask<int>(chunk.Length);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => default;
     }
 
     private sealed class YieldingStream : System.IO.Stream

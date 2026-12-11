@@ -566,12 +566,6 @@ internal sealed class H3FlatRequestRunner
         if (!_chunked && _contentLength >= 0 && _contentLength <= 64 * 1024)
         {
             _bodyLength = (int)_contentLength;
-            if (_bodyLength == 0)
-            {
-                WriteClient(ReadOnlyMemory<byte>.Empty);
-                return true;
-            }
-
             _body = _connection.ServerForRunner.BufferPool.GetBuffer(_bodyLength);
             _bodyRented = true;
             ReadBody();
