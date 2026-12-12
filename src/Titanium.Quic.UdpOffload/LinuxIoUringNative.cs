@@ -253,6 +253,8 @@ internal static unsafe partial class LinuxIoUringNative // NOSONAR S6640 -- kern
 
     internal static void PrepareCancel(byte* sqe, ulong target, ulong userData)
     {
+        // struct io_uring_sqe: opcode @0, fd @4, addr @16 (target user_data), cancel_flags @28, user_data @32.
+        // flags == IORING_ASYNC_CANCEL_ALL matches sqe->addr against the multishot recv user_data. USERDATA stays unset.
         Clear(sqe);
         sqe[0] = OpAsyncCancel;
         WriteI32(sqe + 4, -1);

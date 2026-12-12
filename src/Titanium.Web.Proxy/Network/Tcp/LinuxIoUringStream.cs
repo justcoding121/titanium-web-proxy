@@ -330,9 +330,13 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
             Volatile.Write(ref _mode, 3);
         }
 
-        registration?.Dispose();
+        if (registration != null)
+        {
+            registration.Dispose(_ownsSocket ? _socket : null);
+        }
+
         fallback?.Dispose();
-        if (!_ownsSocket)
+        if (registration != null || !_ownsSocket)
         {
             return;
         }

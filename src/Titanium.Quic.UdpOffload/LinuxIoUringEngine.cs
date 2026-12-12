@@ -461,7 +461,30 @@ internal static class LinuxIoUringEngine
                 _thread.Join();
             }
 
+            FinalizeDisposing();
             _loopReady.Dispose();
+        }
+
+        private void FinalizeDisposing()
+        {
+            var pending = new Registration[_slots.Length];
+            int count = 0;
+            lock (_table)
+            {
+                for (int i = 0; i < _slots.Length; i++)
+                {
+                    Registration? registration = _slots[i];
+                    if (registration != null)
+                    {
+                        pending[count++] = registration;
+                    }
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                pending[i].FinishIfDisposing();
+            }
         }
 
         private void NotifyWaiters()
@@ -999,7 +1022,13 @@ internal static class LinuxIoUringEngine
 
         private readonly ManualResetEventSlim _idle = new(true);
 
+        private Socket? _ownedSocket;
+
         private int _disposed;
+
+        private int _disposeArmed;
+
+        private int _finalized;
 
         private int _inFlight;
 
@@ -1008,8 +1037,6 @@ internal static class LinuxIoUringEngine
         private int _recvInKernel;
 
         private int _hopped;
-
-        private int _waiting;
 
         private ulong _recvUserData;
 
@@ -1059,7 +1086,7 @@ internal static class LinuxIoUringEngine
 
         internal int InFlightForTests => Volatile.Read(ref _inFlight);
 
-        internal bool IsQuiescingForTests => Volatile.Read(ref _waiting) != 0;
+        internal int FinalizedForTests => Volatile.Read(ref _finalized);
 
         internal ulong ArmedRecvUserDataForTests => _recvUserData;
 
@@ -1103,6 +1130,16 @@ internal static class LinuxIoUringEngine
 
         internal void NotifyShardStopped() => _idle.Set();
 
+        internal void FinishIfDisposing()
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                return;
+            }
+
+            FinishDispose(closeInline: !_shard.IsReactorThread);
+        }
+
         internal bool TryTrackSend(Ticket ticket, ulong userData)
         {
             lock (_gate)
@@ -1144,9 +1181,15 @@ internal static class LinuxIoUringEngine
 
         internal void ExitFlight()
         {
-            if (Interlocked.Decrement(ref _inFlight) == 0)
+            if (Interlocked.Decrement(ref _inFlight) != 0)
             {
-                _idle.Set();
+                return;
+            }
+
+            _idle.Set();
+            if (Volatile.Read(ref _disposeArmed) != 0)
+            {
+                FinishDispose(closeInline: false);
             }
         }
 
@@ -1586,13 +1629,20 @@ internal static class LinuxIoUringEngine
             }
         }
 
-        public void Dispose()
+        public void Dispose() => Dispose(null);
+
+        internal void Dispose(Socket? ownedSocketToClose)
         {
+            if (ownedSocketToClose != null)
+            {
+                Interlocked.CompareExchange(ref _ownedSocket, ownedSocketToClose, null);
+            }
+
             if (_shard.IsReactorThread)
             {
                 if (Interlocked.Exchange(ref _hopped, 1) == 0)
                 {
-                    ThreadPool.UnsafeQueueUserWorkItem(static state => ((Registration)state!).Dispose(), this);
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => ((Registration)state!).Dispose(null), this);
                 }
 
                 return;
@@ -1603,13 +1653,80 @@ internal static class LinuxIoUringEngine
                 return;
             }
 
+            Socket? shutdown = Volatile.Read(ref _ownedSocket);
+            if (shutdown != null)
+            {
+                try
+                {
+                    // FIN only. The descriptor stays open until the kernel drops the multishot recv.
+                    shutdown.Shutdown(SocketShutdown.Send);
+                }
+                catch (SocketException)
+                {
+                    // A reset peer still leaves the descriptor until the kernel drops the recv.
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
             PublishStagedReader();
             AbandonWrites(pending);
             CancelInFlight(recvCancel, sendCancels);
-            WaitQuiesced();
+            Volatile.Write(ref _disposeArmed, 1);
+            if (Volatile.Read(ref _inFlight) == 0 || _shard.IsStopped)
+            {
+                FinishDispose(closeInline: true);
+            }
+        }
+
+        private void FinishDispose(bool closeInline)
+        {
+            if (Volatile.Read(ref _inFlight) != 0 && !_shard.IsStopped)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _finalized, 1) != 0)
+            {
+                return;
+            }
+
             _shard.Release(this);
-            _handle.DangerousRelease();
+            Socket? socket = Interlocked.Exchange(ref _ownedSocket, null);
             _idle.Dispose();
+            if (closeInline && !_shard.IsReactorThread)
+            {
+                CloseHandle(_handle, socket);
+                return;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state =>
+                {
+                    var work = (CloseWork)state!;
+                    CloseHandle(work.Handle, work.Socket);
+                },
+                new CloseWork(_handle, socket));
+        }
+
+        private static void CloseHandle(SafeSocketHandle handle, Socket? socket)
+        {
+            handle.DangerousRelease();
+            socket?.Dispose();
+        }
+
+        private sealed class CloseWork
+        {
+            internal CloseWork(SafeSocketHandle handle, Socket? socket)
+            {
+                Handle = handle;
+                Socket = socket;
+            }
+
+            internal SafeSocketHandle Handle { get; }
+
+            internal Socket? Socket { get; }
         }
 
         private bool TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending)
@@ -1705,28 +1822,6 @@ internal static class LinuxIoUringEngine
             for (int i = 0; i < sendCancels.Length; i++)
             {
                 _shard.RequestCancel(sendCancels[i]);
-            }
-        }
-
-        private void WaitQuiesced()
-        {
-            Volatile.Write(ref _waiting, 1);
-            try
-            {
-                while (true)
-                {
-                    _idle.Reset();
-                    if (Volatile.Read(ref _inFlight) == 0 || _shard.IsStopped)
-                    {
-                        return;
-                    }
-
-                    _idle.Wait(TimeSpan.FromMilliseconds(50));
-                }
-            }
-            finally
-            {
-                Volatile.Write(ref _waiting, 0);
             }
         }
 

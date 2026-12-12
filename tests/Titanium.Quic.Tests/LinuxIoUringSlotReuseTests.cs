@@ -86,7 +86,7 @@ public sealed class LinuxIoUringSlotReuseTests
 
     [TestMethod]
     [Timeout(15000)]
-    public async Task Dispose_WaitsForArmedRecvAndSubmittedSend()
+    public async Task Dispose_DefersCloseUntilTheLastInFlightCompletion()
     {
         using var drive = new Drive();
         LinuxIoUringEngine.Registration registration = drive.Adopt();
@@ -98,32 +98,84 @@ public sealed class LinuxIoUringSlotReuseTests
         Assert.AreEqual(2, registration.InFlightForTests);
         ulong recv = registration.ArmedRecvUserDataForTests;
         ulong send = registration.PostedSendUserDataForTests;
-        Assert.AreNotEqual(0UL, recv);
-        Assert.AreNotEqual(0UL, send);
-        int posted = drive.Ring.PendingSubmissions;
-
-        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var worker = Task.Run(() =>
+        (Socket owned, Socket peer) = ConnectedPair();
+        using (peer)
         {
-            registration.Dispose();
-            finished.TrySetResult();
-        });
-        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
-        Assert.AreEqual(1, drive.Shard.GenerationForTests(slot));
-        Assert.IsTrue(drive.Shard.SlotOccupiedForTests(slot));
-        Assert.IsTrue(drive.Shard.DrainForTests());
-        Assert.IsTrue(drive.Ring.PendingSubmissions > posted);
+            var started = Stopwatch.StartNew();
+            registration.Dispose(owned);
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            Assert.AreEqual(0, registration.FinalizedForTests);
+            Assert.AreEqual(1, drive.Shard.GenerationForTests(slot));
+            Assert.IsTrue(drive.Shard.SlotOccupiedForTests(slot));
+            registration.FinishIfDisposing();
+            Assert.IsTrue(drive.Shard.SlotOccupiedForTests(slot));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
 
-        drive.Shard.DeliverForTests(recv, -LinuxIoUringNative.Ecanceled, 0);
-        Assert.IsFalse(finished.Task.IsCompleted);
-        Assert.AreEqual(1, drive.Shard.GenerationForTests(slot));
-        drive.Shard.DeliverForTests(send, 4, 0);
-        Assert.IsTrue(finished.Task.Wait(TimeSpan.FromSeconds(2)));
-        await worker;
-        Assert.AreEqual(2, drive.Shard.GenerationForTests(slot));
-        Assert.IsFalse(drive.Shard.SlotOccupiedForTests(slot));
-        Assert.AreEqual(0, registration.InFlightForTests);
+            drive.Shard.DeliverForTests(recv, -LinuxIoUringNative.Ecanceled, 0);
+            Assert.AreEqual(1, registration.InFlightForTests);
+            Assert.AreEqual(1, drive.Shard.GenerationForTests(slot));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            drive.Shard.DeliverForTests(send, 4, 0);
+            Assert.AreEqual(0, registration.InFlightForTests);
+            Assert.AreEqual(2, drive.Shard.GenerationForTests(slot));
+            Assert.IsFalse(drive.Shard.SlotOccupiedForTests(slot));
+            Assert.IsTrue(SpinWait.SpinUntil(() => owned.SafeHandle.IsClosed, TimeSpan.FromSeconds(2)));
+            Assert.AreEqual(1, registration.FinalizedForTests);
+            registration.FinishIfDisposing();
+            Assert.AreEqual(1, registration.FinalizedForTests);
+        }
+
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await write);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void Dispose_ClosesImmediatelyWhenNothingIsInFlight()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        int slot = registration.Slot;
+        (Socket owned, Socket peer) = ConnectedPair();
+        using (peer)
+        {
+            registration.FinishIfDisposing();
+            var started = Stopwatch.StartNew();
+            registration.Dispose(owned);
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsTrue(owned.SafeHandle.IsClosed);
+            Assert.AreEqual(2, drive.Shard.GenerationForTests(slot));
+            Assert.IsFalse(drive.Shard.SlotOccupiedForTests(slot));
+            Assert.AreEqual(1, registration.FinalizedForTests);
+            registration.NotifyShardStopped();
+            registration.EnterFlight();
+            registration.ExitFlight();
+            Assert.AreEqual(1, registration.FinalizedForTests);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void Dispose_IgnoresShutdownOnAnAlreadyClosedSocket()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        int slot = registration.Slot;
+        using var closed = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        closed.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        closed.Dispose();
+        registration.Dispose(closed);
+        Assert.AreEqual(2, drive.Shard.GenerationForTests(slot));
+        Assert.AreEqual(1, registration.FinalizedForTests);
+
+        LinuxIoUringEngine.Registration second = drive.Adopt();
+        int secondSlot = second.Slot;
+        int generation = drive.Shard.GenerationForTests(secondSlot);
+        using var bound = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        bound.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        second.Dispose(bound);
+        Assert.IsTrue(bound.SafeHandle.IsClosed);
+        Assert.AreEqual(generation + 1, drive.Shard.GenerationForTests(secondSlot));
     }
 
     [TestMethod]
@@ -267,18 +319,27 @@ public sealed class LinuxIoUringSlotReuseTests
 
     [TestMethod]
     [Timeout(15000)]
-    public void ShardStop_WakesTheQuiesceWaiter()
+    public void ShardStop_FinalizesADisposingRegistration()
     {
         using var drive = new Drive();
         LinuxIoUringEngine.Registration registration = drive.Adopt();
+        int slot = registration.Slot;
         drive.Shard.RequestArm(registration);
         Assert.IsTrue(drive.Shard.DrainForTests());
         Assert.AreEqual(1, registration.InFlightForTests);
-        Task finished = Task.Run(() => registration.Dispose());
-        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
-        drive.Shard.Dispose();
-        Assert.IsTrue(finished.Wait(TimeSpan.FromSeconds(2)));
-        Assert.IsFalse(drive.Shard.SlotOccupiedForTests(registration.Slot));
+        (Socket owned, Socket peer) = ConnectedPair();
+        using (peer)
+        {
+            var started = Stopwatch.StartNew();
+            registration.Dispose(owned);
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            Assert.IsTrue(drive.Shard.SlotOccupiedForTests(slot));
+            drive.Shard.Dispose();
+            Assert.IsFalse(drive.Shard.SlotOccupiedForTests(slot));
+            Assert.IsTrue(owned.SafeHandle.IsClosed);
+            Assert.AreEqual(1, registration.FinalizedForTests);
+        }
     }
 
     [TestMethod]
@@ -305,7 +366,7 @@ public sealed class LinuxIoUringSlotReuseTests
         Assert.IsTrue(SpinWait.SpinUntil(() => first.InFlightForTests > 0, TimeSpan.FromSeconds(2)));
         first.Dispose();
         Assert.ThrowsExactly<IOException>(() => parked.AsTask().GetAwaiter().GetResult());
-        Assert.AreEqual(2, shard.GenerationForTests(slot));
+        Assert.IsTrue(SpinWait.SpinUntil(() => shard.GenerationForTests(slot) == 2, TimeSpan.FromSeconds(2)));
 
         using Socket clientB = Connect(listener);
         using Socket serverB = listener.Accept();
@@ -442,7 +503,7 @@ public sealed class LinuxIoUringSlotReuseTests
 
     [TestMethod]
     [Timeout(15000)]
-    public async Task CancelCount_LeavesTheRecvHoldForTheCanceledCompletion()
+    public void CancelCount_LeavesTheRecvHoldForTheCanceledCompletion()
     {
         using var drive = new Drive();
         LinuxIoUringEngine.Registration registration = drive.Adopt();
@@ -454,12 +515,13 @@ public sealed class LinuxIoUringSlotReuseTests
         Assert.IsTrue(drive.Shard.ReapForTests());
         Assert.AreEqual(1, registration.InFlightForTests);
 
-        var finished = Task.Run(() => registration.Dispose());
-        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
+        var started = Stopwatch.StartNew();
+        registration.Dispose();
+        Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+        Assert.AreEqual(1, registration.InFlightForTests);
         drive.Shard.DeliverForTests(recv, -LinuxIoUringNative.Ecanceled, 0);
-        Assert.IsTrue(finished.Wait(TimeSpan.FromSeconds(2)));
-        await finished;
         Assert.AreEqual(0, registration.InFlightForTests);
+        Assert.AreEqual(1, registration.FinalizedForTests);
     }
 
     [TestMethod]
@@ -476,16 +538,28 @@ public sealed class LinuxIoUringSlotReuseTests
         LinuxIoUringNative.Unpack(send, out _, out int generation, out int id);
         ulong cancel = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelSend, generation, id);
 
-        var finished = Task.Run(() => registration.Dispose());
-        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
+        var started = Stopwatch.StartNew();
+        registration.Dispose();
+        Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+        Assert.AreEqual(1, registration.InFlightForTests);
         drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
         Assert.IsTrue(drive.Shard.ReapForTests());
         drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
         Assert.IsTrue(drive.Shard.ReapForTests());
         Assert.AreEqual(0, registration.InFlightForTests);
-        Assert.IsTrue(finished.Wait(TimeSpan.FromSeconds(2)));
-        await finished;
+        Assert.AreEqual(1, registration.FinalizedForTests);
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await write);
+    }
+
+    private static (Socket Client, Socket Server) ConnectedPair()
+    {
+        using var listener = Listen();
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.NoDelay = true;
+        client.Connect((IPEndPoint)listener.LocalEndPoint!);
+        Socket server = listener.Accept();
+        server.NoDelay = true;
+        return (client, server);
     }
 
     private static Socket Listen()

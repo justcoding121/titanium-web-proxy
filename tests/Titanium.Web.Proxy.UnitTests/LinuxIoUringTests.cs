@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
@@ -502,6 +503,71 @@ public sealed class LinuxIoUringTests
         Assert.ThrowsExactly<ArgumentNullException>(() => stream.Read(null!, 0, 0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => stream.Read(new byte[1], -1, 0));
         Assert.Throws<ArgumentException>(() => stream.Read(new byte[1], 0, 2));
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void Dispose_HandsAnOwnedSocketToTheRegistrationAndKeepsABorrowedOne()
+    {
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket ownedClient, Socket ownedServer) = Pair();
+        using (ownedServer)
+        {
+            LinuxIoUringEngine.Registration ownedRegistration = Adopt(shard, ownedClient);
+            ownedRegistration.SendProbeForTests = static buffer => buffer.Length;
+            using (var stream = new LinuxIoUringStream(ownedClient, ownsSocket: true, _ => ownedRegistration))
+            {
+                stream.Write(new byte[] { 1, 2 }, 0, 2);
+                Assert.IsFalse(ownedClient.SafeHandle.IsClosed);
+            }
+
+            Assert.IsTrue(ownedClient.SafeHandle.IsClosed);
+            Assert.AreEqual(1, ownedRegistration.FinalizedForTests);
+        }
+
+        (Socket borrowedClient, Socket borrowedServer) = Pair();
+        using (borrowedServer)
+        using (borrowedClient)
+        {
+            LinuxIoUringEngine.Registration borrowed = Adopt(shard, borrowedClient);
+            borrowed.SendProbeForTests = static buffer => buffer.Length;
+            using (var stream = new LinuxIoUringStream(borrowedClient, ownsSocket: false, _ => borrowed))
+            {
+                stream.Write(new byte[] { 3 }, 0, 1);
+            }
+
+            Assert.IsFalse(borrowedClient.SafeHandle.IsClosed);
+        }
+
+        (Socket unbound, Socket unboundPeer) = Pair();
+        using (unboundPeer)
+        using (var stream = new LinuxIoUringStream(unbound, ownsSocket: true, _ => null))
+        {
+            Assert.IsFalse(unbound.SafeHandle.IsClosed);
+        }
+
+        Assert.IsTrue(unbound.SafeHandle.IsClosed);
+
+        (Socket borrowedUnbound, Socket borrowedUnboundPeer) = Pair();
+        using (borrowedUnboundPeer)
+        using (borrowedUnbound)
+        using (var stream = new LinuxIoUringStream(borrowedUnbound, ownsSocket: false, _ => null))
+        {
+            stream.Dispose();
+            Assert.IsFalse(borrowedUnbound.SafeHandle.IsClosed);
+        }
+    }
+
+    private static LinuxIoUringEngine.Registration Adopt(LinuxIoUringEngine.Shard shard, Socket socket)
+    {
+        bool added = false;
+        SafeSocketHandle handle = socket.SafeHandle;
+        handle.DangerousAddRef(ref added);
+        Assert.IsTrue(added);
+        Assert.IsTrue(shard.Adopt((int)socket.Handle.ToInt64(), handle, out LinuxIoUringEngine.Registration? registration));
+        return registration!;
     }
 
     private static (Socket Client, Socket Server) Pair()
