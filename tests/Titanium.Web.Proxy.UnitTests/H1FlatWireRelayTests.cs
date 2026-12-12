@@ -470,6 +470,88 @@ public class H1FlatWireRelayTests
         Assert.AreEqual((byte)'Z', origin.Last);
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_StreamingPost_RejectsABadChunkAndALongChunkLine()
+    {
+        Assert.AreEqual(502, (await StreamingRoundTrip("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")).Status);
+        Assert.AreEqual(502, (await StreamingRoundTrip("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + new string('a', 5000))).Status);
+        Assert.AreEqual(502, (await StreamingRoundTrip("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + new string('t', 70000))).Status);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task Transparent_StreamingPost_ClosesWhenTheOriginCloses()
+    {
+        var payload = new byte[65536];
+        payload.AsSpan().Fill((byte)'B');
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var accepted = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var scratch = new byte[8192];
+            if (await stream.ReadAsync(scratch) == 0)
+                return;
+            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray());
+            while (await stream.ReadAsync(scratch) > 0)
+            {
+            }
+        });
+        try
+        {
+            using var proxy = StartTransparent(port);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            var stream = client.GetStream();
+            var head = $"POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: {payload.Length}\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+            await stream.WriteAsync(payload.AsMemory(0, 8192));
+            var early = await ReadHttpResponse(stream).WaitAsync(TimeSpan.FromSeconds(8));
+            Assert.AreEqual(200, early.Status);
+            Assert.AreEqual("ok", Encoding.ASCII.GetString(early.Body));
+            await stream.WriteAsync(payload.AsMemory(8192));
+            await accepted.WaitAsync(TimeSpan.FromSeconds(8));
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    private static async Task<HttpResult> StreamingRoundTrip(string raw)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var scratch = new byte[8192];
+                while (await stream.ReadAsync(scratch) > 0)
+                {
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+        try
+        {
+            using var proxy = StartTransparent(port);
+            return await RoundTrip(proxy.Port, raw);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
     private static byte[] ChunkBytes(ReadOnlyMemory<byte> data)
     {
         var hex = Encoding.ASCII.GetBytes(data.Length.ToString("x") + "\r\n");

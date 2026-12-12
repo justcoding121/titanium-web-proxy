@@ -1990,22 +1990,6 @@ internal static partial class H1FlatWireRelay
         };
     }
 
-    private static async Task DiscardExactAsync(HttpStream source, long count, CancellationToken cancellationToken)
-    {
-        while (count > 0)
-        {
-            if (source.UnreadCount == 0
-                && await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
-                return;
-
-            var take = (int)Math.Min(count, source.UnreadCount);
-            if (take <= 0)
-                return;
-            source.ConsumeUnread(take);
-            count -= take;
-        }
-    }
-
     private static async Task<bool> CopyChunkedAsync(
         HttpStream source, Stream destination, int headLength, CancellationToken cancellationToken)
     {

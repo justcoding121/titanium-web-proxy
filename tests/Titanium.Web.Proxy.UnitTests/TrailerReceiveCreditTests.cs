@@ -34,5 +34,8 @@ public class TrailerReceiveCreditTests
 
         Assert.AreEqual(0, table.Count);
         Assert.IsFalse(table.HasOverflow);
+        FastStreamIntTable.ReleaseClosed(table, gate, 0);
+        FastStreamIntTable.ReleaseClosed(table, gate, -1);
+        Assert.AreEqual(0, table.Count);
     }
 }
