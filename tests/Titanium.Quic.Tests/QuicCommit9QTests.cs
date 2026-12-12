@@ -1,0 +1,78 @@
+using System;
+using System.Buffers;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace Titanium.Quic.Tests;
+
+[TestClass]
+public sealed class QuicCommit9QTests
+{
+    [TestMethod]
+    public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
+    {
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap >= 8 * 1024 * 1024);
+        Assert.IsTrue(QuicFlow.ReceiveWindowBytes >= 8UL << 20);
+        Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt > QuicFlow.ReceiveWindowHalfBytes);
+
+        byte[] encoded = QuicConnectionSession.Parameters(client: false, new byte[8]);
+        Assert.IsTrue(QuicTransportParametersCodec.TryRead(encoded, fromServer: true, retryReceived: false, out QuicTransportParameters read, out _));
+        Assert.AreEqual(QuicFlow.ReceiveWindowBytes, read.InitialMaxData);
+        Assert.IsFalse(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: true));
+        Assert.IsTrue(ManagedQuicListener.DeferStandaloneAckFlush(streamsWaiting: true, awaitingAck: 1, flowCreditPending: false));
+
+        using var core = new QuicConnectionCore();
+        Assert.IsFalse(core.TakeFlowCreditPending());
+        byte[] rented = ArrayPool<byte>.Shared.Rent(32);
+        Assert.AreEqual(0, core.SendStreamOwned(0, rented, 32));
+    }
+
+    [TestMethod]
+    public void OwnedQueueCopiesOutsideTheLockAndCreditRefreshesBeforeHalfTheWindow()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Wide(), client: true);
+        flow.SetPeer(Wide());
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong id));
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(5000);
+        for (int i = 0; i < 5000; i++)
+            rented[i] = (byte)(i * 3);
+        Assert.AreEqual(5000, flow.QueueOwned(id, rented, 5000, out bool blocked));
+        Assert.IsFalse(blocked);
+        var ready = flow.TakeReady();
+        Assert.AreEqual(1, ready.Count);
+        CollectionAssert.AreEqual(rented.AsSpan(0, 5000).ToArray(), ready[0].ToArray());
+
+        byte[] rejected = ArrayPool<byte>.Shared.Rent(8);
+        Assert.AreEqual(0, flow.QueueOwned(id, rejected, 0, out bool missing));
+        Assert.IsTrue(missing);
+
+        var quiet = new QuicFlow();
+        quiet.SetLocal(Wide(), client: false);
+        quiet.SetPeer(Wide());
+        Assert.IsTrue(quiet.TryAllocateRemote(unidirectional: false, out ulong quietId));
+        quiet.FastForwardReceiveForTest(quietId, 63, QuicFlow.ReceiveWindowBytes);
+        Assert.IsFalse(quiet.TryExtendReadWindow(quietId, 64, out _, out _));
+
+        var credit = new QuicFlow();
+        credit.SetLocal(Wide(), client: false);
+        credit.SetPeer(Wide());
+        Assert.IsTrue(credit.TryAllocateRemote(unidirectional: false, out ulong remote));
+        long consumed = (long)(QuicFlow.ReceiveWindowBytes / 4) + 1;
+        ulong ahead = QuicFlow.ReceiveWindowBytes - (ulong)(consumed - 1);
+        credit.FastForwardReceiveForTest(remote, consumed - 1, ahead);
+        Assert.IsTrue(credit.TryExtendReadWindow(remote, consumed, out ulong streamLimit, out ulong connectionLimit));
+        Assert.IsTrue(streamLimit >= (ulong)consumed + QuicFlow.ReceiveWindowBytes - 1);
+        Assert.IsTrue(connectionLimit > (ulong)consumed);
+    }
+
+    private static QuicTransportParameters Wide() => new()
+    {
+        InitialMaxData = QuicFlow.ReceiveWindowBytes,
+        InitialMaxStreamDataBidiLocal = QuicFlow.ReceiveWindowBytes,
+        InitialMaxStreamDataBidiRemote = QuicFlow.ReceiveWindowBytes,
+        InitialMaxStreamDataUni = QuicFlow.ReceiveWindowBytes,
+        InitialMaxStreamsBidi = 16,
+        InitialMaxStreamsUni = 16,
+    };
+}

@@ -1133,7 +1133,7 @@ public sealed class ManagedQuicStream : Stream
     internal bool StreamCreditTight(long offset)
     {
         long limit = Volatile.Read(ref _knownReceiveLimit);
-        return limit <= offset || limit - offset < QuicFlow.ReceiveWindowHalfBytes;
+        return limit <= offset || limit - offset < QuicFlow.ReceiveCreditRefreshAt;
     }
 
     internal void PublishReceiveLimit(long limit)

@@ -197,6 +197,19 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public async Task StreamingPostStreamsABodyLargerThanEightKiB()
+    {
+        var body = new byte[9000];
+        Array.Fill(body, (byte)'Q');
+        Encoding.ASCII.GetBytes("BODY-MARK").CopyTo(body, 0);
+        var head = "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\nConnection: close\r\n\r\n"u8.ToArray();
+        var raw = new byte[head.Length + body.Length];
+        head.CopyTo(raw, 0);
+        body.CopyTo(raw, head.Length);
+        await AssertOriginReply(Encoding.ASCII.GetString(raw), "large", "BODY-MARK");
+    }
+
+    [TestMethod]
     public async Task StreamingPostTurnsAChunkedOriginReplyIntoAnEmptyBody()
     {
         await AssertOriginReply(
@@ -271,7 +284,7 @@ public sealed class Commit9JH3ZeroAllocTests
         await AssertOriginReply("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nping", "ping");
     }
 
-    private async Task AssertOriginReply(string? rawReply, string expected)
+    private async Task AssertOriginReply(string? rawReply, string expected, string? contains = null)
     {
         var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -328,6 +341,8 @@ public sealed class Commit9JH3ZeroAllocTests
             await connection.DrainBackgroundForTest();
             Assert.IsTrue(H3FlatRequestRunner.Completions > before);
             Assert.IsTrue(client.Written.Length > 0, expected);
+            if (contains != null)
+                StringAssert.Contains(client.Written, contains);
             Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         }
         finally

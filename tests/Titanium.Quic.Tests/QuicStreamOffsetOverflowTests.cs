@@ -47,7 +47,7 @@ public sealed class QuicStreamOffsetOverflowTests
 
         // Read-window extension: the credit is granted from the 64-bit consumed count.
         Assert.IsTrue(flow.TryExtendReadWindow(id, consumed, out ulong streamLimit, out ulong connectionLimit));
-        Assert.AreEqual((ulong)consumed + (1UL << 20), streamLimit);
+        Assert.AreEqual((ulong)consumed + QuicFlow.ReceiveWindowBytes, streamLimit);
         Assert.IsTrue(connectionLimit > (ulong)consumed);
         Assert.IsFalse(flow.TryExtendReadWindow(id, consumed, out _, out _));
 

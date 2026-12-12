@@ -973,7 +973,11 @@ internal sealed class H3FlatRequestRunner
                 }
 
                 if (_frameLength > 0)
+                {
                     await WriteH1ChunkAsync(origin, _buf.AsMemory(_frameHeader, _frameLength)).ConfigureAwait(false);
+                    await origin.FlushAsync(token).ConfigureAwait(false);
+                }
+
                 ConsumeFrameBytes();
             }
 
@@ -1056,19 +1060,27 @@ internal sealed class H3FlatRequestRunner
                 return;
             }
 
-            var length = (int)Math.Min(_contentLength, 64 * 1024);
-            var body = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
-            try
+            if (_contentLength <= CoalescedResponseBytes)
             {
-                var got = await ReadKnownBodyAsync(stream, body, length, token).ConfigureAwait(false);
-                if (got != length || _contentLength > length)
-                    _closeOrigin = true;
-                await WriteH3BodyAsync(body.AsMemory(0, got)).ConfigureAwait(false);
+                var length = (int)_contentLength;
+                var body = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+                try
+                {
+                    var got = await ReadKnownBodyAsync(stream, body, length, token).ConfigureAwait(false);
+                    if (got != length)
+                        _closeOrigin = true;
+                    await WriteH3BodyAsync(body.AsMemory(0, got)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(body);
+                }
+
+                return;
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(body);
-            }
+
+            await WriteH3HeadersAsync(completeWrites: false).ConfigureAwait(false);
+            await StreamKnownBodyAsync(stream, _contentLength, token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
@@ -1100,6 +1112,71 @@ internal sealed class H3FlatRequestRunner
         }
 
         return got;
+    }
+
+    private const int CoalescedResponseBytes = 8 * 1024;
+
+    private async Task WriteH3HeadersAsync(bool completeWrites)
+    {
+        if (_qpack == null)
+        {
+            await WriteH3StatusAsync(503).ConfigureAwait(false);
+            return;
+        }
+
+        var qpackLen = _qpackLength > 0 && _qpackLength <= _qpack.Length ? _qpackLength : _qpack.Length;
+        var wire = ArrayPool<byte>.Shared.Rent(Math.Max(32 + qpackLen, 64));
+        try
+        {
+            var n = FrameCodec.Write(wire, Http3FrameType.Headers, _qpack.AsSpan(0, qpackLen));
+            await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites, _token).ConfigureAwait(false);
+            _responseWritten = true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(wire);
+        }
+    }
+
+    private async Task StreamKnownBodyAsync(HttpStream stream, long length, CancellationToken token)
+    {
+        var left = length;
+        var chunk = ArrayPool<byte>.Shared.Rent(CoalescedResponseBytes);
+        try
+        {
+            while (left > 0)
+            {
+                var want = (int)Math.Min(chunk.Length, left);
+                var got = await ReadKnownBodyAsync(stream, chunk, want, token).ConfigureAwait(false);
+                if (got <= 0)
+                {
+                    _closeOrigin = true;
+                    break;
+                }
+
+                left -= got;
+                await WriteH3DataAsync(chunk.AsMemory(0, got), completeWrites: left == 0).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
+    private async Task WriteH3DataAsync(ReadOnlyMemory<byte> body, bool completeWrites)
+    {
+        var wire = ArrayPool<byte>.Shared.Rent(Math.Max(16 + body.Length, 64));
+        try
+        {
+            var n = FrameCodec.Write(wire, Http3FrameType.Data, body.Span);
+            await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites, _token).ConfigureAwait(false);
+            _responseWritten = true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(wire);
+        }
     }
 
     private async Task WriteH3BodyAsync(ReadOnlyMemory<byte> body)

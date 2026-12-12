@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Tls.Tests.Support;
 
 namespace Titanium.Tls.Tests;
@@ -307,6 +308,28 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
+    public async Task SixtyFourKiBPlaintextIsOneTransportWrite()
+    {
+        using X509Certificate2 certificate = Certificate();
+        TcpListener listener = Listen();
+        Task<TlsStream> accepted = AcceptServer(listener, certificate, null, null);
+        TcpClient tcp = Connect(listener);
+        var counter = new CountingSyscall(tcp.GetStream());
+        await using var client = new TlsStream(counter);
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await using TlsStream server = await accepted;
+        listener.Stop();
+        counter.Writes = 0;
+        byte[] payload = new byte[65536];
+        payload[0] = 9;
+        payload[^1] = 8;
+        Task<byte[]> reading = ReadExact(server, payload.Length);
+        await client.WriteAsync(payload);
+        CollectionAssert.AreEqual(payload, await reading);
+        Assert.AreEqual(1, counter.Writes);
+    }
+
+    [TestMethod]
     public async Task KeyUpdateKeepsTheFollowingRecordReadable()
     {
         using X509Certificate2 certificate = Certificate();
@@ -487,6 +510,40 @@ public sealed class TlsStreamTests
         configure?.Invoke(options);
         await stream.AuthenticateAsServerAsync(options);
         return stream;
+    }
+
+    private sealed class CountingSyscall : Stream, ISyscallTransport
+    {
+        private readonly Stream _inner;
+        public CountingSyscall(Stream inner) => _inner = inner;
+        public int Writes;
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes++;
+            _inner.Write(buffer, offset, count);
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Writes++;
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class OneByteTransport : Stream

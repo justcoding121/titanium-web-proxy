@@ -740,6 +740,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    /// <summary>True once after <c>MAX_DATA</c> was sealed, so the listener does not defer that datagram.</summary>
+    internal bool TakeFlowCreditPending()
+    {
+        lock (_gate)
+        {
+            return !_disposed && _core.TakeFlowCreditPending();
+        }
+    }
+
     internal void ReleaseAcknowledgement()
     {
         lock (_gate)
@@ -1368,25 +1377,59 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
     }
 
+    // Copies at least this large happen before the connection gate is taken. The Linux profile spent
+    // more than a quarter of a core inside the gate on concurrent 64 KiB stream writes.
+    private const int CopyOutsideLockBytes = 4096;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data)
     {
-        lock (_gate)
+        byte[]? owned = null;
+        int ownedLength = 0;
+        if (data.Length >= CopyOutsideLockBytes)
         {
-            if (_core.IsClosed)
-            {
-                string why = _core.ClosedByStatelessReset
-                    ? "a stateless reset"
-                    : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
-            }
+            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(owned);
+            ownedLength = data.Length;
+        }
 
-            _core.ObserveTime(TimeProvider.System.GetUtcNow());
-            int queued = _core.SendStream(streamId, data);
-            _pathProbeBytes += queued;
-            if (queued != data.Length && !_core.StreamSendBlocked)
+        try
+        {
+            lock (_gate)
             {
-                throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                if (_core.IsClosed)
+                {
+                    string why = _core.ClosedByStatelessReset
+                        ? "a stateless reset"
+                        : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+                    throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                }
+
+                _core.ObserveTime(TimeProvider.System.GetUtcNow());
+                int queued;
+                if (owned is null)
+                {
+                    queued = _core.SendStream(streamId, data);
+                }
+                else
+                {
+                    byte[] taken = owned;
+                    owned = null;
+                    queued = _core.SendStreamOwned(streamId, taken, ownedLength);
+                }
+
+                _pathProbeBytes += queued;
+                if (queued != (ownedLength > 0 ? ownedLength : data.Length) && !_core.StreamSendBlocked)
+                {
+                    throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                }
+            }
+        }
+        finally
+        {
+            if (owned is not null)
+            {
+                ArrayPool<byte>.Shared.Return(owned);
             }
         }
     }
@@ -1398,25 +1441,55 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Send(ulong streamId, ReadOnlySpan<byte> data, bool completeWrites)
     {
-        lock (_gate)
+        byte[]? owned = null;
+        int ownedLength = 0;
+        if (data.Length >= CopyOutsideLockBytes)
         {
-            if (_core.IsClosed)
-            {
-                string why = _core.ClosedByStatelessReset
-                    ? "a stateless reset"
-                    : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
-            }
+            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(owned);
+            ownedLength = data.Length;
+        }
 
-            _core.ObserveTime(TimeProvider.System.GetUtcNow());
-            int queued = _core.SendStream(streamId, data, completeWrites);
-            _pathProbeBytes += queued;
-            if (queued != data.Length && !_core.StreamSendBlocked)
+        try
+        {
+            lock (_gate)
             {
-                throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
-            }
+                if (_core.IsClosed)
+                {
+                    string why = _core.ClosedByStatelessReset
+                        ? "a stateless reset"
+                        : "error 0x" + _core.CloseError.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+                    throw new QuicException(QuicError.ConnectionAborted, (long)_core.CloseError, "The connection closed with " + why + ".");
+                }
 
-            PublishNextTimeoutLocked();
+                _core.ObserveTime(TimeProvider.System.GetUtcNow());
+                int queued;
+                if (owned is null)
+                {
+                    queued = _core.SendStream(streamId, data, completeWrites);
+                }
+                else
+                {
+                    byte[] taken = owned;
+                    owned = null;
+                    queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
+                }
+
+                _pathProbeBytes += queued;
+                if (queued != data.Length && !_core.StreamSendBlocked)
+                {
+                    throw new QuicException(QuicError.InternalError, null, "The stream did not accept the write.");
+                }
+
+                PublishNextTimeoutLocked();
+            }
+        }
+        finally
+        {
+            if (owned is not null)
+            {
+                ArrayPool<byte>.Shared.Return(owned);
+            }
         }
     }
 
@@ -1431,6 +1504,15 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     {
         ExclusiveFlush flush = default;
         WriteSignal[]? writeSignals = null;
+        byte[]? owned = null;
+        int ownedLength = 0;
+        if (data.Length >= CopyOutsideLockBytes)
+        {
+            owned = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(owned);
+            ownedLength = data.Length;
+        }
+
         try
         {
             try
@@ -1448,7 +1530,18 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                         }
 
                         _core.ObserveTime(TimeProvider.System.GetUtcNow());
-                        int queued = _core.SendStream(streamId, data, completeWrites);
+                        int queued;
+                        if (owned is null)
+                        {
+                            queued = _core.SendStream(streamId, data, completeWrites);
+                        }
+                        else
+                        {
+                            byte[] taken = owned;
+                            owned = null;
+                            queued = _core.SendStreamOwned(streamId, taken, ownedLength, completeWrites);
+                        }
+
                         _pathProbeBytes += queued;
                         if (queued != data.Length && !_core.StreamSendBlocked)
                         {
@@ -1484,6 +1577,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
 
             throw;
+        }
+        finally
+        {
+            if (owned is not null)
+            {
+                ArrayPool<byte>.Shared.Return(owned);
+            }
         }
 
         if (!flush.Inline)
@@ -3809,10 +3909,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         {
             InitialSourceConnectionId = localId,
             MaxIdleTimeout = idleTimeoutMs,
-            InitialMaxData = 1 << 20,
-            InitialMaxStreamDataBidiLocal = 1 << 20,
-            InitialMaxStreamDataBidiRemote = 1 << 20,
-            InitialMaxStreamDataUni = 1 << 20,
+            InitialMaxData = QuicFlow.ReceiveWindowBytes,
+            InitialMaxStreamDataBidiLocal = QuicFlow.ReceiveWindowBytes,
+            InitialMaxStreamDataBidiRemote = QuicFlow.ReceiveWindowBytes,
+            InitialMaxStreamDataUni = QuicFlow.ReceiveWindowBytes,
             InitialMaxStreamsBidi = maxStreamsBidi,
             InitialMaxStreamsUni = maxStreamsUni,
             MaxDatagramFrameSize = maxDatagramFrameSize,
