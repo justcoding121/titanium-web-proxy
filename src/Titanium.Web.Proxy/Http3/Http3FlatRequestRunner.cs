@@ -4,6 +4,8 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Quic;
+using System.Net.Sockets;
+using System.Text;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +16,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Quic;
+using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
 using FrameCodec = Titanium.Http3.Http3FrameCodec;
 
@@ -70,6 +73,8 @@ internal sealed class H3FlatRequestRunner
     private bool _bodyRented;
     private bool _closeOrigin;
     private bool _chunked;
+    private bool _streamPost;
+    private bool _responseWritten;
     private bool _haveStatus;
     private bool _originEof;
     private int _httpStatus;
@@ -165,6 +170,8 @@ internal sealed class H3FlatRequestRunner
         _bodyRented = false;
         _closeOrigin = false;
         _chunked = false;
+        _streamPost = false;
+        _responseWritten = false;
         _haveStatus = false;
         _originEof = false;
         _httpStatus = 0;
@@ -277,7 +284,7 @@ internal sealed class H3FlatRequestRunner
         AcceptFrame();
     }
 
-    private bool TryTakeFrame()
+    private bool TryTakeFrame(int maxPayload = -1)
     {
         if (_filled < 2)
             return false;
@@ -289,7 +296,7 @@ internal sealed class H3FlatRequestRunner
             return false;
         var header = typeLen + lenLen;
         var total = header + (int)length;
-        var limit = FieldLimit();
+        var limit = maxPayload > 0 ? maxPayload : FieldLimit();
         if ((long)length > limit)
             throw new Http3ConnectionException(Http3ErrorCode.ExcessiveLoad, "HTTP/3 headers frame exceeds the field section limit.");
         if (_buf.Length < total)
@@ -344,12 +351,13 @@ internal sealed class H3FlatRequestRunner
 
     private void AcceptFrame()
     {
-        if (_frameType != Http3FrameType.Headers || !_stream.IsAtReadEnd || _filled > _frameHeader + _frameLength)
+        if (_frameType != Http3FrameType.Headers)
         {
             HandoffFrame();
             return;
         }
 
+        var headersOnly = _stream.IsAtReadEnd && _filled == _frameHeader + _frameLength;
         _headers = Http3RequestStream.RentHeaderList();
         try
         {
@@ -364,13 +372,21 @@ internal sealed class H3FlatRequestRunner
         }
 
         var (method, scheme, authority, path, protocol) = Http3RequestStream.ExtractPseudoHeaders(_headers);
-        if (method is not ("GET" or "HEAD" or "DELETE" or "OPTIONS")
-            || protocol is not null
+        var streamingPost = !headersOnly
+            && method is "POST" or "PUT"
+            && protocol is null
+            && authority is not null
+            && path is not null
+            && !HasPositiveContentLength(_headers)
+            && !Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers);
+        if ((!headersOnly && !streamingPost)
             || method is null
             || authority is null
             || path is null
+            || protocol is not null
             || Http3RequestStream.DeclaresDecompressibleBody(_connection.ServerForRunner, _headers)
-            || HasPositiveContentLength(_headers))
+            || HasPositiveContentLength(_headers)
+            || (!streamingPost && method is not ("GET" or "HEAD" or "DELETE" or "OPTIONS")))
         {
             Http3RequestStream.ReturnHeaderList(_headers);
             _headers = null;
@@ -378,6 +394,7 @@ internal sealed class H3FlatRequestRunner
             return;
         }
 
+        _streamPost = streamingPost;
         _method = method;
         _path = path.StartsWith('/') ? path : "/" + path;
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
@@ -438,7 +455,7 @@ internal sealed class H3FlatRequestRunner
     {
         var builder = HeaderBuilder.Rent();
         _requestHeaders = builder;
-        Http3OriginBridge.WriteFlatRequest(builder, _method, _path, _target.HostHeader, _headers!);
+        Http3OriginBridge.WriteFlatRequest(builder, _method, _path, _target.HostHeader, _headers!, _streamPost);
         var segment = builder.GetBuffer();
         var write = _origin!.Stream.Transport.WriteAsync(segment.AsMemory(), _token);
         if (write.IsCompletedSuccessfully)
@@ -459,6 +476,32 @@ internal sealed class H3FlatRequestRunner
         {
             HeaderBuilder.Return(_requestHeaders);
             _requestHeaders = null;
+        }
+
+        if (_streamPost)
+        {
+            var pending = StreamPostAsync();
+            if (pending.IsCompletedSuccessfully)
+            {
+                pending.GetAwaiter().GetResult();
+                Succeed();
+                return;
+            }
+
+            pending.ContinueWith(
+                static (task, state) =>
+                {
+                    var self = (H3FlatRequestRunner)state!;
+                    if (task.IsFaulted)
+                        self.Fail(task.Exception!.GetBaseException());
+                    else
+                        self.Succeed();
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return;
         }
 
         ReadOrigin();
@@ -816,6 +859,332 @@ internal sealed class H3FlatRequestRunner
         var token = _token;
         ReturnToPool();
         connection.HandoffRequest(stream, frame, token);
+    }
+
+    private static readonly byte[] ZeroChunk = "0\r\n\r\n"u8.ToArray();
+
+    private async Task StreamPostAsync()
+    {
+        ConsumeFrameBytes();
+        var originStream = _origin?.Stream;
+        var origin = originStream?.Transport;
+        if (originStream == null || origin == null)
+            return;
+
+        // Write the body the client has already sent, then read the origin reply, then finish the
+        // body. Overlapping a read and a write on the origin socket drops an early reply.
+        var ended = false;
+        Task<int>? pendingRead = null;
+        try
+        {
+            while (!ended && !H1OriginReadable(originStream))
+            {
+                if (await TryWriteBufferedChunkAsync(origin).ConfigureAwait(false) is { } consumed)
+                {
+                    ended = consumed;
+                    if (!ended)
+                        continue;
+                    break;
+                }
+
+                if (pendingRead == null)
+                {
+                    var mem = Writable();
+                    if (mem.Length == 0)
+                        break;
+                    pendingRead = _stream.ReadAsync(mem, _token).AsTask();
+                }
+
+                if (!pendingRead.IsCompleted)
+                    await Task.WhenAny(pendingRead, Task.Delay(1, _token)).ConfigureAwait(false);
+                if (!pendingRead.IsCompleted)
+                    continue;
+
+                var n = await pendingRead.ConfigureAwait(false);
+                pendingRead = null;
+                if (n == 0)
+                {
+                    ended = true;
+                    break;
+                }
+
+                _filled += n;
+            }
+
+            if (ended)
+                await origin.WriteAsync(ZeroChunk, _token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            _closeOrigin = true;
+            await DrainH3RequestAsync().ConfigureAwait(false);
+            return;
+        }
+
+        await RelayOriginResponseAsync().ConfigureAwait(false);
+        if (ended)
+            return;
+
+        if (pendingRead != null)
+        {
+            var n = await pendingRead.ConfigureAwait(false);
+            if (n > 0)
+                _filled += n;
+        }
+
+        await CopyH3BodyAsChunksAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Writes one already-buffered body frame. Null when another client read is required.</summary>
+    private async Task<bool?> TryWriteBufferedChunkAsync(Stream origin)
+    {
+        if (!TryTakeFrame(1024 * 1024))
+            return null;
+        if (_frameType != Http3FrameType.Data)
+        {
+            ConsumeFrameBytes();
+            return true;
+        }
+
+        if (_frameLength > 0)
+            await WriteH1ChunkAsync(origin, _buf.AsMemory(_frameHeader, _frameLength)).ConfigureAwait(false);
+        ConsumeFrameBytes();
+        return false;
+    }
+
+    private static bool H1OriginReadable(HttpStream stream) =>
+        stream.UnreadCount > 0 || stream.Transport is NetworkStream network && network.DataAvailable;
+
+    private void ConsumeFrameBytes()
+    {
+        var total = _frameHeader + Math.Max(_frameLength, 0);
+        if ((uint)total > (uint)_filled)
+            return;
+        var rest = _filled - total;
+        if (rest > 0)
+            Buffer.BlockCopy(_buf, total, _buf, 0, rest);
+        _filled = rest;
+        _frameHeader = 0;
+        _frameLength = -1;
+    }
+
+    private async Task CopyH3BodyAsChunksAsync()
+    {
+        var origin = _origin?.Stream.Transport;
+        if (origin == null)
+            return;
+        try
+        {
+            while (!_token.IsCancellationRequested)
+            {
+                if (!TryTakeFrame(1024 * 1024))
+                {
+                    var mem = Writable();
+                    if (mem.Length == 0)
+                        break;
+                    var n = await _stream.ReadAsync(mem, _token).ConfigureAwait(false);
+                    if (n == 0)
+                        break;
+                    _filled += n;
+                    continue;
+                }
+
+                if (_frameType != Http3FrameType.Data)
+                {
+                    ConsumeFrameBytes();
+                    break;
+                }
+
+                if (_frameLength > 0)
+                    await WriteH1ChunkAsync(origin, _buf.AsMemory(_frameHeader, _frameLength)).ConfigureAwait(false);
+                ConsumeFrameBytes();
+            }
+
+            await origin.WriteAsync(ZeroChunk, _token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            _closeOrigin = true;
+            await DrainH3RequestAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task DrainH3RequestAsync()
+    {
+        while (!_token.IsCancellationRequested)
+        {
+            if (!TryTakeFrame(1024 * 1024))
+            {
+                var mem = Writable();
+                if (mem.Length == 0)
+                    return;
+                var n = await _stream.ReadAsync(mem, _token).ConfigureAwait(false);
+                if (n == 0)
+                    return;
+                _filled += n;
+                continue;
+            }
+
+            ConsumeFrameBytes();
+            if (_stream.IsAtReadEnd && _filled == 0)
+                return;
+        }
+    }
+
+    private async Task RelayOriginResponseAsync()
+    {
+        var stream = _origin?.Stream;
+        if (stream == null)
+            return;
+        try
+        {
+            var status = await stream.ReadResponseStatus(_token).ConfigureAwait(false);
+            if (status == null)
+            {
+                _closeOrigin = true;
+                await WriteH3StatusAsync(503).ConfigureAwait(false);
+                return;
+            }
+
+            _haveStatus = true;
+            _httpStatus = status.Value.StatusCode;
+            var parsed = await H3H1QpackResponseReader.TryReadAsync(stream, _httpStatus, qpackContext: null, _token)
+                .ConfigureAwait(false);
+            if (parsed == null)
+            {
+                _closeOrigin = true;
+                await WriteH3StatusAsync(502).ConfigureAwait(false);
+                return;
+            }
+
+            _qpack = parsed.Value.QpackHeaders;
+            _qpackLength = parsed.Value.QpackLength;
+            _qpackRented = parsed.Value.QpackRented;
+            _contentLength = parsed.Value.ContentLength;
+            _chunked = parsed.Value.IsChunked;
+            _closeOrigin = parsed.Value.ConnectionClose;
+            var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(
+                _httpStatus, _method, _contentLength, _chunked, _closeOrigin);
+            if (!mayHaveBody || _contentLength == 0)
+            {
+                await WriteH3BodyAsync(ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
+                return;
+            }
+
+            if (_chunked || _contentLength < 0)
+            {
+                _closeOrigin = true;
+                await WriteH3BodyAsync(ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
+                return;
+            }
+
+            var length = (int)Math.Min(_contentLength, 64 * 1024);
+            var body = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+            try
+            {
+                var got = await ReadKnownBodyAsync(stream, body, length).ConfigureAwait(false);
+                if (got != length || _contentLength > length)
+                    _closeOrigin = true;
+                await WriteH3BodyAsync(body.AsMemory(0, got)).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(body);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            _closeOrigin = true;
+            if (!_responseWritten)
+                await WriteH3StatusAsync(502).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<int> ReadKnownBodyAsync(HttpStream stream, byte[] dest, int length)
+    {
+        var got = 0;
+        while (got < length)
+        {
+            var unread = stream.UnreadCount;
+            if (unread > 0)
+            {
+                var take = Math.Min(unread, length - got);
+                if (!stream.TryCopyAvailableExact(dest.AsSpan(got, take)))
+                    break;
+                got += take;
+                continue;
+            }
+
+            var n = await stream.Transport.ReadAsync(dest.AsMemory(got, length - got), _token).ConfigureAwait(false);
+            if (n <= 0)
+                break;
+            got += n;
+        }
+
+        return got;
+    }
+
+    private async Task WriteH3BodyAsync(ReadOnlyMemory<byte> body)
+    {
+        if (_qpack == null)
+        {
+            await WriteH3StatusAsync(503).ConfigureAwait(false);
+            return;
+        }
+
+        var qpackLen = _qpackLength > 0 && _qpackLength <= _qpack.Length ? _qpackLength : _qpack.Length;
+        var packed = 16 + qpackLen + (body.Length > 0 ? 16 + body.Length : 0);
+        var wire = ArrayPool<byte>.Shared.Rent(Math.Max(packed, 64));
+        try
+        {
+            var n = FrameCodec.Write(wire, Http3FrameType.Headers, _qpack.AsSpan(0, qpackLen));
+            if (body.Length > 0)
+                n += FrameCodec.Write(wire.AsSpan(n), Http3FrameType.Data, body.Span);
+            await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites: true, _token).ConfigureAwait(false);
+            _responseWritten = true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(wire);
+        }
+    }
+
+    private async Task WriteH3StatusAsync(int status)
+    {
+        if (_responseWritten)
+            return;
+        var block = H3SessionlessDispatch.StatusBlock(status);
+        var wire = ArrayPool<byte>.Shared.Rent(32 + block.Length);
+        try
+        {
+            var n = FrameCodec.Write(wire, Http3FrameType.Headers, block);
+            await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites: true, CancellationToken.None).ConfigureAwait(false);
+            _responseWritten = true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(wire);
+        }
+    }
+
+    private static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
+        try
+        {
+            var n = Encoding.ASCII.GetBytes(payload.Length.ToString("x"), scratch);
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            payload.Span.CopyTo(scratch.AsSpan(n));
+            n += payload.Length;
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            await destination.WriteAsync(scratch.AsMemory(0, n)).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
     }
 
     private void Succeed()

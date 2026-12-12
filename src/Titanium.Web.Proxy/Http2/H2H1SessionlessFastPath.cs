@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.Abstractions.Routing;
@@ -222,20 +223,23 @@ internal static partial class H2H1SessionlessFastPath
         else
         {
             state = connectionState.RegisterSessionless(streamId);
-            state.SessionlessBody = new H2H1InboundBody((int)decoded.ContentLength);
+            state.SessionlessBody = decoded.ContentLength < 0
+                ? H2H1InboundBody.OpenStream()
+                : new H2H1InboundBody((int)decoded.ContentLength);
         }
         // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
         // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
         var work = default(FastWork);
         if (TrySelectDestination(context, out var target))
         {
+            var streaming = !endStream && decoded.ContentLength < 0;
             var reserve = !endStream && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
-            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve);
+            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, streaming);
             string? pathLog = context.Server.LiteAccessLogSink == null
                 ? null
                 : decoded.PathLength == 0 ? "/" : decoded.Path;
-            work = new FastWork(wired.Buffer, wired.Length, !endStream, wired.ResponsePatch, decoded.Method,
-                AllowsStaleRetry(decoded.Method), target, pathLog, true);
+            work = new FastWork(wired.Buffer, wired.Length, !endStream && !streaming, wired.ResponsePatch, decoded.Method,
+                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming);
         }
 
         // The reader loop only needs the connection drain. Enter before the state machine starts and
@@ -359,7 +363,88 @@ internal static partial class H2H1SessionlessFastPath
                 }
 
                 var stale = false;
-                if (!skipWrite)
+                if (!skipWrite && work.Chunked)
+                {
+                    try
+                    {
+                        await origin.Stream.Transport.WriteAsync(wire.AsMemory(0, wireLen), connectionToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (CanRetry(ex, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                    {
+                        stale = true;
+                    }
+
+                    if (!stale)
+                    {
+                        // Write queued chunks until the origin has a reply (or the body ends), read that
+                        // reply to completion, then finish the body. A concurrent read and write on the
+                        // origin socket drops the early response.
+                        var pumped = 0L;
+                        var ended = false;
+                        var body = state.SessionlessBody!;
+                        try
+                        {
+                            while (!ended && !OriginReadable(origin.Stream))
+                            {
+                                var step = await body.WriteQueuedAsync(origin.Stream.Transport, connectionToken)
+                                    .ConfigureAwait(false);
+                                pumped += step.Bytes;
+                                ended = step.Ended;
+                                if (!ended && step.Bytes == 0)
+                                    await Task.Delay(1, connectionToken).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+                        {
+                            body.Cancel();
+                            _ = ex;
+                        }
+
+                        var coldChunk = await ReadAndEmitAsync(
+                            origin, connectionState, streamId, work.Method, work.ResponsePatch, state, connectionToken)
+                            .ConfigureAwait(false);
+                        if (!ended)
+                        {
+                            try
+                            {
+                                pumped += await body.WriteChunksAsync(origin.Stream.Transport, connectionToken)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+                            {
+                                body.Cancel();
+                                _ = ex;
+                            }
+                        }
+                        bytesIn = wireLen + pumped;
+                        if (coldChunk.Started)
+                        {
+                            responseStarted = true;
+                            status = coldChunk.Status;
+                            bytesOut = coldChunk.BytesOut;
+                        }
+
+                        if (coldChunk.Error != null)
+                        {
+                            if (CanRetry(coldChunk.Error, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                            {
+                                closeOrigin = true;
+                                await context.Server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
+                                origin = null;
+                                continue;
+                            }
+
+                            throw coldChunk.Error;
+                        }
+
+                        ArrayPool<byte>.Shared.Return(wire);
+                        wire = null;
+                        closeOrigin = !coldChunk.CanPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
+                        break;
+                    }
+                }
+                else if (!skipWrite)
                 {
                     try
                     {
@@ -545,7 +630,7 @@ internal static partial class H2H1SessionlessFastPath
     private readonly struct FastWork
     {
         public FastWork(byte[] wire, int length, bool bodyPending, HeaderWirePatch responsePatch, string method,
-            bool idempotent, Target target, string? path, bool hasTarget)
+            bool idempotent, Target target, string? path, bool hasTarget, bool chunked = false)
         {
             Wire = wire;
             Length = length;
@@ -556,6 +641,7 @@ internal static partial class H2H1SessionlessFastPath
             Target = target;
             Path = path;
             HasTarget = hasTarget;
+            Chunked = chunked;
         }
 
         public byte[]? Wire { get; }
@@ -567,6 +653,7 @@ internal static partial class H2H1SessionlessFastPath
         public Target Target { get; }
         public string? Path { get; }
         public bool HasTarget { get; }
+        public bool Chunked { get; }
     }
 
     private readonly struct ColdResult
@@ -592,6 +679,9 @@ internal static partial class H2H1SessionlessFastPath
             return default;
         return new ValueTask(settingsTask.WaitAsync(cancellationToken));
     }
+
+    private static bool OriginReadable(HttpStream stream) =>
+        stream.UnreadCount > 0 || stream.Transport is NetworkStream network && network.DataAvailable;
 
     private static async Task<ColdResult> ReadAndEmitAsync(
         TcpServerConnection origin,
@@ -1072,12 +1162,12 @@ internal static partial class H2H1SessionlessFastPath
     }
 
     private static Wired BuildWire(H2H1DecodedRequest decoded, ReadOnlySpan<byte> body, Target target, H2H1BridgeContext context,
-        int reserveTail = 0)
+        int reserveTail = 0, bool chunked = false)
     {
         var method = decoded.Method.Length == 0 ? "GET" : decoded.Method;
         var path = decoded.PathSpan;
         var authority = decoded.AuthoritySpan;
-        var cap = method.Length + path.Length + authority.Length + decoded.LineLength + body.Length + reserveTail + 64;
+        var cap = method.Length + path.Length + authority.Length + decoded.LineLength + body.Length + reserveTail + 96;
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(cap, 128));
         var written = 0;
         written += Encoding.ASCII.GetBytes(method, buffer.AsSpan(written));
@@ -1102,6 +1192,8 @@ internal static partial class H2H1SessionlessFastPath
 
         decoded.Lines.AsSpan(0, decoded.LineLength).CopyTo(buffer.AsSpan(written));
         written += decoded.LineLength;
+        if (chunked)
+            written += Encoding.ASCII.GetBytes("Transfer-Encoding: chunked\r\n", buffer.AsSpan(written));
         buffer[written++] = (byte)'\r';
         buffer[written++] = (byte)'\n';
         var headLength = written;
@@ -1295,7 +1387,8 @@ internal static partial class H2H1SessionlessFastPath
         CancellationToken cancellationToken)
     {
         var flow = connectionState.ClientSendFlow;
-        if (bodyLength == 0 || !flow.TryReserve(streamId, bodyLength))
+        var reserved = bodyLength > 0 && flow.TryReserve(streamId, bodyLength);
+        if (!reserved)
         {
             EnqueueBlock(connectionState, streamId, hpack.AsSpan(0, hpackLength), endStream: bodyLength == 0);
             if (bodyLength > 0)
@@ -1573,16 +1666,55 @@ internal sealed class H2H1BridgeContext
 
 internal sealed class H2H1InboundBody
 {
+    private readonly struct InChunk
+    {
+        public InChunk(byte[] buffer, int length, bool end)
+        {
+            Buffer = buffer;
+            Length = length;
+            End = end;
+        }
+
+        public byte[] Buffer { get; }
+        public int Length { get; }
+        public bool End { get; }
+    }
+
+    private static readonly byte[] FinalChunk = "0\r\n\r\n"u8.ToArray();
+
     private readonly byte[] _buffer;
     private readonly int _declared;
+    private readonly bool _streaming;
+    private readonly Channel<InChunk>? _chunks;
     private int _length;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public H2H1InboundBody(int declared)
+        : this(declared, streaming: false)
     {
+    }
+
+    private H2H1InboundBody(int declared, bool streaming)
+    {
+        _streaming = streaming;
+        if (streaming)
+        {
+            _declared = 0;
+            _buffer = Array.Empty<byte>();
+            _chunks = Channel.CreateUnbounded<InChunk>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = true,
+            });
+            _ready.TrySetResult(true);
+            return;
+        }
+
         _declared = declared < 0 ? 0 : declared;
         _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(_declared, 1));
     }
+
+    internal static H2H1InboundBody OpenStream() => new(0, streaming: true);
 
     public ReadOnlyMemory<byte> Payload => _buffer.AsMemory(0, _length);
 
@@ -1590,6 +1722,9 @@ internal sealed class H2H1InboundBody
 
     public bool TryAppend(ReadOnlySpan<byte> data, bool endStream)
     {
+        if (_streaming)
+            return TryEnqueue(data, endStream);
+
         if ((uint)(_length + data.Length) > (uint)_declared)
             return false;
         data.CopyTo(_buffer.AsSpan(_length));
@@ -1602,9 +1737,130 @@ internal sealed class H2H1InboundBody
         return true;
     }
 
-    public void Cancel() => _ready.TrySetCanceled();
+    public void Cancel()
+    {
+        _ready.TrySetCanceled();
+        _chunks?.Writer.TryComplete();
+    }
 
-    public void Return() => ArrayPool<byte>.Shared.Return(_buffer);
+    public void Return()
+    {
+        _chunks?.Writer.TryComplete();
+        if (_streaming)
+            return;
+        ArrayPool<byte>.Shared.Return(_buffer);
+    }
+
+    /// <summary>Writes chunks already queued. Does not wait for the HTTP/2 stream to end.</summary>
+    internal async Task<(long Bytes, bool Ended)> WriteQueuedAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        long total = 0;
+        var reader = _chunks!.Reader;
+        while (reader.TryRead(out var chunk))
+        {
+            if (chunk.Length > 0)
+            {
+                await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                    .ConfigureAwait(false);
+                total += chunk.Length;
+            }
+
+            if (chunk.Buffer.Length > 0)
+                ArrayPool<byte>.Shared.Return(chunk.Buffer);
+            if (chunk.End)
+            {
+                await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                return (total, true);
+            }
+        }
+
+        return (total, false);
+    }
+
+    /// <summary>Writes each queued HTTP/2 DATA payload as one HTTP/1.1 chunk, then the terminator.</summary>
+    internal async Task<long> WriteChunksAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        long total = 0;
+        var reader = _chunks!.Reader;
+        try
+        {
+            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (reader.TryRead(out var chunk))
+                {
+                    if (chunk.Length > 0)
+                    {
+                        await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                            .ConfigureAwait(false);
+                        total += chunk.Length;
+                    }
+
+                    if (chunk.Buffer.Length > 0)
+                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
+                    if (chunk.End)
+                    {
+                        await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                        return total;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            while (reader.TryRead(out var leftover))
+            {
+                if (leftover.Buffer.Length > 0)
+                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
+            }
+
+            throw;
+        }
+
+        await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+        return total;
+    }
+
+    private bool TryEnqueue(ReadOnlySpan<byte> data, bool endStream)
+    {
+        byte[] rented = Array.Empty<byte>();
+        if (data.Length > 0)
+        {
+            rented = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(rented);
+        }
+
+        if (!_chunks!.Writer.TryWrite(new InChunk(rented, data.Length, endStream)))
+        {
+            if (data.Length > 0)
+                ArrayPool<byte>.Shared.Return(rented);
+            return false;
+        }
+
+        if (endStream)
+            _chunks.Writer.TryComplete();
+        return true;
+    }
+
+    private static async Task WriteOneChunkAsync(Stream destination, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
+        try
+        {
+            if (!Utf8Formatter.TryFormat(payload.Length, scratch, out var n, new StandardFormat('x')))
+                n = Encoding.ASCII.GetBytes(payload.Length.ToString("x"), scratch);
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            payload.Span.CopyTo(scratch.AsSpan(n));
+            n += payload.Length;
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            await destination.WriteAsync(scratch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
 }
 
 internal sealed class H2H1DecodedRequest : IHeaderListener
@@ -1660,7 +1916,9 @@ internal sealed class H2H1DecodedRequest : IHeaderListener
             return false;
         if (endStream)
             return ContentLength <= 0;
-        return ContentLength >= 0 && ContentLength <= H2H1HpackResponseReader.MaxCoalescedBody;
+        if (ContentLength < 0)
+            return true;
+        return ContentLength <= H2H1HpackResponseReader.MaxCoalescedBody;
     }
 
     public void AddHeader(ByteString name, ByteString value, bool sensitive) => Add(name.Span, value.Span);

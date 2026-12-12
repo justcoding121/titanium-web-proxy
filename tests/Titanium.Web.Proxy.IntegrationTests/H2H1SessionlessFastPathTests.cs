@@ -381,6 +381,83 @@ public class H2H1SessionlessFastPathTests
         return payload;
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task FastPath_Early64K_StreamsUnknownLengthAndKeepsTheConnection()
+    {
+        var payload = new byte[65536];
+        payload.AsSpan().Fill((byte)'Q');
+        payload[0] = (byte)'A';
+        payload[^1] = (byte)'Z';
+        using var origin = new EarlyH1Origin();
+        await origin.Start();
+        await using var started = await StartAsync(origin.Port);
+        using var raw = await Http2RawClient.ConnectDirectAsync(started.Port, "localhost");
+        var before = H2H1SessionlessFastPath.FastRequests;
+        var encoder = new Encoder(4096);
+        var block = Http2RawFrame.EncodeHeaderBlock(encoder,
+            new[] { (":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/early") },
+            Array.Empty<(string, string)>());
+        await raw.Connection.WriteHeaderBlockAsync(1, block, false);
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, 0, payload.AsSpan(0, 8192).ToArray());
+
+        var headers = await raw.Connection.ReadHeadersOrRstAsync(1).WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.AreEqual(Http2ErrorCode.NoError, headers.ErrorCode);
+        Assert.AreEqual("200", Header(headers.Headers, ":status"));
+
+        var offset = 8192;
+        while (offset < payload.Length)
+        {
+            var count = Math.Min(16384, payload.Length - offset);
+            var last = offset + count == payload.Length;
+            await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1,
+                last ? Http2FrameFlag.EndStream : 0, payload.AsSpan(offset, count).ToArray());
+            offset += count;
+        }
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (origin.BodyLength < payload.Length && DateTime.UtcNow < until)
+            await Task.Delay(10);
+        Assert.AreEqual(payload.Length, origin.BodyLength);
+        Assert.AreEqual((byte)'A', origin.First);
+        Assert.AreEqual((byte)'Z', origin.Last);
+        Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
+
+        var text = new StringBuilder();
+        while (true)
+        {
+            var frame = await raw.Connection.ReadFrameAsync().WaitAsync(TimeSpan.FromSeconds(8));
+            if (frame.Type == Http2FrameType.RstStream && frame.StreamId == 1)
+                Assert.Fail("response stream was reset");
+            if (frame.Type != Http2FrameType.Data || frame.StreamId != 1)
+                continue;
+            text.Append(Encoding.ASCII.GetString(frame.Payload));
+            if ((frame.Flags & Http2FrameFlag.EndStream) != 0)
+                break;
+        }
+
+        Assert.AreEqual("pong", text.ToString());
+
+        var next = Http2RawFrame.EncodeHeaderBlock(encoder,
+            new[] { (":method", "GET"), (":scheme", "https"), (":authority", "localhost"), (":path", "/next") },
+            Array.Empty<(string, string)>());
+        await raw.Connection.WriteHeaderBlockAsync(3, next, true);
+        var nextHeaders = await raw.Connection.ReadHeadersOrRstAsync(3).WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.AreEqual(Http2ErrorCode.NoError, nextHeaders.ErrorCode);
+        Assert.AreEqual("200", Header(nextHeaders.Headers, ":status"));
+        var nextBody = new StringBuilder();
+        while (true)
+        {
+            var frame = await raw.Connection.ReadFrameAsync().WaitAsync(TimeSpan.FromSeconds(8));
+            if (frame.Type != Http2FrameType.Data || frame.StreamId != 3)
+                continue;
+            nextBody.Append(Encoding.ASCII.GetString(frame.Payload));
+            if ((frame.Flags & Http2FrameFlag.EndStream) != 0)
+                break;
+        }
+
+        Assert.AreEqual("next", nextBody.ToString());
+    }
+
     private static HttpRequestMessage H2(HttpMethod method, string url, byte[]? body = null)
     {
         var message = new HttpRequestMessage(method, url)
@@ -535,6 +612,197 @@ public class H2H1SessionlessFastPathTests
     {
         public List<LiteAccessLogRecord> Records { get; } = new();
         public void Record(in LiteAccessLogRecord record) => Records.Add(record);
+    }
+
+    private sealed class EarlyH1Origin : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        public int Port { get; private set; }
+        public int BodyLength { get; private set; }
+        public byte First { get; private set; }
+        public byte Last { get; private set; }
+
+        public Task Start()
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptAsync);
+            return Task.CompletedTask;
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+        }
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using var owned = client;
+            await using var stream = client.GetStream();
+            var pending = new MemoryStream();
+            var scratch = new byte[8192];
+            while (!_stop.IsCancellationRequested)
+            {
+                while (IndexOf(pending, "\r\n\r\n"u8) < 0)
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        return;
+                    pending.Write(scratch, 0, n);
+                }
+
+                var raw = pending.GetBuffer();
+                var headEnd = IndexOf(pending, "\r\n\r\n"u8);
+                var head = Encoding.ASCII.GetString(raw, 0, headEnd);
+                var path = head.Split(' ', 3)[1];
+                Drop(pending, headEnd + 4);
+                if (path == "/next")
+                {
+                    await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"u8.ToArray());
+                    await stream.FlushAsync();
+                    continue;
+                }
+
+                var chunked = head.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase);
+                var replied = false;
+                if (!chunked)
+                {
+                    var length = HeaderInt(head, "Content-Length:");
+                    var got = 0;
+                    while (got < length)
+                    {
+                        var take = await PullAsync(stream, pending, scratch, Math.Min(8192, length - got));
+                        if (take <= 0)
+                            return;
+                        Note(pending.GetBuffer(), take);
+                        Drop(pending, take);
+                        got += take;
+                        if (!replied && got >= 8192)
+                        {
+                            replied = true;
+                            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
+                            await stream.FlushAsync();
+                        }
+                    }
+                }
+                else
+                {
+                    var payload = 0;
+                    while (true)
+                    {
+                        var line = await ReadLineAsync(stream, pending, scratch);
+                        if (line == null)
+                            return;
+                        var sizeText = line;
+                        var semi = sizeText.IndexOf(';');
+                        if (semi >= 0)
+                            sizeText = sizeText[..semi];
+                        var size = Convert.ToInt32(sizeText.Trim(), 16);
+                        if (size == 0)
+                        {
+                            await ReadLineAsync(stream, pending, scratch);
+                            break;
+                        }
+
+                        while (pending.Length < size)
+                        {
+                            var n = await stream.ReadAsync(scratch);
+                            if (n == 0)
+                                return;
+                            pending.Write(scratch, 0, n);
+                        }
+
+                        Note(pending.GetBuffer(), size);
+                        Drop(pending, size);
+                        payload += size;
+                        if (await ReadLineAsync(stream, pending, scratch) == null)
+                            return;
+                        if (!replied && payload >= 8192)
+                        {
+                            replied = true;
+                            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
+                            await stream.FlushAsync();
+                        }
+                    }
+                }
+            }
+        }
+
+        private void Note(byte[] data, int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                if (BodyLength == 0)
+                    First = data[i];
+                Last = data[i];
+                BodyLength++;
+            }
+        }
+
+        private static async Task<int> PullAsync(NetworkStream stream, MemoryStream pending, byte[] scratch, int count)
+        {
+            while (pending.Length < count)
+            {
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return 0;
+                pending.Write(scratch, 0, n);
+            }
+
+            return count;
+        }
+
+        private static async Task<string?> ReadLineAsync(NetworkStream stream, MemoryStream pending, byte[] scratch)
+        {
+            while (IndexOf(pending, "\r\n"u8) < 0)
+            {
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return null;
+                pending.Write(scratch, 0, n);
+            }
+
+            var end = IndexOf(pending, "\r\n"u8);
+            var text = Encoding.ASCII.GetString(pending.GetBuffer(), 0, end);
+            Drop(pending, end + 2);
+            return text;
+        }
+
+        private static int HeaderInt(string head, string name)
+        {
+            var at = head.IndexOf(name, StringComparison.OrdinalIgnoreCase);
+            var start = at + name.Length;
+            var end = head.IndexOf('\r', start);
+            return int.Parse(head.AsSpan(start, end - start).Trim());
+        }
+
+        private static int IndexOf(MemoryStream data, ReadOnlySpan<byte> needle) =>
+            data.GetBuffer().AsSpan(0, (int)data.Length).IndexOf(needle);
+
+        private static void Drop(MemoryStream window, int count)
+        {
+            var rest = (int)window.Length - count;
+            if (rest > 0)
+                Buffer.BlockCopy(window.GetBuffer(), count, window.GetBuffer(), 0, rest);
+            window.SetLength(Math.Max(0, rest));
+        }
     }
 
     private sealed class Origin : IAsyncDisposable

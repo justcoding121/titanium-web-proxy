@@ -248,6 +248,91 @@ public class H3FastPathCommit6Tests
     }
 
     [TestMethod]
+    [Timeout(90_000)]
+    public async Task H3ToH1_Early64K_StreamsUnknownLengthPost()
+    {
+        RequireQuic();
+        using var suite = new TestSuite();
+        var server = suite.GetServer();
+        var seen = 0;
+        byte first = 0;
+        byte last = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.HandleRequest(async ctx =>
+        {
+            try
+            {
+                if (ctx.Request.Path == "/next")
+                {
+                    await ctx.Response.WriteAsync("next");
+                    return;
+                }
+
+                var buf = new byte[8192];
+                var got = 0;
+                while (got < 8192)
+                {
+                    var n = await ctx.Request.Body.ReadAsync(buf.AsMemory(0, 8192 - got));
+                    if (n == 0)
+                        break;
+                    if (got == 0)
+                        first = buf[0];
+                    got += n;
+                    last = buf[n - 1];
+                }
+
+                ctx.Response.ContentLength = 4;
+                await ctx.Response.WriteAsync("pong");
+                await ctx.Response.Body.FlushAsync();
+                while (true)
+                {
+                    var n = await ctx.Request.Body.ReadAsync(buf);
+                    if (n == 0)
+                        break;
+                    got += n;
+                    last = buf[n - 1];
+                }
+
+                seen = got;
+            }
+            finally
+            {
+                if (ctx.Request.Path != "/next")
+                    done.TrySetResult();
+            }
+        });
+
+        var proxy = StartQuicProxy(server.HttpsListeningPort, UpstreamHttpProtocol.Http11);
+        try
+        {
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var payload = new byte[65536];
+            payload.AsSpan().Fill((byte)'Q');
+            payload[0] = (byte)'A';
+            payload[^1] = (byte)'Z';
+            var before = H3FlatRequestRunner.Completions;
+            var response = await client.SendEarlyPostAsync(
+                $"localhost:{server.HttpsListeningPort}", "/early", payload, 8192);
+            Assert.AreEqual(200, response.StatusCode, response.TextBody);
+            Assert.AreEqual("pong", response.TextBody);
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(65536, seen);
+            Assert.AreEqual((byte)'A', first);
+            Assert.AreEqual((byte)'Z', last);
+            Assert.IsTrue(H3FlatRequestRunner.Completions > before);
+
+            var next = await client.SendAsync("GET", $"localhost:{server.HttpsListeningPort}", "/next");
+            Assert.AreEqual(200, next.StatusCode, next.TextBody);
+            Assert.AreEqual("next", next.TextBody);
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
     [Timeout(60_000)]
     public async Task ContentLengthBoundary_16384StaysSessionless_16385UsesTheSessionPath()
     {

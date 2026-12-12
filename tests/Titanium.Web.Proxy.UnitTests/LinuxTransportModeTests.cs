@@ -106,13 +106,25 @@ public sealed class LinuxTransportModeTests
     [TestMethod]
     public void SelectAuto_PrefersIoUringThenEpollThenTheSocketStream()
     {
-        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, true));
-        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, false));
-        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(true, true, true, true));
-        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, false, false, true));
-        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, false, true));
-        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(true, false, false, false));
-        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(false, false, false, false));
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, true, 8));
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, false, 8));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(true, true, true, true, 8));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, false, false, true, 8));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, false, true, 8));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(true, false, false, false, 8));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(false, false, false, false, 8));
+    }
+
+    [TestMethod]
+    public void SelectAuto_UsesEpollOnFourProcessorsAndIoUringAboveThat()
+    {
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, true, true, 1));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(false, true, true, true, 4));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(false, true, true, false, 4));
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, true, 5));
+        Assert.AreEqual(LinuxTransportMode.IoUring, TcpTransportFactory.SelectAuto(false, true, true, false, 12));
+        Assert.AreEqual(LinuxTransportMode.Epoll, TcpTransportFactory.SelectAuto(true, true, true, true, 12));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, TcpTransportFactory.SelectAuto(true, false, false, false, 12));
     }
 
     [TestMethod]
@@ -251,7 +263,8 @@ public sealed class LinuxTransportModeTests
             bool disabled = LinuxIoUringProbe.IsEnvDisabled();
             bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
             bool started = probe && LinuxIoUringEngine.EnsureStarted(4, 256);
-            LinuxTransportMode selected = TcpTransportFactory.SelectAuto(disabled, probe, started, LinuxEpollEngine.IsEnabled);
+            LinuxTransportMode selected = TcpTransportFactory.SelectAuto(
+            disabled, probe, started, LinuxEpollEngine.IsEnabled, Environment.ProcessorCount);
             Type expected = selected switch
             {
                 LinuxTransportMode.IoUring => typeof(LinuxIoUringStream),
@@ -320,7 +333,8 @@ public sealed class LinuxTransportModeTests
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
         bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
         bool started = probe && LinuxIoUringEngine.EnsureStarted(proxy.EffectiveIoUringShards(), proxy.EffectiveIoUringBuffers());
-        LinuxTransportMode selected = TcpTransportFactory.SelectAuto(disabled, probe, started, LinuxEpollEngine.IsEnabled);
+        LinuxTransportMode selected = TcpTransportFactory.SelectAuto(
+            disabled, probe, started, LinuxEpollEngine.IsEnabled, Environment.ProcessorCount);
         Type expected = selected switch
         {
             LinuxTransportMode.IoUring => typeof(LinuxIoUringStream),

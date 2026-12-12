@@ -268,6 +268,19 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task OpenStream_WritesHttp11ChunksAndClearsOnEnd()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        var wire = new MemoryStream();
+        var pumping = streamed.WriteChunksAsync(wire, CancellationToken.None);
+        Assert.IsTrue(streamed.TryAppend("abcd"u8, false));
+        Assert.IsTrue(streamed.TryAppend("ef"u8, true));
+        Assert.AreEqual(6, await pumping);
+        Assert.AreEqual("4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n", Encoding.ASCII.GetString(wire.ToArray()));
+        streamed.Return();
+    }
+
+    [TestMethod]
     public void DecodedRequest_RejectsProtocolErrors_AndGrowsTheLineBuffer()
     {
         var upper = new H2H1DecodedRequest();
@@ -305,7 +318,7 @@ public class H2H1FastPathTests
         host.AddHeader("host".GetByteString(), "example.test".GetByteString(), false);
         Assert.IsTrue(host.SawHost);
         Assert.IsTrue(host.IsFast(true));
-        Assert.IsFalse(host.IsFast(false));
+        Assert.IsTrue(host.IsFast(false));
 
         var patch = new H2H1DecodedRequest();
         patch.AddHeader(":method".GetByteString(), "PATCH".GetByteString(), false);
@@ -327,7 +340,7 @@ public class H2H1FastPathTests
         grown.AddHeader("x-one".GetByteString(), wide.GetByteString(), false);
         grown.AddHeader("x-two".GetByteString(), wide.GetByteString(), false);
         Assert.IsTrue(grown.LineLength > 256);
-        Assert.IsFalse(grown.IsFast(false));
+        Assert.IsTrue(grown.IsFast(false));
         grown.CopyHeaders(new HeaderCollection());
 
         var body = new H2H1InboundBody(4);

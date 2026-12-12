@@ -33,10 +33,17 @@ internal static class TcpTransportFactory
 
     /// <summary>
     /// Pure Auto decision. <paramref name="ioUringDisabled"/> is <c>TITANIUM_IO_URING=0</c>.
-    /// QUIC UDP does not use this method.
+    /// On four or fewer processors epoll wins; larger machines use io_uring when the reactor is up.
+    /// QUIC UDP does not use this method. Explicit modes do not call this method.
     /// </summary>
-    internal static LinuxTransportMode SelectAuto(bool ioUringDisabled, bool probeReady, bool reactorStarted, bool epollEnabled)
+    internal static LinuxTransportMode SelectAuto(
+        bool ioUringDisabled, bool probeReady, bool reactorStarted, bool epollEnabled, int processorCount)
     {
+        if (processorCount <= 4)
+        {
+            return epollEnabled ? LinuxTransportMode.Epoll : LinuxTransportMode.NetworkStream;
+        }
+
         if (!ioUringDisabled && probeReady && reactorStarted)
         {
             return LinuxTransportMode.IoUring;
@@ -75,7 +82,7 @@ internal static class TcpTransportFactory
     {
         if (mode == LinuxTransportMode.Auto)
         {
-            mode = SelectAuto(ioUringDisabled, probeReady, reactorStarted, epollEnabled);
+            mode = SelectAuto(ioUringDisabled, probeReady, reactorStarted, epollEnabled, Environment.ProcessorCount);
         }
         else if (mode == LinuxTransportMode.IoUring && !reactorStarted)
         {
