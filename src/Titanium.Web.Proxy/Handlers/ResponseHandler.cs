@@ -451,7 +451,9 @@ public partial class ProxyServer
                 SocketError.ConnectionReset or SocketError.ConnectionAborted => "the connection was reset",
                 _ => ex is System.Security.Authentication.AuthenticationException
                     ? "the TLS handshake with the origin failed"
-                    : "the origin closed the connection before sending a response"
+                    : ex is FormatException
+                        ? "the origin closed the connection in the middle of the response headers"
+                        : "the origin closed the connection before sending a response"
             };
 
             args.GenericResponse(

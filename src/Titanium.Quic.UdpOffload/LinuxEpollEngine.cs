@@ -186,6 +186,7 @@ internal static partial class LinuxEpollEngine
         private int _inFlight;
         private bool _eof;
         private bool _readable;
+        private int _peerShutdown;
         private int _readEpoch;
         private volatile bool _writable;
         private volatile int _writeEpoch;
@@ -213,6 +214,24 @@ internal static partial class LinuxEpollEngine
             _rearm = EnsureWatched;
             _probe = TryRead;
             _receive = Receive;
+            _ioError = DescribeReadError;
+            _cancel = CancelParked;
+        }
+
+        /// <summary>
+        ///     Scripted registration for the edge-trigger decision. No epoll fd and no shard:
+        ///     <see cref="OnReady"/> with data plus hangup must not touch either.
+        /// </summary>
+        internal Registration(Func<Span<byte>, int> receive)
+        {
+            _shard = null!;
+            _handle = null!;
+            _fd = -1;
+            _readable = false;
+            _writable = true;
+            _rearm = static () => { };
+            _receive = receive;
+            _probe = TryRead;
             _ioError = DescribeReadError;
             _cancel = CancelParked;
         }
@@ -282,6 +301,8 @@ internal static partial class LinuxEpollEngine
 
                 if (read)
                 {
+                    if ((events & (LinuxEpollNative.EpollRdHup | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollErr)) != 0)
+                        Volatile.Write(ref _peerShutdown, 1);
                     direct = _reads.Note(ref _readEpoch, ref _readable);
                     readOp = _readWaiter;
                     _readWaiter = null;
@@ -457,7 +478,8 @@ internal static partial class LinuxEpollEngine
         }
 
         private IoStep TryRead(Span<byte> buffer, out int count, out Exception? error, out int epoch)
-            => EpollDirectRead.Read(ref _readable, ref _readEpoch, ref _eof, ref _disposed, buffer, _receive, _ioError, out count, out error, out epoch);
+            => EpollDirectRead.Read(ref _readable, ref _readEpoch, ref _eof, ref _disposed, buffer, _receive, _ioError, out count, out error, out epoch,
+                Volatile.Read(ref _peerShutdown) != 0);
 
         private Exception? TryWrite(ref ReadOnlyMemory<byte> buffer, out bool park, out int epoch)
         {

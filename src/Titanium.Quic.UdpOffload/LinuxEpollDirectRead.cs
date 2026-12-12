@@ -53,7 +53,8 @@ internal static partial class LinuxEpollEngine
             Func<int, IOException> errorFor,
             out int count,
             out Exception? error,
-            out int epoch)
+            out int epoch,
+            bool peerShutdown = false)
         {
             count = 0;
             error = null;
@@ -90,7 +91,7 @@ internal static partial class LinuxEpollEngine
                 return IoStep.Done;
             }
 
-            IoStep step = AfterRecv(n, buffer.Length, epoch, ref readable, ref readEpoch, ref eof, out count, out int errno);
+            IoStep step = AfterRecv(n, buffer.Length, epoch, ref readable, ref readEpoch, ref eof, out count, out int errno, peerShutdown);
             if (errno != 0)
             {
                 error = errorFor(errno);
@@ -115,6 +116,8 @@ internal static partial class LinuxEpollEngine
         /// <summary>
         /// A short read drained the kernel buffer, so the next read must park instead of taking
         /// another EAGAIN. A full buffer may still hold bytes, and edge-trigger will not fire again.
+        /// When <paramref name="peerShutdown"/> is set, the same edge already carried the peer FIN,
+        /// so a short read stays readable and the next recv observes EOF without waiting for another edge.
         /// </summary>
         internal static IoStep AfterRecv(
             int n,
@@ -124,13 +127,19 @@ internal static partial class LinuxEpollEngine
             ref int readEpoch,
             ref bool eof,
             out int count,
-            out int errno)
+            out int errno,
+            bool peerShutdown = false)
         {
             count = 0;
             errno = 0;
             if (n > 0)
             {
-                if (n == bufferLength)
+                // A full buffer may still hold bytes, and edge-trigger will not fire again.
+                // A short read drained the payload, so the next read parks instead of taking
+                // another EAGAIN — unless the same edge already reported peer shutdown. That
+                // FIN is already queued and will not raise a second EPOLLIN; the next recv
+                // must run immediately and observe the zero-length EOF.
+                if (n == bufferLength || peerShutdown)
                 {
                     Volatile.Write(ref readable, true);
                 }

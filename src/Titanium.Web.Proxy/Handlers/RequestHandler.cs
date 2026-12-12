@@ -762,6 +762,16 @@ public partial class ProxyServer
                             closeServerConnection = true;
                             return;
                         }
+                        catch (FormatException headerEx) when (!args.IsClientResponseCommitted
+                                                               && !args.HttpClient.Response.Locked
+                                                               && !cancellationTokenSource.IsCancellationRequested)
+                        {
+                            // A truncated origin header block (no colon, then FIN) is a failed response,
+                            // not a line the client should wait on. Answer 502 before the socket is torn down.
+                            closeServerConnection = true;
+                            await TryWriteOriginFailureResponseAsync(args, headerEx, cancellationToken);
+                            throw;
+                        }
                         catch (Exception originEx) when (ShouldAnswerOriginFailure(args, originEx,
                                                              cancellationTokenSource))
                         {

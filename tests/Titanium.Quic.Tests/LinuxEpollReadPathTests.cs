@@ -151,11 +151,53 @@ public sealed class LinuxEpollReadPathTests
         Assert.IsFalse(readable);
         Assert.IsFalse(eof);
 
+        readable = false;
+        LinuxEpollEngine.IoStep shutdown = LinuxEpollEngine.EpollDirectRead.AfterRecv(
+            1, 4, observed, ref readable, ref epoch, ref eof, out count, out errno, peerShutdown: true);
+        Assert.AreEqual(LinuxEpollEngine.IoStep.Done, shutdown);
+        Assert.AreEqual(1, count);
+        Assert.IsTrue(readable, "a FIN already signaled on this edge must be recv'd, not parked");
+        Assert.IsFalse(eof);
+
         LinuxEpollEngine.IoStep full = LinuxEpollEngine.EpollDirectRead.AfterRecv(
             4, 4, observed, ref readable, ref epoch, ref eof, out count, out errno);
         Assert.AreEqual(LinuxEpollEngine.IoStep.Done, full);
         Assert.IsTrue(readable);
         Assert.AreEqual(4, count);
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
+    public async Task PeerShutdownShortReadObservesEofWithoutParking()
+    {
+        int reads = 0;
+        var registration = new LinuxEpollEngine.Registration(buffer =>
+            buffer.Length == 0 ? 0 : reads++ == 0 ? 5 : 0);
+
+        registration.OnReady((uint)(LinuxEpollNative.EpollIn | LinuxEpollNative.EpollRdHup));
+        byte[] buffer = new byte[32];
+        Assert.AreEqual(5, await registration.ReadAsync(buffer));
+
+        ValueTask<int> eof = registration.ReadAsync(buffer);
+        Assert.IsTrue(eof.IsCompletedSuccessfully, "a FIN already queued on this edge must not park");
+        Assert.AreEqual(0, await eof);
+    }
+
+    [TestMethod]
+    [Timeout(5000)]
+    public async Task ShortReadWithoutPeerShutdownStillParks()
+    {
+        int reads = 0;
+        var registration = new LinuxEpollEngine.Registration(_ => reads++ == 0 ? 5 : 0);
+        registration.OnReady((uint)LinuxEpollNative.EpollIn);
+        byte[] buffer = new byte[32];
+        Assert.AreEqual(5, await registration.ReadAsync(buffer));
+
+        using var cts = new CancellationTokenSource();
+        ValueTask<int> parked = registration.ReadAsync(buffer, cts.Token);
+        Assert.IsFalse(parked.IsCompleted, "a short read with the peer still open must park");
+        cts.Cancel();
+        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await parked);
     }
 
     [TestMethod]
