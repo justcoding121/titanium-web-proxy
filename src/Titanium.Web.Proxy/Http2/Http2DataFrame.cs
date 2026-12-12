@@ -11,13 +11,8 @@ internal static class Http2DataFrame
 {
     internal static void WriteHeader(byte[] destination, int payloadLength, bool endStream, int streamId)
     {
-        new Http2FrameHeader
-        {
-            Length = payloadLength,
-            Type = Http2FrameType.Data,
-            Flags = endStream ? Http2FrameFlag.EndStream : 0,
-            StreamId = streamId
-        }.CopyToBuffer(destination);
+        Http2FrameHeader.Write(destination, payloadLength, Http2FrameType.Data,
+            endStream ? Http2FrameFlag.EndStream : 0, streamId);
     }
 
     /// <summary>

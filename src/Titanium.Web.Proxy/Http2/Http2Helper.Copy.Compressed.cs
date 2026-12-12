@@ -157,14 +157,8 @@ namespace Titanium.Web.Proxy.Http2
         {
             var wireLen = 9 + payload.Length;
             var rented = ArrayPool<byte>.Shared.Rent(wireLen);
-            var hdr = new Http2FrameHeader
-            {
-                Length = payload.Length,
-                Type = Http2FrameType.Data,
-                Flags = endStream ? Http2FrameFlag.EndStream : 0,
-                StreamId = wireStreamId
-            };
-            hdr.CopyToBuffer(rented);
+            Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
+                endStream ? Http2FrameFlag.EndStream : 0, wireStreamId);
             payload.CopyTo(rented.AsSpan(9));
             if (dedicatedWriter != null)
                 dedicatedWriter.EnqueueRented(rented, wireLen);

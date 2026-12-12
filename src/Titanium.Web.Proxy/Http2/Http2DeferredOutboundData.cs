@@ -483,14 +483,8 @@ internal sealed class Http2DeferredOutboundData
     {
         var total = 9 + payload.Length;
         var rented = ArrayPool<byte>.Shared.Rent(total);
-        var header = new Http2FrameHeader
-        {
-            Length = payload.Length,
-            Type = Http2FrameType.Data,
-            Flags = endStream ? Http2FrameFlag.EndStream : 0,
-            StreamId = streamId
-        };
-        header.CopyToBuffer(rented);
+        Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
+            endStream ? Http2FrameFlag.EndStream : 0, streamId);
         payload.CopyTo(rented.AsSpan(9));
         writer.EnqueueRented(rented, total);
     }

@@ -24,10 +24,9 @@ namespace Titanium.Web.Proxy.Http2
         bool endStreamFlag, byte[]? appendSuffix, Http2FrameWriter? dedicatedWriter,
         SemaphoreSlim writeLock, Stream writeStream)
         {
-            var relayFrameHeader = new Http2FrameHeader { StreamId = wireStreamId };
             var appendMemory = appendSuffix == null ? ReadOnlyMemory<byte>.Empty : appendSuffix.AsMemory();
             // Header bytes are written straight into the rented frame; no shared 9-byte scratch.
-            var framed = RentFramedHeaderBlock(relayFrameHeader, Array.Empty<byte>(), wireStreamId,
+            var framed = RentFramedHeaderBlock(null, Array.Empty<byte>(), wireStreamId,
                 Http2FrameType.Headers, endStreamFlag, hasPriority: false, blockToRelay, appendMemory,
                 remoteSettings.MaxFrameSize);
             if (dedicatedWriter != null)

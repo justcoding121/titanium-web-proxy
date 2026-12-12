@@ -163,14 +163,8 @@ internal partial class Http2Helper
     {
         var wireLen = 9 + payload.Length;
         var rentedFrame = ArrayPool<byte>.Shared.Rent(wireLen);
-        var hdr = new Http2FrameHeader
-        {
-            Length = payload.Length,
-            Type = Http2FrameType.Data,
-            Flags = endStreamFlag ? Http2FrameFlag.EndStream : 0,
-            StreamId = wireStreamId
-        };
-        hdr.CopyToBuffer(rentedFrame);
+        Http2FrameHeader.Write(rentedFrame, payload.Length, Http2FrameType.Data,
+            endStreamFlag ? Http2FrameFlag.EndStream : 0, wireStreamId);
         payload.CopyTo(rentedFrame.AsSpan(9));
         if (dedicatedWriter != null)
             dedicatedWriter.EnqueueRented(rentedFrame, wireLen);

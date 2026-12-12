@@ -87,6 +87,29 @@ public class Commit9KParityTests
     }
 
     [TestMethod]
+    public void FastStreamIntTable_GrpcStyleCyclesStayInsideTheInlineSlots()
+    {
+        Assert.IsTrue(FastStreamIntTable.InlineCapacity >= 128);
+        var table = new FastStreamIntTable();
+        for (var cycle = 1; cycle <= 500; cycle++)
+        {
+            var streamId = (cycle * 2) + 1;
+            table[streamId] = 56;
+            Assert.IsTrue(table.Remove(streamId));
+            Assert.AreEqual(0, table.Count);
+            Assert.IsFalse(table.HasOverflow);
+        }
+
+        for (var i = 0; i < 128; i++)
+            table[(i * 2) + 1] = i;
+
+        Assert.AreEqual(128, table.Count);
+        Assert.IsFalse(table.HasOverflow);
+        table.Clear();
+        Assert.AreEqual(0, table.Count);
+    }
+
+    [TestMethod]
     public void FastStreamIntTable_OverflowsOnlyPastInlineCapacity()
     {
         var table = new FastStreamIntTable();
