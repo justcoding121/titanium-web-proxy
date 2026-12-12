@@ -324,6 +324,27 @@ public class H2H1FastPathTests
         connection.NoteClientReset(7);
         Assert.IsTrue(Http2Helper.TrailingDataAfterClientReset(connection, isClient: true, streamId: 7));
         Assert.IsFalse(Http2Helper.TrailingDataAfterClientReset(connection, isClient: false, streamId: 7));
+        connection.NoteClientReset(0);
+        Assert.IsFalse(connection.WasClientReset(0));
+        Assert.IsFalse(connection.WasClientReset(-1));
+    }
+
+    [TestMethod]
+    public async Task OpenStream_GrantsStreamCreditWhenTheChannelCompletes()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        var grants = 0;
+        streamed.CreditStreamId = 9;
+        streamed.DeferredStreamCredit = (_, bytes, end) =>
+        {
+            if (end && bytes == 0)
+                grants++;
+            return default;
+        };
+        var writing = streamed.WriteChunksAsync(Stream.Null, CancellationToken.None);
+        streamed.Return();
+        await writing;
+        Assert.AreEqual(1, grants);
     }
 
     [TestMethod]
