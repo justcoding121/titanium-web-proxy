@@ -86,9 +86,12 @@
 Classes
 </h3>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html">AltSvcOptions</a></h4>
-      <section><p>Client-facing <code>Alt-Svc</code> advertisement for a dual-listen HTTP/3 endpoint.
-<a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> on the endpoint keeps today's header (<code>h3=&quot;:port&quot;; ma=86400</code>)
+      <section><p>Client-facing <code>Alt-Svc</code> advertisement for an HTTP/3 endpoint.
+<a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> on a transparent endpoint keeps today's header (<code>h3=&quot;:port&quot;; ma=86400</code>)
 whenever <a class="xref" href="Titanium.Web.Proxy.Models.TransparentProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentProxyEndPoint_EnableHttp3">EnableHttp3</a> is on.
+On an explicit TCP endpoint, null injects nothing. Set <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Enabled">Enabled</a> only when
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on or a backing UDP port is configured
+(<a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Port">Port</a> / <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host">Host</a>, or <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint">Http3AltSvcEndPoint</a>).
 Assign a new instance to apply changes; the endpoint caches the header text when this object is assigned.</p>
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.html">DecryptFailureBypassEntry</a></h4>
@@ -98,6 +101,31 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html">ExplicitProxyEndPoint</a></h4>
       <section><p>A proxy endpoint that the client is aware of.
 So client application know that it is communicating with a proxy server.</p>
+<p>
+    When <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> and
+    <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_EnableHttp3">EnableHttp3</a> is enabled, the endpoint also listens for HTTP/3 on the
+    same IP:port over UDP. The outer client-to-proxy handshake uses this endpoint's identity
+    certificate. Inner <code>CONNECT</code> still follows <a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_DecryptSsl">DecryptSsl</a>.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html">ExplicitQuicProxyEndPoint</a></h4>
+      <section><p>An explicit proxy endpoint that listens only on UDP/QUIC and speaks HTTP/3 to a client that
+knows it is talking to a proxy. There is no TCP listener on this port.</p>
+<p>
+    The outer handshake presents <a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_GenericCertificate">GenericCertificate</a> or a certificate
+    for <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName">GenericCertificateName</a>. Classic <code>CONNECT</code> and
+    <code>:protocol = connect-tcp</code> then follow <a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_DecryptSsl">DecryptSsl</a> and
+    <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectRequest">BeforeTunnelConnectRequest</a>.
+</p>
+<p>
+    <b>Platform requirement:</b> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.quic.quiclistener.issupported">IsSupported</a> must be
+    <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a>. If it is <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">false</a>, <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_Start_System_Boolean_">Start(bool)</a>
+    throws <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.platformnotsupportedexception">PlatformNotSupportedException</a> when <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_EnableHttp3">EnableHttp3</a>
+    is on.
+</p>
+<p>
+    <b>Experimental:</b> Suppress <code>TWP001</code> to opt in.
+</p>
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ExternalProxy.html">ExternalProxy</a></h4>
       <section><p>An upstream proxy this proxy uses if any.</p>
@@ -111,7 +139,8 @@ So client application know that it is communicating with a proxy server.</p>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.MasqueProxyEndPoint.html">MasqueProxyEndPoint</a></h4>
       <section><p>TLS listener for CONNECT-UDP (RFC 9298). Clients speak ALPN h2 unless
 <a class="xref" href="Titanium.Web.Proxy.Models.MasqueOptions.html#Titanium_Web_Proxy_Models_MasqueOptions_AllowHttp11Upgrade">AllowHttp11Upgrade</a> is set.
-The relay is opaque: tunneled QUIC stays encrypted. Experimental.</p>
+Tunneled QUIC is terminated when <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_UseManagedQuicStack">UseManagedQuicStack</a> is on and
+<a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_DecryptSsl">DecryptSsl</a> is true. Otherwise the relay stays opaque UDP. Experimental.</p>
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.PassthroughSniRoute.html">PassthroughSniRoute</a></h4>
       <section><p>Sends a TCP passthrough connection to a cluster when the client's TLS server name matches.

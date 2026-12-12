@@ -9,7 +9,7 @@
       <meta name="viewport" content="width=device-width">
       <meta name="title" content="Class AltSvcOptions | Titanium Web Proxy ">
     
-    <meta name="description" content="Client-facing Alt-Svc advertisement for a dual-listen HTTP/3 endpoint. null on the endpoint keeps today&#39;s header (h3=&amp;quot;:port&amp;quot;; ma=86400) whenever  is on. Assign a new instance to apply changes; the endpoint caches the header text when this object is assigned.">
+    <meta name="description" content="Client-facing Alt-Svc advertisement for an HTTP/3 endpoint. null on a transparent endpoint keeps today&#39;s header (h3=&amp;quot;:port&amp;quot;; ma=86400) whenever  is on. On an explicit TCP endpoint, null injects nothing. Set  only when  is on or a backing UDP port is configured ( / , or ). Assign a new instance to apply changes; the endpoint caches the header text when this object is assigned.">
       <link rel="shortcut icon" href="../favicon.ico">
       <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
       <link rel="stylesheet" href="../styles/docfx.css">
@@ -81,9 +81,12 @@
 
 
   <h1 id="Titanium_Web_Proxy_Models_AltSvcOptions" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions" class="text-break">Class AltSvcOptions</h1>
-  <div class="markdown level0 summary"><p>Client-facing <code>Alt-Svc</code> advertisement for a dual-listen HTTP/3 endpoint.
-<a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> on the endpoint keeps today's header (<code>h3=&quot;:port&quot;; ma=86400</code>)
+  <div class="markdown level0 summary"><p>Client-facing <code>Alt-Svc</code> advertisement for an HTTP/3 endpoint.
+<a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> on a transparent endpoint keeps today's header (<code>h3=&quot;:port&quot;; ma=86400</code>)
 whenever <a class="xref" href="Titanium.Web.Proxy.Models.TransparentProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentProxyEndPoint_EnableHttp3">EnableHttp3</a> is on.
+On an explicit TCP endpoint, null injects nothing. Set <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Enabled">Enabled</a> only when
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on or a backing UDP port is configured
+(<a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Port">Port</a> / <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host">Host</a>, or <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint">Http3AltSvcEndPoint</a>).
 Assign a new instance to apply changes; the endpoint caches the header text when this object is assigned.</p>
 </div>
   <div class="markdown level0 conceptual"></div>
@@ -127,7 +130,7 @@ public sealed class AltSvcOptions</code></pre>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_AltSvcOptions_Enabled.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.AltSvcOptions.Enabled%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L18">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L21">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_AltSvcOptions_Enabled_" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Enabled*"></a>
   <h4 id="Titanium_Web_Proxy_Models_AltSvcOptions_Enabled" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Enabled">Enabled</h4>
@@ -156,10 +159,43 @@ Default: <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/b
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_AltSvcOptions_Host.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.AltSvcOptions.Host%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L39">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_AltSvcOptions_Host_" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Host*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_AltSvcOptions_Host" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Host">Host</h4>
+  <div class="markdown level1 summary"><p>Authority host placed in the <code>Alt-Svc</code> value (<code>h3=&quot;host:port&quot;</code>).
+Null keeps the same-host form (<code>h3=&quot;:port&quot;</code>), unless the linked UDP endpoint
+is bound to a different address.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Host { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_AltSvcOptions_MaxAgeSeconds.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L23">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L26">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_AltSvcOptions_MaxAgeSeconds_" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds*"></a>
   <h4 id="Titanium_Web_Proxy_Models_AltSvcOptions_MaxAgeSeconds" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds">MaxAgeSeconds</h4>
@@ -190,11 +226,12 @@ Default: <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/b
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_AltSvcOptions_Port.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.AltSvcOptions.Port%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L28">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L32">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_AltSvcOptions_Port_" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Port*"></a>
   <h4 id="Titanium_Web_Proxy_Models_AltSvcOptions_Port" data-uid="Titanium.Web.Proxy.Models.AltSvcOptions.Port">Port</h4>
-  <div class="markdown level1 summary"><p>Overrides the advertised UDP port. Null uses the endpoint's bound port.</p>
+  <div class="markdown level1 summary"><p>Overrides the advertised UDP port. Null uses the endpoint's bound port, or the linked
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint">Http3AltSvcEndPoint</a> port when that is set.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
   <h5 class="declaration">Declaration</h5>
@@ -228,7 +265,7 @@ Default: <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/b
                     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_AltSvcOptions.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.AltSvcOptions%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
                   </li>
                   <li>
-                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L11" class="contribution-link">View Source</a>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/AltSvcOptions.cs/#L14" class="contribution-link">View Source</a>
                   </li>
                 </ul>
               </div>

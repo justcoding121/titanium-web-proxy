@@ -9,7 +9,7 @@
       <meta name="viewport" content="width=device-width">
       <meta name="title" content="Class ExplicitProxyEndPoint | Titanium Web Proxy ">
     
-    <meta name="description" content="A proxy endpoint that the client is aware of. So client application know that it is communicating with a proxy server.">
+    <meta name="description" content="A proxy endpoint that the client is aware of. So client application know that it is communicating with a proxy server.      When  is true and      is enabled, the endpoint also listens for HTTP/3 on the     same IP:port over UDP. The outer client-to-proxy handshake uses this endpoint&#39;s identity     certificate. Inner CONNECT still follows .">
       <link rel="shortcut icon" href="../favicon.ico">
       <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
       <link rel="stylesheet" href="../styles/docfx.css">
@@ -83,6 +83,12 @@
   <h1 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint" class="text-break">Class ExplicitProxyEndPoint</h1>
   <div class="markdown level0 summary"><p>A proxy endpoint that the client is aware of.
 So client application know that it is communicating with a proxy server.</p>
+<p>
+    When <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> and
+    <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_EnableHttp3">EnableHttp3</a> is enabled, the endpoint also listens for HTTP/3 on the
+    same IP:port over UDP. The outer client-to-proxy handshake uses this endpoint's identity
+    certificate. Inner <code>CONNECT</code> still follows <a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_DecryptSsl">DecryptSsl</a>.
+</p>
 </div>
   <div class="markdown level0 conceptual"></div>
   <div class="inheritance">
@@ -90,6 +96,7 @@ So client application know that it is communicating with a proxy server.</p>
     <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
     <div class="level1"><a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html">ProxyEndPoint</a></div>
     <div class="level2"><span class="xref">ExplicitProxyEndPoint</span></div>
+      <div class="level3"><a class="xref" href="Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html">ExplicitQuicProxyEndPoint</a></div>
   </div>
   <div class="inheritedMembers">
     <h5>Inherited Members</h5>
@@ -182,7 +189,7 @@ So client application know that it is communicating with a proxy server.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint__ctor_System_Net_IPAddress_System_Int32_System_Boolean_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.%23ctor(System.Net.IPAddress%2CSystem.Int32%2CSystem.Boolean)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L23">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L42">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint__ctor_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.#ctor*"></a>
   <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint__ctor_System_Net_IPAddress_System_Int32_System_Boolean_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.#ctor(System.Net.IPAddress,System.Int32,System.Boolean)">ExplicitProxyEndPoint(IPAddress, int, bool)</h4>
@@ -223,14 +230,323 @@ So client application know that it is communicating with a proxy server.</p>
       </tr>
     </tbody>
   </table>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L76">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc">AltSvc</h4>
+  <div class="markdown level1 summary"><p>Client-facing <code>Alt-Svc</code> for this explicit endpoint. Null (the default) injects nothing.
+When <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Enabled">Enabled</a> is <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a>, the advertisement needs
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> or a backing UDP explicit endpoint
+(<a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Port">Port</a> / <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host">Host</a>, or
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint">Http3AltSvcEndPoint</a>). <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_Start_System_Boolean_">Start(bool)</a> throws if neither is set.
+Assign a new instance to apply changes; editing the fields of the current instance is ignored
+because the header text is cached on assignment.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public AltSvcOptions? AltSvc { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html">AltSvcOptions</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L64">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3">EnableHttp3</h4>
+  <div class="markdown level1 summary"><p>When <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a>, also accept inbound HTTP/3 (QUIC) on the same IP:port as the
+TCP listener. Does not require <a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_DecryptSsl">DecryptSsl</a>: the outer handshake
+uses the proxy identity certificate, and inner CONNECT follows decryption policy.
+Default: <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">false</a>.</p>
+<p>
+    <b>Experimental:</b> Suppress <code>TWP001</code> to opt in.
+</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public bool EnableHttp3 { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L53">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName">GenericCertificateName</h4>
+  <div class="markdown level1 summary"><p>Certificate host name used for the proxy's own HTTP/3 identity when
+<a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html#Titanium_Web_Proxy_Models_ProxyEndPoint_GenericCertificate">GenericCertificate</a> is not set. Defaults to <code>localhost</code>.
+Inner CONNECT targets still receive a per-origin certificate when decryption is on.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string GenericCertificateName { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_HandshakeTimeout.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L222">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_HandshakeTimeout_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_HandshakeTimeout" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout">HandshakeTimeout</h4>
+  <div class="markdown level1 summary"><p>Maximum time allowed for the QUIC handshake when <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on.
+Default: 30 seconds.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public TimeSpan HandshakeTimeout { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L93">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint">Http3AltSvcEndPoint</h4>
+  <div class="markdown level1 summary"><p>Separate UDP explicit listener advertised by <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc">AltSvc</a> when this TCP endpoint
+does not itself set <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a>. Null (the default) does not advertise a
+second port. The endpoint must be registered on the same <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html">ProxyServer</a> or
+already have a concrete port.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public ExplicitQuicProxyEndPoint? Http3AltSvcEndPoint { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html">ExplicitQuicProxyEndPoint</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_IdleTimeout.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L228">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_IdleTimeout_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_IdleTimeout" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout">IdleTimeout</h4>
+  <div class="markdown level1 summary"><p>QUIC connection idle timeout when <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on. Default: 60 seconds.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public TimeSpan IdleTimeout { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundBidirectionalStreams.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L204">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundBidirectionalStreams_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundBidirectionalStreams" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams">MaxInboundBidirectionalStreams</h4>
+  <div class="markdown level1 summary"><p>Maximum concurrent inbound client-initiated bidirectional streams per QUIC connection when
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on. Default: 100.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public int MaxInboundBidirectionalStreams { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundUnidirectionalStreams.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L211">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundUnidirectionalStreams_" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundUnidirectionalStreams" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams">MaxInboundUnidirectionalStreams</h4>
+  <div class="markdown level1 summary"><p>Maximum concurrent inbound client-initiated unidirectional streams per QUIC connection when
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on. Values below 3 are clamped to 3. Default: 3.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public int MaxInboundUnidirectionalStreams { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <h3 id="events">Events
 </h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeQuicAuthenticate.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L236">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeQuicAuthenticate" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate">BeforeQuicAuthenticate</h4>
+  <div class="markdown level1 summary"><p>Fired before the QUIC TLS handshake completes for each inbound HTTP/3 connection when
+<a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3">EnableHttp3</a> is on.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">[Experimental(&quot;TWP001&quot;)]
+public event AsyncEventHandler&lt;BeforeQuicAuthenticateEventArgs&gt;? BeforeQuicAuthenticate</code></pre>
+  </div>
+  <h5 class="eventType">Event Type</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.EventArguments.AsyncEventHandler-1.html">AsyncEventHandler</a>&lt;<a class="xref" href="Titanium.Web.Proxy.EventArguments.BeforeQuicAuthenticateEventArgs.html">BeforeQuicAuthenticateEventArgs</a>&gt;</td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectFailure.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectFailure%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L52">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L328">View Source</a>
   </span>
   <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectFailure" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectFailure">BeforeTunnelConnectFailure</h4>
   <div class="markdown level1 summary"><p>Fired when <a class="xref" href="Titanium.Web.Proxy.EventArguments.TunnelConnectSessionEventArgs.html#Titanium_Web_Proxy_EventArguments_TunnelConnectSessionEventArgs_EstablishServerConnectionBeforeResponse">EstablishServerConnectionBeforeResponse</a>
@@ -263,7 +579,7 @@ the HTTP error sent to the client before any TLS.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectRequest.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectRequest%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L38">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L314">View Source</a>
   </span>
   <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectRequest" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectRequest">BeforeTunnelConnectRequest</h4>
   <div class="markdown level1 summary"><p>Intercept tunnel connect request.
@@ -296,7 +612,7 @@ shouldn't be decrypted and instead be relayed.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectResponse.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectResponse%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L44">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L320">View Source</a>
   </span>
   <h4 id="Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectResponse" data-uid="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectResponse">BeforeTunnelConnectResponse</h4>
   <div class="markdown level1 summary"><p>Intercept tunnel connect response.
@@ -334,7 +650,7 @@ Valid only for explicit endpoints.</p>
                     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExplicitProxyEndPoint.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExplicitProxyEndPoint%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
                   </li>
                   <li>
-                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L14" class="contribution-link">View Source</a>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExplicitProxyEndPoint.cs/#L28" class="contribution-link">View Source</a>
                   </li>
                 </ul>
               </div>

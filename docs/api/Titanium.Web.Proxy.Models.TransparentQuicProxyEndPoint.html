@@ -325,13 +325,14 @@ the specified port.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_TransparentQuicProxyEndPoint_AdvertiseToHttpClients.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.TransparentQuicProxyEndPoint.AdvertiseToHttpClients%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/TransparentQuicProxyEndPoint.cs/#L123">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/TransparentQuicProxyEndPoint.cs/#L124">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_TransparentQuicProxyEndPoint_AdvertiseToHttpClients_" data-uid="Titanium.Web.Proxy.Models.TransparentQuicProxyEndPoint.AdvertiseToHttpClients*"></a>
   <h4 id="Titanium_Web_Proxy_Models_TransparentQuicProxyEndPoint_AdvertiseToHttpClients" data-uid="Titanium.Web.Proxy.Models.TransparentQuicProxyEndPoint.AdvertiseToHttpClients">AdvertiseToHttpClients</h4>
-  <div class="markdown level1 summary"><p>Documented for origin-upgrade scenarios; dual-listen reverse HTTP/3 on
-<a class="xref" href="Titanium.Web.Proxy.Models.TransparentProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentProxyEndPoint_EnableHttp3">EnableHttp3</a> is the supported path for client-facing
-<code>Alt-Svc</code> discovery. This flag remains unused on UDP-only endpoints (no H1/H2 listen).
+  <div class="markdown level1 summary"><p>No-op on this UDP-only listener. Dual-listen reverse HTTP/3
+(<a class="xref" href="Titanium.Web.Proxy.Models.TransparentProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentProxyEndPoint_EnableHttp3">EnableHttp3</a>) is the path that advertises
+<code>Alt-Svc</code> to clients. The member stays on the public surface so shipped callers
+keep compiling.
 Default: <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">false</a>.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
@@ -562,7 +563,7 @@ rejected.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_TransparentQuicProxyEndPoint_BeforeQuicAuthenticate.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.TransparentQuicProxyEndPoint.BeforeQuicAuthenticate%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/TransparentQuicProxyEndPoint.cs/#L200">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/TransparentQuicProxyEndPoint.cs/#L201">View Source</a>
   </span>
   <h4 id="Titanium_Web_Proxy_Models_TransparentQuicProxyEndPoint_BeforeQuicAuthenticate" data-uid="Titanium.Web.Proxy.Models.TransparentQuicProxyEndPoint.BeforeQuicAuthenticate">BeforeQuicAuthenticate</h4>
   <div class="markdown level1 summary"><p>Fired before the QUIC TLS handshake completes for each inbound connection.

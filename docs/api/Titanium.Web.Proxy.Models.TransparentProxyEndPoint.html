@@ -286,9 +286,9 @@ Useful when requests are redirected to this proxy end point through port forward
   <div class="markdown level1 summary"><p>Overrides the client-facing <code>Alt-Svc</code> value injected when <a class="xref" href="Titanium.Web.Proxy.Models.TransparentProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentProxyEndPoint_EnableHttp3">EnableHttp3</a> is on.
 Null keeps <code>h3=&quot;:port&quot;; ma=86400</code>. Assign a new instance to apply changes; editing the
 fields of the current instance is ignored because the header text is cached on assignment.
-Explicit and SOCKS endpoints never inject this header:
-they speak TCP to the client, and HTTP/3 there would require a proxy protocol that clients
-do not use. The H2-to-H3 bridge also never injects it (a mid-connection upgrade breaks Chrome).</p>
+Explicit TCP endpoints stay silent unless <code>AltSvc.Enabled</code> is true and same-port
+HTTP/3 or a backing UDP explicit port is configured. SOCKS endpoints never inject this header.
+The H2-to-H3 bridge also never injects it (a mid-connection upgrade breaks Chrome).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
   <h5 class="declaration">Declaration</h5>

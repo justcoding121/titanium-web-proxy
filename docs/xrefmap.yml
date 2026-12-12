@@ -6122,6 +6122,19 @@ references:
   isSpec: "True"
   fullName: Titanium.Web.Proxy.Models.AltSvcOptions.Enabled
   nameWithType: AltSvcOptions.Enabled
+- uid: Titanium.Web.Proxy.Models.AltSvcOptions.Host
+  name: Host
+  href: api/Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host
+  commentId: P:Titanium.Web.Proxy.Models.AltSvcOptions.Host
+  fullName: Titanium.Web.Proxy.Models.AltSvcOptions.Host
+  nameWithType: AltSvcOptions.Host
+- uid: Titanium.Web.Proxy.Models.AltSvcOptions.Host*
+  name: Host
+  href: api/Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host_
+  commentId: Overload:Titanium.Web.Proxy.Models.AltSvcOptions.Host
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.AltSvcOptions.Host
+  nameWithType: AltSvcOptions.Host
 - uid: Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds
   name: MaxAgeSeconds
   href: api/Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_MaxAgeSeconds
@@ -6287,6 +6300,25 @@ references:
   fullName.vb: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.New
   nameWithType: ExplicitProxyEndPoint.ExplicitProxyEndPoint
   nameWithType.vb: ExplicitProxyEndPoint.New
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc
+  name: AltSvc
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc
+  nameWithType: ExplicitProxyEndPoint.AltSvc
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc*
+  name: AltSvc
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_AltSvc_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc
+  nameWithType: ExplicitProxyEndPoint.AltSvc
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate
+  name: BeforeQuicAuthenticate
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeQuicAuthenticate
+  commentId: E:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate
+  nameWithType: ExplicitProxyEndPoint.BeforeQuicAuthenticate
 - uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectFailure
   name: BeforeTunnelConnectFailure
   href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_BeforeTunnelConnectFailure
@@ -6305,6 +6337,149 @@ references:
   commentId: E:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectResponse
   fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeTunnelConnectResponse
   nameWithType: ExplicitProxyEndPoint.BeforeTunnelConnectResponse
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3
+  name: EnableHttp3
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3
+  nameWithType: ExplicitProxyEndPoint.EnableHttp3
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3*
+  name: EnableHttp3
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_EnableHttp3_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3
+  nameWithType: ExplicitProxyEndPoint.EnableHttp3
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName
+  name: GenericCertificateName
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName
+  nameWithType: ExplicitProxyEndPoint.GenericCertificateName
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName*
+  name: GenericCertificateName
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_GenericCertificateName_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName
+  nameWithType: ExplicitProxyEndPoint.GenericCertificateName
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout
+  name: HandshakeTimeout
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_HandshakeTimeout
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout
+  nameWithType: ExplicitProxyEndPoint.HandshakeTimeout
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout*
+  name: HandshakeTimeout
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_HandshakeTimeout_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout
+  nameWithType: ExplicitProxyEndPoint.HandshakeTimeout
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint
+  name: Http3AltSvcEndPoint
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint
+  nameWithType: ExplicitProxyEndPoint.Http3AltSvcEndPoint
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint*
+  name: Http3AltSvcEndPoint
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint
+  nameWithType: ExplicitProxyEndPoint.Http3AltSvcEndPoint
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout
+  name: IdleTimeout
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_IdleTimeout
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout
+  nameWithType: ExplicitProxyEndPoint.IdleTimeout
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout*
+  name: IdleTimeout
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_IdleTimeout_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout
+  nameWithType: ExplicitProxyEndPoint.IdleTimeout
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+  name: MaxInboundBidirectionalStreams
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundBidirectionalStreams
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+  nameWithType: ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams*
+  name: MaxInboundBidirectionalStreams
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundBidirectionalStreams_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+  nameWithType: ExplicitProxyEndPoint.MaxInboundBidirectionalStreams
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+  name: MaxInboundUnidirectionalStreams
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundUnidirectionalStreams
+  commentId: P:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+  nameWithType: ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+- uid: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams*
+  name: MaxInboundUnidirectionalStreams
+  href: api/Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_MaxInboundUnidirectionalStreams_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+  isSpec: "True"
+  fullName: Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+  nameWithType: ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint
+  name: ExplicitQuicProxyEndPoint
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html
+  commentId: T:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint
+  nameWithType: ExplicitQuicProxyEndPoint
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Int32)
+  name: ExplicitQuicProxyEndPoint(int)
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitQuicProxyEndPoint__ctor_System_Int32_
+  commentId: M:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Int32)
+  name.vb: New(Integer)
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int)
+  fullName.vb: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.New(Integer)
+  nameWithType: ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int)
+  nameWithType.vb: ExplicitQuicProxyEndPoint.New(Integer)
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Int32,System.Boolean)
+  name: ExplicitQuicProxyEndPoint(int, bool)
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitQuicProxyEndPoint__ctor_System_Int32_System_Boolean_
+  commentId: M:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Int32,System.Boolean)
+  name.vb: New(Integer, Boolean)
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int, bool)
+  fullName.vb: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.New(Integer, Boolean)
+  nameWithType: ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int, bool)
+  nameWithType.vb: ExplicitQuicProxyEndPoint.New(Integer, Boolean)
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Net.IPAddress,System.Int32)
+  name: ExplicitQuicProxyEndPoint(IPAddress, int)
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitQuicProxyEndPoint__ctor_System_Net_IPAddress_System_Int32_
+  commentId: M:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Net.IPAddress,System.Int32)
+  name.vb: New(IPAddress, Integer)
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(System.Net.IPAddress, int)
+  fullName.vb: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.New(System.Net.IPAddress, Integer)
+  nameWithType: ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(IPAddress, int)
+  nameWithType.vb: ExplicitQuicProxyEndPoint.New(IPAddress, Integer)
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Net.IPAddress,System.Int32,System.Boolean)
+  name: ExplicitQuicProxyEndPoint(IPAddress, int, bool)
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitQuicProxyEndPoint__ctor_System_Net_IPAddress_System_Int32_System_Boolean_
+  commentId: M:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor(System.Net.IPAddress,System.Int32,System.Boolean)
+  name.vb: New(IPAddress, Integer, Boolean)
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(System.Net.IPAddress, int, bool)
+  fullName.vb: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.New(System.Net.IPAddress, Integer, Boolean)
+  nameWithType: ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(IPAddress, int, bool)
+  nameWithType.vb: ExplicitQuicProxyEndPoint.New(IPAddress, Integer, Boolean)
+- uid: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor*
+  name: ExplicitQuicProxyEndPoint
+  href: api/Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitQuicProxyEndPoint__ctor_
+  commentId: Overload:Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint
+  fullName.vb: Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.New
+  nameWithType: ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint
+  nameWithType.vb: ExplicitQuicProxyEndPoint.New
 - uid: Titanium.Web.Proxy.Models.ExternalProxy
   name: ExternalProxy
   href: api/Titanium.Web.Proxy.Models.ExternalProxy.html
