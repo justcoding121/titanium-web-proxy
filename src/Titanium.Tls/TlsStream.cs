@@ -34,7 +34,9 @@ public sealed class TlsStream : Stream
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
     private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
-    internal const int RecordsPerTransportWrite = 4;
+    // Three records stay in the 65,536-byte array-pool bucket. Four records are 65,652 bytes and
+    // the pool rounds that up to 131,072, which is the large-object heap.
+    internal const int RecordsPerTransportWrite = 3;
     internal const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;

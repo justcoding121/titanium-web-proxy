@@ -209,6 +209,21 @@ internal sealed class ManagedAesGcm : IDisposable
     }
 
     /// <summary>
+    /// Encrypts <paramref name="plaintext"/> plus a one-byte trailer and <paramref name="padding"/> zero bytes
+    /// straight into <paramref name="ciphertext"/>. The trailer is the TLS 1.3 inner content type. Full blocks
+    /// are read from the caller's span, so the record path does not copy the plaintext first.
+    /// </summary>
+    internal void EncryptWithTrailer(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, byte trailer, int padding, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> associatedData)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(padding);
+
+        int inner = plaintext.Length + 1 + padding;
+        Check(nonce, inner, ciphertext.Length, tag.Length);
+        CryptWithTrailer(nonce, plaintext, trailer, padding, ciphertext, tag, associatedData);
+    }
+
+    /// <summary>
     /// Decrypts <paramref name="ciphertext"/> into <paramref name="plaintext"/> and returns true when the tag is right. On a wrong tag the plaintext is
     /// cleared and the result is false. The two buffers may be the same buffer or not overlap at all.
     /// </summary>
@@ -323,6 +338,80 @@ internal sealed class ManagedAesGcm : IDisposable
         Span<byte> lengths = stackalloc byte[16];
         BinaryPrimitives.WriteUInt64BigEndian(lengths, (ulong)associatedData.Length * 8);
         BinaryPrimitives.WriteUInt64BigEndian(lengths[8..], (ulong)length * 8);
+        y = Multiply(y ^ Reflect(Vector128.Create<byte>(lengths)).AsUInt64(), _h1);
+        Vector128<byte> result = Reflect(y.AsByte()) ^ mask;
+        result.CopyTo(tag);
+    }
+
+    // Same counter mode and GHASH as Crypt, with the inner plaintext split into the caller's span plus a trailer byte and zero padding.
+    private void CryptWithTrailer(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, byte trailer, int padding, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> associatedData)
+    {
+        Span<byte> ivBytes = stackalloc byte[16];
+        nonce.CopyTo(ivBytes);
+        Vector128<uint> iv = Vector128.Create<byte>(ivBytes).AsUInt32();
+        Vector128<byte> mask = EncryptBlock(WithCounter(iv, 1));
+        Vector128<ulong> y = Vector128<ulong>.Zero;
+
+        int aadAt = 0;
+        while (associatedData.Length - aadAt >= 16)
+        {
+            y = Multiply(y ^ Reflect(Vector128.Create<byte>(associatedData.Slice(aadAt, 16))).AsUInt64(), _h1);
+            aadAt += 16;
+        }
+
+        if (associatedData.Length > aadAt)
+        {
+            Span<byte> pad = stackalloc byte[16];
+            associatedData[aadAt..].CopyTo(pad);
+            y = Multiply(y ^ Reflect(Vector128.Create<byte>(pad)).AsUInt64(), _h1);
+        }
+
+        int inner = plaintext.Length + 1 + padding;
+        int aligned = plaintext.Length & ~15;
+        uint counter = 2;
+        int at = 0;
+        if (aligned > 0)
+        {
+            ref readonly byte src = ref MemoryMarshal.GetReference(plaintext);
+            ref byte dst = ref MemoryMarshal.GetReference(ciphertext);
+            at = Bulk(encrypt: true, in src, ref dst, aligned, iv, ref counter, ref y);
+            while (aligned - at >= 16)
+            {
+                Vector128<byte> k = EncryptBlock(WithCounter(iv, counter++));
+                Vector128<byte> i = Vector128.LoadUnsafe(in src, (nuint)at);
+                Vector128<byte> o = i ^ k;
+                o.StoreUnsafe(ref dst, (nuint)at);
+                y = Multiply(y ^ Reflect(o).AsUInt64(), _h1);
+                at += 16;
+            }
+        }
+
+        Span<byte> block = stackalloc byte[16];
+        while (at < inner)
+        {
+            block.Clear();
+            int rest = inner - at;
+            int take = rest < 16 ? rest : 16;
+            for (int i = 0; i < take; i++)
+            {
+                int index = at + i;
+                block[i] = index < plaintext.Length
+                    ? plaintext[index]
+                    : index == plaintext.Length ? trailer : (byte)0;
+            }
+
+            Vector128<byte> input = Vector128.Create<byte>(block);
+            Vector128<byte> output = input ^ EncryptBlock(WithCounter(iv, counter++));
+            output.CopyTo(block);
+            block[..take].CopyTo(ciphertext.Slice(at, take));
+            block.Slice(take).Clear();
+            y = Multiply(y ^ Reflect(Vector128.Create<byte>(block)).AsUInt64(), _h1);
+            at += take;
+        }
+
+        Span<byte> lengths = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt64BigEndian(lengths, (ulong)associatedData.Length * 8);
+        BinaryPrimitives.WriteUInt64BigEndian(lengths[8..], (ulong)inner * 8);
         y = Multiply(y ^ Reflect(Vector128.Create<byte>(lengths)).AsUInt64(), _h1);
         Vector128<byte> result = Reflect(y.AsByte()) ^ mask;
         result.CopyTo(tag);

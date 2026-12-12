@@ -173,7 +173,7 @@ public sealed class QuicLossEdgeTests
         }
 
         Assert.AreEqual(96000L, wideWindow.CongestionWindow);
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap >= 8 * 1024 * 1024);
+        Assert.AreEqual(512 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.IsTrue(capped.Allows(96000));
         Assert.IsFalse(capped.Allows(96001));
         Assert.IsTrue(capped.Allows(QuicFlow.ReassemblyCap, QuicPacketKind.Initial));

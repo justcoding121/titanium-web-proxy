@@ -308,7 +308,20 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
-    public async Task SixtyFourKiBPlaintextIsOneTransportWrite()
+    public async Task ThreeFullRecordsAreOneTransportWrite()
+    {
+        // Three maximum records fit the 49,239-byte batch, which ArrayPool keeps in the 64 KiB bucket.
+        await AssertTransportWrites(3 * 16384, 1);
+    }
+
+    [TestMethod]
+    public async Task SixtyFourKiBPlaintextStaysOffTheLargeObjectHeap()
+    {
+        // 64 KiB is four records. A fourth record in the same batch would rent 131,072 bytes.
+        await AssertTransportWrites(65536, 2);
+    }
+
+    private static async Task AssertTransportWrites(int length, int writes)
     {
         using X509Certificate2 certificate = Certificate();
         TcpListener listener = Listen();
@@ -320,13 +333,13 @@ public sealed class TlsStreamTests
         await using TlsStream server = await accepted;
         listener.Stop();
         counter.Writes = 0;
-        byte[] payload = new byte[65536];
+        byte[] payload = new byte[length];
         payload[0] = 9;
         payload[^1] = 8;
         Task<byte[]> reading = ReadExact(server, payload.Length);
         await client.WriteAsync(payload);
         CollectionAssert.AreEqual(payload, await reading);
-        Assert.AreEqual(1, counter.Writes);
+        Assert.AreEqual(writes, counter.Writes);
     }
 
     [TestMethod]

@@ -50,6 +50,7 @@ internal sealed class TlsRecordProtector : IDisposable
     internal const int Tls12MaxRecordLength = HeaderLength + Tls12ExplicitNonceLength + MaxPlaintext + TagLength;
 
     private readonly ManagedAesGcm? _managed;
+    private readonly ManagedAesGcm? _trailer;
     private readonly AesGcm? _aes;
     private readonly ChaCha20Poly1305? _chacha;
     private readonly byte[] _iv;
@@ -81,6 +82,8 @@ internal sealed class TlsRecordProtector : IDisposable
         else
         {
             (_managed, _aes) = OpenAes(key);
+            if (_managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+                _trailer = ManagedAesGcm.Create(key);
         }
     }
 
@@ -161,17 +164,24 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         EnsureSequence();
-        plaintext.CopyTo(destination.Slice(HeaderLength, plaintext.Length));
-        destination[HeaderLength + plaintext.Length] = contentType;
-        destination.Slice(HeaderLength + plaintext.Length + 1, padding).Clear();
-
         Span<byte> nonce = stackalloc byte[12];
         Span<byte> aad = stackalloc byte[HeaderLength];
         WriteNonce(nonce);
         WriteAad(aad, cipherLength);
         Span<byte> inner = destination.Slice(HeaderLength, innerLength);
         Span<byte> tag = destination.Slice(HeaderLength + innerLength, TagLength);
-        Encrypt(nonce, inner, inner, tag, aad);
+        ManagedAesGcm? direct = _managed ?? _trailer;
+        if (direct is not null && (plaintext.IsEmpty || !plaintext.Overlaps(inner)))
+        {
+            direct.EncryptWithTrailer(nonce, plaintext, contentType, padding, inner, tag, aad);
+        }
+        else
+        {
+            plaintext.CopyTo(destination.Slice(HeaderLength, plaintext.Length));
+            destination[HeaderLength + plaintext.Length] = contentType;
+            destination.Slice(HeaderLength + plaintext.Length + 1, padding).Clear();
+            Encrypt(nonce, inner, inner, tag, aad);
+        }
         destination[0] = 23;
         destination[1] = 3;
         destination[2] = 3;
@@ -276,10 +286,18 @@ internal sealed class TlsRecordProtector : IDisposable
             BinaryPrimitives.WriteUInt64BigEndian(nonce[4..], _sequence);
             WriteTls12Aad(aad, contentType, plaintext.Length);
             Span<byte> body = destination.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintext.Length);
-            CopyPlaintext(plaintext, body);
-            nonce.Slice(4, Tls12ExplicitNonceLength).CopyTo(destination.Slice(HeaderLength, Tls12ExplicitNonceLength));
             Span<byte> tag = destination.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintext.Length, TagLength);
-            Encrypt(nonce, body, body, tag, aad);
+            // The explicit nonce sits in front of the body. Write it after the plaintext has been read:
+            // a caller can place the plaintext over that prefix.
+            if (plaintext.IsEmpty || !plaintext.Overlaps(body))
+                Encrypt(nonce, plaintext, body, tag, aad);
+            else
+            {
+                CopyPlaintext(plaintext, body);
+                Encrypt(nonce, body, body, tag, aad);
+            }
+
+            nonce.Slice(4, Tls12ExplicitNonceLength).CopyTo(destination.Slice(HeaderLength, Tls12ExplicitNonceLength));
             WriteTls12Header(destination, contentType, payloadLength);
             _sequence++;
             return HeaderLength + payloadLength;
@@ -296,9 +314,14 @@ internal sealed class TlsRecordProtector : IDisposable
         WriteNonce(chachaNonce);
         WriteTls12Aad(chachaAad, contentType, plaintext.Length);
         Span<byte> chachaBody = destination.Slice(HeaderLength, plaintext.Length);
-        CopyPlaintext(plaintext, chachaBody);
         Span<byte> chachaTag = destination.Slice(HeaderLength + plaintext.Length, TagLength);
-        _chacha!.Encrypt(chachaNonce, chachaBody, chachaBody, chachaTag, chachaAad);
+        if (plaintext.IsEmpty || !plaintext.Overlaps(chachaBody))
+            _chacha!.Encrypt(chachaNonce, plaintext, chachaBody, chachaTag, chachaAad);
+        else
+        {
+            CopyPlaintext(plaintext, chachaBody);
+            _chacha!.Encrypt(chachaNonce, chachaBody, chachaBody, chachaTag, chachaAad);
+        }
         WriteTls12Header(destination, contentType, chachaPayload);
         _sequence++;
         return HeaderLength + chachaPayload;
@@ -500,6 +523,7 @@ internal sealed class TlsRecordProtector : IDisposable
 
         _disposed = true;
         _managed?.Dispose();
+        _trailer?.Dispose();
         _aes?.Dispose();
         _chacha?.Dispose();
         CryptographicOperations.ZeroMemory(_iv);

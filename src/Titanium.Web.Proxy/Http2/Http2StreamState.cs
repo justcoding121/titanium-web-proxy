@@ -89,14 +89,17 @@ internal sealed class Http2StreamState
     internal void EnableResponseDataCompressedRelay()
     {
         ResponseDataCompressedRelay = true;
-        ResponseHeadersForwarded = true;
         IsCompressedRelay = true;
         CapturedCompressedHeaders = null;
         // Compressed HEADERS bypass QueueSendHeader, which is the only other writer of this flag.
         // Trailer re-encode after a handler edit must still be admitted onto the writer FIFO.
+        // ResponseHeadersForwarded stays false until the HEADERS frame is actually queued.
         if (SessionArgs?.HttpClient.Response is { } response)
             response.Http2HeadersQueued = true;
     }
+
+    /// <summary>The response HEADERS frame is on the client writer.</summary>
+    internal void NoteResponseHeadersQueued() => ResponseHeadersForwarded = true;
 
     /// <summary>
     ///     Cancelled when this stream is individually reset (RST_STREAM) or the peer GOAWAYs past it, so a

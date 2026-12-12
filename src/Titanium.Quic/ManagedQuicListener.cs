@@ -70,6 +70,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
     internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
 
+    internal int SendBufferBytes => _transport.SendBufferBytes;
+
     /// <summary>Binds a UDP socket and starts accepting.</summary>
     /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels binding.</param>

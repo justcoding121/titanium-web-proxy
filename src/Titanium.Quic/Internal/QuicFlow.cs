@@ -23,12 +23,13 @@ internal sealed class QuicFlow
 
     internal const int ReassemblyCap = 16384;
 
-    // Most application bytes in flight at once, above the congestion window. The peer's advertised windows still bound it.
-    // 16 MiB lets CUBIC and NewReno open for many 64 KiB streams; the old 64 KiB clamp kept cwnd shut.
-    internal const int ApplicationFlightCap = 16 * 1024 * 1024;
+    // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
+    // 512 KiB is eight times the old 64 KiB clamp and stays under the 4 MiB socket buffers, so a burst of
+    // 64 KiB streams does not overflow the UDP receive queue.
+    internal const int ApplicationFlightCap = 512 * 1024;
 
-    /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>.</summary>
-    internal const ulong ReceiveWindowBytes = 16UL << 20;
+    /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
+    internal const ulong ReceiveWindowBytes = 2UL << 20;
 
     /// <summary>Half of <see cref="ReceiveWindowBytes"/>. Kept for callers that still name the midpoint.</summary>
     internal const long ReceiveWindowHalfBytes = (long)(ReceiveWindowBytes / 2);

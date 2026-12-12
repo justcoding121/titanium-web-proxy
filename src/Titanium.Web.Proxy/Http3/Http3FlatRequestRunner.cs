@@ -950,12 +950,23 @@ internal sealed class H3FlatRequestRunner
         var origin = _origin?.Stream.Transport;
         if (origin == null)
             return;
+        var pending = ArrayPool<byte>.Shared.Rent(CoalescedResponseBytes);
+        var filled = 0;
         try
         {
             while (!token.IsCancellationRequested)
             {
                 if (!TryTakeFrame(1024 * 1024))
                 {
+                    // Frames already in the buffer coalesce up to 8 KiB. Flush before the next
+                    // socket read so a short prefix reaches the origin and it can answer early.
+                    if (filled > 0)
+                    {
+                        await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                        await origin.FlushAsync(token).ConfigureAwait(false);
+                        filled = 0;
+                    }
+
                     var mem = Writable();
                     if (mem.Length == 0)
                         break;
@@ -968,19 +979,56 @@ internal sealed class H3FlatRequestRunner
 
                 if (_frameType != Http3FrameType.Data)
                 {
+                    if (filled > 0)
+                    {
+                        await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                        await origin.FlushAsync(token).ConfigureAwait(false);
+                        filled = 0;
+                    }
+
                     ConsumeFrameBytes();
                     break;
                 }
 
                 if (_frameLength > 0)
                 {
-                    await WriteH1ChunkAsync(origin, _buf.AsMemory(_frameHeader, _frameLength)).ConfigureAwait(false);
-                    await origin.FlushAsync(token).ConfigureAwait(false);
+                    var payload = _buf.AsMemory(_frameHeader, _frameLength);
+                    if (payload.Length >= CoalescedResponseBytes)
+                    {
+                        if (filled > 0)
+                        {
+                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            filled = 0;
+                        }
+
+                        await WriteH1ChunkAsync(origin, payload).ConfigureAwait(false);
+                        await origin.FlushAsync(token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        if (filled > 0 && filled + payload.Length > pending.Length)
+                        {
+                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            await origin.FlushAsync(token).ConfigureAwait(false);
+                            filled = 0;
+                        }
+
+                        payload.CopyTo(pending.AsMemory(filled));
+                        filled += payload.Length;
+                        if (filled >= CoalescedResponseBytes)
+                        {
+                            await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+                            await origin.FlushAsync(token).ConfigureAwait(false);
+                            filled = 0;
+                        }
+                    }
                 }
 
                 ConsumeFrameBytes();
             }
 
+            if (filled > 0)
+                await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
             await origin.WriteAsync(ZeroChunk, token).ConfigureAwait(false);
             await origin.FlushAsync(token).ConfigureAwait(false);
         }
@@ -988,6 +1036,10 @@ internal sealed class H3FlatRequestRunner
         {
             _closeOrigin = true;
             throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pending);
         }
     }
 

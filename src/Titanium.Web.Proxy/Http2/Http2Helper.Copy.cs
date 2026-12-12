@@ -2649,12 +2649,11 @@ namespace Titanium.Web.Proxy.Http2
                     if (benignOriginRst
                         && connectionState.Streams.TryGetValue(streamId, out var absorbState))
                     {
-                        // HasOutboundInFlight covers queued DATA and END_STREAM already handed to the
-                        // writer (pending count is 0 in that window). ResponseClosed covers the
-                        // fast path that never entered the deferred queue.
+                        // Absorb only when END_STREAM is already queued or handed to the writer.
+                        // Headers alone are not a terminal frame; dropping the RST then leaves the client hanging.
                         var responseStillInFlight = AbsorbOriginResetAfterResponse(
                             absorbState,
-                            connectionState.ClientOutboundDeferred.HasOutboundInFlight(streamId));
+                            connectionState.ClientOutboundDeferred.HasEndStreamInFlight(streamId));
                         if (responseStillInFlight)
                         {
                             // continue below skips the sendPacket check for this frame.
