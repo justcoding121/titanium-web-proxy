@@ -185,6 +185,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // the next 1-RTT packet this endpoint sends, or for the delay below, whichever comes first.
     private int _applicationUnacked;
 
+    // Set when MAX_DATA / MAX_STREAM_DATA was just queued. The listener flush must not wait out max_ack_delay.
+    private bool _flowCreditPending;
+
     // In-order ack-eliciting 1-RTT packets since the last gap. A new connection starts at the restore count, so it starts at the full threshold.
     private int _applicationInOrderRun = AckRunToRestore;
 
@@ -360,6 +363,35 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         // StageReady packs every stream that is ready into each packet, so bytes another stream queued before this call share the
         // packet this call stages instead of sealing one of their own.
+        StageReady();
+        return queued;
+    }
+
+    /// <summary>
+    /// Same as <see cref="SendStream(ulong, ReadOnlySpan{byte}, bool)"/> for a buffer copied outside the connection gate.
+    /// Takes ownership of <paramref name="rented"/> on every path.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int SendStreamOwned(ulong streamId, byte[] rented, int length, bool completeWrites = false)
+    {
+        if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            return 0;
+        }
+
+        if (length <= 0)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            if (completeWrites)
+            {
+                FinishStream(streamId);
+            }
+
+            return 0;
+        }
+
+        int queued = _flow.QueueOwned(streamId, rented, length, out _, finish: completeWrites);
         StageReady();
         return queued;
     }
@@ -599,9 +631,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         _flow.Grant(streamId, streamLimit, connectionLimit);
 
-        // Both updates are queued, not sealed, so they ride the next data packet the drain fills. Only the connection window is
-        // sent as MAX_DATA: the same call raises the stream window as MAX_STREAM_DATA, and the connection window by itself is
-        // enough when the stream is retiring.
+        // Both windows are encoded, then sealed below so the credit is not held for max_ack_delay.
+        // Only the connection window is sent as MAX_DATA: the same call raises the stream window as MAX_STREAM_DATA.
         Span<byte> frame = stackalloc byte[32];
         var maxData = new QuicFrame { Kind = QuicFrameKind.MaxData, Limit = connectionLimit };
         int count = QuicFrameWriter.Write(in maxData, default, frame);
@@ -620,6 +651,22 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // Stream-count credit uses the same queue as the byte windows. A retirement raises the
         // cumulative limit; this queues that MAX_STREAMS behind the windows already queued.
         EmitPendingMaxStreams();
+        // Seal the credit into a packet now. Leaving it queued behind a deferred acknowledgement
+        // holds the peer for max_ack_delay while 64 streams wait on MAX_DATA.
+        FlushControlFrames();
+        _flowCreditPending = true;
+    }
+
+    /// <summary>True once, after flow-control credit was sealed, so the caller flushes it immediately.</summary>
+    internal bool TakeFlowCreditPending()
+    {
+        if (!_flowCreditPending)
+        {
+            return false;
+        }
+
+        _flowCreditPending = false;
+        return true;
     }
 
     private bool TryAppendPendingMaxStreams(ref StageCursor cursor)

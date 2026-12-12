@@ -474,6 +474,12 @@ internal sealed class Http2ConnectionState
     internal ConcurrentDictionary<int, byte>? ClientSyntheticStreams { get; set; }
 
     /// <summary>
+    /// Stream-only WINDOW_UPDATE grant for a session-less upload. Set by the client frame loop
+    /// so the origin pump can return credit when a chunk is written, without capturing the frame loop.
+    /// </summary>
+    internal Func<int, int, bool, ValueTask>? DeferredStreamCredit;
+
+    /// <summary>
     ///     Removes stream registry entries (Streams, MultipartObservers, ClientSyntheticStreams).
     ///     Callers that also own flow-control windows should follow with
     ///     <see cref="Http2SendFlowController.RemoveStream" /> on both directions.
@@ -486,6 +492,33 @@ internal sealed class Http2ConnectionState
     }
 
     /// <summary>Removes a stream from the registry and both flow-control send windows once fully closed/reset.</summary>
+    private readonly int[] _clientResetIds = new int[256];
+    private int _clientResetSlot;
+
+    /// <summary>Records a client <c>RST_STREAM</c> so trailing DATA on that id is not reset again.</summary>
+    internal void NoteClientReset(int streamId)
+    {
+        if (streamId <= 0)
+            return;
+        var slot = Interlocked.Increment(ref _clientResetSlot);
+        Volatile.Write(ref _clientResetIds[(slot - 1) & 255], streamId);
+    }
+
+    /// <summary>True when <paramref name="streamId"/> was reset by the client and has not wrapped out of the ring.</summary>
+    internal bool WasClientReset(int streamId)
+    {
+        if (streamId <= 0)
+            return false;
+        var ids = _clientResetIds;
+        for (var i = 0; i < ids.Length; i++)
+        {
+            if (Volatile.Read(ref ids[i]) == streamId)
+                return true;
+        }
+
+        return false;
+    }
+
     public void RemoveStream(int streamId)
     {
         TryTakeStream(streamId, out _);

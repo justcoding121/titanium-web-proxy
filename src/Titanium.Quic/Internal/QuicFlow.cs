@@ -23,14 +23,21 @@ internal sealed class QuicFlow
 
     internal const int ReassemblyCap = 16384;
 
-    // Most application bytes in flight at once. The peer's advertised windows bound it as well. 64 KiB keeps one burst of datagrams inside a default UDP receive buffer.
-    internal const int ApplicationFlightCap = 65536;
+    // Most application bytes in flight at once, above the congestion window. The peer's advertised windows still bound it.
+    // 16 MiB lets CUBIC and NewReno open for many 64 KiB streams; the old 64 KiB clamp kept cwnd shut.
+    internal const int ApplicationFlightCap = 16 * 1024 * 1024;
 
     /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>.</summary>
-    internal const ulong ReceiveWindowBytes = 1UL << 20;
+    internal const ulong ReceiveWindowBytes = 16UL << 20;
 
-    /// <summary>Credit is replenished once the unread window drops below half, so a small response never sends <c>MAX_STREAM_DATA</c>.</summary>
+    /// <summary>Half of <see cref="ReceiveWindowBytes"/>. Kept for callers that still name the midpoint.</summary>
     internal const long ReceiveWindowHalfBytes = (long)(ReceiveWindowBytes / 2);
+
+    /// <summary>
+    /// Credit is staged once the unread remainder drops below three quarters of the window, so
+    /// <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c> leave before the peer has drained half of what was advertised.
+    /// </summary>
+    internal const long ReceiveCreditRefreshAt = (long)(ReceiveWindowBytes / 4 * 3);
 
     private readonly CryptoLevel _initialCrypto = new();
 
@@ -292,6 +299,53 @@ internal sealed class QuicFlow
         return pendingBefore + data.Length - stream.Send.Pending;
     }
 
+    /// <summary>
+    /// Queues bytes that were copied outside the connection gate. The send buffer adopts <paramref name="rented"/>
+    /// and returns it to the pool when the bytes have been framed. Every path, including a rejected write, returns the array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false)
+    {
+        blocked = false;
+        if (rented is null)
+        {
+            blocked = true;
+            SendBlocked = true;
+            return 0;
+        }
+
+        if (length <= 0 || length > rented.Length || !CanSend(streamId))
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            blocked = true;
+            SendBlocked = true;
+            return 0;
+        }
+
+        StreamFlow stream = Open(streamId);
+        if (stream.LocalSendClosed)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            blocked = false;
+            SendBlocked = false;
+            return 0;
+        }
+
+        int pendingBefore = stream.Send.Pending;
+        stream.Send.Adopt(rented, length);
+        if (finish)
+        {
+            stream.FinishRequested = true;
+        }
+
+        AddSending(stream);
+        Flush();
+        blocked = stream.Send.Pending > 0;
+        SendBlocked = blocked;
+        ConsiderRetirement(streamId, stream);
+        return pendingBefore + length - stream.Send.Pending;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryExtendReadWindow(ulong streamId, long consumed, out ulong streamLimit, out ulong connectionLimit)
     {
@@ -316,11 +370,11 @@ internal sealed class QuicFlow
         stream.Receive.Release((long)end);
 
         const ulong window = ReceiveWindowBytes;
-        ulong half = (ulong)ReceiveWindowHalfBytes;
-        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < half;
+        ulong refresh = (ulong)ReceiveCreditRefreshAt;
+        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < refresh;
         ulong consumedAll = _consumedAll;
 
-        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < half;
+        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < refresh;
         if (!streamTight && !connectionTight)
         {
             // The window is not tight, so no credit is staged. A stream that is finished still retires here.
@@ -2140,6 +2194,20 @@ internal sealed class QuicSendBuffer
         }
 
         _end = at;
+    }
+
+    /// <summary>
+    /// Takes ownership of a buffer that was filled outside the connection gate, so the memcpy is not inside the lock.
+    /// <paramref name="length"/> is the readable prefix; the rented array may be longer and is returned as a whole later.
+    /// </summary>
+    internal void Adopt(byte[] rented, int length)
+    {
+        Collect();
+        long at = _end;
+        var block = new Block(rented, at, length);
+        block.Length = length;
+        _blocks.Add(block);
+        _end = at + length;
     }
 
     /// <summary>

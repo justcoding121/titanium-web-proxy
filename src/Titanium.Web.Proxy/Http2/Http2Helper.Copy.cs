@@ -209,6 +209,11 @@ namespace Titanium.Web.Proxy.Http2
             ValueTask GrantStreamCreditAsync(int streamId, int bytes) =>
                 AccountReceiveCreditAsync(streamId, 0, bytes, forceFlush: false);
 
+            // Published once so a streaming body can grant stream credit when a chunk is written,
+            // without a per-frame closure in this loop.
+            ValueTask GrantDeferredStreamCredit(int id, int bytes, bool forceFlush) =>
+                AccountReceiveCreditAsync(id, 0, bytes, forceFlush);
+
             ValueTask AccountReceiveCreditAsync(int streamId, int connectionCredit, int streamCredit, bool forceFlush)
             {
                 if (connectionCredit <= 0 && streamCredit <= 0 && !forceFlush) return default;
@@ -469,6 +474,8 @@ namespace Titanium.Web.Proxy.Http2
             }
 
             Func<int, int, ValueTask> grantStreamCredit = GrantStreamCreditAsync;
+            if (isClient)
+                connectionState.DeferredStreamCredit = GrantDeferredStreamCredit;
             var drainHooks = new CopyDrainHooks(connectionState, originReceiveLeg, isClient, onAfterResponse, logger);
 
             while (true)
@@ -1023,6 +1030,11 @@ namespace Titanium.Web.Proxy.Http2
                         return;
                     }
 
+                    // Trailing DATA after the client already reset this stream is the client's own close.
+                    // RST_STREAM(STREAM_CLOSED) back to that client is what the early-response window counts as an error.
+                    if (TrailingDataAfterClientReset(connectionState, isClient, streamId))
+                        continue;
+
                     await LockedRstAsync(ownLegWriteLock, cancellationToken, streamId, Http2ErrorCode.StreamClosed, input);
                     continue;
                 }
@@ -1566,7 +1578,21 @@ namespace Titanium.Web.Proxy.Http2
                     if (type == Http2FrameType.Data)
                     {
                         bool dataEndStream = (flags & Http2FrameFlag.EndStream) != 0;
-                        await GrantReceiveCreditAsync(streamId, length, forceFlush: dataEndStream);
+                        var deferStreamCredit = connectionState.Streams.TryGetValue(streamId, out var creditBody)
+                            && creditBody.SessionlessBody is { IsStreaming: true };
+                        if (deferStreamCredit)
+                        {
+                            // Connection credit stays on receipt so one slow upload cannot stall the connection.
+                            // Stream credit waits until the origin pump writes the chunk.
+                            var streamingBody = creditBody!.SessionlessBody!;
+                            streamingBody.CreditStreamId = streamId;
+                            streamingBody.DeferredStreamCredit ??= connectionState.DeferredStreamCredit;
+                            await GrantConnectionCreditAsync(length, forceFlush: dataEndStream);
+                        }
+                        else
+                        {
+                            await GrantReceiveCreditAsync(streamId, length, forceFlush: dataEndStream);
+                        }
 
                         // A synthetic extended CONNECT (CONNECT-UDP) is registered in syntheticStreams
                         // because RespondStreaming cancels the request. Its capsules live on
@@ -2626,9 +2652,9 @@ namespace Titanium.Web.Proxy.Http2
                         // HasOutboundInFlight covers queued DATA and END_STREAM already handed to the
                         // writer (pending count is 0 in that window). ResponseClosed covers the
                         // fast path that never entered the deferred queue.
-                        var responseStillInFlight =
-                            connectionState.ClientOutboundDeferred.HasOutboundInFlight(streamId)
-                            || absorbState.ResponseClosed;
+                        var responseStillInFlight = AbsorbOriginResetAfterResponse(
+                            absorbState,
+                            connectionState.ClientOutboundDeferred.HasOutboundInFlight(streamId));
                         if (responseStillInFlight)
                         {
                             // continue below skips the sendPacket check for this frame.
@@ -2660,7 +2686,11 @@ namespace Titanium.Web.Proxy.Http2
                     // by strict server stacks; removing the observer here would silently drop multipart events on
                     // slower hosts where the RST races the client DATA processing.)
                     if (isClient)
+                    {
+                        connectionState.NoteClientReset(streamId);
                         connectionState.MultipartObservers.TryRemove(streamId, out _);
+                    }
+
                     connectionState.OriginRelayPool?.ReleaseStream(streamId);
                     var resetBeforeOriginHeaders = false;
                     if (connectionState.TryTakeStream(streamId, out var resetStream))

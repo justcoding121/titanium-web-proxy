@@ -212,6 +212,10 @@ internal static class EmbeddedLoadGenerator
                     {
                         break;
                     }
+                    catch (HttpRequestException) when (cts.IsCancellationRequested)
+                    {
+                        break;
+                    }
                     catch (Exception ex)
                     {
                         if (firstError == null)

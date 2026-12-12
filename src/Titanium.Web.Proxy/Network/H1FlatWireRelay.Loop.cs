@@ -1839,25 +1839,35 @@ internal static partial class H1FlatWireRelay
 
         private async Task PumpFixedAsync(HttpStream source, Stream destination, CancellationToken cancellationToken)
         {
-            while (!Done && _remain > 0)
+            var batch = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
             {
-                if (source.UnreadCount == 0
-                    && await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
+                while (!Done && _remain > 0)
                 {
-                    Failed = true;
-                    return;
-                }
+                    if (source.UnreadCount > 0)
+                    {
+                        var take = (int)Math.Min(_remain, source.UnreadCount);
+                        await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
+                        source.ConsumeUnread(take);
+                        _remain -= take;
+                        continue;
+                    }
 
-                var take = (int)Math.Min(_remain, source.UnreadCount);
-                if (take <= 0)
-                {
-                    Failed = true;
-                    return;
-                }
+                    var want = (int)Math.Min(_remain, batch.Length);
+                    var n = await ReadTransportIntoAsync(source, batch.AsMemory(0, want), cancellationToken).ConfigureAwait(false);
+                    if (n <= 0)
+                    {
+                        Failed = true;
+                        return;
+                    }
 
-                await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
-                source.ConsumeUnread(take);
-                _remain -= take;
+                    await destination.WriteAsync(batch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+                    _remain -= n;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(batch);
             }
 
             if (_remain <= 0)
@@ -1891,16 +1901,26 @@ internal static partial class H1FlatWireRelay
                         return;
                     }
 
-                    await destination.WriteAsync(source.UnreadMemory.Slice(0, crlf + 2), cancellationToken).ConfigureAwait(false);
-                    source.ConsumeUnread(crlf + 2);
                     if (size == 0)
                     {
+                        await destination.WriteAsync(source.UnreadMemory.Slice(0, crlf + 2), cancellationToken).ConfigureAwait(false);
+                        source.ConsumeUnread(crlf + 2);
                         _phase = Phase.Trailers;
                         continue;
                     }
 
-                    _left = size;
-                    _phase = Phase.Payload;
+                    var header = crlf + 2;
+                    var whole = header + size + 2;
+                    if (unread.Length >= whole)
+                    {
+                        await destination.WriteAsync(source.UnreadMemory.Slice(0, whole), cancellationToken).ConfigureAwait(false);
+                        source.ConsumeUnread(whole);
+                        continue;
+                    }
+
+                    if (!await WriteFramedChunkAsync(source, destination, header, size, cancellationToken).ConfigureAwait(false))
+                        return;
+                    continue;
                 }
 
                 if (_phase is Phase.Payload or Phase.Delimiter)
@@ -1937,6 +1957,61 @@ internal static partial class H1FlatWireRelay
                 source.ConsumeUnread(end + 2);
                 if (end == 0)
                     Done = true;
+            }
+        }
+
+        private async Task<bool> WriteFramedChunkAsync(
+            HttpStream source, Stream destination, int header, int size, CancellationToken cancellationToken)
+        {
+            var whole = header + size + 2;
+            var framed = ArrayPool<byte>.Shared.Rent(whole);
+            try
+            {
+                source.UnreadSpan.Slice(0, header).CopyTo(framed);
+                source.ConsumeUnread(header);
+                var filled = header;
+                var left = size;
+                while (left > 0)
+                {
+                    if (source.UnreadCount == 0 && !await FillAsync(source, cancellationToken).ConfigureAwait(false))
+                        return false;
+                    var take = Math.Min(left, source.UnreadCount);
+                    if (take <= 0)
+                    {
+                        Failed = true;
+                        return false;
+                    }
+
+                    source.UnreadSpan.Slice(0, take).CopyTo(framed.AsSpan(filled));
+                    source.ConsumeUnread(take);
+                    filled += take;
+                    left -= take;
+                }
+
+                var delim = 0;
+                while (delim < 2)
+                {
+                    if (source.UnreadCount == 0 && !await FillAsync(source, cancellationToken).ConfigureAwait(false))
+                        return false;
+                    var take = Math.Min(2 - delim, source.UnreadCount);
+                    if (take <= 0)
+                    {
+                        Failed = true;
+                        return false;
+                    }
+
+                    source.UnreadSpan.Slice(0, take).CopyTo(framed.AsSpan(filled));
+                    source.ConsumeUnread(take);
+                    filled += take;
+                    delim += take;
+                }
+
+                await destination.WriteAsync(framed.AsMemory(0, filled), cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(framed);
             }
         }
 
@@ -2118,6 +2193,9 @@ internal static partial class H1FlatWireRelay
     private static async Task<bool> CopyExactAsync(
         HttpStream source, Stream destination, long count, CancellationToken cancellationToken)
     {
+        if (count > 8192)
+            return await CopyExactLargeAsync(source, destination, count, cancellationToken).ConfigureAwait(false);
+
         while (count > 0)
         {
             if (source.UnreadCount == 0 && await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
@@ -2132,6 +2210,39 @@ internal static partial class H1FlatWireRelay
         }
 
         return true;
+    }
+
+    private static async Task<bool> CopyExactLargeAsync(
+        HttpStream source, Stream destination, long count, CancellationToken cancellationToken)
+    {
+        var batch = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            while (count > 0)
+            {
+                if (source.UnreadCount > 0)
+                {
+                    var take = (int)Math.Min(count, source.UnreadCount);
+                    await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
+                    source.ConsumeUnread(take);
+                    count -= take;
+                    continue;
+                }
+
+                var want = (int)Math.Min(count, batch.Length);
+                var n = await ReadTransportIntoAsync(source, batch.AsMemory(0, want), cancellationToken).ConfigureAwait(false);
+                if (n <= 0)
+                    return false;
+                await destination.WriteAsync(batch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+                count -= n;
+            }
+
+            return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(batch);
+        }
     }
 
     private static async Task CopyUntilEofAsync(HttpStream source, Stream destination, CancellationToken cancellationToken)
@@ -2189,6 +2300,36 @@ internal static partial class H1FlatWireRelay
         {
             stream.MarkTransportClosed();
             return FillStop.Fault;
+        }
+    }
+
+    /// <summary>
+    /// Reads straight from the transport into <paramref name="destination"/> once the stream buffer is empty.
+    /// A 64 KiB streaming body is no longer capped at the 8 KiB stream buffer, so one read can fill one TLS write.
+    /// </summary>
+    private static async ValueTask<int> ReadTransportIntoAsync(
+        HttpStream stream, Memory<byte> destination, CancellationToken cancellationToken)
+    {
+        if (stream.HasPendingHeaders)
+            await stream.FlushHeldHeadersAsync(cancellationToken).ConfigureAwait(false);
+        if (destination.Length == 0)
+            return 0;
+
+        try
+        {
+            var read = await stream.Transport.ReadAsync(destination, cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                stream.MarkTransportClosed();
+                return 0;
+            }
+
+            return read;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            stream.MarkTransportClosed();
+            return 0;
         }
     }
 

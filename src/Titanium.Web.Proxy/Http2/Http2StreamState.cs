@@ -75,6 +75,9 @@ internal sealed class Http2StreamState
     /// </summary>
     internal bool ResponseDataCompressedRelay { get; set; }
 
+    /// <summary>Response headers or response DATA have been forwarded on a compressed relay.</summary>
+    internal bool ResponseHeadersForwarded { get; set; }
+
     /// <summary>Mark request-side DATA for compressed relay after unchanged BeforeRequest.</summary>
     internal void EnableRequestDataCompressedRelay()
     {
@@ -86,6 +89,7 @@ internal sealed class Http2StreamState
     internal void EnableResponseDataCompressedRelay()
     {
         ResponseDataCompressedRelay = true;
+        ResponseHeadersForwarded = true;
         IsCompressedRelay = true;
         CapturedCompressedHeaders = null;
         // Compressed HEADERS bypass QueueSendHeader, which is the only other writer of this flag.
@@ -312,6 +316,7 @@ internal sealed class Http2StreamState
         CapturedStatusCode = 0;
         RequestDataCompressedRelay = false;
         ResponseDataCompressedRelay = false;
+        ResponseHeadersForwarded = false;
         IsSessionlessH2H1 = false;
         IsReset = false;
         SessionlessBody = null;

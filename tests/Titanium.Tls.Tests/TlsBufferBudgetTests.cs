@@ -7,11 +7,11 @@ namespace Titanium.Tls.Tests;
 public sealed class TlsBufferBudgetTests
 {
     [TestMethod]
-    public void BatchCapacity_FitsThe64KiBSmallObjectBucket()
+    public void BatchCapacity_HoldsFourRecordsBelowTheLargeObjectHeap()
     {
-        Assert.AreEqual(3, TlsStream.RecordsPerTransportWrite);
-        Assert.AreEqual(3 * TlsRecordProtector.Tls12MaxRecordLength, TlsStream.BatchCapacity);
-        Assert.IsTrue(TlsStream.BatchCapacity <= 65536);
+        Assert.AreEqual(4, TlsStream.RecordsPerTransportWrite);
+        Assert.AreEqual(4 * TlsRecordProtector.Tls12MaxRecordLength, TlsStream.BatchCapacity);
+        Assert.IsTrue(TlsStream.BatchCapacity <= 85_000);
         Assert.AreEqual(16645, InboundBufferPool.BufferLength);
         Assert.AreEqual(
             TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext,

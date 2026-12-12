@@ -34,7 +34,7 @@ public sealed class TlsStream : Stream
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
     private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
-    internal const int RecordsPerTransportWrite = 3;
+    internal const int RecordsPerTransportWrite = 4;
     internal const int BatchCapacity = RecordsPerTransportWrite * MaxRecordLength;
     private readonly TlsOutput _pull = new();
     private TlsOutput? _resume;

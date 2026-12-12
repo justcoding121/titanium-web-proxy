@@ -300,6 +300,33 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public void OpenStream_ReturnDrainsEveryQueuedChunkAndTheChannelStopsAtEight()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        for (var i = 0; i < 8; i++)
+            Assert.IsTrue(streamed.TryAppend(new byte[] { (byte)i }, false), "slot " + i);
+        Assert.IsFalse(streamed.TryAppend(new byte[] { 9 }, true));
+        streamed.Return();
+        Assert.IsFalse(streamed.TryAppend(new byte[] { 1 }, true));
+
+        var state = new Http2StreamState(3);
+        state.EnableResponseDataCompressedRelay();
+        Assert.IsTrue(state.ResponseHeadersForwarded);
+        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: false));
+        state.ResponseHeadersForwarded = false;
+        state.ResponseClosed = false;
+        Assert.IsFalse(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: false));
+        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: true));
+
+        using var cancel = new CancellationTokenSource();
+        var connection = new Http2ConnectionState(1, cancel);
+        Assert.IsFalse(Http2Helper.TrailingDataAfterClientReset(connection, isClient: true, streamId: 7));
+        connection.NoteClientReset(7);
+        Assert.IsTrue(Http2Helper.TrailingDataAfterClientReset(connection, isClient: true, streamId: 7));
+        Assert.IsFalse(Http2Helper.TrailingDataAfterClientReset(connection, isClient: false, streamId: 7));
+    }
+
+    [TestMethod]
     public async Task OpenStream_ReturnsRentedBuffersWhenTheChunkWriteFails()
     {
         var streamed = H2H1InboundBody.OpenStream();

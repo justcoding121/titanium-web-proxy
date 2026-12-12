@@ -838,8 +838,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// A stream delivery below the burst cap keeps the acknowledgement on the response packet.
     /// A PING, or eight ack-eliciting packets with no reply, still flushes a standalone acknowledgement.
     /// </summary>
-    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck)
-        => streamsWaiting && awaitingAck < 8;
+    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck, bool flowCreditPending = false)
+        => streamsWaiting && awaitingAck < 8 && !flowCreditPending;
 
     private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
     {
@@ -873,7 +873,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         // packets have arrived with no reply, or when this batch did not deliver a stream (a PING). The
         // max_ack_delay timer still fires when neither a reply nor that burst arrives.
         bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
-        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked))
+        bool flowCreditPending = queue.Session.TakeFlowCreditPending();
+        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending))
         {
             DeliverPending(queue);
             return;
