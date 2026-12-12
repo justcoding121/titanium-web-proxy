@@ -68,4 +68,12 @@ public sealed class EndpointCacheTests
         Assert.AreSame(a, transport.EndpointFor(v4, 443));
         Assert.AreSame(b, transport.EndpointFor(v6, 444));
     }
+
+    [TestMethod]
+    public void OtherAddressLengthsAreNotCached()
+    {
+        using var transport = new UdpSocketTransport();
+        byte[] address = [1, 2, 3, 4, 5, 6];
+        Assert.ThrowsException<ArgumentException>(() => transport.EndpointFor(address, 9));
+    }
 }

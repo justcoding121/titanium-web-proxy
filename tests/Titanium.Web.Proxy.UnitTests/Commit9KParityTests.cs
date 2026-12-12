@@ -110,6 +110,26 @@ public class Commit9KParityTests
     }
 
     [TestMethod]
+    public void SessionlessDataFrameHeaderIsWrittenInPlace()
+    {
+        Type type = typeof(Http2FrameHeader).Assembly.GetType("Titanium.Web.Proxy.Http2.H2H1SessionlessFastPath")!;
+        MethodInfo method = type.GetMethod("FrameData", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var frame = method.CreateDelegate<FrameData>();
+        byte[] body = [1, 2, 3, 4];
+        byte[] framed = frame(7, body, true, 16384, out int length);
+        Assert.AreEqual(13, length);
+        Assert.AreEqual(0, framed[0]);
+        Assert.AreEqual(0, framed[1]);
+        Assert.AreEqual(4, framed[2]);
+        Assert.AreEqual((byte)Http2FrameType.Data, framed[3]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, framed[4]);
+        Assert.AreEqual(1, framed[9]);
+        Assert.AreEqual(4, framed[12]);
+    }
+
+    private delegate byte[] FrameData(int streamId, ReadOnlySpan<byte> body, bool endStream, int maxFrame, out int length);
+
+    [TestMethod]
     public void FastStreamIntTable_OverflowsOnlyPastInlineCapacity()
     {
         var table = new FastStreamIntTable();
