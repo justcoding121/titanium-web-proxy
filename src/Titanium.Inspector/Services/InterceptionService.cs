@@ -66,6 +66,14 @@ public sealed class InterceptionService : IDisposable
     private readonly ConcurrentDictionary<long, int> _connectionProcessIds = new();
 
     /// <summary>
+    /// Most recent client process for a host seen on a decryptable CONNECT.
+    /// <see cref="OnDecryptFailureBypassChanged"/> freezes this into <see cref="_learnedBypassProcesses"/>.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _recentDecryptableProcess = new(StringComparer.Ordinal);
+
+    private readonly ConcurrentDictionary<string, LearnedBypassProcessInfo> _learnedBypassProcesses = new(StringComparer.Ordinal);
+
+    /// <summary>
     ///     Test seam for the PID to process-name query. Unset uses
     ///     <see cref="System.Diagnostics.Process.GetProcessById(int)"/>, which must not run on the proxy hot path.
     /// </summary>
@@ -263,17 +271,11 @@ public sealed class InterceptionService : IDisposable
     public bool PreferHttp3 { get; set; } = true;
 
     /// <summary>
-    /// Accept HTTP/3 from browsers on the explicit listener. Off by default.
-    /// Distinct from <see cref="PreferHttp3"/> (HTTP/3 toward origin servers).
+    /// Accept direct HTTP/3 proxy clients on the explicit listener (same-port UDP, with Alt-Svc).
+    /// Off by default. Distinct from <see cref="PreferHttp3"/> (HTTP/3 toward origin servers).
     /// The listener shape is applied when capture starts.
     /// </summary>
     public bool EnableExplicitHttp3 { get; set; }
-
-    /// <summary>
-    /// Advertise same-port HTTP/3 to browsers with <c>Alt-Svc</c>.
-    /// Ignored unless <see cref="EnableExplicitHttp3"/> is true.
-    /// </summary>
-    public bool AdvertiseExplicitHttp3AltSvc { get; set; }
 
     /// <summary>Managed TLS and QUIC for the next start. Inspector settings default this to on.</summary>
     public bool PreferManagedStack { get; set; }
@@ -401,10 +403,49 @@ public sealed class InterceptionService : IDisposable
     public IReadOnlyList<DecryptFailureBypassEntry> GetDecryptFailureBypassEntries() =>
         _proxy?.GetDecryptFailureBypassEntries() ?? Array.Empty<DecryptFailureBypassEntry>();
 
-    public bool RemoveDecryptFailureBypass(string host) =>
-        _proxy?.RemoveDecryptFailureBypass(host) ?? false;
+    public bool RemoveDecryptFailureBypass(string host)
+    {
+        ForgetLearnedBypassProcess(host);
+        return _proxy?.RemoveDecryptFailureBypass(host) ?? false;
+    }
 
-    public void ClearDecryptFailureBypass() => _proxy?.ClearDecryptFailureBypass();
+    public void ClearDecryptFailureBypass()
+    {
+        ClearLearnedBypassProcessState();
+        _proxy?.ClearDecryptFailureBypass();
+    }
+
+    /// <summary>
+    /// Process frozen for <paramref name="host"/> when decrypt-failure bypass was learned.
+    /// Null when the host is not in the learned set or the client process was not known.
+    /// </summary>
+    public LearnedBypassProcessInfo? GetLearnedBypassProcessInfo(string host)
+    {
+        var key = NormalizeLearnedHost(host);
+        if (key.Length == 0)
+            return null;
+
+        return _learnedBypassProcesses.TryGetValue(key, out var info) ? info : null;
+    }
+
+    /// <summary>
+    /// Records the client process for a decryptable CONNECT to <paramref name="host"/>.
+    /// The learned-bypass event freezes this name for the Excluded hosts list.
+    /// </summary>
+    internal void RememberDecryptableConnectProcess(string? host, string? processName)
+    {
+        var key = NormalizeLearnedHost(host);
+        if (key.Length == 0)
+            return;
+
+        var info = BrowserProcessClassifier.Describe(processName);
+        if (info is null)
+            return;
+
+        _recentDecryptableProcess[key] = info.ProcessName;
+        if (_learnedBypassProcesses.ContainsKey(key) || IsLearnedDecryptBypass(key))
+            _learnedBypassProcesses[key] = info;
+    }
 
     /// <summary>Test / tooling hook: mark <paramref name="host"/> as actively bypassed and raise learned.</summary>
     internal bool ForceLearnDecryptBypass(string host) =>
@@ -418,8 +459,71 @@ public sealed class InterceptionService : IDisposable
         return _proxy.ShouldBypassDecryptForLearnedHost(host);
     }
 
-    private void OnDecryptFailureBypassChanged(object? sender, DecryptFailureBypassEntry e) =>
+    private void OnDecryptFailureBypassChanged(object? sender, DecryptFailureBypassEntry e)
+    {
+        FreezeLearnedBypassProcess(e.Host);
         DecryptFailureBypassLearned?.Invoke(this, e);
+    }
+
+    private void FreezeLearnedBypassProcess(string host)
+    {
+        var key = NormalizeLearnedHost(host);
+        if (key.Length == 0)
+            return;
+
+        if (_recentDecryptableProcess.TryGetValue(key, out var name))
+        {
+            var info = BrowserProcessClassifier.Describe(name);
+            if (info is not null)
+            {
+                _learnedBypassProcesses[key] = info;
+                return;
+            }
+        }
+
+        _learnedBypassProcesses.TryRemove(key, out _);
+    }
+
+    private void ForgetLearnedBypassProcess(string host)
+    {
+        var key = NormalizeLearnedHost(host);
+        if (key.Length == 0)
+            return;
+
+        _learnedBypassProcesses.TryRemove(key, out _);
+        _recentDecryptableProcess.TryRemove(key, out _);
+    }
+
+    private void ClearLearnedBypassProcessState()
+    {
+        _learnedBypassProcesses.Clear();
+        _recentDecryptableProcess.Clear();
+    }
+
+    /// <summary>Same host key as the learned decrypt-bypass cache: no port, lower case.</summary>
+    private static string NormalizeLearnedHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return string.Empty;
+
+        host = host.Trim();
+        if (host.StartsWith('[') && host.Contains(']'))
+        {
+            var end = host.IndexOf(']');
+            host = host[1..end];
+        }
+        else
+        {
+            var colon = host.LastIndexOf(':');
+            if (colon > 0 && host.IndexOf(':') == colon &&
+                int.TryParse(host.AsSpan(colon + 1), out _))
+            {
+                host = host[..colon];
+            }
+        }
+
+        return host.Trim().ToLowerInvariant();
+    }
 
     public async Task StartAsync(IPAddress address, int port, CancellationToken cancellationToken = default)
     {
@@ -529,7 +633,7 @@ public sealed class InterceptionService : IDisposable
     /// Apply HTTP/2, origin HTTP/3, outbound TLS, and connection reuse. Safe while capturing: new
     /// connections pick up the change; in-flight sessions keep the protocol they already negotiated.
     /// <see cref="PreferHttp3"/> is HTTP/3 toward servers. <see cref="EnableExplicitHttp3"/> is
-    /// HTTP/3 from browsers and is applied to the listener when capture starts. HTTP/2 off does not
+    /// direct HTTP/3 proxy clients and is applied to the listener when capture starts. HTTP/2 off does not
     /// disable HTTP/3. When explicit HTTP/3 is on, the server QUIC gate stays on even if origin
     /// HTTP/3 is off, because same-port dual-listen requires it.
     /// </summary>
@@ -557,8 +661,7 @@ public sealed class InterceptionService : IDisposable
 
     /// <summary>
     /// Same-port HTTP/3 on the explicit listener. Off unless <see cref="EnableExplicitHttp3"/> is set
-    /// and QUIC is available. <c>Alt-Svc</c> is sent only when that listener is on and
-    /// <see cref="AdvertiseExplicitHttp3AltSvc"/> is set.
+    /// and QUIC is available. When that listener is on, Alt-Svc is advertised on the same port.
     /// </summary>
     private void ApplyExplicitHttp3Endpoint(ExplicitProxyEndPoint endpoint)
     {
@@ -571,9 +674,7 @@ public sealed class InterceptionService : IDisposable
         else
         {
             endpoint.EnableHttp3 = true;
-            endpoint.AltSvc = AdvertiseExplicitHttp3AltSvc
-                ? new AltSvcOptions { Enabled = true }
-                : null;
+            endpoint.AltSvc = new AltSvcOptions { Enabled = true };
         }
 #pragma warning restore TWP001
     }
@@ -719,6 +820,7 @@ public sealed class InterceptionService : IDisposable
 
             _fileLog = null;
             DisposeShaper();
+            ClearLearnedBypassProcessState();
 
             // AppleScript quit / SIGTERM can skip Window.Closing or leave loopback proxy
             // on when RestoreOriginalSettings races ProcessExit. Force-clear localhost
@@ -830,6 +932,7 @@ public sealed class InterceptionService : IDisposable
 
         if (_proxy is null)
         {
+            ClearLearnedBypassProcessState();
             return;
         }
 
@@ -846,6 +949,7 @@ public sealed class InterceptionService : IDisposable
         _proxy.OnResponseBodyWrite -= OnResponseBodyWriteThrottle;
         _proxy.ServerCertificateValidationCallback -= OnServerCertValidation;
         _proxy.DecryptFailureBypassChanged -= OnDecryptFailureBypassChanged;
+        ClearLearnedBypassProcessState();
         if (_endPoint is not null)
         {
             _endPoint.BeforeTunnelConnectRequest -= OnBeforeTunnelConnect;
@@ -2105,6 +2209,8 @@ public sealed class InterceptionService : IDisposable
             userOnlyHosts: DecryptOnlyHosts);
         var learnedBypass = !disableDecrypt && DecryptHttps && IsLearnedDecryptBypass(host);
         e.DecryptSsl = DecryptHttps && !disableDecrypt && !learnedBypass;
+        if (e.DecryptSsl)
+            TryRememberCachedDecryptableProcess(host, e.HttpClient.ProcessId);
         e.AllowHttpProtocolTranslation = true;
         // Opaque tunnels cannot show an error page after CONNECT 200 (the browser just sees a closed
         // connection). Dial first so DNS/refused/timeout surface as a 502/504 CONNECT response; the
@@ -2765,10 +2871,44 @@ public sealed class InterceptionService : IDisposable
     {
         if (TryStampOwnProcess(snap, processId) || TryStampCachedClientProcess(snap, processId))
         {
+            NoteResolvedDecryptableTunnel(snap);
             return;
         }
 
         ScheduleProcessResolve(snap, processId);
+    }
+
+    /// <summary>
+    /// Records a decryptable CONNECT's client process when the PID lazy is already created
+    /// and the name is cached. Does not evaluate an uncreated lazy.
+    /// </summary>
+    private void TryRememberCachedDecryptableProcess(string? host, Lazy<int> processId)
+    {
+        if (!processId.IsValueCreated)
+            return;
+
+        int pid;
+        try
+        {
+            pid = processId.Value;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (pid <= 0 || !TryGetCachedProcessName(pid, out var processName))
+            return;
+
+        RememberDecryptableConnectProcess(host, processName);
+    }
+
+    private void NoteResolvedDecryptableTunnel(SessionSnapshot snap)
+    {
+        if (!snap.IsTunnel || snap.OpaqueReason != OpaqueTunnelReason.None)
+            return;
+
+        RememberDecryptableConnectProcess(snap.Host, snap.ProcessName);
     }
 
     /// <summary>
@@ -2964,16 +3104,16 @@ public sealed class InterceptionService : IDisposable
         // so a slow process query cannot stall the proxy thread.
         lock (_sessionFinishGate)
         {
-            if (work.Snap.ProcessId == processId &&
-                string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
+            if (work.Snap.ProcessId != processId ||
+                !string.Equals(work.Snap.ProcessName, processName, StringComparison.Ordinal))
             {
-                return;
+                work.Snap.ProcessId = processId;
+                work.Snap.ProcessName = processName;
+                SessionUpdated?.Invoke(this, work.Snap);
             }
-
-            work.Snap.ProcessId = processId;
-            work.Snap.ProcessName = processName;
-            SessionUpdated?.Invoke(this, work.Snap);
         }
+
+        NoteResolvedDecryptableTunnel(work.Snap);
     }
 
     private void RememberConnectionProcess(long connectionId, int pid)

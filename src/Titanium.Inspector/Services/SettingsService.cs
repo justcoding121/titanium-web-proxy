@@ -231,16 +231,10 @@ public sealed class InspectorSettings
     public bool EnableHttp3 { get; set; } = true;
 
     /// <summary>
-    /// Accept HTTP/3 from browsers on the explicit listener. Off by default.
-    /// Distinct from <see cref="EnableHttp3"/>, which is HTTP/3 toward origin servers.
+    /// Accept direct HTTP/3 proxy clients on the explicit listener (same-port UDP, with Alt-Svc).
+    /// Off by default. Distinct from <see cref="EnableHttp3"/>, which is HTTP/3 toward origin servers.
     /// </summary>
     public bool EnableExplicitHttp3 { get; set; }
-
-    /// <summary>
-    /// Advertise same-port HTTP/3 to browsers with <c>Alt-Svc</c>. Off by default.
-    /// Effective only when <see cref="EnableExplicitHttp3"/> is true.
-    /// </summary>
-    public bool AdvertiseExplicitHttp3AltSvc { get; set; }
 
     /// <summary>
     /// Use the managed TLS and QUIC stacks. On by default.
