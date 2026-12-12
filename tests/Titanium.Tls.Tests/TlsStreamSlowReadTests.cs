@@ -146,6 +146,68 @@ public sealed class TlsStreamSlowReadTests
     }
 
     [TestMethod]
+    public async Task ACompletedCancelledSocketReadBreaksTheStream()
+    {
+        var pair = await Pair(pausable: true);
+        await using TlsStream clientStream = pair.client;
+        await using TlsStream server = pair.server;
+        pair.transport.CancelNext();
+#pragma warning disable CA2022
+        try
+        {
+            int read = await server.ReadAsync(new byte[8]);
+            Assert.Fail($"read returned {read}");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        IOException broken = await Assert.ThrowsExceptionAsync<IOException>(async () =>
+        {
+            int read = await server.ReadAsync(new byte[8]);
+            Assert.Fail($"read returned {read}");
+        });
+#pragma warning restore CA2022
+        StringAssert.Contains(broken.Message, "cancelled");
+        _ = clientStream;
+    }
+
+    [TestMethod]
+    public async Task ReusableSourceWaitsWhileTheFallbackHoldsTheGate()
+    {
+        byte[] first = [1, 2, 3, 4];
+        byte[] second = [5, 6, 7, 8];
+        byte[] third = [9, 8, 7, 6];
+        var pair = await Pair(pausable: true);
+        await using TlsStream clientStream = pair.client;
+        await using TlsStream server = pair.server;
+        int started = pair.transport.Entries;
+        pair.transport.Block();
+        var bufferA = new byte[4];
+        var bufferB = new byte[4];
+        var bufferC = new byte[4];
+        ValueTask<int> readA = server.ReadAsync(bufferA);
+        ValueTask<int> readB = server.ReadAsync(bufferB);
+        await pair.transport.WaitForEntries(started + 1);
+
+        await clientStream.WriteAsync(first);
+        pair.transport.Release();
+        Assert.AreEqual(4, await readA.AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+        await pair.transport.WaitForEntries(started + 2);
+
+        ValueTask<int> readC = server.ReadAsync(bufferC);
+        Assert.IsFalse(readC.IsCompleted);
+
+        await clientStream.WriteAsync(second);
+        Assert.AreEqual(4, await readB.AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+        CollectionAssert.AreEqual(second, bufferB);
+        await clientStream.WriteAsync(third);
+        Assert.AreEqual(4, await readC.AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+        CollectionAssert.AreEqual(third, bufferC);
+        CollectionAssert.AreEqual(first, bufferA);
+    }
+
+    [TestMethod]
     public async Task OverlappingReadsUseTheFallbackAndBothComplete()
     {
         byte[] first = [1, 2, 3, 4];
@@ -341,11 +403,29 @@ public sealed class TlsStreamSlowReadTests
     {
         private readonly Stream _inner;
         private TaskCompletionSource<bool>? _block;
+        private TaskCompletionSource<bool>? _entriesReached;
         private Exception? _fail;
+        private int _entries;
+        private int _signalAt = -1;
+        private bool _cancelNext;
         public PausableTransport(Stream inner) => _inner = inner;
+        public int Entries => Volatile.Read(ref _entries);
         public void Block() => _block = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Release() => _block?.TrySetResult(true);
         public void FailNext(Exception exception) => _fail = exception;
+        public void CancelNext() => _cancelNext = true;
+        public async Task WaitForEntries(int count)
+        {
+            var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _entriesReached = signal;
+            Volatile.Write(ref _signalAt, count);
+            if (Volatile.Read(ref _entries) >= count)
+            {
+                signal.TrySetResult(true);
+            }
+
+            await signal.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
@@ -353,14 +433,31 @@ public sealed class TlsStreamSlowReadTests
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Flush() => _inner.Flush();
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            int seen = Interlocked.Increment(ref _entries);
+            if (seen >= Volatile.Read(ref _signalAt))
+            {
+                _entriesReached?.TrySetResult(true);
+            }
+
+            if (_cancelNext)
+            {
+                _cancelNext = false;
+                return ValueTask.FromCanceled<int>(new CancellationToken(canceled: true));
+            }
+
             if (_fail is Exception exception)
             {
                 _fail = null;
-                throw exception;
+                return ValueTask.FromException<int>(exception);
             }
 
+            return ReadCore(buffer, cancellationToken);
+        }
+
+        private async ValueTask<int> ReadCore(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
             TaskCompletionSource<bool>? block = _block;
             if (block != null)
             {
