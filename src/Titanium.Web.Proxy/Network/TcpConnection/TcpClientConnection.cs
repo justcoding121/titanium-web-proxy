@@ -155,6 +155,25 @@ internal class TcpClientConnection : IDisposable
             // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
             // pay setsockopt; omitting linger falls back to graceful FIN / TIME_WAIT.
             tcpClientSocket.LingerState = new LingerOption(true, lingerSeconds);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The owning stream already closed the handle.
+        }
+        catch (SocketException)
+        {
+            // Socket already half-closed / reset by the peer.
+        }
+
+        // An io_uring registration still holds DangerousAddRef until -ECANCELED. Socket.Close
+        // would spin in CloseAsIs until that ref drops. The stream closes after DangerousRelease.
+        if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+        {
+            return;
+        }
+
+        try
+        {
             tcpClientSocket.Close();
         }
         catch (ObjectDisposedException)
@@ -198,6 +217,11 @@ internal class TcpClientConnection : IDisposable
             catch (SocketException)
             {
                 // Already half-closed / reset by peer.
+            }
+
+            if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+            {
+                return;
             }
 
             tcpClientSocket.Close();

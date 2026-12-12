@@ -1650,6 +1650,7 @@ internal static class LinuxIoUringEngine
 
             if (!TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending))
             {
+                CloseLateSocket();
                 return;
             }
 
@@ -1695,9 +1696,10 @@ internal static class LinuxIoUringEngine
             _shard.Release(this);
             Socket? socket = Interlocked.Exchange(ref _ownedSocket, null);
             _idle.Dispose();
+            Action<int>? step = _closeStep;
             if (closeInline && !_shard.IsReactorThread)
             {
-                CloseHandle(_handle, socket);
+                CloseHandle(_handle, socket, step);
                 return;
             }
 
@@ -1705,28 +1707,50 @@ internal static class LinuxIoUringEngine
                 static state =>
                 {
                     var work = (CloseWork)state!;
-                    CloseHandle(work.Handle, work.Socket);
+                    CloseHandle(work.Handle, work.Socket, work.Step);
                 },
-                new CloseWork(_handle, socket));
+                new CloseWork(_handle, socket, step));
         }
 
-        private static void CloseHandle(SafeSocketHandle handle, Socket? socket)
+        private void CloseLateSocket()
         {
-            handle.DangerousRelease();
-            socket?.Dispose();
+            // The registration already dropped DangerousAddRef. Dispose now sees one ref and does not spin.
+            if (Volatile.Read(ref _finalized) == 0)
+            {
+                return;
+            }
+
+            Socket? late = Interlocked.Exchange(ref _ownedSocket, null);
+            late?.Dispose();
         }
+
+        private static void CloseHandle(SafeSocketHandle handle, Socket? socket, Action<int>? step)
+        {
+            // DangerousRelease first. CloseAsIs spins while any extra ref is held.
+            handle.DangerousRelease();
+            step?.Invoke(1);
+            socket?.Dispose();
+            step?.Invoke(2);
+        }
+
+        internal void ObserveCloseForTests(Action<int>? step) => _closeStep = step;
+
+        private Action<int>? _closeStep;
 
         private sealed class CloseWork
         {
-            internal CloseWork(SafeSocketHandle handle, Socket? socket)
+            internal CloseWork(SafeSocketHandle handle, Socket? socket, Action<int>? step)
             {
                 Handle = handle;
                 Socket = socket;
+                Step = step;
             }
 
             internal SafeSocketHandle Handle { get; }
 
             internal Socket? Socket { get; }
+
+            internal Action<int>? Step { get; }
         }
 
         private bool TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending)

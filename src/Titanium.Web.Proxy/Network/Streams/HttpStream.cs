@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Extensions;
+using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
@@ -720,6 +721,8 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     ///     true to release both managed and unmanaged resources; false to release only unmanaged
     ///     resources.
     /// </param>
+    internal bool TryTakeIoUringSocketClose() => LinuxIoUringStream.TryTakeSocketClose(BaseStream);
+
     protected override void Dispose(bool disposing)
     {
         if (!disposed)

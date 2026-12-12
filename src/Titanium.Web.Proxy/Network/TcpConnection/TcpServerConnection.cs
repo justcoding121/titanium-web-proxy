@@ -311,21 +311,32 @@ internal class TcpServerConnection : IDisposable
                 await Task.Delay(1000);
 
                 ProxyServer.UpdateServerConnectionCount(false);
-
-                Stream.Dispose();
-
-                try
-                {
-                    TcpSocket.Close();
-                }
-                catch (Exception ex)
-                {
-                    Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
-                        "Failed to close a server socket during disposal.", ex);
-                }
+                CloseTransport();
             });
         }
 
         disposed = true;
+    }
+
+    internal void CloseTransport()
+    {
+        // Claim the io_uring socket before the HTTP stream dispose, so Close does not run
+        // while the registration still holds DangerousAddRef.
+        bool uringOwnsSocket = Stream.TryTakeIoUringSocketClose();
+        Stream.Dispose();
+        if (uringOwnsSocket)
+        {
+            return;
+        }
+
+        try
+        {
+            TcpSocket.Close();
+        }
+        catch (Exception ex)
+        {
+            Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
+                "Failed to close a server socket during disposal.", ex);
+        }
     }
 }
