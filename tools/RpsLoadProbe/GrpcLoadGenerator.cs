@@ -77,6 +77,10 @@ internal static class GrpcLoadGenerator
                     {
                         break;
                     }
+                    catch (global::Grpc.Core.RpcException ex) when (ex.StatusCode == global::Grpc.Core.StatusCode.Cancelled && cts.IsCancellationRequested)
+                    {
+                        break;
+                    }
                     catch
                     {
                         Interlocked.Increment(ref errors);

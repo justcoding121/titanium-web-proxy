@@ -399,6 +399,60 @@ public sealed class TlsStreamSlowReadTests
         }
     }
 
+    [TestMethod]
+    public async Task InlineContinuationReclaimsTheSourceAcrossBackToBackReads()
+    {
+        const int reads = 24;
+        byte[] payload = [1, 2, 3, 4];
+        (TlsStream client, TlsStream server, SyncTransport transport) pair = await PairSync();
+        await using TlsStream clientStream = pair.client;
+        await using TlsStream server = pair.server;
+
+        var expected = new byte[reads * payload.Length];
+        for (var i = 0; i < reads; i++)
+        {
+            payload[0] = (byte)i;
+            payload.AsSpan().CopyTo(expected.AsSpan(i * payload.Length));
+            await clientStream.WriteAsync(payload);
+        }
+
+        WaitUntil(() => pair.transport.Available > 0);
+        int fallbacks = server.SlowReadFallbacks;
+        var received = new byte[expected.Length];
+        var offset = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void Next()
+        {
+            if (offset >= received.Length)
+            {
+                done.TrySetResult();
+                return;
+            }
+
+            var window = received.AsMemory(offset, payload.Length);
+            ValueTask<int> read = server.ReadAsync(window);
+            var awaiter = read.GetAwaiter();
+            awaiter.OnCompleted(() =>
+            {
+                try
+                {
+                    offset += awaiter.GetResult();
+                    Next();
+                }
+                catch (Exception ex)
+                {
+                    done.TrySetException(ex);
+                }
+            });
+        }
+
+        Next();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(fallbacks, server.SlowReadFallbacks, "an inline continuation must reclaim the source, not fall back");
+        CollectionAssert.AreEqual(expected, received);
+    }
+
     private sealed class PausableTransport : Stream
     {
         private readonly Stream _inner;

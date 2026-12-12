@@ -86,7 +86,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     // Batched receive credit (read loop is single-threaded). Matches Http2Helper half-window batch threshold.
     private int pendingConnectionReceiveCredit;
-    private readonly Dictionary<int, int> pendingStreamReceiveCredit = new();
+    private readonly FastStreamIntTable pendingStreamReceiveCredit = new();
 
     private SemaphoreSlim? concurrencyGate;
     private int concurrencyGateCapacity;
@@ -1395,7 +1395,10 @@ internal sealed partial class Http2OriginConnection : IDisposable
                                 if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
                                     await FlushConnectionReceiveCreditAsync().ConfigureAwait(false);
                                 if ((flags & Http2FrameFlag.EndStream) != 0)
+                                {
+                                    pendingStreamReceiveCredit.Remove(streamId);
                                     CompleteStream(streamId);
+                                }
                             }
                             else if ((flags & Http2FrameFlag.EndStream) != 0)
                             {
@@ -1425,6 +1428,8 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
                     case Http2FrameType.RstStream:
                         intake.Advance(length);
+                        // The stream is gone. Unflushed receive credit must not stay in the table.
+                        pendingStreamReceiveCredit.Remove(streamId);
                         FailStream(streamId,
                             new IOException($"HTTP/2 stream {streamId} was reset by the origin (RST_STREAM)."));
                         continue;
@@ -1797,7 +1802,13 @@ internal sealed partial class Http2OriginConnection : IDisposable
             }
         }
 
-        if (endStream) CompleteStream(streamId);
+        if (endStream)
+        {
+            // Trailers are HEADERS+END_STREAM with no following DATA. Drop unflushed credit or
+            // closed stream ids accumulate for the life of the connection.
+            pendingStreamReceiveCredit.Remove(streamId);
+            CompleteStream(streamId);
+        }
     }
 
     private static bool TryParseAsciiStatusCode(ReadOnlySpan<byte> digits, out int statusCode)

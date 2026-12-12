@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Titanium.Net.Http;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -47,6 +48,15 @@ internal sealed class LoadRequestOptions
 /// </summary>
 internal static class EmbeddedLoadGenerator
 {
+    /// <summary>Selects <see cref="TitaniumHttpHandler"/> when the value is <c>managed</c>.</summary>
+    internal const string ClientTlsEnvironmentVariable = "TWP_PROBE_CLIENT_TLS";
+
+    internal const string DotNetGeneratorName = "dotnet-httpclient";
+
+    internal const string ManagedGeneratorName = "titanium-httpclient";
+
+    internal static bool UseManagedClientTls =>
+        string.Equals(Environment.GetEnvironmentVariable(ClientTlsEnvironmentVariable), "managed", StringComparison.OrdinalIgnoreCase);
     public static Task WarmupAsync(LoadRequestOptions options, int concurrency, TimeSpan duration,
         CancellationToken cancellationToken) =>
         RunAsync(options, concurrency, duration, collectLatency: false, cancellationToken);
@@ -233,7 +243,7 @@ internal static class EmbeddedLoadGenerator
         var versionHint = string.Join(',', versionHits.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}:{kv.Value}"));
 
         return new LoadResult(
-            Generator: "dotnet-httpclient",
+            Generator: UseManagedClientTls ? ManagedGeneratorName : DotNetGeneratorName,
             Concurrency: concurrency,
             DurationSeconds: elapsed,
             Ok: ok,
@@ -296,9 +306,29 @@ internal static class EmbeddedLoadGenerator
         throw new ArgumentException("LoadRequestOptions requires Target or Targets.");
     }
 
-    private static SocketsHttpHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
+    private static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
         bool pinOneConnection = false)
     {
+        if (UseManagedClientTls)
+        {
+            var managed = new TitaniumHttpHandler
+            {
+                MaxConnectionsPerServer = pinOneConnection ? 1 : keepAlive ? 256 : 1024,
+                PooledConnectionLifetime = keepAlive ? TimeSpan.FromMinutes(10) : TimeSpan.Zero,
+                PooledConnectionIdleTimeout = keepAlive ? TimeSpan.FromMinutes(2) : TimeSpan.Zero,
+                UseProxy = !string.IsNullOrEmpty(explicitProxyUrl),
+                SslOptions = new SslClientAuthenticationOptions
+                {
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                    EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol
+                }
+            };
+            if (!string.IsNullOrEmpty(explicitProxyUrl))
+                managed.Proxy = new WebProxy(explicitProxyUrl);
+            return managed;
+        }
+
         var handler = new SocketsHttpHandler
         {
             MaxConnectionsPerServer = pinOneConnection ? 1 : keepAlive ? 256 : 1024,

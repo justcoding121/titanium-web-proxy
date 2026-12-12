@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Http;
@@ -44,6 +45,15 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     private bool disposed;
 
     private bool closedWrite;
+
+    private int _slowReadClaim;
+    private int _slowReadFallbacks;
+    private SlowReadSource? _slowRead;
+
+    /// <summary>Times a read fell back to the async state machine because the reusable source was busy.</summary>
+    internal int SlowReadFallbacks => _slowReadFallbacks;
+
+    private void ReleaseSlowReadClaim() => Interlocked.Exchange(ref _slowReadClaim, 0);
 
     private readonly IBufferPool bufferPool;
     private readonly CancellationToken cancellationToken;
@@ -426,8 +436,28 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return ReadFromBuffer(buffer.AsSpan(offset, count));
     }
 
+    private ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (Interlocked.CompareExchange(ref _slowReadClaim, 1, 0) != 0)
+        {
+            Interlocked.Increment(ref _slowReadFallbacks);
+            return ReadAsyncSlowFallback(buffer, cancellationToken);
+        }
+
+        try
+        {
+            SlowReadSource source = _slowRead ??= new SlowReadSource(this);
+            return source.Run(buffer, cancellationToken);
+        }
+        catch
+        {
+            ReleaseSlowReadClaim();
+            throw;
+        }
+    }
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> ReadAsyncSlow(Memory<byte> buffer, CancellationToken cancellationToken)
+    private async ValueTask<int> ReadAsyncSlowFallback(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         // A held header block must reach the peer before this stream waits on it.
         if (pendingHeaders != null)
@@ -839,5 +869,270 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         }
 
         ((TaskResult)asyncResult).GetResult();
+    }
+
+    /// <summary>
+    ///     Drives the steady-state <see cref="ReadAsyncSlow"/> path without a new state-machine box.
+    ///     A second read that overlaps this one falls back to <see cref="ReadAsyncSlowFallback"/>.
+    ///     Completions run inline. <see cref="GetResult"/> releases the claim before it returns, so
+    ///     that continuation can start another read on this same source.
+    /// </summary>
+    private sealed class SlowReadSource : IValueTaskSource<int>
+    {
+        private enum Step : byte
+        {
+            Headers,
+            AfterHeaders,
+            AfterDirect,
+            AfterFill
+        }
+
+        private enum WaitKind : byte
+        {
+            None,
+            Read,
+            Void,
+            Bool
+        }
+
+        private readonly HttpStream _owner;
+        private readonly Action _resume;
+        private ManualResetValueTaskSourceCore<int> _core;
+        private Memory<byte> _buffer;
+        private CancellationToken _token;
+        private Step _step;
+        private WaitKind _wait;
+        private int _readResult;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _readAwaiter;
+        private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _voidAwaiter;
+        private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter _boolAwaiter;
+
+        public SlowReadSource(HttpStream owner)
+        {
+            _owner = owner;
+            _resume = Resume;
+            _core.RunContinuationsAsynchronously = false;
+        }
+
+        public ValueTask<int> Run(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            _core.Reset();
+            short version = _core.Version;
+            _buffer = buffer;
+            _token = cancellationToken;
+            _step = Step.Headers;
+            _wait = WaitKind.None;
+            Pump();
+            return new ValueTask<int>(this, version);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            _core.OnCompleted(continuation, state, token, flags);
+
+        public int GetResult(short token)
+        {
+            // Release the claim before returning. An inline continuation calls ReadAsync on this
+            // same stack, and it must be able to claim the source again.
+            int result;
+            try
+            {
+                result = _core.GetResult(token);
+            }
+            finally
+            {
+                _owner.ReleaseSlowReadClaim();
+            }
+
+            return result;
+        }
+
+        private void Pump()
+        {
+            HttpStream stream = _owner;
+            while (true)
+            {
+                switch (_step)
+                {
+                    case Step.Headers:
+                        if (stream.pendingHeaders != null)
+                        {
+                            if (Pause(stream.FlushPendingHeadersAsync(_token), Step.AfterHeaders))
+                                return;
+                        }
+
+                        _step = Step.AfterHeaders;
+                        continue;
+                    case Step.AfterHeaders:
+                        if (_buffer.Length >= stream.streamBuffer.Length && stream.streamBuffer.Length > 0 && !stream.IsClosed)
+                        {
+                            if (PauseRead(stream.BaseStream.ReadAsync(_buffer, _token), Step.AfterDirect))
+                                return;
+
+                            _step = Step.AfterDirect;
+                            continue;
+                        }
+
+                        if (PauseBool(stream.FillBufferAsync(_token), Step.AfterFill))
+                            return;
+
+                        _step = Step.AfterFill;
+                        continue;
+                    case Step.AfterDirect:
+                        stream.NoteDirectRead(_buffer, _readResult);
+                        Finish(_readResult);
+                        return;
+                    case Step.AfterFill:
+                        Finish(stream.ReadFromBuffer(_buffer.Span));
+                        return;
+                    default:
+                        throw new InvalidOperationException("HTTP read step is not valid.");
+                }
+            }
+        }
+
+        private void Resume()
+        {
+            try
+            {
+                switch (_wait)
+                {
+                    case WaitKind.Read:
+                        _readResult = _readAwaiter.GetResult();
+                        break;
+                    case WaitKind.Void:
+                        _voidAwaiter.GetResult();
+                        break;
+                    case WaitKind.Bool:
+                        _boolAwaiter.GetResult();
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException || _wait != WaitKind.Read)
+            {
+                Fail(ex);
+                return;
+            }
+            catch (Exception ex)
+            {
+                HandleDirectReadFailure(ex);
+                return;
+            }
+
+            _wait = WaitKind.None;
+            Pump();
+        }
+
+        private bool Pause(ValueTask pending, Step next)
+        {
+            if (pending.IsCompletedSuccessfully)
+                return false;
+
+            if (pending.IsCompleted)
+            {
+                try
+                {
+                    pending.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Fail(ex);
+                    return true;
+                }
+
+                return false;
+            }
+
+            _wait = WaitKind.Void;
+            _step = next;
+            _voidAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _voidAwaiter.UnsafeOnCompleted(_resume);
+            return true;
+        }
+
+        private bool PauseBool(ValueTask<bool> pending, Step next)
+        {
+            if (pending.IsCompletedSuccessfully)
+            {
+                _ = pending.Result;
+                return false;
+            }
+
+            if (pending.IsCompleted)
+            {
+                try
+                {
+                    _ = pending.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Fail(ex);
+                    return true;
+                }
+
+                return false;
+            }
+
+            _wait = WaitKind.Bool;
+            _step = next;
+            _boolAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _boolAwaiter.UnsafeOnCompleted(_resume);
+            return true;
+        }
+
+        private bool PauseRead(ValueTask<int> pending, Step next)
+        {
+            if (pending.IsCompletedSuccessfully)
+            {
+                _readResult = pending.Result;
+                return false;
+            }
+
+            if (pending.IsCompleted)
+            {
+                try
+                {
+                    _readResult = pending.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    HandleDirectReadFailure(ex);
+                    return true;
+                }
+
+                return false;
+            }
+
+            _wait = WaitKind.Read;
+            _step = next;
+            _readAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _readAwaiter.UnsafeOnCompleted(_resume);
+            return true;
+        }
+
+        private void HandleDirectReadFailure(Exception ex)
+        {
+            if (ex is OperationCanceledException)
+            {
+                Fail(ex);
+                return;
+            }
+
+            if (!_owner.IsNetworkStream)
+            {
+                Fail(ReportRethrownFailure(ex));
+                return;
+            }
+
+            ReportSuppressedFailure(ex);
+            _owner.IsClosed = true;
+            _owner.closedWrite = true;
+            Finish(0);
+        }
+
+        private void Finish(int result) => _core.SetResult(result);
+
+        private void Fail(Exception ex) => _core.SetException(ex);
     }
 }
