@@ -223,6 +223,39 @@ public class H3Commit9BTests
         fwd.PreencodedQpackLength = 2;
         Http3RequestStream.ReturnRentedQpack(fwd);
         Assert.IsNull(fwd.PreencodedQpackHeaders);
+
+        var untouched = new H3H2FastForward
+        {
+            Request = new Request { Method = "GET", HttpVersion = HttpHeader.Version30 },
+            ProxyEndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
+            PreencodedQpackHeaders = new byte[] { 9, 8, 7 },
+            PreencodedQpackRented = false,
+        };
+        Http3RequestStream.MaterializeRentedQpack(untouched);
+        Http3RequestStream.ReturnRentedQpack(untouched);
+        CollectionAssert.AreEqual(new byte[] { 9, 8, 7 }, untouched.PreencodedQpackHeaders);
+        Assert.IsFalse(untouched.PreencodedQpackRented);
+
+        var exact = System.Buffers.ArrayPool<byte>.Shared.Rent(4);
+        exact[0] = 1;
+        exact[1] = 2;
+        exact[2] = 3;
+        exact[3] = 4;
+        var sameLength = new H3H2FastForward
+        {
+            Request = new Request { Method = "GET", HttpVersion = HttpHeader.Version30 },
+            ProxyEndPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
+            PreencodedQpackHeaders = exact,
+            PreencodedQpackLength = 0,
+            PreencodedQpackRented = true,
+        };
+        Http3RequestStream.MaterializeRentedQpack(sameLength);
+        Assert.IsTrue(sameLength.PreencodedQpackRented, "a prefix that already fills the rented array is not copied");
+        Assert.AreSame(exact, sameLength.PreencodedQpackHeaders);
+        sameLength.PreencodedQpackRented = false;
+        Http3RequestStream.ReturnRentedQpack(sameLength);
+        Assert.AreSame(exact, sameLength.PreencodedQpackHeaders);
+        System.Buffers.ArrayPool<byte>.Shared.Return(exact);
     }
 
     [TestMethod]

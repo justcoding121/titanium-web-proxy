@@ -14,8 +14,12 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Abstractions;
+using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Middleware;
 using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Clusters;
+using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
@@ -1037,6 +1041,214 @@ public class H2H1FastPathTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    [TestMethod]
+    public async Task KnownLengthPost_SendsTheBodyWithTheHeaders()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var before = H2H1SessionlessFastPath.FastRequests;
+        var started = harness.Try(Encode(
+            (":method", "POST"), (":scheme", "https"), (":path", "/up"), (":authority", "localhost"),
+            ("content-length", "4")), 1, false);
+        Assert.IsNotNull(started);
+        var body = await WaitForInboundBody(harness, 1);
+        Assert.IsFalse(body.IsStreaming);
+        Assert.IsTrue(body.TryAppend("ping"u8, true));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
+        Assert.IsTrue(origin.Transcript.Contains("POST /up HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
+        Assert.IsTrue(origin.Transcript.Contains("ping", StringComparison.Ordinal), origin.Transcript);
+        Assert.AreEqual(1, origin.Accepted);
+    }
+
+    [TestMethod]
+    public async Task ChunkedPost_PumpsTheBodyWhileTheOriginResponds()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var before = H2H1SessionlessFastPath.FastRequests;
+        var started = harness.Try(Encode(
+            (":method", "POST"), (":scheme", "https"), (":path", "/chunk"), (":authority", "localhost")), 3, false);
+        Assert.IsNotNull(started);
+        var body = await WaitForInboundBody(harness, 3);
+        Assert.IsTrue(body.IsStreaming, "a POST without content-length must stream as chunked");
+        Assert.IsTrue(body.TryAppend("ping"u8, false));
+        Assert.IsTrue(body.TryAppend(ReadOnlySpan<byte>.Empty, true));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > before);
+        Assert.IsTrue(origin.Transcript.Contains("Transfer-Encoding: chunked", StringComparison.Ordinal), origin.Transcript);
+        Assert.IsTrue(origin.Transcript.Contains("ping", StringComparison.Ordinal), origin.Transcript);
+        Assert.IsTrue(origin.Transcript.Contains("0\r\n\r\n", StringComparison.Ordinal), origin.Transcript);
+    }
+
+    [TestMethod]
+    public async Task FlatRoute_AppliesForwardedHeadersAndRecordsTheAccessLog()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 204 No Content\r\n\r\n");
+        origin.Start();
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations = [new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = origin.Port }],
+            },
+        ]);
+        var sink = new RecordingSink();
+        await using var harness = FastHarness.Start(origin.Port, configure: proxy =>
+        {
+            proxy.ForwardedHeaders = new ForwardedHeadersConfig { XForwardedFor = ForwardedHeaderAction.Append };
+            proxy.LiteAccessLogSink = sink;
+            proxy.ReverseProxy = new ReverseProxyOptions
+            {
+                Routes =
+                [
+                    new RouteConfig
+                    {
+                        Id = "all",
+                        ClusterId = "c",
+                        Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                        Transforms =
+                        [
+                            new TransformConfig
+                            {
+                                Kind = TransformKinds.RequestHeaderSet,
+                                Parameters = new Dictionary<string, string> { ["name"] = "X-Mark", ["value"] = "flat" },
+                            },
+                        ],
+                    },
+                ],
+                ClusterManager = manager,
+                RouteMatcher = new RouteMatcher(),
+                LoadBalancer = new LoadBalancer(),
+            };
+        });
+        await DrainFast(harness, 1);
+        Assert.IsTrue(origin.Transcript.Contains("X-Mark: flat", StringComparison.Ordinal), origin.Transcript);
+        Assert.IsTrue(origin.Transcript.Contains("X-Forwarded-For: 127.0.0.1", StringComparison.Ordinal), origin.Transcript);
+        Assert.AreEqual(1, sink.Records.Count);
+        Assert.AreEqual(204, sink.Records[0].StatusCode);
+        Assert.AreEqual("GET", sink.Records[0].Method);
+        Assert.AreEqual("all", sink.Records[0].RouteId);
+        Assert.AreEqual("a", sink.Records[0].DestinationId);
+        Assert.AreEqual("127.0.0.1", sink.Records[0].ClientIp);
+    }
+
+    [TestMethod]
+    public async Task DualListen_AppendsAltSvcOnCoalescedAndStreamedResponses_AndKeepsTheOriginValue()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Enqueue("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n");
+        origin.Enqueue("HTTP/1.1 204 No Content\r\nAlt-Svc: h3=\":9\"; ma=1\r\n\r\n");
+        origin.Start();
+
+        var frames = new MemoryStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: frames);
+        var endpoint = (TransparentProxyEndPoint)harness.State.SessionlessH2H1!.EndPoint;
+#pragma warning disable TWP001
+        endpoint.EnableHttp3 = true;
+#pragma warning restore TWP001
+        var advertised = endpoint.ClientAltSvcValue;
+
+        await DrainFast(harness, 1);
+        await DrainFast(harness, 3);
+        await harness.FlushFrames();
+        var injected = frames.ToArray();
+        var injectedText = Encoding.ASCII.GetString(injected);
+        Assert.IsTrue(injectedText.Contains("alt-svc", StringComparison.Ordinal), injectedText);
+        var advertisedHits = CountOf(injectedText, advertised);
+        Assert.IsTrue(advertisedHits >= 2, injectedText);
+
+        await DrainFast(harness, 5);
+        await harness.FlushFrames();
+        var all = Encoding.ASCII.GetString(frames.ToArray());
+        Assert.AreEqual(advertisedHits, CountOf(all, advertised), all);
+        Assert.IsTrue(all.Contains("h3=\":9\"; ma=1", StringComparison.Ordinal), all);
+    }
+
+    [TestMethod]
+    public async Task HeadAndInterimResponses_LeaveTheCoalescedPathAndDrainTheOrigin()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping");
+        origin.Enqueue("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\nxyz");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var before = H2H1SessionlessFastPath.FastRequests;
+
+        var head = harness.Try(Encode(
+            (":method", "HEAD"), (":scheme", "https"), (":path", "/meta"), (":authority", "localhost")), 1, true);
+        Assert.IsNotNull(head);
+        await head!;
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        await DrainFast(harness, 3);
+        Assert.IsTrue(H2H1SessionlessFastPath.FastRequests >= before + 2);
+        Assert.IsTrue(origin.Transcript.Contains("HEAD /meta HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
+    }
+
+    [TestMethod]
+    public async Task ChunkedPost_OriginClosesBeforeTheResponse_FinishesTheDuplex()
+    {
+        await using var origin = new ScriptedOrigin { DropNextResponse = true };
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var started = harness.Try(Encode(
+            (":method", "POST"), (":scheme", "https"), (":path", "/drop"), (":authority", "localhost")), 1, false);
+        Assert.IsNotNull(started);
+        var body = await WaitForInboundBody(harness, 1);
+        Assert.IsTrue(body.IsStreaming);
+        Assert.IsTrue(body.TryAppend("ping"u8, true));
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, origin.Accepted);
+    }
+
+    private static int CountOf(string text, string value)
+    {
+        var count = 0;
+        var from = 0;
+        while ((from = text.IndexOf(value, from, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            from += value.Length;
+        }
+
+        return count;
+    }
+
+    private static async Task<H2H1InboundBody> WaitForInboundBody(FastHarness harness, int streamId)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (harness.State.Streams.TryGetValue(streamId, out var state) && state.SessionlessBody != null)
+                return state.SessionlessBody;
+            await Task.Delay(10);
+        }
+
+        Assert.Fail("session-less inbound body was not registered for stream " + streamId);
+        return null!;
+    }
+
+    private sealed class RecordingSink : ILiteAccessLogSink
+    {
+        public List<LiteAccessLogRecord> Records { get; } = new();
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            lock (Records)
+                Records.Add(record);
+        }
+    }
+
     private sealed class FastHarness : IAsyncDisposable
     {
         private readonly ProxyServer _proxy;
@@ -1051,9 +1263,10 @@ public class H2H1FastPathTests
             _writer = writer;
         }
 
-        public static FastHarness Start(int port, bool settingsRelayed = true)
+        public static FastHarness Start(int port, bool settingsRelayed = true, Action<ProxyServer>? configure = null, Stream? frameCapture = null)
         {
             var proxy = new ProxyServer();
+            configure?.Invoke(proxy);
             var endPoint = ForwardEndPoint(port);
             var connection = new QuicClientConnection(
                 proxy, new IPEndPoint(IPAddress.Loopback, 4433), new IPEndPoint(IPAddress.Loopback, 12345));
@@ -1064,9 +1277,16 @@ public class H2H1FastPathTests
             if (settingsRelayed)
                 state.ServerSettingsRelayed.TrySetResult(true);
             state.SessionlessH2H1 = context;
-            var writer = new Http2FrameWriter(Stream.Null);
+            var writer = new Http2FrameWriter(frameCapture ?? Stream.Null);
             state.ClientFrameWriter = writer;
             return new FastHarness(proxy, state, writer);
+        }
+
+        public async Task FlushFrames()
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (_writer.PendingFrameCount > 0 && DateTime.UtcNow < deadline)
+                await Task.Delay(10);
         }
 
         public Task? Try(byte[] block, int streamId, bool endStream, Decoder? decoder = null, bool isClient = true)
@@ -1099,6 +1319,17 @@ public class H2H1FastPathTests
         public int Port { get; private set; }
 
         public int Accepted { get; private set; }
+
+        private readonly StringBuilder _transcript = new();
+
+        public string Transcript
+        {
+            get
+            {
+                lock (_transcript)
+                    return _transcript.ToString();
+            }
+        }
 
         public void Enqueue(string response) => _responses.Enqueue(Encoding.ASCII.GetBytes(response));
 
@@ -1171,6 +1402,8 @@ public class H2H1FastPathTests
 
                         if (got < 0)
                             break;
+                        lock (_transcript)
+                            _transcript.Append(Encoding.ASCII.GetString(buffer, 0, got));
                         if (PauseAfterRequest != null)
                             await PauseAfterRequest.WaitAsync(token);
                         if (DropNextResponse)

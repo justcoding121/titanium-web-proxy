@@ -91,6 +91,109 @@ public class H3FastPathCommit6Tests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task H3ToH2_DirectQpack_PostHeadNoContentAndStreamedBody()
+    {
+        RequireQuic();
+        var post = Encoding.ASCII.GetBytes("ping-body");
+        var wide = (64 * 1024) + 1;
+        byte[]? seenPost = null;
+        string? seenMethod = null;
+        using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
+        origin.HandleConnection(async conn =>
+        {
+            await conn.SendInitialSettingsAsync();
+            while (true)
+            {
+                var (streamId, headers, body) = await conn.ReadRequestAsync();
+                var path = headers.FirstOrDefault(h => h.Name == ":path").Value;
+                var method = headers.FirstOrDefault(h => h.Name == ":method").Value;
+                if (path == "/post")
+                {
+                    seenPost = body;
+                    seenMethod = method;
+                    var headersBlock = conn.EncodeHeaders(
+                        [(":status", "200")],
+                        [("content-type", "text/plain"), ("content-length", "4")]);
+                    await conn.WriteHeaderBlockAsync(streamId, headersBlock, false);
+                    await conn.WriteFrameAsync(Http2FrameType.Data, streamId, Http2FrameFlag.EndStream, "pong"u8.ToArray());
+                }
+                else if (path == "/head")
+                {
+                    var headersBlock = conn.EncodeHeaders(
+                        [(":status", "200")],
+                        [("content-length", "4"), ("content-type", "text/plain")]);
+                    await conn.WriteHeaderBlockAsync(streamId, headersBlock, true);
+                }
+                else if (path == "/empty")
+                {
+                    var headersBlock = conn.EncodeHeaders([(":status", "204")], []);
+                    await conn.WriteHeaderBlockAsync(streamId, headersBlock, true);
+                }
+                else if (path == "/wide")
+                {
+                    var headersBlock = conn.EncodeHeaders(
+                        [(":status", "200")],
+                        [("content-type", "application/octet-stream"), ("content-length", wide.ToString())]);
+                    await conn.WriteHeaderBlockAsync(streamId, headersBlock, false);
+                    var chunk = new byte[8192];
+                    chunk[0] = 0x11;
+                    chunk[^1] = 0x22;
+                    var left = wide;
+                    var offset = 0;
+                    while (left > 0)
+                    {
+                        var n = Math.Min(chunk.Length, left);
+                        var last = n == left;
+                        await conn.WriteFrameAsync(Http2FrameType.Data, streamId, last ? Http2FrameFlag.EndStream : 0,
+                            chunk.AsSpan(0, n).ToArray());
+                        offset += n;
+                        left -= n;
+                    }
+
+                    _ = offset;
+                }
+            }
+        });
+
+        var proxy = StartQuicProxy(origin.Port, UpstreamHttpProtocol.Http2);
+        try
+        {
+            var coalesced = Http2OriginConnection.CoalescedBodySends;
+            var exchanges = H3SessionlessDispatch.Exchanges;
+            await using var client = await QuicHttp3Client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, proxy.Port), "localhost");
+            var posted = await client.SendAsync("POST", $"localhost:{origin.Port}", "/post", post);
+            Assert.AreEqual(200, posted.StatusCode, posted.TextBody);
+            Assert.AreEqual("pong", posted.TextBody);
+            Assert.AreEqual("POST", seenMethod);
+            CollectionAssert.AreEqual(post, seenPost);
+            Assert.IsTrue(H3SessionlessDispatch.Exchanges > exchanges, "POST left the session-less H3 path");
+            Assert.IsTrue(Http2OriginConnection.CoalescedBodySends > coalesced,
+                "the direct QPACK path did not coalesce the POST body onto the HEADERS write");
+
+            var head = await client.SendAsync("HEAD", $"localhost:{origin.Port}", "/head");
+            Assert.AreEqual(200, head.StatusCode, head.TextBody);
+            Assert.AreEqual(0, head.Body.Length, "HEAD must not forward an origin body");
+
+            var empty = await client.SendAsync("GET", $"localhost:{origin.Port}", "/empty");
+            Assert.AreEqual(204, empty.StatusCode, empty.TextBody);
+            Assert.AreEqual(0, empty.Body.Length);
+
+            var streamed = await client.SendAsync("GET", $"localhost:{origin.Port}", "/wide");
+            Assert.AreEqual(200, streamed.StatusCode);
+            Assert.AreEqual(wide, streamed.Body.Length);
+            Assert.AreEqual(0x11, streamed.Body[0]);
+            Assert.AreEqual(0x22, streamed.Body[8191], "the first full data frame must survive the stream copy");
+            Assert.AreEqual(0x11, streamed.Body[^1], "the one-byte tail frame must be delivered");
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task H3ToH2_LargeBody_StreamsPastTheInlineCap()
     {
         RequireQuic();

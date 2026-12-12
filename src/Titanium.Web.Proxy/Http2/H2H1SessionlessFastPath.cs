@@ -739,10 +739,13 @@ internal static partial class H2H1SessionlessFastPath
             if (headers.ConnectionClose)
                 canPool = false;
             var block = headers.Hpack ?? Array.Empty<byte>();
+            var hpackLength = headers.HpackLength;
+            block = WithClientAltSvc(connectionState, block, ref hpackLength, out var grownAltSvc);
             var noBody = method == "HEAD" || headers.StatusCode is 204 or 304 || headers.ContentLength == 0;
             if (headers.IsInterim)
             {
-                EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: false);
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+                ReturnAltSvc(grownAltSvc);
                 H2H1HpackResponseReader.ReturnHpack(headers);
                 continue;
             }
@@ -755,7 +758,8 @@ internal static partial class H2H1SessionlessFastPath
 
             if (method == "HEAD" && (headers.IsChunked || headers.ContentLength > 0))
             {
-                EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: true);
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: true);
+                ReturnAltSvc(grownAltSvc);
                 H2H1HpackResponseReader.ReturnHpack(headers);
                 await DrainOriginAsync(origin, connectionState, headers, cancellationToken).ConfigureAwait(false);
                 return new ColdResult
@@ -769,7 +773,8 @@ internal static partial class H2H1SessionlessFastPath
 
             if (noBody || headers.ContentLength == 0)
             {
-                EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: true);
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: true);
+                ReturnAltSvc(grownAltSvc);
                 H2H1HpackResponseReader.ReturnHpack(headers);
                 return new ColdResult { CanPool = canPool, Status = status, BytesOut = bytesOut, Started = true };
             }
@@ -780,22 +785,25 @@ internal static partial class H2H1SessionlessFastPath
                     origin.Stream, (int)headers.ContentLength, cancellationToken).ConfigureAwait(false);
                 if (!captured.Complete)
                 {
+                    ReturnAltSvc(grownAltSvc);
                     H2H1HpackResponseReader.ReturnHpack(headers);
                     H2H1HpackResponseReader.ReturnBody(captured);
                     throw new IOException("HTTP/1 origin response body ended early.");
                 }
 
                 EnsureResponseFlow(connectionState, state);
-                await EnqueueHeadersAndBody(connectionState, streamId, state, block, headers.HpackLength,
+                await EnqueueHeadersAndBody(connectionState, streamId, state, block, hpackLength,
                     captured.Buffer!, captured.Length, cancellationToken).ConfigureAwait(false);
                 bytesOut += captured.Length;
+                ReturnAltSvc(grownAltSvc);
                 H2H1HpackResponseReader.ReturnHpack(headers);
                 H2H1HpackResponseReader.ReturnBody(captured);
                 return new ColdResult { CanPool = canPool, Status = status, BytesOut = bytesOut, Started = true };
             }
 
             EnsureResponseFlow(connectionState, state);
-            EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: false);
+            EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+            ReturnAltSvc(grownAltSvc);
             H2H1HpackResponseReader.ReturnHpack(headers);
             var sent = await StreamRemainderAsync(origin, connectionState, streamId, state, headers, cancellationToken)
                 .ConfigureAwait(false);
@@ -1320,6 +1328,65 @@ internal static partial class H2H1SessionlessFastPath
         return connectionState.ClientSendFlow.TryReserve(state.StreamId, bytes);
     }
 
+    /// <summary>
+    ///     Dual-listen HTTP/3 advertises Alt-Svc on the HTTP/2 response. The session path does that in
+    ///     the client handler; this path never builds a session, so the header is appended to the HPACK block.
+    /// </summary>
+    private static byte[] WithClientAltSvc(Http2ConnectionState connectionState, byte[] block, ref int length, out byte[]? grown)
+    {
+        grown = null;
+        if (TryAppendClientAltSvc(connectionState, block, ref length))
+            return block;
+
+        var start = length;
+        grown = ArrayPool<byte>.Shared.Rent(length + 96);
+        if (length > 0)
+            block.AsSpan(0, length).CopyTo(grown);
+        if (!TryAppendClientAltSvc(connectionState, grown, ref length))
+            length = start;
+        return grown;
+    }
+
+    private static void ReturnAltSvc(byte[]? grown)
+    {
+        if (grown != null)
+            ArrayPool<byte>.Shared.Return(grown);
+    }
+
+    private static bool TryAppendClientAltSvc(Http2ConnectionState connectionState, Span<byte> hpackRoom, ref int length)
+    {
+        if ((uint)length > (uint)hpackRoom.Length)
+            return true;
+        if (connectionState.SessionlessH2H1?.EndPoint is not TransparentProxyEndPoint { EnableHttp3: true } endpoint)
+            return true;
+        if (endpoint.AltSvc is { Enabled: false })
+            return true;
+        if (length > 0 && hpackRoom.Slice(0, length).IndexOf("alt-svc"u8) >= 0)
+            return true;
+
+        var value = endpoint.ClientAltSvcValue;
+        var valueLength = Encoding.ASCII.GetByteCount(value);
+        if (valueLength is <= 0 or > 96)
+            return true;
+
+        Span<byte> valueBytes = stackalloc byte[96];
+        Encoding.ASCII.GetBytes(value, valueBytes);
+        var encodedValue = valueBytes.Slice(0, valueLength);
+        // Literal header without indexing, new name: 0x00, raw "alt-svc", raw value.
+        var need = 2 + 7 + 1 + encodedValue.Length;
+        if (length > hpackRoom.Length - need)
+            return false;
+
+        var dest = hpackRoom.Slice(length);
+        dest[0] = 0x00;
+        dest[1] = 7;
+        "alt-svc"u8.CopyTo(dest.Slice(2));
+        dest[9] = (byte)encodedValue.Length;
+        encodedValue.CopyTo(dest.Slice(10));
+        length += need;
+        return true;
+    }
+
     private static bool TryEmitCoalesced(
         TcpServerConnection origin,
         Http2ConnectionState connectionState,
@@ -1362,6 +1429,14 @@ internal static partial class H2H1SessionlessFastPath
             return false;
         }
 
+        var hpackLen = head.HpackLength;
+        if (!TryAppendClientAltSvc(connectionState, buf.AsSpan(9, hpackCap), ref hpackLen)
+            || hpackLen > MaxFrame(connectionState))
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
         var bodyLen = headOnly ? 0 : (int)head.ContentLength;
         if (bodyLen > CoalescedResponseBytes || bodyLen > MaxFrame(connectionState)
             || unread - head.Consumed < bodyLen)
@@ -1370,7 +1445,7 @@ internal static partial class H2H1SessionlessFastPath
             return false;
         }
 
-        var total = bodyLen == 0 ? 9 + head.HpackLength : 18 + head.HpackLength + bodyLen;
+        var total = bodyLen == 0 ? 9 + hpackLen : 18 + hpackLen + bodyLen;
         if (total > buf.Length)
         {
             ArrayPool<byte>.Shared.Return(buf);
@@ -1385,13 +1460,13 @@ internal static partial class H2H1SessionlessFastPath
 
         if (bodyLen == 0)
         {
-            WriteFrame(buf, head.HpackLength, (byte)Http2FrameType.Headers,
+            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers,
                 (byte)(Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), streamId);
         }
         else
         {
-            WriteFrame(buf, head.HpackLength, (byte)Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, streamId);
-            var dataAt = 9 + head.HpackLength;
+            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, streamId);
+            var dataAt = 9 + hpackLen;
             WriteFrame(buf.AsSpan(dataAt), bodyLen, (byte)Http2FrameType.Data, (byte)Http2FrameFlag.EndStream, streamId);
             origin.Stream.UnreadSpan.Slice(head.Consumed, bodyLen).CopyTo(buf.AsSpan(dataAt + 9));
         }

@@ -352,6 +352,82 @@ public class H1H2SessionlessFastPathTests
         Assert.IsTrue(results.All(r => r.Status == 200 && Encoding.ASCII.GetString(r.Body) == "c"));
     }
 
+    [TestMethod]
+    [Timeout(45_000)]
+    public async Task TransformedRoute_StreamsAResponsePastTheInlineCap()
+    {
+        var length = (64 * 1024) + 1;
+        await using var origin = StartOrigin(async (connection, _) =>
+        {
+            await connection.SendInitialSettingsAsync();
+            var (streamId, _, _) = await connection.ReadRequestAsync();
+            var block = connection.EncodeHeaders([(":status", "200")], [("content-length", length.ToString())]);
+            await connection.WriteHeaderBlockAsync(streamId, block, endStream: false);
+            var chunk = new byte[8192];
+            chunk[0] = 0x5A;
+            var left = length;
+            while (left > 0)
+            {
+                var n = Math.Min(chunk.Length, left);
+                var last = n == left;
+                await connection.WriteFrameAsync(Http2FrameType.Data, streamId, last ? Http2FrameFlag.EndStream : 0,
+                    chunk.AsSpan(0, n).ToArray());
+                left -= n;
+            }
+        });
+        var manager = await OneDestinationAsync(origin.Port);
+        await using var proxy = await StartProxyAsync(origin.Port, manager);
+        var before = H1H2SessionlessFastPath.Exchanges;
+        var fallbacks = H1H2SessionlessFastPath.Fallbacks;
+        var response = await ExchangeAsync(proxy.Port, "GET /wide HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        Assert.AreEqual(200, response.Status, response.Raw[..Math.Min(response.Raw.Length, 180)]);
+        Assert.AreEqual(length, response.Body.Length);
+        Assert.AreEqual(0x5A, response.Body[0]);
+        Assert.AreEqual(before + 1, H1H2SessionlessFastPath.Exchanges,
+            "a transformed response above the inline cap left the fast path; fallbacks=" + (H1H2SessionlessFastPath.Fallbacks - fallbacks));
+        Assert.IsTrue(response.Raw.Contains("x-out: yes", StringComparison.OrdinalIgnoreCase), response.Raw[..Math.Min(response.Raw.Length, 400)]);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TransformedRoute_EncodesTrailersAsChunked()
+    {
+        await using var origin = StartOrigin(async (connection, _) =>
+        {
+            await connection.SendInitialSettingsAsync();
+            var (streamId, _, _) = await connection.ReadRequestAsync();
+            var headers = connection.EncodeHeaders([(":status", "200")], [("content-length", "4")]);
+            await connection.WriteHeaderBlockAsync(streamId, headers, endStream: false);
+            await connection.WriteFrameAsync(Http2FrameType.Data, streamId, 0, "pong"u8.ToArray());
+            var trailers = connection.EncodeHeaders(Array.Empty<(string, string)>(), [("x-trail", "yes")]);
+            await connection.WriteHeaderBlockAsync(streamId, trailers, endStream: true);
+        });
+        var manager = await OneDestinationAsync(origin.Port);
+        await using var proxy = await StartProxyAsync(origin.Port, manager);
+        var before = H1H2SessionlessFastPath.Exchanges;
+        var response = await ExchangeAsync(proxy.Port, "GET /trail2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        Assert.AreEqual(200, response.Status, response.Raw);
+        Assert.IsTrue(response.Raw.Contains("pong", StringComparison.Ordinal), response.Raw);
+        Assert.IsTrue(response.Raw.Contains("chunked", StringComparison.OrdinalIgnoreCase), response.Raw);
+        Assert.IsTrue(response.Raw.Contains("x-trail", StringComparison.OrdinalIgnoreCase), response.Raw);
+        Assert.AreEqual(before + 1, H1H2SessionlessFastPath.Exchanges);
+    }
+
+    private static async Task<ClusterManager> OneDestinationAsync(int port)
+    {
+        var manager = new ClusterManager();
+        await manager.ApplyAsync(
+        [
+            new ClusterConfig
+            {
+                Id = "c",
+                Algorithm = LoadBalanceAlgorithm.RoundRobin,
+                Destinations = [new DestinationConfig { Id = "a", Address = "127.0.0.1", Port = port }],
+            },
+        ]);
+        return manager;
+    }
+
     private static async Task RespondOk(Http2RawFrame.Connection connection, Origin origin)
     {
         await connection.SendInitialSettingsAsync();
