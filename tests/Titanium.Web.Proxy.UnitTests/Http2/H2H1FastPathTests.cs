@@ -281,6 +281,54 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task OpenStream_WritesAQueuedEndChunkAndTheTrailerWhenCancelled()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        var wire = new MemoryStream();
+        Assert.IsTrue(streamed.TryAppend("ab"u8, true));
+        var queued = await streamed.WriteQueuedAsync(wire, CancellationToken.None);
+        Assert.IsTrue(queued.Ended);
+        Assert.AreEqual(2, queued.Bytes);
+
+        var rest = H2H1InboundBody.OpenStream();
+        var sink = new MemoryStream();
+        var pumping = rest.WriteChunksAsync(sink, CancellationToken.None);
+        Assert.IsTrue(rest.TryAppend("cd"u8, false));
+        rest.Cancel();
+        Assert.IsTrue(await pumping > 0);
+        rest.Return();
+    }
+
+    [TestMethod]
+    public async Task OpenStream_ReturnsRentedBuffersWhenTheChunkWriteFails()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        Assert.IsTrue(streamed.TryAppend("ab"u8, false));
+        Assert.IsTrue(streamed.TryAppend("cd"u8, false));
+        await Assert.ThrowsExceptionAsync<IOException>(
+            async () => await streamed.WriteChunksAsync(new ThrowingWriteStream(), CancellationToken.None).ConfigureAwait(false));
+        streamed.Cancel();
+        Assert.IsFalse(streamed.TryAppend("ef"u8, true));
+        streamed.Return();
+    }
+
+    private sealed class ThrowingWriteStream : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("origin closed");
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new IOException("origin closed"));
+    }
+
+    [TestMethod]
     public void DecodedRequest_RejectsProtocolErrors_AndGrowsTheLineBuffer()
     {
         var upper = new H2H1DecodedRequest();
@@ -319,6 +367,15 @@ public class H2H1FastPathTests
         Assert.IsTrue(host.SawHost);
         Assert.IsTrue(host.IsFast(true));
         Assert.IsTrue(host.IsFast(false));
+
+        var sized = new H2H1DecodedRequest();
+        sized.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
+        sized.AddHeader("content-length".GetByteString(), "100".GetByteString(), false);
+        Assert.IsTrue(sized.IsFast(false));
+        var oversized = new H2H1DecodedRequest();
+        oversized.AddHeader(":method".GetByteString(), "POST".GetByteString(), false);
+        oversized.AddHeader("content-length".GetByteString(), "70000".GetByteString(), false);
+        Assert.IsFalse(oversized.IsFast(false));
 
         var patch = new H2H1DecodedRequest();
         patch.AddHeader(":method".GetByteString(), "PATCH".GetByteString(), false);

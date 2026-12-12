@@ -112,6 +112,181 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public async Task StreamingPostRelaysAnEarlyReplyThenTheRestOfTheBody()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var originDone = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var pending = new System.IO.MemoryStream();
+                var scratch = new byte[1024];
+                while (pending.Length < 4 || !Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length).Contains("hello-stream"))
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                }
+
+                await Task.Delay(300);
+                var reply = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong"u8.ToArray();
+                await stream.WriteAsync(reply);
+                await stream.FlushAsync();
+                await Task.Delay(50);
+                release.TrySetResult();
+                while (true)
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    pending.Write(scratch, 0, n);
+                    if (Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length).Contains("tail-stream"))
+                        break;
+                }
+
+                originDone.TrySetResult(Encoding.ASCII.GetString(pending.GetBuffer(), 0, (int)pending.Length));
+            }
+            catch (Exception ex)
+            {
+                release.TrySetResult();
+                originDone.TrySetException(ex);
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var first = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Headers, QpackEncoder.Encode(new System.Collections.Generic.List<(string, string)>
+            {
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{port}"),
+                (":path", "/early"),
+            }));
+            var hello = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Data, Encoding.UTF8.GetBytes("hello-stream"));
+            var tail = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Data, Encoding.UTF8.GetBytes("tail-stream"));
+            var opening = new byte[first.Length + hello.Length];
+            first.CopyTo(opening, 0);
+            hello.CopyTo(opening, first.Length);
+            var client = new GatedRequestStream(opening, tail, release.Task);
+            long before = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(new Http3QuicStream(client, requiresExplicitFlush: false, atReadEnd: false), cts.Token);
+            await connection.DrainBackgroundForTest();
+            var seen = await originDone.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            StringAssert.Contains(seen, "hello-stream");
+            StringAssert.Contains(seen, "tail-stream");
+            StringAssert.Contains(seen, "transfer-encoding: chunked");
+            StringAssert.Contains(client.Written, "pong");
+            Assert.IsTrue(H3FlatRequestRunner.Completions > before);
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            release.TrySetResult();
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task StreamingPostTurnsAChunkedOriginReplyIntoAnEmptyBody()
+    {
+        await AssertOriginReply(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n",
+            "pong");
+    }
+
+    [TestMethod]
+    public async Task StreamingPostReports502WhenTheOriginCloses()
+    {
+        await AssertOriginReply(null, "502");
+    }
+
+    [TestMethod]
+    public async Task StreamingPostOmitsABodyWhenTheOriginHasNoContent()
+    {
+        await AssertOriginReply("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "204");
+    }
+
+    [TestMethod]
+    public async Task StreamingPostClosesWhenTheOriginBodyIsShort()
+    {
+        await AssertOriginReply("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nping", "ping");
+    }
+
+    private async Task AssertOriginReply(string? rawReply, string expected)
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var scratch = new byte[512];
+                _ = await stream.ReadAsync(scratch);
+                if (rawReply != null)
+                {
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(rawReply));
+                    await Task.Delay(250);
+                }
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var headers = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Headers, QpackEncoder.Encode(new System.Collections.Generic.List<(string, string)>
+            {
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{port}"),
+                (":path", "/early"),
+            }));
+            var body = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Data, "hello-stream"u8.ToArray());
+            var opening = new byte[headers.Length + body.Length];
+            headers.CopyTo(opening, 0);
+            body.CopyTo(opening, headers.Length);
+            var client = new GatedRequestStream(opening, Array.Empty<byte>(), release.Task);
+            long before = H3FlatRequestRunner.Completions;
+            connection.DispatchForTest(new Http3QuicStream(client, requiresExplicitFlush: false, atReadEnd: false), cts.Token);
+            await connection.DrainBackgroundForTest();
+            Assert.IsTrue(H3FlatRequestRunner.Completions > before);
+            Assert.IsTrue(client.Written.Length > 0, expected);
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            release.TrySetResult();
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static async Task<byte[]> EncodeFrame(ulong type, byte[] payload)
+    {
+        var framed = new System.IO.MemoryStream();
+        await Http3Frame.WriteAsync(framed, type, payload, CancellationToken.None);
+        return framed.ToArray();
+    }
+
+    [TestMethod]
     public async Task ChunkedOriginAndADeadOriginBothFinish()
     {
         using var listener = StartOrigin(out int port, chunked: true);
@@ -626,6 +801,70 @@ public sealed class Commit9JH3ZeroAllocTests
         int port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
         return port;
+    }
+
+    private sealed class GatedRequestStream : System.IO.Stream
+    {
+        private readonly byte[] _opening;
+        private readonly byte[] _tail;
+        private readonly Task _release;
+        private readonly System.IO.MemoryStream _written = new();
+        private int _openingPos;
+        private int _tailPos;
+        private bool _released;
+
+        public GatedRequestStream(byte[] opening, byte[] tail, Task release)
+        {
+            _opening = opening;
+            _tail = tail;
+            _release = release;
+        }
+
+        public string Written => Encoding.ASCII.GetString(_written.ToArray());
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _written.Write(buffer, offset, count);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_openingPos < _opening.Length)
+            {
+                var n = Math.Min(buffer.Length, _opening.Length - _openingPos);
+                _opening.AsSpan(_openingPos, n).CopyTo(buffer.Span);
+                _openingPos += n;
+                return n;
+            }
+
+            if (!_released)
+            {
+                await _release.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _released = true;
+            }
+
+            if (_tailPos < _tail.Length)
+            {
+                var n = Math.Min(buffer.Length, _tail.Length - _tailPos);
+                _tail.AsSpan(_tailPos, n).CopyTo(buffer.Span);
+                _tailPos += n;
+                return n;
+            }
+
+            return 0;
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _written.Write(buffer.Span);
+            return default;
+        }
     }
 
     private sealed class ScriptedStream : System.IO.Stream
