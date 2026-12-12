@@ -20,11 +20,27 @@ internal interface IHttp3QuicConnection
 
     IPEndPoint RemoteEndPoint { get; }
 
+    /// <summary>True when this connection advertised <c>max_datagram_frame_size</c> and can carry RFC 9221 datagrams.</summary>
+    bool SupportsDatagrams { get; }
+
+    /// <summary>The peer's <c>max_datagram_frame_size</c>. Zero means the peer did not enable QUIC datagrams.</summary>
+    long PeerMaxDatagramFrameSize { get; }
+
+    ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken);
+
+    ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken);
+
     ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken);
 
     ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken);
 
     ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken);
+}
+
+/// <summary>RFC 9221 frame size advertised by inbound managed QUIC listeners.</summary>
+internal static class ManagedQuicDatagram
+{
+    internal const int MaxFrameSize = 65535;
 }
 
 /// <summary>
@@ -157,6 +173,23 @@ internal sealed class PlatformHttp3Connection : IHttp3QuicConnection
 
     public IPEndPoint RemoteEndPoint => _connection.RemoteEndPoint;
 
+    public bool SupportsDatagrams => false;
+
+    public long PeerMaxDatagramFrameSize => 0;
+
+    public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        _ = payload;
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new NotSupportedException("The platform QUIC connection does not expose RFC 9221 datagrams.");
+    }
+
+    public ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new NotSupportedException("The platform QUIC connection does not expose RFC 9221 datagrams.");
+    }
+
     public async ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken)
     {
         QuicStream stream = await _connection.OpenOutboundStreamAsync(type, cancellationToken).ConfigureAwait(false);
@@ -183,6 +216,16 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
     public IPEndPoint LocalEndPoint => _connection.LocalEndPoint;
 
     public IPEndPoint RemoteEndPoint => _connection.RemoteEndPoint;
+
+    public bool SupportsDatagrams => _connection.LocalMaxDatagramFrameSize > 0;
+
+    public long PeerMaxDatagramFrameSize => _connection.PeerMaxDatagramFrameSize;
+
+    public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
+        _connection.SendDatagramAsync(payload, cancellationToken);
+
+    public ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken) =>
+        _connection.ReceiveDatagramAsync(cancellationToken);
 
     public async ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken)
     {

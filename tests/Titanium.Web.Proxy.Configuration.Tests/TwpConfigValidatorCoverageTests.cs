@@ -149,7 +149,9 @@ public class TwpConfigValidatorCoverageTests
         Assert.IsTrue(errors.Contains("altSvc.port", StringComparison.Ordinal), errors);
         Assert.IsTrue(errors.Contains("altSvc.maxAgeSeconds", StringComparison.Ordinal), errors);
         var warnings = string.Join('\n', TwpConfigValidator.CollectWarnings(config));
-        Assert.IsTrue(warnings.Contains("HTTP/3 is off", StringComparison.Ordinal), warnings);
+        Assert.IsTrue(
+            warnings.Contains("altSvc is enabled without enableHttp3 or altSvc.port", StringComparison.Ordinal),
+            warnings);
     }
 
     [TestMethod]

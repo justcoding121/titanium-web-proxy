@@ -18,12 +18,13 @@ namespace Titanium.Web.Proxy.Http3;
 internal static partial class Http3RequestStream
 {
     /// <summary>
-    ///     CONNECT-UDP capsules on the HTTP/3 request stream. Datagrams share this stream with
-    ///     the request, so a large body blocks the next capsule (head-of-line). There is no
-    ///     SETTINGS_H3_DATAGRAM on this path.
+    ///     CONNECT-UDP on the HTTP/3 request stream. When both peers negotiated
+    ///     <c>SETTINGS_H3_DATAGRAM</c> and the QUIC connection has a datagram limit, UDP rides
+    ///     RFC 9297 datagrams. Otherwise capsules stay on this request stream.
     /// </summary>
     private static async Task RunHttp3ConnectUdpAsync(Http3QuicStream stream, SessionEventArgs session,
-        QpackContext? qpackContext, CancellationToken cancellationToken)
+        QpackContext? qpackContext, IHttp3QuicConnection quic, Http3DatagramRelay? datagrams,
+        CancellationToken cancellationToken)
     {
         var server = session.Server;
         var admission = await server.TryOpenConnectUdpAsync(session, cancellationToken).ConfigureAwait(false);
@@ -35,6 +36,24 @@ internal static partial class Http3RequestStream
             return;
         }
 
+        Http3QuicDatagramChannel? quicChannel = null;
+        try
+        {
+            if (datagrams is not null && quic.SupportsDatagrams)
+            {
+                await datagrams.WaitForPeerSettingsAsync(cancellationToken).ConfigureAwait(false);
+                if (datagrams.UseQuicDatagrams)
+                {
+                    quicChannel = datagrams.Open(stream.Id);
+                }
+            }
+        }
+        catch
+        {
+            admission.Release();
+            throw;
+        }
+
         var inbound = Channel.CreateBounded<ReadOnlyMemory<byte>>(new BoundedChannelOptions(256)
         {
             SingleReader = true,
@@ -42,7 +61,9 @@ internal static partial class Http3RequestStream
             FullMode = BoundedChannelFullMode.Wait,
         });
 
-        var pump = PumpRequestCapsulesAsync(stream, inbound.Writer, server, session, cancellationToken);
+        var pump = quicChannel is null
+            ? PumpRequestCapsulesAsync(stream, inbound.Writer, server, session, cancellationToken)
+            : DrainIgnoredRequestAsync(stream, server, session, cancellationToken);
         var response = new Response
         {
             HttpVersion = HttpHeader.Version30,
@@ -55,10 +76,15 @@ internal static partial class Http3RequestStream
             try
             {
                 await MasqueTunnel.RelayAsync(admission.Host, inbound.Reader, new FlushingWriteStream(body),
-                    admission.Open.Socket, server.Logger, token, server.ConnectUdpQuicOrNull()).ConfigureAwait(false);
+                    admission.Open.Socket, server.Logger, token, admission.Quic, quicChannel).ConfigureAwait(false);
             }
             finally
             {
+                if (quicChannel is not null)
+                {
+                    datagrams!.Close(stream.Id);
+                }
+
                 inbound.Writer.TryComplete();
                 admission.Release();
             }
@@ -83,6 +109,10 @@ internal static partial class Http3RequestStream
             }
         }
     }
+
+    private static Task DrainIgnoredRequestAsync(Http3QuicStream stream, ProxyServer server, SessionEventArgs session,
+        CancellationToken cancellationToken) =>
+        StreamRequestBodyToWriteAsync(stream, static (_, _) => ValueTask.CompletedTask, server, session, cancellationToken);
 
     private static async Task PumpRequestCapsulesAsync(Http3QuicStream stream,
         ChannelWriter<ReadOnlyMemory<byte>> writer, ProxyServer server, SessionEventArgs session,

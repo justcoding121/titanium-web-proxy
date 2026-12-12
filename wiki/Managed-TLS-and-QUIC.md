@@ -30,17 +30,17 @@ proxy.UseManagedQuicStack = true;
 
 Fingerprint evasion and terminating QUIC that arrives as raw datagrams need a stack this process owns. The platform TLS and QUIC APIs do not let a program choose the exact ClientHello, extension order, or QUIC Initial layout, and they do not expose raw UDP datagrams to a QUIC connection.
 
-With the QUIC flag on:
+With the QUIC flag on, and when decryption is allowed:
 
-- A QUIC datagram on a SOCKS5 UDP association is answered by the managed listener. The reply goes back to the client. A plain datagram to another destination stays on the relay.
-- A QUIC datagram inside a CONNECT-UDP tunnel is answered the same way. A plain datagram stays on the socket.
-- A transparently redirected datagram is answered for the origin the client addressed. The reply goes back to the caller. The listener does not open its own socket.
+- A QUIC datagram on a SOCKS5 UDP association is terminated by `ManagedQuicListener.CreateInjected`. The reply goes back to the client. A plain datagram to another destination stays on the relay. `DecryptSsl = false` keeps the whole association opaque.
+- A QUIC datagram inside a CONNECT-UDP tunnel is terminated the same way when `DecryptSsl` is true and `BeforeTunnelConnectRequest` does not exclude or deny the target. Inner HTTP/3 requests run `BeforeRequest` / `BeforeResponse` and forward through `Http3OriginBridge`. A non-QUIC payload, or decryption left off, stays on the UDP socket and mints no certificate. Over HTTP/3, the tunnel uses QUIC DATAGRAM frames when both peers negotiate `max_datagram_frame_size` and `SETTINGS_H3_DATAGRAM` (`0x33`); otherwise it uses capsules on the request stream. See [MASQUE](MASQUE).
+- A transparently redirected datagram is fed to the same injected listener (`TransparentQuicInject`). The accept loop is the full `Http3Connection` loop for the original destination, not handshake termination alone. The reply goes back to the caller. The listener does not open its own socket.
 
 With the QUIC flag off, SOCKS5 UDP ASSOCIATE and CONNECT-UDP keep relaying. Transparent interception throws `ManagedStackRequiredException`. The message names `UseManagedQuicStack` and `TITANIUM_MANAGED_STACK`.
 
 `clusters[].httpClient.fingerprint: chrome` asks for a browser ClientHello. The proxy reports an error when the managed TLS flag is off. While the bytes on the wire are still the engine's built-in hello, the handshake is refused instead of sending that hello.
 
-An accepted HTTP/3 connection on the managed listener is closed. HTTP/3 framing on that path still reads the platform stream. `TitaniumHttpHandler` speaks HTTP/3 on its own managed connection.
+An accepted connection on an injected listener runs `Http3Connection`. `TitaniumHttpHandler` speaks HTTP/3 on its own managed connection. Explicit and reverse HTTP/3 listeners can use this stack or the platform QUIC listener; see [HTTP/3](HTTP-3).
 
 ## FIPS
 

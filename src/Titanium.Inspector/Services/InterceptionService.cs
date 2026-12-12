@@ -262,6 +262,19 @@ public sealed class InterceptionService : IDisposable
     /// <summary>HTTP/3 toward servers for new connections. Applied by <see cref="ApplyHttpProtocols"/>.</summary>
     public bool PreferHttp3 { get; set; } = true;
 
+    /// <summary>
+    /// Accept HTTP/3 from browsers on the explicit listener. Off by default.
+    /// Distinct from <see cref="PreferHttp3"/> (HTTP/3 toward origin servers).
+    /// The listener shape is applied when capture starts.
+    /// </summary>
+    public bool EnableExplicitHttp3 { get; set; }
+
+    /// <summary>
+    /// Advertise same-port HTTP/3 to browsers with <c>Alt-Svc</c>.
+    /// Ignored unless <see cref="EnableExplicitHttp3"/> is true.
+    /// </summary>
+    public bool AdvertiseExplicitHttp3AltSvc { get; set; }
+
     /// <summary>Managed TLS and QUIC for the next start. Inspector settings default this to on.</summary>
     public bool PreferManagedStack { get; set; }
 
@@ -464,6 +477,7 @@ public sealed class InterceptionService : IDisposable
         _proxy.CertificateManager.ApplyFastColdStartLeafSettings();
 
         _endPoint = new ExplicitProxyEndPoint(address, port, decryptSsl: true);
+        ApplyExplicitHttp3Endpoint(_endPoint);
         _endPoint.BeforeTunnelConnectRequest += OnBeforeTunnelConnect;
         _endPoint.BeforeTunnelConnectResponse += OnBeforeTunnelConnectResponse;
         _proxy.AddEndPoint(_endPoint);
@@ -512,10 +526,12 @@ public sealed class InterceptionService : IDisposable
     }
 
     /// <summary>
-    /// Apply HTTP/2, HTTP/3, outbound TLS, and connection reuse. Safe while capturing: new
+    /// Apply HTTP/2, origin HTTP/3, outbound TLS, and connection reuse. Safe while capturing: new
     /// connections pick up the change; in-flight sessions keep the protocol they already negotiated.
-    /// Inspector is an explicit TCP proxy, so HTTP/3 here is origin-side only. HTTP/2 off does not
-    /// disable HTTP/3.
+    /// <see cref="PreferHttp3"/> is HTTP/3 toward servers. <see cref="EnableExplicitHttp3"/> is
+    /// HTTP/3 from browsers and is applied to the listener when capture starts. HTTP/2 off does not
+    /// disable HTTP/3. When explicit HTTP/3 is on, the server QUIC gate stays on even if origin
+    /// HTTP/3 is off, because same-port dual-listen requires it.
     /// </summary>
     public void ApplyHttpProtocols()
     {
@@ -529,8 +545,37 @@ public sealed class InterceptionService : IDisposable
         _proxy.EnableHttp2 = PreferHttp2;
         Http2Enabled = _proxy.EnableHttp2;
         Http3Enabled = _proxy.SetHttp3Enabled(PreferHttp3);
+        if (EnableExplicitHttp3)
+        {
+            // Inbound explicit HTTP/3 needs the server QUIC gate. Http3Enabled stays the origin preference.
+            _proxy.TryEnableHttp3IfSupported();
+        }
+
         _proxy.EnableConnectionPool = ReuseServerConnections;
         _proxy.SupportedServerSslProtocols = OutboundTlsProtocols;
+    }
+
+    /// <summary>
+    /// Same-port HTTP/3 on the explicit listener. Off unless <see cref="EnableExplicitHttp3"/> is set
+    /// and QUIC is available. <c>Alt-Svc</c> is sent only when that listener is on and
+    /// <see cref="AdvertiseExplicitHttp3AltSvc"/> is set.
+    /// </summary>
+    private void ApplyExplicitHttp3Endpoint(ExplicitProxyEndPoint endpoint)
+    {
+#pragma warning disable TWP001 // Experimental HTTP/3 API — explicit listener is opt-in
+        if (_proxy is null || !EnableExplicitHttp3 || !_proxy.TryEnableHttp3IfSupported())
+        {
+            endpoint.EnableHttp3 = false;
+            endpoint.AltSvc = null;
+        }
+        else
+        {
+            endpoint.EnableHttp3 = true;
+            endpoint.AltSvc = AdvertiseExplicitHttp3AltSvc
+                ? new AltSvcOptions { Enabled = true }
+                : null;
+        }
+#pragma warning restore TWP001
     }
 
     /// <summary>

@@ -132,36 +132,39 @@ public partial class ProxyServer : IDisposable
 
         try
         {
-            var hasUdpOnlyQuic = ProxyEndPoints.OfType<TransparentQuicProxyEndPoint>().Any();
-            var hasDualListenHttp3 = ProxyEndPoints.OfType<TransparentProxyEndPoint>()
-                .Any(e => e.EnableHttp3);
+            ValidateExplicitAltSvc();
+
+            var hasUdpOnlyQuic = ProxyEndPoints.Any(IsUdpOnlyQuicEndPoint);
+            var hasDualListenHttp3 = ProxyEndPoints.Any(WantsDualListenHttp3);
             var needsInboundHttp3 = EnableHttp3 && (hasUdpOnlyQuic || hasDualListenHttp3);
 
             if (needsInboundHttp3)
                 quicListenerCts = new CancellationTokenSource();
             else if (EnableHttp3)
             {
-                // Explicit/SOCKS endpoints speak TCP to the client; EnableHttp3 still correctly
-                // arms origin-side QUIC (Alt-Svc / H2↔H3 bridge). That is the Inspector/CLI happy
-                // path — do not warn. Warn only when nothing can use either inbound or origin H3
-                // (no client-facing TCP endpoints), which usually means a misconfigured Start().
+                // TCP explicit/SOCKS/transparent endpoints still arm origin-side QUIC
+                // (Alt-Svc / H2↔H3 bridge). That is the Inspector/CLI happy path — do not warn.
+                // Warn only when nothing can use either inbound or origin H3.
                 var hasTcpClientFacingEndpoint = ProxyEndPoints.Any(e =>
                     e is ExplicitProxyEndPoint or SocksProxyEndPoint or TransparentProxyEndPoint);
                 if (!hasTcpClientFacingEndpoint)
                 {
                     Logger.LogWarning(
                         "EnableHttp3 is true but no inbound HTTP/3 endpoint is registered. " +
-                        "Add a TransparentQuicProxyEndPoint, or a TransparentProxyEndPoint with EnableHttp3, " +
-                        "before calling Start().");
+                        "Add a TransparentQuicProxyEndPoint, an ExplicitQuicProxyEndPoint, " +
+                        "or a transparent/explicit endpoint with EnableHttp3, before calling Start().");
                 }
             }
 
-            // UDP-only transparent QUIC first (no TCP on that port).
+            // UDP-only QUIC first (no TCP on that port): transparent interception and explicit HTTP/3.
             if (needsInboundHttp3 && hasUdpOnlyQuic)
             {
                 createdQuicListenerCts = true;
-                foreach (var quicEndPoint in ProxyEndPoints.OfType<TransparentQuicProxyEndPoint>())
+                foreach (var quicEndPoint in ProxyEndPoints.OfType<IQuicInboundEndPoint>())
                 {
+                    if (!IsUdpOnlyQuicEndPoint(quicEndPoint.ProxyEndPoint))
+                        continue;
+
                     ListenQuic(quicEndPoint);
                     startedQuicEndPoints.Add(quicEndPoint);
                 }
@@ -174,7 +177,7 @@ public partial class ProxyServer : IDisposable
             // the port just closed, so a failed attempt must step to the next port.
             foreach (var endPoint in ProxyEndPoints)
             {
-                if (endPoint is TransparentQuicProxyEndPoint)
+                if (IsUdpOnlyQuicEndPoint(endPoint))
                     continue;
 
                 if (endPoint is TransparentProxyEndPoint { EnableHttp3: true } dualListenGate)
@@ -187,7 +190,11 @@ public partial class ProxyServer : IDisposable
                             "TransparentProxyEndPoint.EnableHttp3 requires DecryptSsl = true.");
                 }
 
-                var wantDualQuic = EnableHttp3 && endPoint is TransparentProxyEndPoint { EnableHttp3: true };
+                if (WantsDualListenHttp3(endPoint) && !EnableHttp3)
+                    throw new InvalidOperationException(
+                        "ExplicitProxyEndPoint.EnableHttp3 requires ProxyServer.EnableHttp3 = true.");
+
+                var wantDualQuic = EnableHttp3 && WantsDualListenHttp3(endPoint);
                 var ephemeralDual = wantDualQuic && endPoint.Port == 0;
                 var dualAttempts = 0;
                 while (true)
@@ -203,7 +210,7 @@ public partial class ProxyServer : IDisposable
                             break;
                         }
 
-                        var dual = (TransparentProxyEndPoint)endPoint;
+                        var dual = (IQuicInboundEndPoint)endPoint;
                         createdQuicListenerCts = true;
                         quicListenerCts ??= new CancellationTokenSource();
                         ListenQuic(dual);
@@ -215,7 +222,7 @@ public partial class ProxyServer : IDisposable
                                                && IsAddressAlreadyInUse(ex))
                     {
                         var failedPort = endPoint.Port;
-                        SafeRollback(() => QuitListenQuic((TransparentProxyEndPoint)endPoint));
+                        SafeRollback(() => QuitListenQuic((IQuicInboundEndPoint)endPoint));
                         SafeRollback(() => QuitListen(endPoint));
                         endPoint.Port = NextEphemeralDualListenPort(failedPort);
                     }
@@ -260,6 +267,57 @@ public partial class ProxyServer : IDisposable
             throw;
         }
     }
+
+    /// <summary>
+    ///     An explicit TCP endpoint may advertise <c>Alt-Svc</c> only when same-port HTTP/3 is on
+    ///     or a backing UDP explicit port / linked <see cref="ExplicitQuicProxyEndPoint" /> is configured.
+    ///     Advertising an unbacked port fails here instead of sending clients to a closed UDP port.
+    /// </summary>
+    private void ValidateExplicitAltSvc()
+    {
+        foreach (var endPoint in ProxyEndPoints)
+        {
+            if (endPoint is not ExplicitProxyEndPoint explicitEndPoint || endPoint is ExplicitQuicProxyEndPoint)
+            {
+                continue;
+            }
+
+            if (explicitEndPoint.AltSvc is not { Enabled: true })
+            {
+                continue;
+            }
+
+            if (explicitEndPoint.EnableHttp3 || explicitEndPoint.HasConfiguredAltSvcBacking)
+            {
+                continue;
+            }
+
+            if (explicitEndPoint.Http3AltSvcEndPoint is { } linked && ProxyEndPoints.Contains(linked))
+            {
+                continue;
+            }
+
+            throw new InvalidOperationException(
+                "ExplicitProxyEndPoint.AltSvc is enabled, but no HTTP/3 listener backs the advertisement. " +
+                "Set EnableHttp3 for same-port HTTP/3, set AltSvc.Port (and optional AltSvc.Host) to the " +
+                "backing UDP explicit endpoint, or assign Http3AltSvcEndPoint to an ExplicitQuicProxyEndPoint " +
+                "registered on this server.");
+        }
+    }
+
+    /// <summary>
+    ///     UDP-only HTTP/3 listeners. They do not bind TCP.
+    /// </summary>
+    private static bool IsUdpOnlyQuicEndPoint(ProxyEndPoint endPoint) =>
+        endPoint is TransparentQuicProxyEndPoint or ExplicitQuicProxyEndPoint;
+
+    /// <summary>
+    ///     TCP listener that should also bind QUIC on the same IP:port.
+    ///     Explicit HTTP/3 does not require <see cref="ProxyEndPoint.DecryptSsl" />.
+    /// </summary>
+    private static bool WantsDualListenHttp3(ProxyEndPoint endPoint) =>
+        endPoint is TransparentProxyEndPoint { EnableHttp3: true }
+        || endPoint is ExplicitProxyEndPoint { EnableHttp3: true } and not ExplicitQuicProxyEndPoint;
 
     /// <summary>
     ///     Runs a single <see cref="Start" /> rollback step, reporting rather than propagating a
@@ -381,17 +439,15 @@ public partial class ProxyServer : IDisposable
 
         foreach (var endPoint in ProxyEndPoints)
         {
-            if (endPoint is TransparentQuicProxyEndPoint)
+            if (IsUdpOnlyQuicEndPoint(endPoint))
                 continue;
             QuitListen(endPoint);
         }
 
-        // Cancel and wait for QUIC accept loops to exit (UDP-only + dual-listen reverse).
+        // Cancel and wait for QUIC accept loops to exit (UDP-only + dual-listen).
         quicListenerCts?.Cancel();
-        foreach (var quicEndPoint in ProxyEndPoints.OfType<TransparentQuicProxyEndPoint>())
+        foreach (var quicEndPoint in ProxyEndPoints.OfType<IQuicInboundEndPoint>())
             QuitListenQuic(quicEndPoint);
-        foreach (var dual in ProxyEndPoints.OfType<TransparentProxyEndPoint>().Where(e => e.EnableHttp3))
-            QuitListenQuic(dual);
         quicListenerCts?.Dispose();
         quicListenerCts = null;
         DisposeTransparentQuic();

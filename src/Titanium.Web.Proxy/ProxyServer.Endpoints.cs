@@ -35,14 +35,14 @@ public partial class ProxyServer : IDisposable
 
         try
         {
-            if (endPoint is TransparentQuicProxyEndPoint quicEndPoint)
+            if (IsUdpOnlyQuicEndPoint(endPoint))
             {
                 quicListenerCts ??= new CancellationTokenSource();
-                ListenQuic(quicEndPoint);
+                ListenQuic((IQuicInboundEndPoint)endPoint);
             }
             else
             {
-                var wantDualQuic = EnableHttp3 && endPoint is TransparentProxyEndPoint { EnableHttp3: true };
+                var wantDualQuic = EnableHttp3 && WantsDualListenHttp3(endPoint);
                 var ephemeralDual = wantDualQuic && endPoint.Port == 0;
                 var dualAttempts = 0;
                 while (true)
@@ -55,13 +55,12 @@ public partial class ProxyServer : IDisposable
                         if (!wantDualQuic)
                             break;
 
-                        var dualListen = (TransparentProxyEndPoint)endPoint;
-                        if (!dualListen.DecryptSsl)
+                        if (endPoint is TransparentProxyEndPoint { DecryptSsl: false })
                             throw new InvalidOperationException(
                                 "TransparentProxyEndPoint.EnableHttp3 requires DecryptSsl = true.");
 
                         quicListenerCts ??= new CancellationTokenSource();
-                        ListenQuic(dualListen);
+                        ListenQuic((IQuicInboundEndPoint)endPoint);
                         break;
                     }
                     catch (Exception ex) when (ephemeralDual && dualAttempts < MaxEphemeralDualListenAttempts
@@ -70,7 +69,7 @@ public partial class ProxyServer : IDisposable
                         var failedPort = endPoint.Port;
                         try
                         {
-                            QuitListenQuic((TransparentProxyEndPoint)endPoint);
+                            QuitListenQuic((IQuicInboundEndPoint)endPoint);
                         }
                         catch (Exception)
                         {
@@ -203,14 +202,12 @@ public partial class ProxyServer : IDisposable
 
         ProxyEndPoints.Remove(endPoint);
 
-        if (ProxyRunning && endPoint is TransparentQuicProxyEndPoint quicEndPoint)
-            QuitListenQuic(quicEndPoint);
-        else if (ProxyRunning)
-        {
-            if (endPoint is TransparentProxyEndPoint { EnableHttp3: true } dualListen)
-                QuitListenQuic(dualListen);
+        if (ProxyRunning && endPoint is IQuicInboundEndPoint quic
+            && (IsUdpOnlyQuicEndPoint(endPoint) || WantsDualListenHttp3(endPoint)))
+            QuitListenQuic(quic);
+
+        if (ProxyRunning && !IsUdpOnlyQuicEndPoint(endPoint))
             QuitListen(endPoint);
-        }
     }
     /// <summary>
     ///     Update client connection count.

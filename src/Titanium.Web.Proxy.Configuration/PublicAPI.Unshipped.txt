@@ -541,6 +541,8 @@ Titanium.Web.Proxy.Configuration.Models.AltSvcConfig
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.AltSvcConfig() -> void
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.Enabled.get -> bool?
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.Enabled.set -> void
+Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.Host.get -> string?
+Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.Host.set -> void
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.MaxAgeSeconds.get -> int?
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.MaxAgeSeconds.set -> void
 Titanium.Web.Proxy.Configuration.Models.AltSvcConfig.Port.get -> int?

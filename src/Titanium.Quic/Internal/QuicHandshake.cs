@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Net.Security;
@@ -16,6 +17,14 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private readonly byte[] _secretScratch = new byte[32];
 
     private readonly QuicLossRecovery _loss;
+
+    private readonly QuicDatagramInbox _datagrams = new();
+
+    private ulong _localMaxDatagramFrameSize;
+
+    private ulong _peerMaxDatagramFrameSize;
+
+    private int _datagramPacketBudget;
 
     internal QuicConnectionCore()
         : this(new QuicNewReno())
@@ -1240,8 +1249,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             case QuicFrameKind.PathResponse:
                 return ApplyPathResponseFrame(in frame);
             case QuicFrameKind.Datagram:
-                MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
-                return false;
+                return AcceptDatagram(in frame);
             case QuicFrameKind.Crypto:
                 return TakeCrypto(kind, frame.Offset, frame.Data);
             default:
@@ -1611,6 +1619,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (match)
         {
             _flow.SetPeer(parsed);
+            _peerMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
             NotePeerIdle(parsed.MaxIdleTimeout);
             if (parsed.MaxUdpPayloadSize <= int.MaxValue)
             {
@@ -1796,13 +1805,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
         internal readonly bool CountCongestion;
         internal readonly bool Riding;
 
-        internal SealExtras(bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false)
+        internal readonly bool Unreliable;
+
+        internal SealExtras(bool probe = false, PathInfo? path = null, bool pmtu = false, bool countCongestion = true, bool riding = false, bool unreliable = false)
         {
             Probe = probe;
             Path = path;
             Pmtu = pmtu;
             CountCongestion = countCongestion;
             Riding = riding;
+            Unreliable = unreliable;
         }
     }
 
@@ -1884,7 +1896,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             ack[..ackLength].CopyTo(rented);
             payload.CopyTo(rented.AsSpan(ackLength));
-            int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(extras.Probe, extras.Path, false, extras.CountCongestion, true));
+            int ridden = SealAndStage(kind, protector, rented.AsSpan(0, total), minimumDatagram, new SealExtras(extras.Probe, extras.Path, false, extras.CountCongestion, true, extras.Unreliable));
             if (ridden > 0)
             {
                 AcknowledgementSent(QuicPacketKind.OneRtt);
@@ -2041,6 +2053,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             Probe = extras.Probe,
             Pmtu = extras.Pmtu,
             Exempt = !extras.CountCongestion,
+            Unreliable = extras.Unreliable,
             Offset = buffer.FlightAt,
             Shared = buffer.Shared,
         };
@@ -2293,6 +2306,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         IsClosed = true;
         CloseError = error;
+        _datagrams.Cancel();
         if (!send || !_hasPath)
         {
             return;
@@ -2534,6 +2548,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         if (QuicTransportParametersCodec.TryRead(encoded, fromServer, retryReceived: false, out QuicTransportParameters parsed, out _))
         {
             _flow.SetLocal(parsed, _client);
+            _localMaxDatagramFrameSize = parsed.MaxDatagramFrameSize;
             _localIdleMs = parsed.MaxIdleTimeout;
             ArmIdle(_now);
         }
@@ -2623,6 +2638,131 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         _loss.AckedPmtu.Clear();
         _loss.LostPmtu.Clear();
+    }
+
+    internal ulong PeerMaxDatagramFrameSize => _peerMaxDatagramFrameSize;
+
+    internal ulong LocalMaxDatagramFrameSize => _localMaxDatagramFrameSize;
+
+    internal bool TryReceiveDatagram(out byte[] payload) => _datagrams.TryDequeue(out payload);
+
+    internal Task ArmDatagramWait() => _datagrams.Arm();
+
+    internal void DisarmDatagramWait(Task wait) => _datagrams.Disarm(wait);
+
+    /// <summary>
+    /// Raises the packet budget used for DATAGRAM frames when the path can carry more than the unprobed 1200-byte minimum.
+    /// A loopback socket can. An unprobed wide-area path stays at <see cref="PathMtu"/>.
+    /// </summary>
+    internal void UseDatagramPacketBudget(int bytes)
+    {
+        if (bytes > _datagramPacketBudget)
+        {
+            _datagramPacketBudget = bytes;
+        }
+    }
+
+    /// <summary>
+    /// Rewrites the local transport parameters before the server's first flight so <c>max_datagram_frame_size</c> is advertised.
+    /// The listener learns the value from the connection-options callback, which runs after <see cref="StartServer"/>.
+    /// </summary>
+    internal void SetLocalMaxDatagramFrameSize(ulong size)
+    {
+        _localMaxDatagramFrameSize = size;
+        if (size == 0 || _engine?.LocalTransportParameters is not byte[] current)
+        {
+            return;
+        }
+
+        if (!QuicTransportParametersCodec.TryRead(current, fromServer: !_client, retryReceived: false, out QuicTransportParameters parsed, out _))
+        {
+            return;
+        }
+
+        parsed.MaxDatagramFrameSize = size;
+        byte[] buffer = new byte[current.Length + 32];
+        int written = QuicTransportParametersCodec.Write(parsed, buffer);
+        if (written > 0)
+        {
+            _engine.LocalTransportParameters = buffer[..written];
+        }
+    }
+
+    internal DatagramSendStatus TrySendDatagram(ReadOnlySpan<byte> payload, bool enforcePeerLimit = true)
+    {
+        if (IsClosed || _applicationSend is null || !HandshakeComplete)
+        {
+            return DatagramSendStatus.NotReady;
+        }
+
+        int frameLength = DatagramFrameLength(payload.Length);
+        if (enforcePeerLimit)
+        {
+            if (_peerMaxDatagramFrameSize == 0)
+            {
+                return DatagramSendStatus.NotNegotiated;
+            }
+
+            if ((ulong)frameLength > _peerMaxDatagramFrameSize)
+            {
+                return DatagramSendStatus.TooLarge;
+            }
+        }
+
+        int overhead = 1 + DestinationId().Length + 4 + 16;
+        int budget = _datagramPacketBudget > PathMtu ? _datagramPacketBudget : PathMtu;
+        if (frameLength + overhead > budget)
+        {
+            return DatagramSendStatus.TooLarge;
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(frameLength);
+        try
+        {
+            var frame = new QuicFrame { Kind = QuicFrameKind.Datagram, HasLength = true, Data = payload };
+            int count = QuicFrameWriter.Write(in frame, default, rented);
+            if (count == 0)
+            {
+                return DatagramSendStatus.TooLarge;
+            }
+
+            if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, rented.AsSpan(0, count), 0, new SealExtras(unreliable: true)) == 0)
+            {
+                return DatagramSendStatus.NotReady;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        return DatagramSendStatus.Sent;
+    }
+
+    private bool AcceptDatagram(in QuicFrame frame)
+    {
+        if (_localMaxDatagramFrameSize == 0)
+        {
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+            return false;
+        }
+
+        int frameLength = frame.HasLength ? DatagramFrameLength(frame.Data.Length) : 1 + frame.Data.Length;
+        if ((ulong)frame.Data.Length > _localMaxDatagramFrameSize || (ulong)frameLength > _localMaxDatagramFrameSize)
+        {
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: true);
+            return false;
+        }
+
+        _datagrams.Enqueue(frame.Data);
+        return true;
+    }
+
+    private static int DatagramFrameLength(int payloadLength)
+    {
+        Span<byte> encoded = stackalloc byte[8];
+        int lengthBytes = QuicVarInt.Encode((ulong)payloadLength, encoded);
+        return 1 + lengthBytes + payloadLength;
     }
 
     internal void SendKeepAlive()

@@ -2,10 +2,11 @@
 
 > For CLI and Inspector operators, and for .NET library users.
 
-CLI and Inspector enable HTTP/3 when `System.Net.Quic.QuicListener.IsSupported` is true. The library property `EnableHttp3` stays off until the host turns it on. HTTP/3 is built on `System.Net.Quic` and the MsQuic native library.
+CLI and Inspector enable HTTP/3 toward origin servers when QUIC is supported. The library property `EnableHttp3` stays off until the host turns it on. Explicit HTTP/3 on the proxy listener is a separate opt-in (`ExplicitProxyEndPoint.EnableHttp3`, default `false`). HTTP/3 is built on `System.Net.Quic` and the MsQuic native library, or on the managed QUIC stack when `UseManagedQuicStack` is on.
 
 > Library code that sets `EnableHttp3`, `TransparentQuicProxyEndPoint`,
-> `TransparentProxyEndPoint.EnableHttp3`, or `BeforeQuicAuthenticateEventArgs` suppresses `TWP001`:
+> `TransparentProxyEndPoint.EnableHttp3`, `ExplicitProxyEndPoint.EnableHttp3`,
+> `ExplicitQuicProxyEndPoint`, or `BeforeQuicAuthenticateEventArgs` suppresses `TWP001`:
 > ```csharp
 > #pragma warning disable TWP001
 > proxyServer.EnableHttp3 = true;
@@ -49,9 +50,13 @@ sudo apt-get update && sudo apt-get install -y libmsquic
 
 - **macOS**: bundle `libmsquic`, `libssl`, and `libcrypto` with `@loader_path`, or `brew install libmsquic`.
 
-At runtime: `System.Net.Quic.QuicListener.IsSupported == true` — check this before enabling HTTP/3.
-An inbound HTTP/3 endpoint: either `TransparentQuicProxyEndPoint` (UDP-only transparent/NAT) or
-`TransparentProxyEndPoint` with `EnableHttp3 = true` (TCP+UDP reverse listen).
+At runtime: `System.Net.Quic.QuicListener.IsSupported == true`, or `UseManagedQuicStack` — check this before enabling HTTP/3.
+Inbound HTTP/3 is one of:
+
+- `TransparentQuicProxyEndPoint` (UDP-only transparent/NAT)
+- `TransparentProxyEndPoint` with `EnableHttp3 = true` (TCP+UDP reverse listen)
+- `ExplicitProxyEndPoint.EnableHttp3` (TCP+UDP explicit proxy; default `false`)
+- `ExplicitQuicProxyEndPoint` (UDP-only explicit proxy)
 
 The [RPS saturation](https://github.com/justcoding121/titanium-web-proxy/actions/workflows/rps-saturation.yml) workflow installs `libmsquic` on `ubuntu-latest` and asserts in-box MsQuic on `windows-latest` so HTTP/3 probe arms run on both OS.
 
@@ -245,7 +250,7 @@ forgets it.
 
 ## Browsers behind an explicit proxy
 
-An explicit HTTP proxy carries browser traffic as TCP (`CONNECT`). QUIC cannot go through that tunnel, but the origin's `Alt-Svc: h3` header is forwarded unchanged. A browser that then opened UDP directly to the origin would skip the proxy, so those requests would never appear in Inspector.
+OS system-proxy settings still name a TCP host:port, and browsers that follow them still open the proxy over TCP. An explicit HTTP proxy then carries that traffic as TCP (`CONNECT`). QUIC to the origin cannot go through that TCP tunnel, but the origin's `Alt-Svc: h3` header is forwarded unchanged. A browser that then opened UDP directly to the origin would skip the proxy, so those requests would never appear in Inspector. A client that speaks HTTP/3 to the proxy itself is a different path: see [Explicit HTTP/3 proxy](#user-content-explicit-http3-proxy).
 
 Checked locally with Chrome, Edge, and Firefox, QUIC left enabled and loopback not on the bypass list: each browser kept its later requests on the proxy, and a UDP socket on the advertised HTTP/3 port received nothing. Safari was not in that run; check it by hand if you need it. The proxy's own HTTP/3 warmup sends UDP as well, so that check turns origin HTTP/3 off on the proxy and only counts browser datagrams.
 
@@ -296,8 +301,10 @@ HTTP/3-specific limits:
   existing H2↔H2 MITM relay are not taken.
 - A configured upstream proxy cannot speak QUIC CONNECT or SOCKS UDP ASSOCIATE; those requests fall
   back to `ForwardOverTcpAsync`.
-- Inbound HTTP/3: **UDP-only transparent** (`TransparentQuicProxyEndPoint`) or **dual-listen reverse**
-  (`TransparentProxyEndPoint.EnableHttp3`). There is no explicit (system-proxy) QUIC endpoint.
+- Inbound HTTP/3: **UDP-only transparent** (`TransparentQuicProxyEndPoint`), **dual-listen reverse**
+  (`TransparentProxyEndPoint.EnableHttp3`), **dual-listen explicit** (`ExplicitProxyEndPoint.EnableHttp3`,
+  default off), or **UDP-only explicit** (`ExplicitQuicProxyEndPoint`). See
+  [Explicit HTTP/3 proxy](#user-content-explicit-http3-proxy).
 
 ## Per-request overrides
 
@@ -388,11 +395,96 @@ that endpoint receive `Alt-Svc: h3=":PORT"; ma=86400` when the origin did not al
 | `MaxInboundBidirectionalStreams` | `100` | Per QUIC connection stream limit. |
 | `HandshakeTimeout` / `IdleTimeout` | `30 s` / `60 s` | Same semantics as `TransparentQuicProxyEndPoint`. |
 
+The QUIC certificate on a transparent or reverse listener is a leaf for the client SNI, or `GenericCertificateName` when the ClientHello has no SNI. When `ForwardHost` is set, that host (and `ForwardPort`) is the origin the proxy dials. The certificate name and the forward target are chosen separately.
+
+## Explicit HTTP/3 proxy
+
+A client that already knows the proxy address can speak HTTP/3 to it. Two listener shapes:
+
+| Listener | Transport | Default |
+| --- | --- | --- |
+| `ExplicitProxyEndPoint.EnableHttp3` | TCP and UDP on the same IP:port | `false`. Also needs `ProxyServer.EnableHttp3`. |
+| `ExplicitQuicProxyEndPoint` | UDP only | `EnableHttp3` is on. That port has no TCP listener. |
+
+The outer handshake presents the proxy identity certificate: `GenericCertificate` when it is set, otherwise a leaf for `GenericCertificateName` (default `localhost`). Inner tunnels still follow `DecryptSsl`.
+
+Classic `CONNECT` (no `:protocol`) and `:protocol = connect-tcp`, when that token is advertised, carry the tunnel in HTTP/3 DATA frames. `DecryptSsl = true` terminates the inner TLS and runs the existing HTTP pipeline (MITM). `DecryptSsl = false`, a host excluded from decryption, or `BeforeTunnelConnectRequest` clearing `DecryptSsl`, relays opaque TCP and does not mint an origin certificate. The same event can deny the tunnel.
+
+`connect-tcp` is advertised when `AcceptConnectTcp` is set on the listener, or when `ProxyServer.EnableConnectTcp` is true for an explicit listener. Reverse listeners do not inherit that process flag.
+
+```csharp
+#pragma warning disable TWP001
+proxy.EnableHttp3 = true;
+var explicitEp = new ExplicitProxyEndPoint(IPAddress.Loopback, 8000, decryptSsl: true)
+{
+    EnableHttp3 = true,
+    GenericCertificateName = "localhost",
+};
+proxy.AddEndPoint(explicitEp);
+proxy.AddEndPoint(new ExplicitQuicProxyEndPoint(IPAddress.Loopback, 8443, decryptSsl: true));
+#pragma warning restore TWP001
+```
+
+When `ProxyBasicAuthenticateFunc` or `ProxySchemeAuthenticateFunc` is set, explicit HTTP/3 `CONNECT` and ordinary HTTP/3 requests answer 407 with `proxy-authenticate` and no `proxy-connection` header. Those listeners skip the session-less fast path, because the 407 needs a session.
+
+### Alt-Svc on an explicit TCP listener
+
+Explicit TCP listeners do not inject `Alt-Svc` unless `AltSvc.Enabled` is true. `ProxyServer.Start` then requires a backing UDP listener:
+
+- same-port `EnableHttp3 = true`, or
+- `AltSvc.Port` (optional `AltSvc.Host`), or
+- `Http3AltSvcEndPoint` set to an `ExplicitQuicProxyEndPoint` registered on the same server.
+
+An enabled advertisement with none of those throws. Assign a new `AltSvcOptions` to change the header; editing fields on the current instance is ignored because the header text is cached on assignment. `AltSvc.Host` produces `h3="host:port"`. Omitting it keeps `h3=":port"`, unless the linked UDP endpoint is bound to a different address.
+
+OS system-proxy APIs (WinHTTP, the macOS system proxy, and `$http_proxy` / `$https_proxy`) are still a TCP host and port. Browsers that follow those settings still open the proxy over TCP. A client uses explicit HTTP/3 when it is pointed at the UDP listener, or when it honors an `Alt-Svc` value this proxy actually sends.
+
+Inspector keeps **Accept HTTP/3 from browsers** off in Network Settings. That switch is separate from **HTTP/3 to servers**. **Advertise HTTP/3 to browsers** sends same-port `Alt-Svc` only while the accept switch is on.
+
+### CLI listeners
+
+```yaml twp
+listeners:
+  - type: explicit
+    port: 8000
+    decryptSsl: true
+    enableHttp3: true
+    genericCertificateName: localhost
+    altSvc:
+      enabled: true
+      host: proxy.example
+      port: 8000
+  - type: explicit-quic
+    port: 8443
+    decryptSsl: true
+  - type: transparent
+    port: 443
+    decryptSsl: true
+    forwardHost: 127.0.0.1
+    forwardPort: 8080
+    enableHttp3: true
+    altSvc:
+      enabled: true
+  - type: quic
+    port: 443
+```
+
+`type: explicit` leaves HTTP/3 off when `enableHttp3` is omitted. `altSvc` on that listener needs `enableHttp3: true` or `altSvc.port` (startup rejects an advertisement with neither). `type: explicit-quic` is UDP-only.
+
+`type: transparent` is the dual-listen reverse proxy. When `decryptSsl` is true and HTTP/3 is available, omitting `enableHttp3` turns dual-listen on. The QUIC certificate follows the client SNI. The origin is `forwardHost` / `forwardPort` when those are set. `type: quic` and `type: transparent-quic` are the UDP-only transparent listener.
+
+### CONNECT-UDP on HTTP/3
+
+See [MASQUE](MASQUE). On an HTTP/3 listener with `acceptConnectUdp`, when both peers negotiate RFC 9221 `max_datagram_frame_size` and RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`), UDP rides QUIC DATAGRAM frames: a variable-length quarter stream ID, context ID 0, then the UDP payload. Otherwise the tunnel uses RFC 9297 capsules on the request stream.
+
+### Transparent UDP inject
+
+`HandleTransparentQuicDatagramAsync` feeds a redirected datagram to an injected listener (`ManagedQuicListener.CreateInjected`). The accept loop is the full `Http3Connection` loop for that original destination. It requires `UseManagedQuicStack`. The listener does not open its own socket; replies go back through the caller's send callback.
+
 ## Limitations
 
-- **No explicit (system-proxy) inbound HTTP/3**: see
-  [Why no explicit HTTP/3 endpoint yet](#user-content-why-no-explicit-http3-endpoint-yet) below.
-  Reverse dual-listen and transparent UDP-only cover the supported inbound shapes.
+- **Explicit HTTP/3 is opt-in, and system proxy stays TCP**: see
+  [Explicit HTTP/3 proxy](#user-content-explicit-http3-proxy). OS proxy APIs do not name a UDP proxy, so a browser on the system proxy still uses TCP until something points it at the HTTP/3 listener.
 - **QPACK dynamic table is opt-in**: static-table-only mode is the default; see [QPACK](#user-content-qpack) above.
 - **Upstream proxy with QUIC falls back to TCP**: `System.Net.Quic` does not support HTTP CONNECT
   tunnelling or SOCKS5 UDP ASSOCIATE. When a per-request or global upstream proxy is configured, the
@@ -403,49 +495,11 @@ that endpoint receive `Alt-Svc: h3=":PORT"; ma=86400` when the origin did not al
 - **No server push**: removed from RFC 9114.
 - **macOS**: see [macOS](#user-content-macos) below.
 
-### Why no explicit HTTP/3 endpoint yet
+### System proxy and CONNECT-UDP
 
-**An RFC exists but it is a relay, not an interceptor.**
-RFC 9298 (MASQUE/CONNECT-UDP) is the standardized mechanism for proxying HTTP/3 through an explicit proxy.
-A browser sends an extended-CONNECT request to the proxy with `:protocol = connect-udp`, the proxy opens a
-UDP socket to the origin, and QUIC datagrams are shuttled between browser and origin wrapped in HTTP
-Datagrams (RFC 9297):
+OS proxy configuration is still TCP-only, as described under [Explicit HTTP/3 proxy](#user-content-explicit-http3-proxy). Browsers that honor the system proxy keep the proxy leg on TCP. They do not use SOCKS5 UDP ASSOCIATE for QUIC.
 
-```
-Browser ──CONNECT-UDP──► TWP ──UDP datagrams (opaque)──► Origin
-         (HTTP/3)                                         ▲
-         └──────── TLS 1.3 end-to-end (QUIC) ────────────┘
-```
-
-The QUIC TLS 1.3 session is **end-to-end between browser and origin**. TWP receives only encrypted QUIC
-datagrams and relays them without seeing their content. There is no opportunity to terminate TLS, read
-HTTP/3 frames, or fire `BeforeRequest`/`BeforeResponse` events. This is the opposite of how TCP CONNECT
-works, where TWP sits inside the TLS session by issuing a MITM certificate.
-
-**OS proxy APIs do not support HTTP/3 targets.**
-Windows WinHTTP/WPAD, macOS system proxy settings, and Linux `$http_proxy`/`$https_proxy` all reference a
-TCP host:port. There is no standardized mechanism for a user or application to specify an HTTP/3
-(UDP-based) proxy endpoint through OS-level proxy configuration.
-
-**No browser exposes HTTP/3 proxy configuration.**
-Chrome, Edge, Firefox, and Safari all fall back to HTTP/2 or HTTP/1.1 for the proxy leg when a system
-proxy is configured — they do not negotiate QUIC with the proxy. Chrome has private MASQUE support
-(used by iCloud Private Relay and Google One VPN), but this path is not user-configurable and bypasses
-system proxy settings entirely.
-
-**SOCKS5 UDP ASSOCIATE is not used by browsers.**
-SOCKS5 (RFC 1928) has supported UDP proxying since 1996, but all major browsers ignore the UDP ASSOCIATE
-command for QUIC traffic even when the SOCKS5 server advertises it.
-
-**What would be required for TWP to support an explicit HTTP/3 endpoint:**
-
-1. OS proxy APIs gain an HTTP/3 target field (new registry key / proxy.pac extension / etc.).
-2. Browsers honor that configuration and connect to the proxy over QUIC.
-3. Browsers use standard `CONNECT host:443` (not `CONNECT-UDP`) over that HTTP/3 connection, creating a
-   bidirectional stream that TWP can terminate TLS on — same MITM model as today's TCP CONNECT.
-
-None of these exist yet. If they land, TWP can add an `ExplicitQuicProxyEndPoint` following the same
-pattern as `ExplicitProxyEndPoint` without touching the transparent implementation.
+CONNECT-UDP (RFC 9298) is a separate tunnel. With decryption and the managed QUIC stack it terminates inner QUIC; otherwise it relays opaque UDP. See [MASQUE](MASQUE).
 
 ## macOS
 
@@ -506,15 +560,19 @@ proxyServer.AddEndPoint(new TransparentQuicProxyEndPoint(...));
 #pragma warning restore TWP001
 ```
 
-**Rollback:** Set `EnableHttp3 = false` and remove the `TransparentQuicProxyEndPoint`. For origins that
+**Rollback:** Set `EnableHttp3 = false` and remove UDP listeners (`TransparentQuicProxyEndPoint`, `ExplicitQuicProxyEndPoint`, or explicit `EnableHttp3`). For origins that
 cached `h3` via Alt-Svc, they will fall back to TCP on the next request cycle. To accelerate rollback, send
 `Alt-Svc: clear` in a response to the client for affected origins (strips all cached alternatives).
 
 ## See also
 
 - [Protocol Support](Protocol-Support) — feature matrix for all protocols, including [protocol bridges](Protocol-Support#user-content-protocol-bridges).
+- [MASQUE](MASQUE) — CONNECT-UDP, including HTTP/3 QUIC DATAGRAM frames.
 - [Home](Home) — general usage and the rest of the public API surface.
 - RFC 9114 — HTTP/3
 - RFC 9204 — QPACK
 - RFC 9000 — QUIC
+- RFC 9221 — QUIC DATAGRAM frames
+- RFC 9297 — HTTP datagrams
+- RFC 9298 — CONNECT-UDP
 - RFC 7838 — Alt-Svc

@@ -1045,6 +1045,16 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             }
             X509Certificate2 certificate = Certificate(chosen);
             tracked.Session.UseRevocationMode(chosen.ServerAuthenticationOptions?.CertificateRevocationCheckMode ?? X509RevocationMode.NoCheck);
+            if (chosen.MaxDatagramFrameSize is < 0 or > 65536)
+            {
+                throw new ArgumentOutOfRangeException(nameof(tracked), "max_datagram_frame_size must be between 0 and 65536.");
+            }
+
+            if (chosen.MaxDatagramFrameSize > 0)
+            {
+                tracked.Session.SetLocalMaxDatagramFrameSize((ulong)chosen.MaxDatagramFrameSize);
+            }
+
             if (!tracked.Session.CompleteHello(certificate, QuicConnectionSession.ProtocolNames(chosen.ServerAuthenticationOptions?.ApplicationProtocols)))
             {
                 Fail(tracked, new QuicException(QuicError.ConnectionAborted, null, "The handshake did not continue."));

@@ -105,7 +105,8 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
                     localId,
                     (ulong)options.MaxInboundBidirectionalStreams,
                     (ulong)options.MaxInboundUnidirectionalStreams,
-                    idleMs),
+                    idleMs,
+                    (ulong)options.MaxDatagramFrameSize),
                 default,
                 serverName,
                 QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols));
@@ -154,6 +155,11 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         if (options.DefaultStreamErrorCode < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "The stream error code is negative.");
+        }
+
+        if (options.MaxDatagramFrameSize is < 0 or > 65536)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "max_datagram_frame_size must be between 0 and 65536.");
         }
     }
 
@@ -283,6 +289,29 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         _session.PullExistingInbound(stream);
         return ValueTask.FromResult(stream);
     }
+
+    /// <summary>The peer's RFC 9221 <c>max_datagram_frame_size</c>. Zero means the peer did not enable datagrams.</summary>
+    public long PeerMaxDatagramFrameSize => _session.PeerMaxDatagramFrameSize;
+
+    /// <summary>The local <c>max_datagram_frame_size</c>. Zero means this connection does not accept datagrams.</summary>
+    internal long LocalMaxDatagramFrameSize => _session.LocalMaxDatagramFrameSize;
+
+    /// <summary>Sends one RFC 9221 DATAGRAM in a 1-RTT packet. The frame is not retransmitted if that packet is lost.</summary>
+    /// <param name="payload">The datagram payload. The encoded frame must fit the peer's limit and the current path MTU.</param>
+    /// <param name="cancellationToken">A token that cancels the send.</param>
+    /// <returns>A task that completes when the datagram packet has been sent.</returns>
+    public async ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _session.SendDatagram(payload.Span);
+        await _session.FlushAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Waits for the next RFC 9221 datagram payload.</summary>
+    /// <param name="cancellationToken">A token that cancels the wait.</param>
+    /// <returns>The payload. The memory is owned by the caller.</returns>
+    public ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken = default) =>
+        _session.ReceiveDatagramAsync(cancellationToken);
 
     /// <summary>Sends a ping so a quiet peer still receives a packet.</summary>
     /// <param name="cancellationToken">A token that cancels the send.</param>

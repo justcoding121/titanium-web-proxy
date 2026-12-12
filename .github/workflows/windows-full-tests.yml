@@ -63,6 +63,7 @@ jobs:
           'tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj',
           'tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj',
           'tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj',
+          'tests/Titanium.Http3.Tests/Titanium.Http3.Tests.csproj',
           'tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj',
           'tests/Titanium.Net.Http.Tests/Titanium.Net.Http.Tests.csproj',
           'tests/Titanium.Web.Proxy.Configuration.Tests/Titanium.Web.Proxy.Configuration.Tests.csproj',
@@ -124,6 +125,8 @@ jobs:
         dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo --filter "TestCategory!=Slow&TestCategory!=Perf"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Http3.Tests/Titanium.Http3.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo --filter "TestCategory!=Slow&TestCategory!=Perf"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         dotnet test tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --nologo
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -14,6 +14,8 @@ Titanium.Quic.ManagedQuicClientConnectionOptions.KeepAliveInterval.get -> System
 Titanium.Quic.ManagedQuicClientConnectionOptions.KeepAliveInterval.set -> void
 Titanium.Quic.ManagedQuicClientConnectionOptions.MaxInboundBidirectionalStreams.get -> int
 Titanium.Quic.ManagedQuicClientConnectionOptions.MaxInboundBidirectionalStreams.set -> void
+Titanium.Quic.ManagedQuicClientConnectionOptions.MaxDatagramFrameSize.get -> int
+Titanium.Quic.ManagedQuicClientConnectionOptions.MaxDatagramFrameSize.set -> void
 Titanium.Quic.ManagedQuicClientConnectionOptions.MaxInboundUnidirectionalStreams.get -> int
 Titanium.Quic.ManagedQuicClientConnectionOptions.MaxInboundUnidirectionalStreams.set -> void
 Titanium.Quic.ManagedQuicClientConnectionOptions.LocalEndPoint.get -> System.Net.IPEndPoint?
@@ -28,7 +30,10 @@ Titanium.Quic.ManagedQuicConnection.AcceptInboundUnidirectionalStreamAsync(Syste
 Titanium.Quic.ManagedQuicConnection.CloseAsync(long errorCode, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicConnection.DisposeAsync() -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicConnection.LocalEndPoint.get -> System.Net.IPEndPoint!
+Titanium.Quic.ManagedQuicConnection.PeerMaxDatagramFrameSize.get -> long
 Titanium.Quic.ManagedQuicConnection.PingAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+Titanium.Quic.ManagedQuicConnection.ReceiveDatagramAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>>
+Titanium.Quic.ManagedQuicConnection.SendDatagramAsync(System.ReadOnlyMemory<byte> payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 Titanium.Quic.ManagedQuicConnection.OpenOutboundStreamAsync(System.Net.Quic.QuicStreamType type, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Titanium.Quic.ManagedQuicStream!>
 Titanium.Quic.ManagedQuicConnection.RemoteEndPoint.get -> System.Net.IPEndPoint!
 Titanium.Quic.ManagedQuicConnectionOptionsCallback
@@ -50,6 +55,8 @@ Titanium.Quic.ManagedQuicServerConnectionOptions
 Titanium.Quic.ManagedQuicServerConnectionOptions.AllowManagedStackUnderFips.get -> bool
 Titanium.Quic.ManagedQuicServerConnectionOptions.AllowManagedStackUnderFips.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.ManagedQuicServerConnectionOptions() -> void
+Titanium.Quic.ManagedQuicServerConnectionOptions.MaxDatagramFrameSize.get -> int
+Titanium.Quic.ManagedQuicServerConnectionOptions.MaxDatagramFrameSize.set -> void
 Titanium.Quic.ManagedQuicServerConnectionOptions.ServerAuthenticationOptions.get -> System.Net.Security.SslServerAuthenticationOptions?
 Titanium.Quic.ManagedQuicServerConnectionOptions.ServerAuthenticationOptions.set -> void
 Titanium.Quic.ManagedQuicStream

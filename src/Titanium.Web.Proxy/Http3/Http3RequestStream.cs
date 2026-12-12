@@ -64,7 +64,8 @@ internal static partial class Http3RequestStream
         Func<SessionEventArgs, Task> onBeforeResponse,
         Func<SessionEventArgs, Task> onAfterResponse,
         QpackContext? qpackContext = null,
-        QuicClientConnection? clientConnection = null)
+        QuicClientConnection? clientConnection = null,
+        Http3DatagramRelay? datagrams = null)
     {
         await using (stream)
         {
@@ -107,14 +108,25 @@ internal static partial class Http3RequestStream
                     // Match SETTINGS_ENABLE_CONNECT_PROTOCOL on this connection. AcceptConnectUdp
                     // advertises the setting without flipping ProxyServer.EnableRfc8441, so tiny-GET
                     // stays open for GET/HEAD. Unsupported tokens still 501 after BeforeRequest.
-                    if (!ExtendedConnectProtocols.AdvertisesHttp3ConnectProtocol(
-                            server.EnableRfc8441, endPoint.AcceptConnectUdp))
+                    if (!server.AdvertisesHttp3ConnectProtocol(endPoint))
                         throw new Http3StreamException(Http3ErrorCode.MessageError,
                             ":protocol requires SETTINGS_ENABLE_CONNECT_PROTOCOL to be advertised.");
                     if (string.IsNullOrEmpty(scheme) || string.IsNullOrEmpty(path) ||
                         string.IsNullOrEmpty(authority))
                         throw new Http3StreamException(Http3ErrorCode.MessageError,
                             "Extended CONNECT requires non-empty :scheme, :path, and :authority.");
+                }
+
+                // Classic CONNECT and connect-tcp on an explicit HTTP/3 listener are tunnels.
+                // The payload is HTTP/3 DATA frames (RFC 9114 §4.4), handled in Http3ConnectTunnel.
+                if (server.ShouldHandleExplicitHttp3Connect(endPoint, method, protocol))
+                {
+                    clientConnection ??= new QuicClientConnection(
+                        server, connection.LocalEndPoint, connection.RemoteEndPoint);
+                    await server.RunExplicitHttp3ConnectAsync(
+                        stream, (ExplicitProxyEndPoint)endPoint, clientConnection, cancellationToken,
+                        qpackContext, authority!, scheme, protocol, regularHeaders);
+                    return;
                 }
 
                 // 3. Build a Request; reuse the connection-scoped QuicClientConnection so multiplexed
@@ -400,7 +412,7 @@ internal static partial class Http3RequestStream
                     // so the session-less tiny-GET path is unchanged.
                     sessionArgs.Http3BufferedBodyReader = null;
                     sessionArgs.Http3RequestBodyPump = null;
-                    await RunHttp3ConnectUdpAsync(stream, sessionArgs, qpackContext, cancellationToken);
+                    await RunHttp3ConnectUdpAsync(stream, sessionArgs, qpackContext, connection, datagrams, cancellationToken);
                 }
                 else if (isWsTunnel)
                 {

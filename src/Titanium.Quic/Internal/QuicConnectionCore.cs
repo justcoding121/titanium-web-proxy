@@ -361,12 +361,21 @@ internal sealed partial class QuicConnectionCore
             // them and never extends the window.
             if (_loss.PtoCount == probes || !StageCongestionProbe())
             {
-                foreach (QuicRetransmit probe in _loss.Pending)
+                if (_loss.DatagramProbePending && _loss.Pending.Count == 0)
                 {
-                    Retransmit(probe.Kind, probe.Payload, probe.Length);
+                    // RFC 9221 section 5: a lost DATAGRAM is not retransmitted. The probe is a new PING.
+                    SendKeepAlive();
+                }
+                else
+                {
+                    foreach (QuicRetransmit probe in _loss.Pending)
+                    {
+                        Retransmit(probe.Kind, probe.Payload, probe.Length);
+                    }
                 }
             }
 
+            _loss.DatagramProbePending = false;
             _loss.Pending.Clear();
 
             ObservePathMtu();
@@ -463,6 +472,8 @@ internal sealed partial class QuicConnectionCore
 
         internal bool Exempt { get; init; }
 
+        internal bool Unreliable { get; init; }
+
         internal int Offset { get; init; }
 
         internal bool Shared { get; init; }
@@ -483,6 +494,7 @@ internal sealed partial class QuicConnectionCore
         bool probe = sealedPacket.Probe;
         bool pmtu = sealedPacket.Pmtu;
         bool exempt = sealedPacket.Exempt;
+        bool unreliable = sealedPacket.Unreliable;
         int offset = sealedPacket.Offset;
         bool shared = sealedPacket.Shared;
         if (length <= 0 || length > 65535 || (uint)offset > (uint)sealedBuffer.Length || length > sealedBuffer.Length - offset)
@@ -505,6 +517,7 @@ internal sealed partial class QuicConnectionCore
             Probe = probe,
             Pmtu = pmtu,
             Exempt = exempt,
+            Unreliable = unreliable,
             Shared = shared,
         });
         return true;
@@ -724,7 +737,7 @@ internal sealed partial class QuicConnectionCore
         if (staged.Track && staged.Payload is not null)
         {
             int accounted = staged.Exempt ? 0 : staged.Length;
-            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.PayloadLength, staged.PayloadPooled));
+            _loss.OnPacketSent(staged.Kind, staged.Number, accounted, _now, staged.Payload, new QuicLossRecovery.SentTail(staged.Pmtu, staged.PayloadLength, staged.PayloadPooled, staged.Unreliable));
             if (staged.Kind == QuicPacketKind.OneRtt)
             {
                 LastSentApplication = staged.Number;
@@ -833,7 +846,8 @@ internal sealed partial class QuicConnectionCore
             return 0;
         }
 
-        if (!staged.Pmtu && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
+        // DATAGRAM packets may exceed the unprobed 1200-byte ceiling. The sender already checked the datagram budget.
+        if (!staged.Pmtu && !staged.Unreliable && IsPathValidated(staged.Path) && staged.Length > _mtu.Ceiling)
         {
             return 0;
         }
@@ -1028,6 +1042,8 @@ internal sealed partial class QuicConnectionCore
         internal bool Pmtu;
 
         internal bool Exempt;
+
+        internal bool Unreliable;
 
         internal bool Shared;
     }

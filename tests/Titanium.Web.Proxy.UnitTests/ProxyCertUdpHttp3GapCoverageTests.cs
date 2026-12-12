@@ -130,6 +130,10 @@ public class ProxyCertUdpHttp3GapCoverageTests
             [new SocketException((int)SocketError.AddressAlreadyInUse)])!);
         Assert.IsTrue((bool)method.Invoke(null,
             [new AggregateException(new SocketException(10048))])!);
+        // UDP exclusion ranges fail the QUIC bind with access denied, wrapped by ListenQuic.
+        Assert.IsTrue((bool)method.Invoke(null, [new SocketException(10013)])!);
+        Assert.IsTrue((bool)method.Invoke(null,
+            [new InvalidOperationException("QUIC endpoint failed to start.", new SocketException(13))])!);
         Assert.IsFalse((bool)method.Invoke(null,
             [new SocketException((int)SocketError.ConnectionRefused)])!);
         Assert.IsFalse((bool)method.Invoke(null, [new InvalidOperationException("no")])!);
@@ -237,6 +241,65 @@ public class ProxyCertUdpHttp3GapCoverageTests
             .Invoke(null, [headers]);
         Assert.AreEqual("identity", headers.GetHeaderValueOrNull(KnownHeaders.AcceptEncoding),
             "All-zero Accept-Encoding must collapse to identity only.");
+    }
+
+    [TestMethod]
+    [Timeout(10_000)]
+    public async Task ResolveConnectUdpQuicSetup_NullSessionStaysOpaque_DenyAndLearnedBypassDoNotTerminate()
+    {
+        var proxy = new ProxyServer(false, false, false)
+        {
+            UseManagedQuicStack = true,
+            AllowManagedStackUnderFips = true,
+            EnableDecryptFailureBypass = true,
+        };
+        try
+        {
+            var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, true);
+            var missing = await proxy.ResolveConnectUdpQuicSetupAsync(
+                endPoint, "example.test", 443, null, CancellationToken.None);
+            Assert.IsFalse(missing.Denied);
+            Assert.IsNull(missing.Setup);
+
+            endPoint.BeforeTunnelConnectRequest += (_, args) =>
+            {
+                args.DenyConnect = true;
+                return Task.CompletedTask;
+            };
+            using var session = MakeSession(proxy);
+            var denied = await proxy.ResolveConnectUdpQuicSetupAsync(
+                endPoint, "example.test", 443, session, CancellationToken.None);
+            Assert.IsTrue(denied.Denied, "DenyConnect must reject inner QUIC termination.");
+            Assert.IsNull(denied.Setup);
+
+            Assert.IsTrue(proxy.ForceDecryptFailureBypass("bypass.test"));
+            var bypassEp = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, true);
+            var bypassed = await proxy.ResolveConnectUdpQuicSetupAsync(
+                bypassEp, "bypass.test", 443, session, CancellationToken.None);
+            Assert.IsFalse(bypassed.Denied);
+            Assert.IsNull(bypassed.Setup, "A learned decrypt bypass must not terminate inner QUIC.");
+        }
+        finally
+        {
+            proxy.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(10_000)]
+    public async Task SocksQuicOptions_EmptyServerNameFallsBackToTheTarget_AndCapsTheDatagramFrame()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var options = await proxy.SocksQuicOptionsAsync(
+            "socks.example",
+            new System.Net.Security.SslClientHelloInfo(string.Empty, System.Security.Authentication.SslProtocols.Tls13),
+            CancellationToken.None);
+        Assert.AreEqual(ManagedQuicDatagram.MaxFrameSize, options.MaxDatagramFrameSize);
+        var cert = options.ServerAuthenticationOptions?.ServerCertificate as X509Certificate2;
+        Assert.IsNotNull(cert);
+        Assert.IsTrue(
+            cert.Subject.Contains("socks.example", StringComparison.OrdinalIgnoreCase),
+            cert.Subject);
     }
 
     private static SessionEventArgs MakeSession(ProxyServer proxy)

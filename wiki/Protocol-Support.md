@@ -1,5 +1,3 @@
-# Protocol feature support
-
 > For operators and .NET library users evaluating what Titanium can speak end-to-end.
 
 A feature-by-feature snapshot of what Titanium Web Proxy actually implements for HTTP/1.0, HTTP/1.1,
@@ -22,8 +20,10 @@ timing, 1xx interim response relay, per-chunk streaming body hooks (`OnRequestBo
 upstream proxy chaining with TCP fallback, HTTPS/SVCB DNS discovery, and QPACK dynamic table (opt-in via
 `ProxyServer.EnableQpackDynamicTable`). HTTP/2 has gone through a full regression pass and is now **on by
 default** (`ProxyServer.EnableHttp2 = true`); set it to `false` to force HTTP/1.1 only. The library property
-`ProxyServer.EnableHttp3` defaults to off. CLI and Inspector call `TryEnableHttp3IfSupported`, so HTTP/3 is
-on when `QuicListener.IsSupported` is true. If you find something inaccurate,
+`ProxyServer.EnableHttp3` defaults to off. CLI and Inspector call `TryEnableHttp3IfSupported`, so HTTP/3
+toward origin servers is on when `QuicListener.IsSupported` is true. Explicit HTTP/3 on the proxy listener
+stays off unless that listener opts in (`ExplicitProxyEndPoint.EnableHttp3` or `type: explicit` with
+`enableHttp3`). If you find something inaccurate,
 please open an issue.
 
 ## Protocol bridges
@@ -49,7 +49,6 @@ Not supported:
 
 - `Upgrade: h2c` (prior-knowledge only). Explicit-proxy inbound h2c is not implemented.
 - Mid-connection HTTP/2 → HTTP/3 on an already-open H2↔H2 MITM session.
-- Explicit QUIC proxying (inbound HTTP/3 is `TransparentQuicProxyEndPoint` only).
 
 WebSocket over HTTP/3 (RFC 9220) is supported when `EnableRfc8441 = true` (same switch as
 RFC 8441). The proxy advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` on HTTP/3 and bridges
@@ -141,9 +140,9 @@ origin cannot be sent again.
 | Other 1xx interim responses (e.g. 103 Early Hints) | N/A | Yes | Yes | Yes | Relayed for all protocol versions. HTTP/3: `Http3OriginBridge` loops on 1xx responses from the origin (up to 20 per request) and forwards each interim HEADERS frame to the client before the final response. |
 | HEADERS/CONTINUATION reassembly and re-splitting | N/A | N/A | Yes | N/A | HTTP/3 uses QPACK (no CONTINUATION frames); multi-frame header blocks do not exist in HTTP/3. |
 | `Upgrade` / WebSocket (101 Switching Protocols) | N/A | Yes | N/A | RFC 9220 | HTTP/3 uses extended CONNECT for WebSocket when `EnableRfc8441 = true`; HTTP/1.1, HTTP/2, and HTTP/3 origins. |
-| `CONNECT` tunneling | Yes | Yes | Yes (via `ExplicitProxyEndPoint`) | No | HTTP/3 transparent endpoint only; no explicit QUIC proxy yet (see [HTTP-3](HTTP-3) §Why no explicit endpoint). |
-| CONNECT-UDP (MASQUE, RFC 9298) | No | Opt-in `Upgrade: connect-udp` when `allowHttp11Upgrade` is true | Capsules on a `type: masque` listener, or on any listener with `acceptConnectUdp` | No (stream capsules only) | A decrypting hairpin is not implemented. Without `acceptConnectUdp`, other listener types return 501 for `:protocol connect-udp`. Server-wide `BlockPrivateNetworkDestinations` / `BlockLoopbackDestinations` apply on top of the listener MASQUE policy. See [MASQUE](MASQUE). |
-| connect-tcp | No | No | Opt-in on the listener (`acceptConnectTcp`, or `server.enableConnectTcp` for explicit listeners only) | No | Byte relay after 2xx. HTTP/2 to HTTP/2 forwards `:protocol=connect-tcp`. HTTP/2 to a TCP origin opens that authority (or HTTP CONNECT through an upstream proxy) and does not send a WebSocket upgrade. Reverse listeners do not advertise extended CONNECT unless they opt in. |
+| `CONNECT` tunneling | Yes | Yes | Yes (via `ExplicitProxyEndPoint`) | Yes | Explicit HTTP/3 (`ExplicitProxyEndPoint.EnableHttp3`, default false, or UDP-only `ExplicitQuicProxyEndPoint`) tunnels classic `CONNECT` in HTTP/3 DATA frames. MITM when `DecryptSsl` is true; opaque TCP when it is false or `BeforeTunnelConnectRequest` excludes the host. The outer handshake uses the proxy identity certificate (`GenericCertificate` / `GenericCertificateName`). See [HTTP/3](HTTP-3#user-content-explicit-http3-proxy). |
+| CONNECT-UDP (MASQUE, RFC 9298) | No | Opt-in `Upgrade: connect-udp` when `allowHttp11Upgrade` is true | Capsules on a `type: masque` listener, or on any listener with `acceptConnectUdp` | QUIC DATAGRAM when negotiated; otherwise capsules | With `UseManagedQuicStack` and `DecryptSsl` (and not excluded or overridden in `BeforeTunnelConnectRequest`), inner QUIC is terminated via `ManagedQuicListener.CreateInjected` and HTTP/3 requests run `BeforeRequest` / `BeforeResponse` through `Http3OriginBridge`. Otherwise the relay is opaque UDP and mints no certificate. On HTTP/3, both peers must negotiate RFC 9221 `max_datagram_frame_size` and RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`) for QUIC DATAGRAM frames (quarter stream ID, context ID 0); otherwise capsules stay on the request stream. Without `acceptConnectUdp`, other listener types return 501. See [MASQUE](MASQUE). |
+| connect-tcp | No | No | Opt-in on the listener (`acceptConnectTcp`, or `server.enableConnectTcp` for explicit listeners only) | Yes when advertised | HTTP/3 explicit listeners accept `:protocol = connect-tcp` in HTTP/3 DATA frames when that token is advertised, with the same decrypt or opaque rule as classic `CONNECT`. HTTP/2 to HTTP/2 forwards `:protocol=connect-tcp`. HTTP/2 to a TCP origin opens that authority (or HTTP CONNECT through an upstream proxy) and does not send a WebSocket upgrade. Reverse listeners do not advertise extended CONNECT unless they opt in. |
 | WebTransport (HTTP/1.1 and HTTP/2 capsules) | No | Opt-in `Upgrade: webtransport` | Opt-in `:protocol=webtransport` | 501 | See [WebTransport](WebTransport). HTTP/3 needs datagrams. |
 | ALPN-based protocol routing | N/A | N/A | Yes | Yes | HTTP/3 negotiates `h3` via QUIC TLS 1.3; the QUIC listener only accepts connections with `h3` ALPN. |
 | Origin HTTP/3 discovery / Alt-Svc caching | N/A | N/A | N/A | Yes | `Http3OriginCapabilityCache` stores per-origin H3 capability with TTL from `Alt-Svc: h3=...; ma=...` headers; all protocols use the cache for origin selection when `EnableHttp3 = true`. |
@@ -217,9 +216,9 @@ See also the advertised=enforced consolidation in [Migration from 4.x](Migration
 
 | Feature | Support (H1.0/H1.1/H2) | HTTP/3 | Notes |
 |---|---|---|---|
-| Explicit, transparent, and SOCKS4/5 endpoints | Yes | Yes (`TransparentQuicProxyEndPoint`) | H1/H2: `ExplicitProxyEndPoint`, `TransparentProxyEndPoint`, `SocksProxyEndPoint`. HTTP/3 adds `TransparentQuicProxyEndPoint` (UDP/QUIC only; no explicit QUIC proxy yet). |
+| Explicit, transparent, and SOCKS4/5 endpoints | Yes | Yes | H1/H2: `ExplicitProxyEndPoint`, `TransparentProxyEndPoint`, `SocksProxyEndPoint`. HTTP/3: `TransparentQuicProxyEndPoint`, dual-listen `TransparentProxyEndPoint.EnableHttp3`, explicit `ExplicitProxyEndPoint.EnableHttp3` (default false), and UDP-only `ExplicitQuicProxyEndPoint`. CLI: `type: explicit` (`enableHttp3`, `altSvc` with `host` / `port`), `type: explicit-quic`, `type: transparent`, `type: quic` / `transparent-quic`. |
 | Upstream proxy chaining (HTTP/HTTPS/SOCKS) | Yes | Yes | H1/H2: static, per-request (`GetCustomUpStreamProxyFunc`), or system-gateway detection. HTTP/3: `Http3OriginBridge` mirrors the full upstream-proxy resolution logic (static → per-request callback → system gateway). Because `System.Net.Quic` does not support HTTP CONNECT tunnelling or SOCKS5 UDP ASSOCIATE, a configured upstream proxy causes `QuicProxyNotSupportedException` to be thrown and the request automatically falls back to `ForwardOverTcpAsync` where standard proxy rules apply. |
-| Proxy Basic authentication | Yes | No | Not implemented for QUIC endpoints. |
+| Proxy Basic authentication (`Proxy-Authorization`) | Yes | Yes | Explicit HTTP/3 `CONNECT` and ordinary HTTP/3 requests check `Proxy-Authorization`. A 407 carries `proxy-authenticate` and omits `proxy-connection`. When `ProxyBasicAuthenticateFunc` or `ProxySchemeAuthenticateFunc` is set, HTTP/3 skips the session-less fast path. |
 | Windows authentication (Kerberos/NTLM) to upstream servers | Yes (h1.1); not applicable to h2 | N/A | NTLM/Negotiate is connection-oriented; RFC 7540 §9.2.3 excludes it from HTTP/2. HTTP/3 shares the same exclusion and additionally runs over QUIC where connection-oriented auth is impractical. |
 | Mutual TLS to upstream servers | Yes (all TCP protocols) | Yes | `ServerCertificateValidationCallback` fires for QUIC origin connections via `QuicConnectionFactory`; QUIC always uses TLS 1.3 so certificate validation is always active. |
 | Upstream connection pooling | Yes | Yes | H1/H2: `TcpConnectionPool`. HTTP/3: `QuicConnectionPool` leases live `QuicConnection` objects per origin; pool is drained on `ProxyServer.Stop()`. |
@@ -231,8 +230,9 @@ See also the advertised=enforced consolidation in [Migration from 4.x](Migration
 
 ## HTTP/3 (QUIC)
 
-The library property `ProxyServer.EnableHttp3` defaults to off. CLI and Inspector enable HTTP/3 when
-`QuicListener.IsSupported` is true. A silent QUIC origin is replayed over TCP only for a safe bodiless request, and only when that QUIC
+The library property `ProxyServer.EnableHttp3` defaults to off. CLI and Inspector enable HTTP/3 toward
+origin servers when `QuicListener.IsSupported` is true. Explicit HTTP/3 on the listener stays off unless
+the listener opts in. A silent QUIC origin is replayed over TCP only for a safe bodiless request, and only when that QUIC
 connection has not delivered a response in the last 30 seconds. A busy connection is left alone.
 The first request on an idle connection can still be replayed. Operators who do not want QUIC set
 an upstream policy of HTTP/2 or HTTP/1.1.
@@ -243,7 +243,7 @@ The H3-related rows below are the HTTP/3 legs of the [protocol bridges](#user-co
 
 | Feature | Support | Notes |
 |---------|---------|-------|
-| Inbound HTTP/3 (client → proxy over QUIC) | Yes | `TransparentQuicProxyEndPoint` — QUIC only; explicit QUIC proxying is not yet standardised. |
+| Inbound HTTP/3 (client → proxy over QUIC) | Yes | `TransparentQuicProxyEndPoint`, dual-listen reverse `TransparentProxyEndPoint.EnableHttp3`, explicit `ExplicitProxyEndPoint.EnableHttp3` (default false; Alt-Svc off unless backed by UDP), and UDP-only `ExplicitQuicProxyEndPoint`. OS system-proxy APIs stay TCP-only. |
 | QPACK header compression | Yes | **Static table** (always active): RFC 9204 static-table indexed encoding and literal encoding. **Dynamic table** (opt-in): set `ProxyServer.EnableQpackDynamicTable = true` to enable RFC 9204 §3 dynamic table synchronisation. When enabled, the proxy advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 4096` and `SETTINGS_QPACK_BLOCKED_STREAMS = 0` to the client (it never blocks a stream waiting on dynamic-table insertions); inbound Required Insert Count decoding and encoder-stream Set Capacity are capped at that 4096; opens the QPACK encoder/decoder unidirectional control streams; tracks per-connection inbound and outbound tables in `QpackDynamicTable`; implements RFC 9204 §4.5 Base-relative and post-base index resolution in the decoder; immediately raises `QPACK_DECOMPRESSION_FAILED` if a field section's Required Insert Count is not yet satisfied; and sends Section Acknowledgments on a bounded `Channel`. The static-only path (`requiredInsertCount == 0`, the default) is unchanged for RPS. |
 | HTTP/3 frame codec | Yes | HEADERS, DATA, SETTINGS, GOAWAY, and unknown/reserved frame types per RFC 9114. |
 | Per-stream request/response lifecycle | Yes | `BeforeRequest`, `BeforeResponse`, `AfterResponse` (exactly once per stream), `Via` header injection, per-stream `UpstreamHttpProtocol` override, `ConnectTimeout` override. |
@@ -277,7 +277,7 @@ The H3-related rows below are the HTTP/3 legs of the [protocol bridges](#user-co
 
 ## Where to look for more detail
 
-- [MASQUE](MASQUE) - CONNECT-UDP over HTTP/2 capsules on a `type: masque` listener.
+- [MASQUE](MASQUE) - CONNECT-UDP over HTTP/2 and HTTP/3, including QUIC DATAGRAM frames and inner QUIC termination.
 - [Streaming Bodies](Streaming-Bodies) - the `OnRequestBodyWrite`/`OnResponseBodyWrite`/`RespondStreaming` APIs in depth.
-- [HTTP/3](HTTP-3) - HTTP/3 and QUIC setup, `TransparentQuicProxyEndPoint`, and `EnableHttp3`.
+- [HTTP/3](HTTP-3) - HTTP/3 and QUIC setup, including explicit HTTP/3 and `EnableHttp3`.
 - [Home](Home) - general usage and the rest of the public API surface.

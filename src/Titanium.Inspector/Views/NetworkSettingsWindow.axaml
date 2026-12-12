@@ -54,6 +54,14 @@
         <CheckBox x:Name="Http3Check" Content="{loc:Loc network.http3}"
                   AutomationProperties.AutomationId="NetworkHttp3" />
         <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.http3Help}" />
+        <CheckBox x:Name="ExplicitHttp3Check" Content="{loc:Loc network.explicitHttp3}"
+                  AutomationProperties.AutomationId="NetworkExplicitHttp3" />
+        <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.explicitHttp3Help}" />
+        <CheckBox x:Name="ExplicitHttp3AltSvcCheck" Margin="24,0,0,0"
+                  Content="{loc:Loc network.explicitHttp3AltSvc}"
+                  AutomationProperties.AutomationId="NetworkExplicitHttp3AltSvc" />
+        <TextBlock Margin="24,0,0,0" Opacity="0.75" TextWrapping="Wrap"
+                   Text="{loc:Loc network.explicitHttp3AltSvcHelp}" />
         <TextBlock x:Name="Http3UnavailableText" Opacity="0.75" TextWrapping="Wrap"
                    Text="{loc:Loc network.http3Unavailable}"
                    AutomationProperties.AutomationId="NetworkHttp3Unavailable" />

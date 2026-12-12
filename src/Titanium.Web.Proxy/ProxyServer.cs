@@ -638,6 +638,14 @@ public partial class ProxyServer : IDisposable
     internal bool AdvertisesConnectTcp(ProxyEndPoint endPoint) =>
         endPoint.AcceptConnectTcp || (EnableConnectTcp && endPoint is ExplicitProxyEndPoint);
 
+    /// <summary>
+    ///     HTTP/3 SETTINGS_ENABLE_CONNECT_PROTOCOL for this listener. Includes connect-tcp so an
+    ///     explicit HTTP/3 client can open <c>:protocol = connect-tcp</c> when that token is accepted.
+    /// </summary>
+    internal bool AdvertisesHttp3ConnectProtocol(ProxyEndPoint endPoint) =>
+        ExtendedConnectProtocols.AdvertisesHttp3ConnectProtocol(EnableRfc8441, endPoint.AcceptConnectUdp)
+        || AdvertisesConnectTcp(endPoint);
+
     /// <summary>Token allow-list for one connection on <paramref name="endPoint"/>.</summary>
     internal ExtendedConnectSupport ConnectSupportFor(ProxyEndPoint endPoint) =>
         new(webSocket: EnableRfc8441, webTransport: AdvertisesWebTransport(endPoint),
@@ -667,14 +675,18 @@ public partial class ProxyServer : IDisposable
     ///     <list type="bullet">
     ///       <item>
     ///         <description>
-    ///           Any <c>TransparentQuicProxyEndPoint</c> is started as a UDP-only QUIC listener for
-    ///           transparent/NAT HTTP/3 interception.
+    ///           Any <c>TransparentQuicProxyEndPoint</c> or <c>ExplicitQuicProxyEndPoint</c> is started
+    ///           as a UDP-only QUIC listener.
     ///         </description>
     ///       </item>
     ///       <item>
     ///         <description>
-    ///           Any <c>TransparentProxyEndPoint</c> with <c>EnableHttp3</c> also listens for HTTP/3 on
-    ///           the same IP:port (TCP H1/H2 + UDP H3) and injects client-facing <c>Alt-Svc</c>.
+    ///           Any <c>TransparentProxyEndPoint</c> or <c>ExplicitProxyEndPoint</c> with <c>EnableHttp3</c>
+    ///           also listens for HTTP/3 on the same IP:port (TCP + UDP). Transparent listeners require
+    ///           decryption and inject <c>Alt-Svc</c> by default. Explicit listeners present the proxy
+    ///           identity certificate even when <c>DecryptSsl</c> is false, and inject <c>Alt-Svc</c> only
+    ///           when <c>AltSvc.Enabled</c> is true and a UDP listener (same-port HTTP/3 or a backing
+    ///           explicit UDP port) is configured.
     ///         </description>
     ///       </item>
     ///       <item>
@@ -687,7 +699,7 @@ public partial class ProxyServer : IDisposable
     ///         </description>
     ///       </item>
     ///     </list>
-    ///     Requires MsQuic native library and a supported operating-system version
+    ///     Requires the managed QUIC stack (<see cref="UseManagedQuicStack" />) or MsQuic
     ///     (<see cref="System.Net.Quic.QuicListener.IsSupported" />). Setting to <see langword="true" /> with
     ///     no inbound HTTP/3 endpoint is fine when an explicit/SOCKS/transparent TCP endpoint is
     ///     present (origin-side QUIC only). A warning is emitted only when EnableHttp3 is set with
@@ -703,7 +715,8 @@ public partial class ProxyServer : IDisposable
     public bool EnableHttp3 { get; set; } = false;
 
     /// <summary>
-    ///     Turns on <see cref="EnableHttp3" /> when MsQuic is available
+    ///     Turns on <see cref="EnableHttp3" /> when the managed QUIC stack is on
+    ///     (<see cref="UseManagedQuicStack" />) or MsQuic is available
     ///     (<see cref="System.Net.Quic.QuicListener.IsSupported" />). Hosts (CLI, Inspector, examples)
     ///     should call this instead of setting <see cref="EnableHttp3" /> blindly. Returns
     ///     <see langword="true" /> when HTTP/3 was enabled.
@@ -711,7 +724,7 @@ public partial class ProxyServer : IDisposable
     public bool TryEnableHttp3IfSupported()
     {
 #pragma warning disable TWP001
-        if (!System.Net.Quic.QuicListener.IsSupported)
+        if (!UseManagedQuicStack && !System.Net.Quic.QuicListener.IsSupported)
             return false;
 
         EnableHttp3 = true;
@@ -720,8 +733,8 @@ public partial class ProxyServer : IDisposable
     }
 
     /// <summary>
-    ///     Enables or disables <see cref="EnableHttp3" />. Enabling still requires MsQuic
-    ///     (<see cref="System.Net.Quic.QuicListener.IsSupported" />); disabling is always applied.
+    ///     Enables or disables <see cref="EnableHttp3" />. Enabling requires the managed QUIC stack
+    ///     or MsQuic (<see cref="TryEnableHttp3IfSupported" />); disabling is always applied.
     ///     Safe to call while the proxy is running — new origin connections pick up the change.
     ///     Existing sessions keep the protocol they already negotiated.
     /// </summary>
@@ -2505,16 +2518,17 @@ public partial class ProxyServer : IDisposable
         failedPort is > 0 and < 65535 ? failedPort + 1 : 49152;
 
     /// <summary>
-    ///     True when <paramref name="ex"/> (or an inner exception) is WSAEADDRINUSE / EADDRINUSE.
-    ///     Used to retry ephemeral TCP+QUIC dual-listen when Windows assigns a TCP port whose UDP twin is busy.
+    ///     True when <paramref name="ex"/> (or an inner exception) is a bind failure that an ephemeral
+    ///     TCP+QUIC dual-listen can walk past. Windows reports a busy UDP port as WSAEADDRINUSE (10048)
+    ///     and a UDP exclusion range as WSAEACCES (10013). Linux uses EADDRINUSE (98) and EACCES (13).
     /// </summary>
     private static bool IsAddressAlreadyInUse(Exception ex)
     {
         for (Exception? cur = ex; cur != null; cur = cur.InnerException)
         {
             if (cur is SocketException se &&
-                (se.SocketErrorCode == SocketError.AddressAlreadyInUse
-                 || se.NativeErrorCode is 10048 or 98))
+                (se.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied
+                 || se.NativeErrorCode is 10048 or 98 or 10013 or 13))
                 return true;
         }
 

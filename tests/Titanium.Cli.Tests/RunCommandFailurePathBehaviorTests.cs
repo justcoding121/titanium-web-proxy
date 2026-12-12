@@ -327,12 +327,13 @@ public class RunCommandFailurePathBehaviorTests
             Port = FreePort(),
             Type = "transparent",
             DecryptSsl = true,
-            AltSvc = new AltSvcConfig { Enabled = false, MaxAgeSeconds = 60, Port = 8443 },
+            AltSvc = new AltSvcConfig { Enabled = false, MaxAgeSeconds = 60, Port = 8443, Host = "h3.example" },
         })!;
         Assert.IsNotNull(off.AltSvc);
         Assert.IsFalse(off.AltSvc!.Enabled);
         Assert.AreEqual(60, off.AltSvc.MaxAgeSeconds);
         Assert.AreEqual(8443, off.AltSvc.Port);
+        Assert.AreEqual("h3.example", off.AltSvc.Host);
 
         var inherited = (TransparentProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
         {
@@ -352,6 +353,135 @@ public class RunCommandFailurePathBehaviorTests
             DecryptSsl = true,
         })!;
         Assert.IsNull(none.AltSvc);
+    }
+
+    // Bug class: an explicit listener inherited transparent HTTP/3 (on whenever QUIC exists) or dropped Alt-Svc host.
+    [TestMethod]
+    public void AddListener_ExplicitHttp3_StaysOffUnlessAsked_AndMapsAltSvcHost()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+
+        var plain = (ExplicitProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = FreePort(),
+            Type = "explicit",
+            DecryptSsl = true,
+        })!;
+        Assert.IsFalse(plain.EnableHttp3);
+        Assert.IsNull(plain.AltSvc);
+        Assert.IsFalse(plain.AcceptConnectUdp);
+
+        var on = (ExplicitProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = FreePort(),
+            Type = "explicit",
+            DecryptSsl = false,
+            EnableHttp3 = true,
+            AcceptConnectUdp = true,
+            GenericCertificateName = "proxy.example",
+            MaxInboundBidirectionalStreams = 7,
+            HandshakeTimeoutSeconds = 9,
+            AltSvc = new AltSvcConfig { Host = "h3.example", Port = 443, MaxAgeSeconds = 30 },
+        })!;
+        Assert.IsTrue(on.EnableHttp3);
+        Assert.IsFalse(on.DecryptSsl);
+        Assert.IsTrue(on.AcceptConnectUdp);
+        Assert.AreEqual("proxy.example", on.GenericCertificateName);
+        Assert.AreEqual(7, on.MaxInboundBidirectionalStreams);
+        Assert.AreEqual(TimeSpan.FromSeconds(9), on.HandshakeTimeout);
+        Assert.AreEqual("h3.example", on.AltSvc!.Host);
+        Assert.AreEqual(443, on.AltSvc.Port);
+        Assert.AreEqual(30, on.AltSvc.MaxAgeSeconds);
+    }
+
+    // Bug class: Alt-Svc enabled on explicit TCP with no HTTP/3 listener and no UDP port is advertised anyway.
+    [TestMethod]
+    public void AddListener_ExplicitAltSvcWithoutBacking_FailsOnStart()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var endpoint = (ExplicitProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = FreePort(),
+            Type = "explicit",
+            DecryptSsl = false,
+            AltSvc = new AltSvcConfig { Enabled = true },
+        })!;
+        Assert.IsFalse(endpoint.EnableHttp3);
+        Assert.IsTrue(endpoint.AltSvc!.Enabled);
+        Assert.IsNull(endpoint.AltSvc.Port);
+
+        var ex = Assert.ThrowsExactly<InvalidOperationException>(() => proxy.Start(false));
+        StringAssert.Contains(ex.Message, "AltSvc");
+    }
+
+    // Bug class: type explicit-quic was treated as a TCP explicit listener, so the UDP port never opened.
+    [TestMethod]
+    public void AddListener_ExplicitQuic_AppliesDecryptKnobsAndCertificateName()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var endpoint = (ExplicitQuicProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = FreePort(),
+            Type = "explicit-quic",
+            DecryptSsl = false,
+            AcceptConnectUdp = true,
+            GenericCertificateName = "proxy.example",
+            HandshakeTimeoutSeconds = 9,
+            IdleTimeoutSeconds = 11,
+            MaxInboundBidirectionalStreams = 4,
+        })!;
+        Assert.IsTrue(endpoint.EnableHttp3);
+        Assert.IsFalse(endpoint.DecryptSsl);
+        Assert.IsTrue(endpoint.AcceptConnectUdp);
+        Assert.AreEqual("proxy.example", endpoint.GenericCertificateName);
+        Assert.AreEqual(TimeSpan.FromSeconds(9), endpoint.HandshakeTimeout);
+        Assert.AreEqual(TimeSpan.FromSeconds(11), endpoint.IdleTimeout);
+        Assert.AreEqual(4, endpoint.MaxInboundBidirectionalStreams);
+    }
+
+    // Bug class: transparent-quic was not recognized, so ForwardHost and the SNI fallback name were dropped.
+    [TestMethod]
+    public void AddListener_TransparentQuicAlias_KeepsForwardHostAndCertificateName()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        var endpoint = (TransparentQuicProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = FreePort(),
+            Type = "transparent-quic",
+            ForwardHost = "origin.test",
+            ForwardPort = 8443,
+            GenericCertificateName = "fallback.example",
+            MaxInboundBidirectionalStreams = 6,
+        })!;
+        Assert.AreEqual("origin.test", endpoint.ForwardHost);
+        Assert.AreEqual(8443, endpoint.ForwardPort);
+        Assert.AreEqual("fallback.example", endpoint.GenericCertificateName);
+        Assert.AreEqual(6, endpoint.MaxInboundBidirectionalStreams);
+        Assert.IsFalse(endpoint.AdvertiseToHttpClients);
+    }
+
+    // Bug class: a decrypting reverse listener left HTTP/3 off when only the managed QUIC stack was available.
+    [TestMethod]
+    public void ResolveListenerHttp3_ManagedStackEnablesDecryptingReverse()
+    {
+        using var managed = new ProxyServer(userTrustRootCertificate: false)
+        {
+            UseManagedQuicStack = true,
+        };
+        Assert.IsTrue((bool)Invoke("ResolveListenerHttp3", new ListenerConfig(), true, managed)!);
+        Assert.IsFalse((bool)Invoke("ResolveListenerHttp3", new ListenerConfig { EnableHttp3 = false }, true, managed)!);
+
+        using var platform = new ProxyServer(userTrustRootCertificate: false)
+        {
+            UseManagedQuicStack = false,
+        };
+        var fromPlatform = (bool)Invoke("ResolveListenerHttp3", new ListenerConfig(), true, platform)!;
+        Assert.AreEqual(System.Net.Quic.QuicListener.IsSupported, fromPlatform);
     }
 
     // Bug class: allowHttp11Upgrade and allowedPorts on a MASQUE listener are not forwarded, so the endpoint keeps the

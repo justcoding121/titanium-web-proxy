@@ -66,9 +66,9 @@ public class TransparentProxyEndPoint : TransparentBaseProxyEndPoint, IQuicInbou
     ///     Overrides the client-facing <c>Alt-Svc</c> value injected when <see cref="EnableHttp3" /> is on.
     ///     Null keeps <c>h3=":port"; ma=86400</c>. Assign a new instance to apply changes; editing the
     ///     fields of the current instance is ignored because the header text is cached on assignment.
-    ///     Explicit and SOCKS endpoints never inject this header:
-    ///     they speak TCP to the client, and HTTP/3 there would require a proxy protocol that clients
-    ///     do not use. The H2-to-H3 bridge also never injects it (a mid-connection upgrade breaks Chrome).
+///     Explicit TCP endpoints stay silent unless <c>AltSvc.Enabled</c> is true and same-port
+///     HTTP/3 or a backing UDP explicit port is configured. SOCKS endpoints never inject this header.
+///     The H2-to-H3 bridge also never injects it (a mid-connection upgrade breaks Chrome).
     /// </summary>
     [Experimental("TWP001")]
     public AltSvcOptions? AltSvc

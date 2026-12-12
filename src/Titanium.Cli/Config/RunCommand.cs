@@ -251,7 +251,7 @@ internal static class RunCommand
                 continue;
             }
 
-            if (previousProcess is not null && ResolveListenerKind(listener) is "quic" or "masque")
+            if (previousProcess is not null && ResolveListenerKind(listener) is "quic" or "transparent-quic" or "explicit-quic" or "masque")
             {
                 var deferred = listener;
                 deferredBinds.Add(() =>
@@ -1535,8 +1535,9 @@ internal static class RunCommand
             proxy.EnableHttp2 = false;
         }
 
-        // HTTP/3: server.enableHttp3 false wins; otherwise enable when OS supports QUIC unless a
-        // listener sets enableHttp3: false. server.enableHttp3 true already applied TryEnable in applier.
+        // HTTP/3: server.enableHttp3 false wins; otherwise enable when the managed QUIC stack or
+        // MsQuic is available, unless a listener sets enableHttp3: false. server.enableHttp3 true
+        // already applied TryEnable in applier.
         if (config.Server?.EnableHttp3 == false)
         {
             proxy.SetHttp3Enabled(false);
@@ -1748,12 +1749,14 @@ internal static class RunCommand
         ProxyEndPoint endPoint = kind switch
         {
             "socks" => CreateSocksEndPoint(ip, listener),
-            "quic" => CreateQuicEndPoint(ip, listener),
-            "transparent" => CreateTransparentEndPoint(ip, listener),
+            "quic" or "transparent-quic" => CreateQuicEndPoint(ip, listener),
+            "explicit-quic" => CreateExplicitQuicEndPoint(ip, listener),
+            "transparent" => CreateTransparentEndPoint(ip, listener, proxy),
             "masque" => CreateMasqueEndPoint(ip, listener),
             "webtransport" => CreateWebTransportEndPoint(ip, listener),
-            _ when !string.IsNullOrEmpty(listener.ForwardHost) => CreateTransparentEndPoint(ip, listener),
-            _ => new ExplicitProxyEndPoint(ip, listener.Port, listener.DecryptSsl),
+            "explicit" => CreateExplicitEndPoint(ip, listener),
+            _ when !string.IsNullOrEmpty(listener.ForwardHost) => CreateTransparentEndPoint(ip, listener, proxy),
+            _ => CreateExplicitEndPoint(ip, listener),
         };
 
         endPoint.ReusePort = reusePort;
@@ -1864,12 +1867,42 @@ internal static class RunCommand
         return ep;
     }
 
-    private static TransparentProxyEndPoint CreateTransparentEndPoint(IPAddress ip, ListenerConfig listener)
+    private static ExplicitProxyEndPoint CreateExplicitEndPoint(IPAddress ip, ListenerConfig listener)
+    {
+        // Explicit HTTP/3 stays off unless the file asks. Alt-Svc stays off unless the file sets it.
+        // Startup rejects an enabled advertisement that has neither same-port HTTP/3 nor a UDP port.
+        var ep = new ExplicitProxyEndPoint(ip, listener.Port, listener.DecryptSsl)
+        {
+            EnableHttp3 = listener.EnableHttp3 ?? false,
+            AltSvc = ToAltSvcOptions(listener.AltSvc),
+        };
+        ApplyExplicitIdentity(ep, listener);
+        ApplyExplicitQuicKnobs(ep, listener);
+        return ep;
+    }
+
+    private static ExplicitQuicProxyEndPoint CreateExplicitQuicEndPoint(IPAddress ip, ListenerConfig listener)
+    {
+        var ep = new ExplicitQuicProxyEndPoint(ip, listener.Port, listener.DecryptSsl);
+        ApplyExplicitIdentity(ep, listener);
+        ApplyExplicitQuicKnobs(ep, listener);
+        return ep;
+    }
+
+    private static void ApplyExplicitIdentity(ExplicitProxyEndPoint ep, ListenerConfig listener)
+    {
+        if (!string.IsNullOrWhiteSpace(listener.GenericCertificateName))
+        {
+            ep.GenericCertificateName = listener.GenericCertificateName;
+        }
+    }
+
+    private static TransparentProxyEndPoint CreateTransparentEndPoint(IPAddress ip, ListenerConfig listener, ProxyServer? proxy = null)
     {
         // TLS terminate → cleartext origin when ForwardHost is set (ForwardCleartext).
         var ep = new TransparentProxyEndPoint(ip, listener.Port, listener.DecryptSsl)
         {
-            EnableHttp3 = ResolveListenerHttp3(listener, listener.DecryptSsl),
+            EnableHttp3 = ResolveListenerHttp3(listener, listener.DecryptSsl, proxy),
             AltSvc = ToAltSvcOptions(listener.AltSvc),
         };
 
@@ -2098,6 +2131,7 @@ internal static class RunCommand
             Enabled = config.Enabled ?? true,
             MaxAgeSeconds = config.MaxAgeSeconds,
             Port = config.Port,
+            Host = config.Host,
         };
     }
 
@@ -2125,6 +2159,29 @@ internal static class RunCommand
     }
 
     private static void ApplyQuicKnobs(TransparentQuicProxyEndPoint ep, ListenerConfig listener)
+    {
+        if (listener.MaxInboundBidirectionalStreams is int bidi)
+        {
+            ep.MaxInboundBidirectionalStreams = bidi;
+        }
+
+        if (listener.MaxInboundUnidirectionalStreams is int uni)
+        {
+            ep.MaxInboundUnidirectionalStreams = uni;
+        }
+
+        if (listener.HandshakeTimeoutSeconds is int handshake)
+        {
+            ep.HandshakeTimeout = TimeSpan.FromSeconds(handshake);
+        }
+
+        if (listener.IdleTimeoutSeconds is int idle)
+        {
+            ep.IdleTimeout = TimeSpan.FromSeconds(idle);
+        }
+    }
+
+    private static void ApplyExplicitQuicKnobs(ExplicitProxyEndPoint ep, ListenerConfig listener)
     {
         if (listener.MaxInboundBidirectionalStreams is int bidi)
         {
@@ -2207,8 +2264,21 @@ internal static class RunCommand
     internal static bool ShouldEnableHttp3(TwpConfig config) =>
         !config.Listeners.Any(l => l.EnableHttp3 == false);
 
-    private static bool ResolveListenerHttp3(ListenerConfig listener, bool decryptSsl) =>
-        listener.EnableHttp3 ?? (decryptSsl && System.Net.Quic.QuicListener.IsSupported);
+    private static bool ResolveListenerHttp3(ListenerConfig listener, bool decryptSsl, ProxyServer? proxy = null)
+    {
+        if (listener.EnableHttp3 is bool configured)
+        {
+            return configured;
+        }
+
+        return decryptSsl && Http3InboundAvailable(proxy);
+    }
+
+    /// <summary>
+    ///     Inbound HTTP/3 can use the managed QUIC stack or MsQuic. Either one is enough.
+    /// </summary>
+    private static bool Http3InboundAvailable(ProxyServer? proxy) =>
+        proxy?.UseManagedQuicStack == true || System.Net.Quic.QuicListener.IsSupported;
 
     internal static Dictionary<string, string> BuildPlusOptions(PlusConfig plus) // NOSONAR S3776 -- Plus option flattening mirrors config surface area.
     {

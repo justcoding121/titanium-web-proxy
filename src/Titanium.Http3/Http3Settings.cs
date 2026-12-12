@@ -34,6 +34,9 @@ public static class Http3SettingsId
 
     /// <summary>SETTINGS_ENABLE_CONNECT_PROTOCOL.</summary>
     public const ulong EnableConnectProtocol = 0x8;
+
+    /// <summary>SETTINGS_H3_DATAGRAM (RFC 9297). 1 means HTTP datagrams are supported. Any other value is H3_SETTINGS_ERROR.</summary>
+    public const ulong H3Datagram = 0x33;
 }
 
 /// <summary>A parsed SETTINGS frame body: a list of identifier and value pairs.</summary>
@@ -55,6 +58,9 @@ public sealed class Http3Settings
 
     /// <summary>SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8). False when absent or zero.</summary>
     public bool EnableConnectProtocol { get; private set; }
+
+    /// <summary>SETTINGS_H3_DATAGRAM (0x33). True only when the peer sent 1.</summary>
+    public bool EnableH3Datagram { get; private set; }
 
     /// <summary>Records one settings pair and updates the known field when the identifier matches.</summary>
     /// <param name="id">The settings identifier.</param>
@@ -78,6 +84,17 @@ public sealed class Http3Settings
         {
             EnableConnectProtocol = value == 1;
         }
+        else if (id == Http3SettingsId.H3Datagram)
+        {
+            if (value > 1)
+            {
+                throw new Http3ConnectionException(
+                    Http3ErrorCode.SettingsError,
+                    "SETTINGS_H3_DATAGRAM must be 0 or 1.");
+            }
+
+            EnableH3Datagram = value == 1;
+        }
     }
 
     /// <summary>Adds SETTINGS_QPACK_MAX_TABLE_CAPACITY.</summary>
@@ -99,6 +116,16 @@ public sealed class Http3Settings
         if (enabled)
         {
             Add(Http3SettingsId.EnableConnectProtocol, 1);
+        }
+    }
+
+    /// <summary>Adds SETTINGS_H3_DATAGRAM = 1 when <paramref name="enabled"/> is true.</summary>
+    /// <param name="enabled">Whether HTTP datagrams are enabled.</param>
+    public void SetEnableH3Datagram(bool enabled)
+    {
+        if (enabled)
+        {
+            Add(Http3SettingsId.H3Datagram, 1);
         }
     }
 

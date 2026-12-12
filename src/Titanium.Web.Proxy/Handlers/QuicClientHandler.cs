@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -329,16 +330,9 @@ public partial class ProxyServer
         if (linked.IsCancellationRequested)
             throw new OperationCanceledException(linked.Token);
 
-        // MITM leaf must match client SNI / GenericCertificateName — ForwardHost is the origin target.
-        var certHost = !string.IsNullOrEmpty(eventArgs.SniHostName)
-            ? eventArgs.SniHostName
-            : endPoint.GenericCertificateName;
-
         endPoint.PendingQuicAuthArgs.AddOrUpdate(connection, eventArgs);
 
-        var cert = await CertificateManager.CreateServerCertificate(certHost)
-            ?? throw new InvalidOperationException(
-                $"CertificateManager could not produce a certificate for '{certHost}'.");
+        var cert = await SelectQuicInboundCertificateAsync(endPoint, eventArgs);
 
         var serverAuthOptions = new SslServerAuthenticationOptions
         {
@@ -421,19 +415,14 @@ public partial class ProxyServer
         if (linked.IsCancellationRequested)
             throw new OperationCanceledException(linked.Token);
 
-        var certHost = !string.IsNullOrEmpty(eventArgs.SniHostName)
-            ? eventArgs.SniHostName
-            : endPoint.GenericCertificateName;
-
         endPoint.PendingManagedQuicAuthArgs.AddOrUpdate(connection, eventArgs);
 
-        var cert = await CertificateManager.CreateServerCertificate(certHost)
-            ?? throw new InvalidOperationException(
-                $"CertificateManager could not produce a certificate for '{certHost}'.");
+        var cert = await SelectQuicInboundCertificateAsync(endPoint, eventArgs);
 
         return new ManagedQuicServerConnectionOptions
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
+            MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,
@@ -446,6 +435,38 @@ public partial class ProxyServer
                 }
             }
         };
+    }
+
+    /// <summary>
+    ///     Explicit listeners present the proxy identity certificate. Transparent listeners mint a
+    ///     leaf for the client SNI (or <see cref="IQuicInboundEndPoint.GenericCertificateName" />).
+    /// </summary>
+    private async ValueTask<X509Certificate2> SelectQuicInboundCertificateAsync(
+        IQuicInboundEndPoint endPoint, BeforeQuicAuthenticateEventArgs eventArgs)
+    {
+        if (endPoint.ProxyEndPoint is ExplicitProxyEndPoint explicitEndPoint)
+            return await SelectExplicitProxyIdentityCertificateAsync(explicitEndPoint);
+
+        var certHost = !string.IsNullOrEmpty(eventArgs.SniHostName)
+            ? eventArgs.SniHostName
+            : endPoint.GenericCertificateName;
+        return await CertificateManager.CreateServerCertificate(certHost)
+            ?? throw new InvalidOperationException(
+                $"CertificateManager could not produce a certificate for '{certHost}'.");
+    }
+
+    private async ValueTask<X509Certificate2> SelectExplicitProxyIdentityCertificateAsync(
+        ExplicitProxyEndPoint explicitEndPoint)
+    {
+        if (explicitEndPoint.GenericCertificate is { } generic)
+            return generic;
+
+        var name = string.IsNullOrEmpty(explicitEndPoint.GenericCertificateName)
+            ? "localhost"
+            : explicitEndPoint.GenericCertificateName;
+        return await CertificateManager.CreateServerCertificate(name)
+            ?? throw new InvalidOperationException(
+                $"CertificateManager could not produce a proxy identity certificate for '{name}'.");
     }
 
     /// <summary>
@@ -569,27 +590,8 @@ public partial class ProxyServer
         BeforeQuicAuthenticateEventArgs authArgs,
         CancellationToken cancellationToken)
     {
-        await using (connection)
-        {
-            using var connectionCts = authArgs.TaskCancellationSource;
-            try
-            {
-                await Http3Connection.RunAsync(
-                    new ManagedHttp3Connection(connection), endPoint.ProxyEndPoint, authArgs, this, Logger,
-                    cancellationToken,
-                    onBeforeRequest: OnBeforeRequest,
-                    onBeforeResponse: OnBeforeResponse,
-                    onAfterResponse: OnAfterResponse);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                Logger.LogDebug(ex, "QUIC connection closed with error");
-            }
-            finally
-            {
-                await connection.CloseAsync(0x100 /* H3_NO_ERROR */, cancellationToken);
-            }
-        }
+        await RunManagedHttp3ConnectionAsync(connection, endPoint.ProxyEndPoint, authArgs, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -624,24 +626,34 @@ public partial class ProxyServer
     }
 
     /// <summary>
-    ///     Injects client-facing <c>Alt-Svc</c> for dual-listen reverse HTTP/3 endpoints when the
-    ///     origin response did not already advertise one. Explicit endpoints are skipped: a browser
-    ///     behind an HTTP proxy must not be told to open UDP around the proxy. The H2-to-H3 bridge
-    ///     does not call this (mid-connection upgrades break Chrome).
+    ///     Injects client-facing <c>Alt-Svc</c> when the origin response did not already advertise one.
+    ///     Transparent dual-listen endpoints inject whenever HTTP/3 is on, unless
+    ///     <see cref="AltSvcOptions.Enabled" /> is false. Explicit TCP endpoints stay silent unless
+    ///     <c>AltSvc.Enabled</c> is true and the advertisement is backed by same-port
+    ///     <see cref="ExplicitProxyEndPoint.EnableHttp3" /> or a separate UDP explicit port.
+    ///     The H2-to-H3 bridge does not call this (mid-connection upgrades break Chrome).
     /// </summary>
     internal static void MaybeInjectClientAltSvc(SessionEventArgs args)
     {
-        // Endpoint type and EnableHttp3 first, then an origin-supplied header, then the cached value.
-        if (args.ProxyEndPoint is not TransparentProxyEndPoint { EnableHttp3: true } ep)
-            return;
+        if (args.ProxyEndPoint is TransparentProxyEndPoint { EnableHttp3: true } transparent)
+        {
+            if (transparent.AltSvc is { Enabled: false })
+                return;
 
-        if (ep.AltSvc is { Enabled: false })
+            InjectClientAltSvc(args, transparent.ClientAltSvcValue);
             return;
+        }
 
+        if (args.ProxyEndPoint is ExplicitProxyEndPoint explicitEndPoint && explicitEndPoint.AdvertisesClientAltSvc)
+            InjectClientAltSvc(args, explicitEndPoint.ClientAltSvcValue);
+    }
+
+    private static void InjectClientAltSvc(SessionEventArgs args, string value)
+    {
         var response = args.HttpClient.Response;
         if (response.Headers.HeaderExists(KnownHeaders.AltSvc.String))
             return;
 
-        response.Headers.AddHeader(KnownHeaders.AltSvc, ep.ClientAltSvcValue);
+        response.Headers.AddHeader(KnownHeaders.AltSvc, value);
     }
 }
