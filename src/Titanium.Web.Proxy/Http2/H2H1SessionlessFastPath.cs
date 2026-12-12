@@ -786,7 +786,7 @@ internal static partial class H2H1SessionlessFastPath
                 }
 
                 EnsureResponseFlow(connectionState, state);
-                await EnqueueHeadersAndBody(connectionState, streamId, block, headers.HpackLength,
+                await EnqueueHeadersAndBody(connectionState, streamId, state, block, headers.HpackLength,
                     captured.Buffer!, captured.Length, cancellationToken).ConfigureAwait(false);
                 bytesOut += captured.Length;
                 H2H1HpackResponseReader.ReturnHpack(headers);
@@ -797,7 +797,7 @@ internal static partial class H2H1SessionlessFastPath
             EnsureResponseFlow(connectionState, state);
             EnqueueBlock(connectionState, streamId, block.AsSpan(0, headers.HpackLength), endStream: false);
             H2H1HpackResponseReader.ReturnHpack(headers);
-            var sent = await StreamRemainderAsync(origin, connectionState, streamId, headers, cancellationToken)
+            var sent = await StreamRemainderAsync(origin, connectionState, streamId, state, headers, cancellationToken)
                 .ConfigureAwait(false);
             bytesOut += sent;
             if (headers.IsChunked)
@@ -811,7 +811,16 @@ internal static partial class H2H1SessionlessFastPath
                 };
             }
 
-            return new ColdResult { CanPool = false, Status = status, BytesOut = bytesOut, Started = true };
+            // A fully read keep-alive body can go back to the origin pool. Closing it
+            // after every 64 KiB response exhausts ephemeral ports and the next dial fails.
+            var complete = headers.ContentLength < 0 || sent == headers.ContentLength;
+            return new ColdResult
+            {
+                CanPool = complete && !origin.Stream.IsClosed && !origin.Stream.IsWriteClosed && origin.Stream.UnreadCount == 0,
+                Status = status,
+                BytesOut = bytesOut,
+                Started = true,
+            };
         }
         }
         catch (Exception ex)
@@ -843,10 +852,14 @@ internal static partial class H2H1SessionlessFastPath
         await limited.Finish().ConfigureAwait(false);
     }
 
+    private static bool ResponseAborted(Http2StreamState state) =>
+        state.IsReset || state.Cancellation.IsCancellationRequested;
+
     private static async Task<int> StreamRemainderAsync(
         TcpServerConnection origin,
         Http2ConnectionState connectionState,
         int streamId,
+        Http2StreamState state,
         H2H1HpackResponseReader.HeaderRead headers,
         CancellationToken cancellationToken)
     {
@@ -861,15 +874,17 @@ internal static partial class H2H1SessionlessFastPath
                 var filled = 0;
                 while (true)
                 {
+                    if (ResponseAborted(state))
+                        return sent;
                     var n = await limited.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), cancellationToken)
                         .ConfigureAwait(false);
                     if (n == 0)
                     {
                         if (filled > 0)
-                            sent += await EmitDataAsync(connectionState, streamId, buffer.AsMemory(0, filled), true, cancellationToken)
+                            sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), true, cancellationToken)
                                 .ConfigureAwait(false);
                         else
-                            sent += await EmitDataAsync(connectionState, streamId, Memory<byte>.Empty, true, cancellationToken)
+                            sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken)
                                 .ConfigureAwait(false);
                         break;
                     }
@@ -877,7 +892,7 @@ internal static partial class H2H1SessionlessFastPath
                     filled += n;
                     if (filled == buffer.Length)
                     {
-                        sent += await EmitDataAsync(connectionState, streamId, buffer.AsMemory(0, filled), false, cancellationToken)
+                        sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken)
                             .ConfigureAwait(false);
                         filled = 0;
                     }
@@ -898,6 +913,8 @@ internal static partial class H2H1SessionlessFastPath
         {
             while (remaining > 0)
             {
+                if (ResponseAborted(state))
+                    return sent;
                 var toRead = (int)Math.Min(chunk.Length, remaining);
                 var filled = 0;
                 while (filled < toRead)
@@ -910,7 +927,7 @@ internal static partial class H2H1SessionlessFastPath
                 }
 
                 remaining -= filled;
-                sent += await EmitDataAsync(connectionState, streamId, chunk.AsMemory(0, filled), remaining == 0, cancellationToken)
+                sent += await EmitDataAsync(connectionState, streamId, state, chunk.AsMemory(0, filled), remaining == 0, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -1403,6 +1420,7 @@ internal static partial class H2H1SessionlessFastPath
     private static async Task EnqueueHeadersAndBody(
         Http2ConnectionState connectionState,
         int streamId,
+        Http2StreamState state,
         byte[] hpack,
         int hpackLength,
         byte[] body,
@@ -1418,7 +1436,7 @@ internal static partial class H2H1SessionlessFastPath
             {
                 var copy = new byte[bodyLength];
                 body.AsSpan(0, bodyLength).CopyTo(copy);
-                await EmitDataAsync(connectionState, streamId, copy, true, cancellationToken).ConfigureAwait(false);
+                await EmitDataAsync(connectionState, streamId, state, copy, true, cancellationToken).ConfigureAwait(false);
             }
 
             return;
@@ -1435,22 +1453,27 @@ internal static partial class H2H1SessionlessFastPath
     private static async Task<int> EmitDataAsync(
         Http2ConnectionState connectionState,
         int streamId,
+        Http2StreamState state,
         ReadOnlyMemory<byte> body,
         bool endStream,
         CancellationToken cancellationToken)
     {
+        if (ResponseAborted(state))
+            return 0;
         var flow = connectionState.ClientSendFlow;
         var max = MaxFrame(connectionState);
         var offset = 0;
         if (body.Length == 0)
         {
-            if (endStream)
+            if (endStream && !ResponseAborted(state))
                 Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, ReadOnlyMemory<byte>.Empty, true, max);
             return 0;
         }
 
         while (offset < body.Length)
         {
+            if (ResponseAborted(state))
+                return offset;
             var want = Math.Min(max, body.Length - offset);
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
@@ -1712,8 +1735,13 @@ internal sealed class H2H1InboundBody
     private readonly int _declared;
     private readonly bool _streaming;
     private readonly Channel<InChunk>? _chunks;
+    private readonly object _releaseGate = new();
     private int _length;
+    private int _readers;
+    private int _declaredReturned;
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private const int OriginFlushBytes = 8 * 1024;
 
     public H2H1InboundBody(int declared)
         : this(declared, streaming: false)
@@ -1727,11 +1755,12 @@ internal sealed class H2H1InboundBody
         {
             _declared = 0;
             _buffer = Array.Empty<byte>();
-            _chunks = Channel.CreateBounded<InChunk>(new BoundedChannelOptions(8)
+            // Unbounded so the connection reader can enqueue eight 8 KiB DATA frames plus the
+            // empty END_STREAM frame without dropping the ninth item. The origin pump drains it.
+            _chunks = Channel.CreateUnbounded<InChunk>(new UnboundedChannelOptions
             {
-                SingleReader = true,
-                SingleWriter = true,
-                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = false,
+                SingleWriter = false,
                 AllowSynchronousContinuations = false,
             });
             _ready.TrySetResult(true);
@@ -1780,53 +1809,87 @@ internal sealed class H2H1InboundBody
     {
         _ready.TrySetCanceled();
         _chunks?.Writer.TryComplete();
+        // An active pump returns each chunk it takes. Drain here only when nobody is reading,
+        // so a cancel before the pump starts still returns every rented buffer.
+        if (Volatile.Read(ref _readers) == 0)
+            ReleaseUnread();
     }
 
     public void Return()
     {
         _chunks?.Writer.TryComplete();
+        ReleaseUnread();
+    }
+
+    private void ReleaseUnread()
+    {
         if (_streaming)
         {
             DrainQueued();
             return;
         }
 
-        ArrayPool<byte>.Shared.Return(_buffer);
+        if (_buffer.Length > 0 && Interlocked.Exchange(ref _declaredReturned, 1) == 0)
+            ArrayPool<byte>.Shared.Return(_buffer);
     }
 
     private void DrainQueued()
     {
         if (_chunks == null)
             return;
-        var reader = _chunks.Reader;
-        while (reader.TryRead(out var chunk))
+        lock (_releaseGate)
         {
-            if (chunk.Buffer.Length > 0)
-                ArrayPool<byte>.Shared.Return(chunk.Buffer);
+            var reader = _chunks.Reader;
+            while (reader.TryRead(out var chunk))
+                ReturnChunk(chunk);
         }
+    }
+
+    private bool TryTake(out InChunk chunk)
+    {
+        lock (_releaseGate)
+            return _chunks!.Reader.TryRead(out chunk);
+    }
+
+    private static void ReturnChunk(in InChunk chunk)
+    {
+        if (chunk.Buffer.Length > 0)
+            ArrayPool<byte>.Shared.Return(chunk.Buffer);
     }
 
     /// <summary>Writes chunks already queued. Does not wait for the HTTP/2 stream to end.</summary>
     internal async Task<(long Bytes, bool Ended)> WriteQueuedAsync(Stream destination, CancellationToken cancellationToken)
     {
         long total = 0;
-        var reader = _chunks!.Reader;
-        while (reader.TryRead(out var chunk))
+        Interlocked.Increment(ref _readers);
+        try
         {
-            if (chunk.Length > 0)
+            while (TryTake(out var chunk))
             {
-                await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
-                    .ConfigureAwait(false);
-                total += chunk.Length;
-            }
+                try
+                {
+                    if (chunk.Length > 0)
+                    {
+                        await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                            .ConfigureAwait(false);
+                        total += chunk.Length;
+                    }
+                }
+                finally
+                {
+                    ReturnChunk(chunk);
+                }
 
-            if (chunk.Buffer.Length > 0)
-                ArrayPool<byte>.Shared.Return(chunk.Buffer);
-            if (chunk.End)
-            {
-                await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
-                return (total, true);
+                if (chunk.End)
+                {
+                    await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                    return (total, true);
+                }
             }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _readers);
         }
 
         return (total, false);
@@ -1836,26 +1899,39 @@ internal sealed class H2H1InboundBody
     internal async Task<long> WriteChunksAsync(Stream destination, CancellationToken cancellationToken)
     {
         long total = 0;
+        var sinceFlush = 0;
         var reader = _chunks!.Reader;
+        Interlocked.Increment(ref _readers);
         try
         {
             while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                while (reader.TryRead(out var chunk))
+                while (TryTake(out var chunk))
                 {
-                    if (chunk.Length > 0)
+                    try
                     {
-                        await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
-                            .ConfigureAwait(false);
-                        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-                        total += chunk.Length;
+                        if (chunk.Length > 0)
+                        {
+                            await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                                .ConfigureAwait(false);
+                            total += chunk.Length;
+                            sinceFlush += chunk.Length;
+                        }
+
+                        if (DeferredStreamCredit != null)
+                            await DeferredStreamCredit(CreditStreamId, chunk.Length, chunk.End).ConfigureAwait(false);
+
+                        if (chunk.End || sinceFlush >= OriginFlushBytes)
+                        {
+                            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                            sinceFlush = 0;
+                        }
+                    }
+                    finally
+                    {
+                        ReturnChunk(chunk);
                     }
 
-                    if (DeferredStreamCredit != null)
-                        await DeferredStreamCredit(CreditStreamId, chunk.Length, chunk.End).ConfigureAwait(false);
-
-                    if (chunk.Buffer.Length > 0)
-                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
                     if (chunk.End)
                     {
                         await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
@@ -1867,13 +1943,12 @@ internal sealed class H2H1InboundBody
         }
         catch
         {
-            while (reader.TryRead(out var leftover))
-            {
-                if (leftover.Buffer.Length > 0)
-                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
-            }
-
+            DrainQueued();
             throw;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _readers);
         }
 
         await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);

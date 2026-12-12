@@ -121,6 +121,30 @@ public sealed class ManagedAesGcmTests
     }
 
     [TestMethod]
+    public void EncryptWithTrailerMatchesContiguousPlaintextAcrossAFullAadBlock()
+    {
+        SkipWithoutInstructions();
+        byte[] key = Random(16);
+        using ManagedAesGcm gcm = ManagedAesGcm.Create(key);
+        byte[] plain = Random(40);
+        byte[] nonce = Random(12);
+        byte[] aad = Random(20);
+        const byte trailer = 0x17;
+        const int padding = 3;
+        byte[] inner = new byte[plain.Length + 1 + padding];
+        plain.CopyTo(inner, 0);
+        inner[plain.Length] = trailer;
+        byte[] split = new byte[inner.Length];
+        byte[] splitTag = new byte[16];
+        gcm.EncryptWithTrailer(nonce, plain, trailer, padding, split, splitTag, aad);
+        byte[] whole = new byte[inner.Length];
+        byte[] wholeTag = new byte[16];
+        gcm.Encrypt(nonce, inner, whole, wholeTag, aad);
+        CollectionAssert.AreEqual(whole, split);
+        CollectionAssert.AreEqual(wholeTag, splitTag);
+    }
+
+    [TestMethod]
     public void TamperedTagClearsThePlaintextAndWrongSizesThrow()
     {
         SkipWithoutInstructions();

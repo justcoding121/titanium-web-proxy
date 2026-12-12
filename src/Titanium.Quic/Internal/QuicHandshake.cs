@@ -2049,6 +2049,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         AdvancePacketNumber(kind, number);
+        if (kind == QuicPacketKind.OneRtt)
+            _stageSeals++;
         return written;
     }
 
@@ -2961,10 +2963,17 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    // How many 1-RTT packets one StageReady seals before it hands the lock back. The rest of the
+    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.
+    private const int MaxSealsPerStage = 16;
+
+    private int _stageSeals;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     [SkipLocalsInit]
     private void StageReady()
     {
+        _stageSeals = 0;
         if (_applicationSend is null || IsClosed)
         {
             return;
@@ -3105,6 +3114,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
+        if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
+        {
+            ReturnUnsent(ready, index, at);
+            return false;
+        }
+
         if (cursor.PacketAt == 0 && !BeginFreshPacket(ready, index, at, ref cursor))
         {
             return false;

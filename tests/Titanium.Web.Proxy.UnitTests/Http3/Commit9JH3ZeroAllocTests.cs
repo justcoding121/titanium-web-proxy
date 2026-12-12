@@ -210,6 +210,96 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public async Task StreamingPostCoalescesBufferedFramesAndALargeFrame()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var seen = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            var all = new System.IO.MemoryStream();
+            try
+            {
+                for (var accept = 0; accept < 3; accept++)
+                {
+                    using var client = await listener.AcceptTcpClientAsync();
+                    await using var stream = client.GetStream();
+                    var one = new System.IO.MemoryStream();
+                    var scratch = new byte[8192];
+                    while (true)
+                    {
+                        var n = await stream.ReadAsync(scratch);
+                        if (n == 0)
+                            break;
+                        one.Write(scratch, 0, n);
+                        all.Write(scratch, 0, n);
+                        if (Encoding.ASCII.GetString(one.GetBuffer(), 0, (int)one.Length).Contains("0\r\n\r\n"))
+                            break;
+                    }
+
+                    await stream.WriteAsync("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
+                }
+
+                seen.TrySetResult(Encoding.ASCII.GetString(all.GetBuffer(), 0, (int)all.Length));
+            }
+            catch (Exception ex)
+            {
+                seen.TrySetException(ex);
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            // A frame bigger than the 4 KiB read buffer grows it to 32 KiB, so the
+            // following frames are parsed together and coalesce instead of flushing per read.
+            var wide = new System.IO.MemoryStream();
+            await WriteHeaders(wide, "POST", port);
+            await wide.WriteAsync(Frame(0x0, Marked(19000, "WIDE")));
+            await wide.WriteAsync(Frame(0x0, Marked(100, "PEND")));
+            await wide.WriteAsync(Frame(0x0, Marked(8192, "LARGE")));
+            await DispatchBytes(connection, wide.ToArray(), atReadEnd: true, cts.Token);
+
+            var first = new System.IO.MemoryStream();
+            await WriteHeaders(first, "POST", port);
+            await first.WriteAsync(Frame(0x0, Marked(19000, "WIDE")));
+            await first.WriteAsync(Frame(0x0, Marked(5000, "OVER")));
+            await first.WriteAsync(Frame(0x0, Marked(4000, "FLOW")));
+            await first.WriteAsync(Frame(0x0, Marked(4192, "EXACT")));
+            await DispatchBytes(connection, first.ToArray(), atReadEnd: true, cts.Token);
+
+            var second = new System.IO.MemoryStream();
+            await WriteHeaders(second, "POST", port);
+            await second.WriteAsync(Frame(0x0, Marked(80, "TRAIL")));
+            await second.WriteAsync(Frame(0x1, new byte[] { 0x00 }));
+            await DispatchBytes(connection, second.ToArray(), atReadEnd: true, cts.Token);
+
+            var body = await seen.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            StringAssert.Contains(body, "OVER");
+            StringAssert.Contains(body, "FLOW");
+            StringAssert.Contains(body, "EXACT");
+            StringAssert.Contains(body, "PEND");
+            StringAssert.Contains(body, "LARGE");
+            StringAssert.Contains(body, "TRAIL");
+            StringAssert.Contains(body, "0\r\n\r\n");
+        }
+        finally
+        {
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static byte[] Marked(int length, string mark)
+    {
+        var payload = new byte[length];
+        Encoding.ASCII.GetBytes(mark).CopyTo(payload, 0);
+        return payload;
+    }
+
+    [TestMethod]
     public async Task StreamingPostTurnsAChunkedOriginReplyIntoAnEmptyBody()
     {
         await AssertOriginReply(

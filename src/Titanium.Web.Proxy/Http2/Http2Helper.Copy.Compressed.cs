@@ -146,11 +146,12 @@ namespace Titanium.Web.Proxy.Http2
         }
 
         /// <summary>
-        /// Origin <c>NO_ERROR</c> / <c>CANCEL</c> / <c>STREAM_CLOSED</c> after response headers or DATA
-        /// have been forwarded is cleanup of the unread upload, not a failure of the client stream.
+        /// Origin <c>NO_ERROR</c> / <c>CANCEL</c> / <c>STREAM_CLOSED</c> is cleanup of an unread upload
+        /// only after response <c>END_STREAM</c> is already queued or the response half is closed.
+        /// A reset that arrives before that terminal frame is forwarded so the client does not hang.
         /// </summary>
-        internal static bool AbsorbOriginResetAfterResponse(Http2StreamState state, bool outboundInFlight) =>
-            outboundInFlight || state.ResponseClosed || state.ResponseHeadersForwarded;
+        internal static bool AbsorbOriginResetAfterResponse(Http2StreamState state, bool endStreamInFlight) =>
+            endStreamInFlight || state.ResponseClosed;
 
         /// <summary>True when this DATA belongs to a stream the client already reset.</summary>
         internal static bool TrailingDataAfterClientReset(Http2ConnectionState state, bool isClient, int streamId) =>

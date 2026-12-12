@@ -105,6 +105,28 @@ internal sealed class Http2DeferredOutboundData
     }
 
     /// <summary>
+    /// True when an <c>END_STREAM</c> DATA frame for <paramref name="streamId"/> is queued
+    /// or has already been handed to the writer.
+    /// </summary>
+    public bool HasEndStreamInFlight(int streamId)
+    {
+        lock (gate)
+        {
+            if (endStreamHandedOff.Contains(streamId))
+                return true;
+            if (!byStream.TryGetValue(streamId, out var q))
+                return false;
+            foreach (var frame in q)
+            {
+                if (frame.EndStream)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     ///     Records inbound bytes whose stream <c>WINDOW_UPDATE</c> must wait until
     ///     <see cref="TryDrain"/> forwards the matching parked payload.
     ///     Prefer <see cref="TryWithholdStreamCredit"/> on production paths so a concurrent drain

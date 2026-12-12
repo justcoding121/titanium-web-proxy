@@ -10,8 +10,10 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
-        Assert.IsTrue(QuicFlow.ApplicationFlightCap >= 8 * 1024 * 1024);
-        Assert.IsTrue(QuicFlow.ReceiveWindowBytes >= 8UL << 20);
+        Assert.AreEqual(512 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
+        Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
         Assert.IsTrue(QuicFlow.ReceiveCreditRefreshAt > QuicFlow.ReceiveWindowHalfBytes);
 
         byte[] encoded = QuicConnectionSession.Parameters(client: false, new byte[8]);
@@ -71,6 +73,32 @@ public sealed class QuicCommit9QTests
         Assert.IsTrue(credit.TryExtendReadWindow(remote, consumed, out ulong streamLimit, out ulong connectionLimit));
         Assert.IsTrue(streamLimit >= (ulong)consumed + QuicFlow.ReceiveWindowBytes - 1);
         Assert.IsTrue(connectionLimit > (ulong)consumed);
+    }
+
+    [TestMethod]
+    public void EightConcurrent64KiBStreamsStayInsideTheSocketBuffer()
+    {
+        Assert.IsTrue(QuicFlow.ApplicationFlightCap <= 4 * 1024 * 1024);
+        Assert.IsTrue((long)QuicFlow.ReceiveWindowBytes <= 4L * 1024 * 1024);
+        var flow = new QuicFlow();
+        flow.SetLocal(Wide(), client: true);
+        flow.SetPeer(Wide());
+        var payload = new byte[64 * 1024];
+        for (var i = 0; i < 8; i++)
+        {
+            Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong id));
+            var rented = ArrayPool<byte>.Shared.Rent(payload.Length);
+            payload.AsSpan().CopyTo(rented);
+            Assert.AreEqual(payload.Length, flow.QueueOwned(id, rented, payload.Length, out bool blocked));
+            Assert.IsFalse(blocked);
+        }
+
+        var ready = flow.TakeReady();
+        Assert.AreEqual(8, ready.Count);
+        var bytes = 0;
+        for (var i = 0; i < ready.Count; i++)
+            bytes += ready[i].Length;
+        Assert.AreEqual(8 * 64 * 1024, bytes);
     }
 
     private static QuicTransportParameters Wide() => new()

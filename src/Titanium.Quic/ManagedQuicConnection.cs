@@ -51,6 +51,8 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
     /// <summary>Test hook. The receive buffer the client socket holds, in bytes.</summary>
     internal int ReceiveBufferBytesForTest => _session.ReceiveBufferBytes;
 
+    internal int SendBufferBytesForTest => _session.SendBufferBytes;
+
     /// <summary>Whether in-order packets are acknowledged every fourth packet. False when a fingerprint profile is set.</summary>
     internal bool AcknowledgesEveryFourthInOrderPacket => _session.AcknowledgesEveryFourthInOrderPacket;
 

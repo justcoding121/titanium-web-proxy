@@ -56,6 +56,8 @@ namespace Titanium.Web.Proxy.Http2
                     pushPromise ? Http2FrameType.PushPromise : Http2FrameType.Headers, endStream,
                     rr.Priority.HasValue, block, settings.MaxFrameSize);
                 connectionState.EnqueueWriteRented(towardServer, writeLock, output, framed.Array!, framed.Count);
+                if (!towardServer && connectionState.Streams.TryGetValue(frameHeader.StreamId, out var responseState))
+                    responseState.NoteResponseHeadersQueued();
 
                 bool cancelBehindHeaders;
                 lock (rr)

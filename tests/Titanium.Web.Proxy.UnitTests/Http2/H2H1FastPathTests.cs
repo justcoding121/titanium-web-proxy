@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
@@ -300,23 +301,43 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
-    public void OpenStream_ReturnDrainsEveryQueuedChunkAndTheChannelStopsAtEight()
+    public void OpenStream_ReturnDrainsEveryQueuedChunkAndNineFramesFit()
     {
         var streamed = H2H1InboundBody.OpenStream();
+        var frame = new byte[8 * 1024];
         for (var i = 0; i < 8; i++)
-            Assert.IsTrue(streamed.TryAppend(new byte[] { (byte)i }, false), "slot " + i);
-        Assert.IsFalse(streamed.TryAppend(new byte[] { 9 }, true));
+            Assert.IsTrue(streamed.TryAppend(frame, false), "frame " + i);
+        Assert.IsTrue(streamed.TryAppend(ReadOnlySpan<byte>.Empty, true));
         streamed.Return();
         Assert.IsFalse(streamed.TryAppend(new byte[] { 1 }, true));
 
+        var cancelled = H2H1InboundBody.OpenStream();
+        Assert.IsTrue(cancelled.TryAppend(frame, false));
+        Assert.IsTrue(cancelled.TryAppend(ReadOnlySpan<byte>.Empty, true));
+        cancelled.Cancel();
+        cancelled.Return();
+        Assert.IsFalse(cancelled.TryAppend(new byte[] { 1 }, true));
+
         var state = new Http2StreamState(3);
         state.EnableResponseDataCompressedRelay();
+        Assert.IsFalse(state.ResponseHeadersForwarded);
+        Assert.IsFalse(Http2Helper.AbsorbOriginResetAfterResponse(state, endStreamInFlight: false));
+        state.NoteResponseHeadersQueued();
         Assert.IsTrue(state.ResponseHeadersForwarded);
-        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: false));
-        state.ResponseHeadersForwarded = false;
+        Assert.IsFalse(Http2Helper.AbsorbOriginResetAfterResponse(state, endStreamInFlight: false));
+        state.ResponseClosed = true;
+        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, endStreamInFlight: false));
         state.ResponseClosed = false;
-        Assert.IsFalse(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: false));
-        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, outboundInFlight: true));
+        Assert.IsTrue(Http2Helper.AbsorbOriginResetAfterResponse(state, endStreamInFlight: true));
+
+        var deferred = new Http2DeferredOutboundData();
+        var rented = ArrayPool<byte>.Shared.Rent(4);
+        Assert.IsTrue(deferred.TryEnqueue(7, rented, 0, 4, endStream: false));
+        Assert.IsFalse(deferred.HasEndStreamInFlight(7));
+        var end = ArrayPool<byte>.Shared.Rent(1);
+        Assert.IsTrue(deferred.TryEnqueue(7, end, 0, 0, endStream: true));
+        Assert.IsTrue(deferred.HasEndStreamInFlight(7));
+        deferred.CancelStream(7);
 
         using var cancel = new CancellationTokenSource();
         var connection = new Http2ConnectionState(1, cancel);
@@ -327,6 +348,24 @@ public class H2H1FastPathTests
         connection.NoteClientReset(0);
         Assert.IsFalse(connection.WasClientReset(0));
         Assert.IsFalse(connection.WasClientReset(-1));
+    }
+
+    [TestMethod]
+    public async Task OpenStream_WritesNineFramesIncludingTheEmptyEndStream()
+    {
+        var streamed = H2H1InboundBody.OpenStream();
+        var frame = new byte[8 * 1024];
+        frame[0] = 0x61;
+        var wire = new MemoryStream();
+        var pumping = streamed.WriteChunksAsync(wire, CancellationToken.None);
+        for (var i = 0; i < 8; i++)
+            Assert.IsTrue(streamed.TryAppend(frame, false));
+        Assert.IsTrue(streamed.TryAppend(ReadOnlySpan<byte>.Empty, true));
+        Assert.AreEqual(8 * 8192, await pumping);
+        var text = Encoding.ASCII.GetString(wire.ToArray());
+        Assert.IsTrue(text.StartsWith("2000\r\na", StringComparison.Ordinal));
+        Assert.IsTrue(text.EndsWith("0\r\n\r\n", StringComparison.Ordinal));
+        streamed.Return();
     }
 
     [TestMethod]
@@ -600,6 +639,21 @@ public class H2H1FastPathTests
         await DrainFast(harness, 1);
         await DrainFast(harness, 3);
         Assert.IsTrue(H2H1SessionlessFastPath.BodilessRunnerCompletions > before);
+        Assert.AreEqual(0, harness.State.BodilessActive);
+    }
+
+    [TestMethod]
+    public async Task StreamingContentLengthResponse_ReturnsTheOriginToThePool()
+    {
+        var body = new string('B', 9000);
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n" + body);
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n" + body);
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        await DrainFast(harness, 1);
+        await DrainFast(harness, 3);
+        Assert.AreEqual(1, origin.Accepted, "a finished keep-alive body must reuse the origin connection");
         Assert.AreEqual(0, harness.State.BodilessActive);
     }
 
@@ -1044,6 +1098,8 @@ public class H2H1FastPathTests
         private Task? _loop;
         public int Port { get; private set; }
 
+        public int Accepted { get; private set; }
+
         public void Enqueue(string response) => _responses.Enqueue(Encoding.ASCII.GetBytes(response));
 
         public bool KeepOpen { get; set; }
@@ -1083,6 +1139,7 @@ public class H2H1FastPathTests
                 try
                 {
                     client = await _listener.AcceptTcpClientAsync(token);
+                    Accepted++;
                 }
                 catch (Exception) when (token.IsCancellationRequested)
                 {

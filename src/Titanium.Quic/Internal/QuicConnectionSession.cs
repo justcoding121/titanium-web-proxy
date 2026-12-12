@@ -141,6 +141,8 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     /// <summary>The receive buffer this connection's socket holds, in bytes, or zero for a session that reads no socket.</summary>
     internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
 
+    internal int SendBufferBytes => _transport.SendBufferBytes;
+
     internal Task Handshake => _handshake.Task;
 
     internal int PathMtu
@@ -3155,7 +3157,10 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         int count = 0;
         int budgetUsed = 0;
         int copyAt = 0;
-        while (true)
+        // Release the connection gate after a short batch so the receive loop can apply ACKs
+        // while the next datagrams are sealed. A full 64 KiB drain held the lock across every AEAD.
+        const int MaxPacketsPerDrain = 16;
+        while (count < MaxPacketsPerDrain)
         {
             DrainStep step = AppendDrain(ref buffer, slices, ref count, ref budgetUsed, ref copyAt, ref flightHeld);
             if (step == DrainStep.More)
@@ -3169,6 +3174,9 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 break;
             }
         }
+
+        if (count >= MaxPacketsPerDrain && _core.HasPendingTransmit())
+            more = true;
 
         // A send in this drain can arm a loss deadline, and the receive loop reads the deadline without the gate.
         PublishNextTimeoutLocked();

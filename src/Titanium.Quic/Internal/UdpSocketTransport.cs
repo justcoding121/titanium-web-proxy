@@ -54,6 +54,9 @@ internal interface IUdpPacketTransport : IDisposable
     /// <summary>The receive buffer the operating system granted, or zero when this transport has no socket.</summary>
     int ReceiveBufferBytes => 0;
 
+    /// <summary>The send buffer the operating system granted, or zero when this transport has no socket.</summary>
+    int SendBufferBytes => 0;
+
     /// <summary>Sends one datagram.</summary>
     ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken cancellationToken);
 
@@ -151,14 +154,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         TryReusePort(_socket);
         if (receiveBufferBytes > 0)
         {
-            try
-            {
-                _socket.ReceiveBufferSize = receiveBufferBytes;
-            }
-            catch (SocketException)
-            {
-                // The default buffer still works. A burst may lose datagrams that the peer then sends again.
-            }
+            TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);
+            TrySetSocketBuffer(() => _socket.SendBufferSize = receiveBufferBytes);
         }
         bool dontFragment = QuicDatagramSocket.TryEnableDontFragment(_socket);
         _socket.Bind(local);
@@ -205,6 +202,21 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     /// <summary>The size of the receive buffer the operating system gave this socket, in bytes.</summary>
     public int ReceiveBufferBytes => _socket.ReceiveBufferSize;
+
+    /// <summary>The size of the send buffer the operating system gave this socket, in bytes.</summary>
+    public int SendBufferBytes => _socket.SendBufferSize;
+
+    private static void TrySetSocketBuffer(Action set)
+    {
+        try
+        {
+            set();
+        }
+        catch (SocketException)
+        {
+            // The host may clamp or refuse the size. The default buffer still works.
+        }
+    }
 
     // Windows send: the socket is non-blocking and a send is a synchronous SendTo on both address families. WouldBlock falls back to SendToAsync.
     private readonly bool _syncSend;

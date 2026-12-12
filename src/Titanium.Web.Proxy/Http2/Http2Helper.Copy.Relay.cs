@@ -34,6 +34,8 @@ namespace Titanium.Web.Proxy.Http2
             else
                 connectionState.EnqueueWriteRented(isClient, writeLock, writeStream,
                     framed.Array!, framed.Count);
+            if (!isClient && connectionState.Streams.TryGetValue(wireStreamId, out var responseState))
+                responseState.NoteResponseHeadersQueued();
         }
 
         /// <summary>
