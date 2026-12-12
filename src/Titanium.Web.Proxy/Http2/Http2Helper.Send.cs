@@ -376,7 +376,7 @@ namespace Titanium.Web.Proxy.Http2
             RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, type, endStream, hasPriority, data,
                 ReadOnlyMemory<byte>.Empty, maxFrameSize);
 
-        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
+        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader? frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
             byte[] frameHeaderBuffer, // NOSONAR S1172 -- retained for call-site IL match.
             int streamId, Http2FrameType type, bool endStream, bool hasPriority,
             ReadOnlyMemory<byte> data, ReadOnlyMemory<byte> append, int maxFrameSize)
@@ -392,15 +392,14 @@ namespace Titanium.Web.Proxy.Http2
             var pos = 0;
             var first = true;
 
-            frameHeader.StreamId = streamId;
+            if (frameHeader != null)
+                frameHeader.StreamId = streamId;
 
             do
             {
                 var chunkLength = Math.Min(maxFrameSize, dataLen - pos);
                 var isLast = pos + chunkLength >= dataLen;
-
-                frameHeader.Type = first ? type : Http2FrameType.Continuation;
-                frameHeader.Length = chunkLength;
+                var frameType = first ? type : Http2FrameType.Continuation;
 
                 var flags = (Http2FrameFlag)0;
                 if (isLast)
@@ -411,8 +410,14 @@ namespace Titanium.Web.Proxy.Http2
                     if (hasPriority) flags |= Http2FrameFlag.Priority;
                 }
 
-                frameHeader.Flags = flags;
-                frameHeader.CopyToBuffer(dest.Slice(destPos));
+                if (frameHeader != null)
+                {
+                    frameHeader.Type = frameType;
+                    frameHeader.Length = chunkLength;
+                    frameHeader.Flags = flags;
+                }
+
+                Http2FrameHeader.Write(dest.Slice(destPos), chunkLength, frameType, flags, streamId);
                 destPos += 9;
                 if (chunkLength > 0)
                 {

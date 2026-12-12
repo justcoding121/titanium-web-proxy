@@ -538,7 +538,7 @@ namespace Titanium.Web.Proxy.Http2
                 // here serializes unrelated streams on the same connection. Dispatch it independently;
                 // DATA/body completion awaits this task before SendBody, preserving HEADERS-before-DATA
                 // ordering for the stream without delaying subsequent HEADERS decode.
-                var dispatchFrameHeader = new Http2FrameHeader { StreamId = hbStreamId };
+                Http2FrameHeader? dispatchFrameHeader = null;
                 byte[]? dispatchFrameHeaderBuffer = null;
                 var previousDispatch = hpack.RequestDispatchChain;
                 // Static-HPACK MITM unchanged-lite: handlers are usually sync CompletedTask and the
@@ -843,7 +843,7 @@ namespace Titanium.Web.Proxy.Http2
                                 // Encode HPACK under the ordered dispatch chain and queue copied wire
                                 // bytes without awaiting origin socket I/O.
                                 QueueSendHeaderTowardServer(connectionState, outputWriteLock,
-                                    remoteSettings, dispatchFrameHeader,
+                                    remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                     dispatchFrameHeaderBuffer ??= new byte[9], request,
                                     endStreamFlag, output, isPromise);
                             }
@@ -964,7 +964,7 @@ namespace Titanium.Web.Proxy.Http2
                                     if (connectionState.Streams.TryGetValue(hbStreamId, out var clearCapture))
                                         clearCapture.CapturedCompressedHeaders = null;
                                     QueueSendHeaderTowardServer(connectionState, outputWriteLock,
-                                        remoteSettings, dispatchFrameHeader,
+                                        remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                         dispatchFrameHeaderBuffer ??= new byte[9], request,
                                         endStreamFlag, output, isPromise);
                                 }
@@ -1084,7 +1084,7 @@ namespace Titanium.Web.Proxy.Http2
                     // (mirrors request DispatchRequestAfterHeadersAsync). Awaiting on the loop serialized
                     // every stream's BeforeResponse under c=64 and was a large Lite÷Reverse tax.
                     // Dynamic HPACK / bridges keep the inline await so encode stays ordered with decode.
-                    var dispatchFrameHeader = new Http2FrameHeader { StreamId = hbStreamId };
+                    Http2FrameHeader? dispatchFrameHeader = null;
                     byte[]? dispatchFrameHeaderBuffer = null;
 
                     // Prefer Task.CompletedTask when BeforeResponse + compressed relay finish inline
@@ -1160,7 +1160,7 @@ namespace Titanium.Web.Proxy.Http2
                             if (connectionState.Streams.TryGetValue(hbStreamId, out var clearResp))
                                 clearResp.CapturedCompressedHeaders = null;
                             QueueSendHeader(connectionState, towardServer: false, outputWriteLock,
-                                remoteSettings, dispatchFrameHeader,
+                                remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                 dispatchFrameHeaderBuffer ??= new byte[9], finalResponse,
                                 endStreamFlag, output, isPromise);
                             FinishMitmStaticResponseLocked(finalResponse);
@@ -1327,7 +1327,7 @@ namespace Titanium.Web.Proxy.Http2
                                 if (connectionState.Streams.TryGetValue(hbStreamId, out var clearResp))
                                     clearResp.CapturedCompressedHeaders = null;
                                 QueueSendHeader(connectionState, towardServer: false, outputWriteLock,
-                                    remoteSettings, dispatchFrameHeader,
+                                    remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                     dispatchFrameHeaderBuffer ??= new byte[9], finalResponse,
                                     endStreamFlag, output, isPromise);
                             }

@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 
 namespace Titanium.Tls;
 
@@ -24,6 +25,8 @@ public sealed class TlsStream : Stream
     private readonly TlsStreamOptions _options;
     private readonly SingleFlightGate _readGate = new();
     private readonly SingleFlightGate _writeGate = new();
+    private int _slowReadClaim;
+    private SlowReadSource? _slowRead;
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
     private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
@@ -390,8 +393,32 @@ public sealed class TlsStream : Stream
             }
         }
 
-        return ReadAsyncSlow(buffer, cancellationToken);
+        return ReadAsyncSlowReusable(buffer, cancellationToken);
     }
+
+    /// <summary>
+    /// One reusable read operation per stream. A second read that overlaps the first keeps the async method.
+    /// </summary>
+    private ValueTask<int> ReadAsyncSlowReusable(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (Interlocked.CompareExchange(ref _slowReadClaim, 1, 0) != 0)
+        {
+            return ReadAsyncSlow(buffer, cancellationToken);
+        }
+
+        try
+        {
+            SlowReadSource source = _slowRead ??= new SlowReadSource(this);
+            return source.Run(buffer, cancellationToken);
+        }
+        catch
+        {
+            ReleaseSlowReadClaim();
+            throw;
+        }
+    }
+
+    private void ReleaseSlowReadClaim() => Interlocked.Exchange(ref _slowReadClaim, 0);
 
     private enum BufferedRead
     {
@@ -2017,5 +2044,324 @@ public sealed class TlsStream : Stream
     {
         ExitWrite();
         _readGate.Exit();
+    }
+
+    /// <summary>
+    /// Drives <see cref="ReadAsyncSlow"/> without a new state-machine box. The async method remains the
+    /// overlap fallback. Continuations are queued so a caller can reuse this source from <see cref="GetResult"/>.
+    /// </summary>
+    private sealed class SlowReadSource : IValueTaskSource<int>
+    {
+        private enum Step : byte
+        {
+            Gate,
+            Ready,
+            Loop,
+            AfterRead,
+            Consume,
+            AfterFlush,
+            Advance,
+            AfterAdvanceFlush,
+            AfterSecondRead,
+            Done,
+        }
+
+        private readonly TlsStream _owner;
+        private readonly Action _resume;
+        private ManualResetValueTaskSourceCore<int> _core;
+        private Memory<byte> _buffer;
+        private CancellationToken _token;
+        private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter _voidAwaiter;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _readAwaiter;
+        private Step _step;
+        private int _produced;
+        private int _consumed;
+        private int _readResult;
+        private bool _entered;
+        private bool _waitRead;
+
+        internal SlowReadSource(TlsStream owner)
+        {
+            _owner = owner;
+            _resume = Resume;
+            _core.RunContinuationsAsynchronously = true;
+        }
+
+        internal ValueTask<int> Run(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            _core.Reset();
+            _buffer = buffer;
+            _token = cancellationToken;
+            _entered = false;
+            _waitRead = false;
+            _produced = 0;
+            _consumed = 0;
+            _step = Step.Gate;
+            short version = _core.Version;
+            try
+            {
+                Pump();
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+            }
+
+            return new ValueTask<int>(this, version);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            _core.OnCompleted(continuation, state, token, flags);
+
+        public int GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                _owner.ReleaseSlowReadClaim();
+            }
+        }
+
+        private void Resume()
+        {
+            try
+            {
+                if (_waitRead)
+                {
+                    try
+                    {
+                        _readResult = _readAwaiter.GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _owner._broken = true;
+                        throw;
+                    }
+                }
+                else
+                {
+                    _voidAwaiter.GetResult();
+                    if (_step == Step.Ready)
+                    {
+                        _entered = true;
+                    }
+                }
+
+                Pump();
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+            }
+        }
+
+        private bool Pause(ValueTask pending, Step next)
+        {
+            if (pending.IsCompletedSuccessfully)
+            {
+                return false;
+            }
+
+            if (pending.IsCompleted)
+            {
+                pending.GetAwaiter().GetResult();
+                return false;
+            }
+
+            _waitRead = false;
+            _step = next;
+            _voidAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _voidAwaiter.UnsafeOnCompleted(_resume);
+            return true;
+        }
+
+        private bool PauseRead(ValueTask<int> pending, Step next)
+        {
+            if (pending.IsCompletedSuccessfully)
+            {
+                _readResult = pending.Result;
+                return false;
+            }
+
+            if (pending.IsCompleted)
+            {
+                try
+                {
+                    _readResult = pending.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                    _owner._broken = true;
+                    throw;
+                }
+
+                return false;
+            }
+
+            _waitRead = true;
+            _step = next;
+            _readAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _readAwaiter.UnsafeOnCompleted(_resume);
+            return true;
+        }
+
+        private void Finish(int result)
+        {
+            Cleanup();
+            _core.SetResult(result);
+        }
+
+        private void Fail(Exception exception)
+        {
+            Cleanup();
+            _core.SetException(exception);
+        }
+
+        private void Cleanup()
+        {
+            if (!_entered)
+            {
+                return;
+            }
+
+            _owner.ReleaseInboundIfDrained();
+            _owner._readGate.Exit();
+            _entered = false;
+        }
+
+        private void Pump()
+        {
+            TlsStream stream = _owner;
+            while (true)
+            {
+                switch (_step)
+                {
+                    case Step.Gate:
+                        ObjectDisposedException.ThrowIf(stream._disposed, stream);
+                        if (Pause(stream._readGate.EnterAsync(_token), Step.Ready))
+                        {
+                            return;
+                        }
+
+                        _entered = true;
+                        _step = Step.Ready;
+                        continue;
+                    case Step.Ready:
+                        ObjectDisposedException.ThrowIf(stream._disposed, stream);
+                        stream.EnsureAuthenticated();
+                        stream.ThrowIfBroken();
+                        _step = Step.Loop;
+                        continue;
+                    case Step.Loop:
+                        if (stream._engine!.PlaintextAvailable != 0 || stream._readClosed || stream._engine.State == TlsEngineState.Closed)
+                        {
+                            _step = Step.Done;
+                            continue;
+                        }
+
+                        if (!stream.NeedsMoreSocketBytes())
+                        {
+                            _step = Step.Consume;
+                            continue;
+                        }
+
+                        stream.CompactInbound();
+                        if (stream._inboundCount == stream._inbound.Length)
+                        {
+                            throw new IOException("The TLS record is larger than the receive buffer.");
+                        }
+
+                        if (PauseRead(stream._inner.ReadAsync(stream._inbound.AsMemory(stream._inboundCount), _token), Step.AfterRead))
+                        {
+                            return;
+                        }
+
+                        _step = Step.AfterRead;
+                        continue;
+                    case Step.AfterRead:
+                        stream.NoteSocketRead(_readResult);
+                        _step = Step.Consume;
+                        continue;
+                    case Step.Consume:
+                        if (!stream.TryConsumeBuffered(_buffer.Span, out int produced, out bool control))
+                        {
+                            _step = Step.Advance;
+                            continue;
+                        }
+
+                        _produced = produced;
+                        if (control && Pause(stream.FlushReadControlAsync(_token), Step.AfterFlush))
+                        {
+                            return;
+                        }
+
+                        _step = Step.AfterFlush;
+                        continue;
+                    case Step.AfterFlush:
+                        if (_produced > 0)
+                        {
+                            Finish(_produced);
+                            return;
+                        }
+
+                        if (stream._engine!.PlaintextAvailable > 0)
+                        {
+                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
+                            return;
+                        }
+
+                        _step = Step.Loop;
+                        continue;
+                    case Step.Advance:
+                        stream._pull.Clear();
+                        stream._engine!.Advance(stream.Unconsumed(), out int consumed, stream._pull);
+                        _consumed = consumed;
+                        stream._inboundUsed += consumed;
+                        if (Pause(stream.FlushReadControlAsync(_token), Step.AfterAdvanceFlush))
+                        {
+                            return;
+                        }
+
+                        _step = Step.AfterAdvanceFlush;
+                        continue;
+                    case Step.AfterAdvanceFlush:
+                        if (_consumed == 0 && stream._engine!.PlaintextAvailable == 0 && !stream._readClosed && stream.NeedsMoreSocketBytes())
+                        {
+                            stream.CompactInbound();
+                            if (stream._inboundCount == stream._inbound.Length)
+                            {
+                                throw new IOException("The TLS record is larger than the receive buffer.");
+                            }
+
+                            if (PauseRead(stream._inner.ReadAsync(stream._inbound.AsMemory(stream._inboundCount), _token), Step.AfterSecondRead))
+                            {
+                                return;
+                            }
+
+                            _step = Step.AfterSecondRead;
+                            continue;
+                        }
+
+                        _step = Step.Loop;
+                        continue;
+                    default:
+                        if (_buffer.Length == 0 || stream._engine!.PlaintextAvailable == 0)
+                        {
+                            Finish(0);
+                        }
+                        else
+                        {
+                            Finish(stream._engine.ReadPlaintext(_buffer.Span));
+                        }
+
+                        return;
+                }
+            }
+        }
     }
 }

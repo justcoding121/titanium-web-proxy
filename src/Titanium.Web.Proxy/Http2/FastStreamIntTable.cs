@@ -4,13 +4,13 @@ using System.Collections.Generic;
 namespace Titanium.Web.Proxy.Http2;
 
 /// <summary>
-///     Pending per-stream integer credit. A fixed 64-slot array serves the usual case (a handful of
-///     streams with unflushed credit). A dictionary is created only when more than 64 streams hold
+///     Pending per-stream integer credit. A fixed 128-slot array serves the usual case (a handful of
+///     streams with unflushed credit). A dictionary is created only when more than 128 streams hold
 ///     credit at the same time, so advancing stream ids (1, 3, 5, …) never grow a bucket array.
 /// </summary>
 internal sealed class FastStreamIntTable
 {
-    internal const int InlineCapacity = 64;
+    internal const int InlineCapacity = 128;
 
     private Slot[]? _slots;
     private int _inlineCount;

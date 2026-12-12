@@ -1465,7 +1465,13 @@ namespace Titanium.Web.Proxy.Http2
                             if (!relayTask.IsCompletedSuccessfully)
                                 connectionState.PendingSynthetics.Track(relayTask);
                             if (pEndStream)
+                            {
                                 endStream = true;
+                                // gRPC trailers are HEADERS+END_STREAM with no following DATA. Drop the
+                                // stream's unflushed receive credit or closed ids accumulate forever.
+                                lock (receiveCreditGate)
+                                    pendingStreamReceiveCredit.Remove(pStreamId);
+                            }
                         }
                         else
                         {
@@ -2584,6 +2590,10 @@ namespace Titanium.Web.Proxy.Http2
                     }
 
                     int errorCode = ReadHttp2ErrorCode(buffer);
+
+                    // The stream is gone. Pending WINDOW_UPDATE credit for it must not stay in the table.
+                    lock (receiveCreditGate)
+                        pendingStreamReceiveCredit.Remove(streamId);
 
                     // Origin NO_ERROR / CANCEL / STREAM_CLOSED after (or while) completing a response is
                     // normal cleanup of an unread request body (early-response / duplex). Forwarding that

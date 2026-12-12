@@ -1408,15 +1408,11 @@ internal static partial class H2H1SessionlessFastPath
         {
             var chunk = Math.Min(maxFrame, block.Length - cursor);
             var last = i == frames - 1;
-            var header = new Http2FrameHeader
-            {
-                Length = chunk,
-                Type = i == 0 ? Http2FrameType.Headers : Http2FrameType.Continuation,
-                Flags = (last ? Http2FrameFlag.EndHeaders : (Http2FrameFlag)0) |
-                        (last && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0),
-                StreamId = streamId,
-            };
-            header.CopyToBuffer(buffer.AsSpan(offset));
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk,
+                i == 0 ? Http2FrameType.Headers : Http2FrameType.Continuation,
+                (last ? Http2FrameFlag.EndHeaders : (Http2FrameFlag)0) |
+                (last && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0),
+                streamId);
             offset += 9;
             if (chunk > 0)
             {
@@ -1442,14 +1438,8 @@ internal static partial class H2H1SessionlessFastPath
         {
             var chunk = Math.Min(maxFrame, body.Length - cursor);
             var last = i == frames - 1;
-            var header = new Http2FrameHeader
-            {
-                Length = chunk,
-                Type = Http2FrameType.Data,
-                Flags = last && endStream ? Http2FrameFlag.EndStream : 0,
-                StreamId = streamId,
-            };
-            header.CopyToBuffer(buffer.AsSpan(offset));
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk, Http2FrameType.Data,
+                last && endStream ? Http2FrameFlag.EndStream : 0, streamId);
             offset += 9;
             body.Slice(cursor, chunk).CopyTo(buffer.AsSpan(offset));
             offset += chunk;

@@ -23,12 +23,7 @@ internal static class Http2UnchangedHeaderFrame
 
     internal static void Stamp(byte[] destination, int payloadLength, Http2FrameFlag flags, int streamId)
     {
-        new Http2FrameHeader
-        {
-            Length = payloadLength,
-            Type = Http2FrameType.Headers,
-            Flags = flags & (Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream),
-            StreamId = streamId
-        }.CopyToBuffer(destination);
+        Http2FrameHeader.Write(destination, payloadLength, Http2FrameType.Headers,
+            flags & (Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), streamId);
     }
 }

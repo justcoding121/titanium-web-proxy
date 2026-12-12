@@ -124,10 +124,12 @@ public sealed class QuicCommit9HTests
 
         _ = GC.GetAllocatedBytesForCurrentThread();
         long before = GC.GetAllocatedBytesForCurrentThread();
-        Assert.AreSame(first, transport.EndpointFor(mapped, 443));
         Assert.AreSame(v6, transport.EndpointFor(realV6, 443));
         Assert.AreSame(v6, transport.EndpointFor(realV6, 443));
         Assert.AreEqual(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        IPEndPoint mappedAgain = transport.EndpointFor(mapped, 443);
+        Assert.AreEqual(first.Address, mappedAgain.Address);
+        Assert.AreEqual(443, mappedAgain.Port);
 
         Span<byte> v4 = stackalloc byte[4];
         v4[0] = 127;

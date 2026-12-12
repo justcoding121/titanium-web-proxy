@@ -103,22 +103,22 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // Set before the socket is disposed so a send that races the close can see it without catching NullReferenceException.
     private int _closed;
 
-    private const int RemoteCacheSize = 8;
+    private const int PeerCacheSlots = 256;
 
     private readonly Stack<SocketAddress> _addresses = new();
 
     // The destination address of the send in progress. Only the holder of _send touches it.
     private SocketAddress? _sendAddress;
 
-    private readonly IPEndPoint?[] _remotes = new IPEndPoint?[RemoteCacheSize];
+    // Direct-mapped peers. A connection hears from many client ports at once; one remembered endpoint
+    // misses all but the last. Each slot keeps the 16 address bytes, the length, the port, and the endpoint.
+    private readonly byte[] _peerBytes = new byte[PeerCacheSlots * 16];
 
-    private int _remoteNext;
+    private readonly int[] _peerLength = new int[PeerCacheSlots];
 
-    // The peer a connection just heard from. The next datagram is almost always the same source, so that one is compared without the cache lock.
-    // IPv4-mapped peers stay IPv6: a dual-stack socket delivers them as 16-byte addresses, and an IPv4 endpoint makes the next send fail on Linux.
-    private IPEndPoint? _lastV4;
+    private readonly int[] _peerPort = new int[PeerCacheSlots];
 
-    private IPEndPoint? _lastV6;
+    private readonly IPEndPoint?[] _peers = new IPEndPoint?[PeerCacheSlots];
 
     private readonly System.Threading.Lock _gate = new();
 
@@ -1644,101 +1644,57 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             : EndpointFor(raw.Slice(8, 16), port);
     }
 
-    // A connection receives from one peer, so the source of one datagram is nearly always the source of the last. The endpoints of recent
-    // sources are kept and reused instead of building an IPAddress and an IPEndPoint for every datagram. A cached endpoint is compared by its
-    // current address and port, so one that a caller changed no longer matches. The cache is small and replaced round-robin, so a flood
-    // of spoofed sources costs the allocations it cost before and holds no more than RemoteCacheSize endpoints.
+    // Many peers at once (a burst of client ports) used to miss a one-slot cache and allocate an
+    // IPAddress plus an IPEndPoint per datagram. The slot mixes the port with the last address byte.
+    // A hit compares the stored bytes and returns the same endpoint. A miss publishes length last so a
+    // concurrent reader cannot observe a half-written address as a hit.
     internal IPEndPoint EndpointFor(ReadOnlySpan<byte> address, int port)
     {
-        if (address.Length == 4)
+        if (address.Length is not (4 or 16))
         {
-            IPEndPoint? last = Volatile.Read(ref _lastV4);
-            if (last is not null && SameV4(last, address, port))
-            {
-                return last;
-            }
-        }
-        else if (address.Length == 16)
-        {
-            IPEndPoint? last = Volatile.Read(ref _lastV6);
-            if (last is not null && SameV6(last, address, port))
-            {
-                return last;
-            }
+            return new IPEndPoint(new IPAddress(address), port);
         }
 
-        Span<byte> known = stackalloc byte[16];
-        lock (_gate)
+        // (port xor (lastByte << 8)) puts the address byte above an 8-bit mask, so the byte is
+        // folded back into the low bits. Otherwise every peer on the same port residue shares a slot.
+        int lastByte = address[^1];
+        int slot = (port ^ (lastByte << 8) ^ lastByte) & (PeerCacheSlots - 1);
+        IPEndPoint? cached = _peers[slot];
+        if (cached is not null
+            && _peerLength[slot] == address.Length
+            && _peerPort[slot] == port
+            && _peerBytes.AsSpan(slot * 16, address.Length).SequenceEqual(address)
+            && _peerLength[slot] == address.Length
+            && _peerPort[slot] == port)
         {
-            IPEndPoint?[] cache = _remotes;
-            for (int i = 0; i < cache.Length; i++)
-            {
-                IPEndPoint? candidate = cache[i];
-                if (candidate is not null
-                    && candidate.Port == port
-                    && candidate.Address.TryWriteBytes(known, out int written)
-                    && written == address.Length
-                    && known.Slice(0, written).SequenceEqual(address))
-                {
-                    if (address.Length == 4)
-                    {
-                        Volatile.Write(ref _lastV4, candidate);
-                    }
-                    else if (address.Length == 16)
-                    {
-                        Volatile.Write(ref _lastV6, candidate);
-                    }
-
-                    return candidate;
-                }
-            }
+            return cached;
         }
 
         var created = new IPEndPoint(new IPAddress(address), port);
-        if (address.Length == 4)
-        {
-            Volatile.Write(ref _lastV4, created);
-        }
-        else if (address.Length == 16)
-        {
-            Volatile.Write(ref _lastV6, created);
-        }
-
         lock (_gate)
         {
-            _remotes[_remoteNext] = created;
-            _remoteNext = (_remoteNext + 1) % _remotes.Length;
+            cached = _peers[slot];
+            if (cached is not null
+                && _peerLength[slot] == address.Length
+                && _peerPort[slot] == port
+                && _peerBytes.AsSpan(slot * 16, address.Length).SequenceEqual(address))
+            {
+                return cached;
+            }
+
+            _peerLength[slot] = 0;
+            address.CopyTo(_peerBytes.AsSpan(slot * 16));
+            if (address.Length < 16)
+            {
+                _peerBytes.AsSpan((slot * 16) + address.Length, 16 - address.Length).Clear();
+            }
+
+            _peerPort[slot] = port;
+            _peers[slot] = created;
+            _peerLength[slot] = address.Length;
         }
 
         return created;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool SameV4(IPEndPoint endpoint, ReadOnlySpan<byte> address, int port)
-    {
-        if (endpoint.Port != port)
-        {
-            return false;
-        }
-
-        Span<byte> known = stackalloc byte[4];
-        return endpoint.Address.TryWriteBytes(known, out int written)
-            && written == 4
-            && known.SequenceEqual(address);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool SameV6(IPEndPoint endpoint, ReadOnlySpan<byte> address, int port)
-    {
-        if (endpoint.Port != port || endpoint.AddressFamily != AddressFamily.InterNetworkV6)
-        {
-            return false;
-        }
-
-        Span<byte> known = stackalloc byte[16];
-        return endpoint.Address.TryWriteBytes(known, out int written)
-            && written == 16
-            && known.SequenceEqual(address);
     }
 
     // One idle receive operation, kept for the next receive. A transport has one reader, so one is nearly always enough; a second reader at the
