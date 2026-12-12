@@ -208,7 +208,7 @@ public sealed class LinuxIoUringParkedReadTests
         Assert.IsTrue(added);
         long raw = socket.Handle.ToInt64();
         Assert.IsTrue(raw > 0 && raw <= int.MaxValue);
-        var registration = new LinuxIoUringEngine.Registration(shard, 0, (int)raw, handle, 4);
+        var registration = new LinuxIoUringEngine.Registration(shard, 0, 1, (int)raw, handle, 4);
         try
         {
             using var cancel = new CancellationTokenSource();
@@ -320,6 +320,6 @@ public sealed class LinuxIoUringParkedReadTests
         SafeSocketHandle handle = socket.SafeHandle;
         handle.DangerousAddRef(ref added);
         long raw = socket.Handle.ToInt64();
-        return new LinuxIoUringEngine.Registration(shard, 0, (int)raw, handle, 4);
+        return new LinuxIoUringEngine.Registration(shard, 0, 1, (int)raw, handle, 4);
     }
 }
