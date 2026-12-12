@@ -46,6 +46,9 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
     private bool _closeAfter;
     private bool _clientClose;
     private bool _collectingInterim;
+    private int _interimCode;
+    private List<(string Name, string Value)>? _interimHeaders;
+    private List<(int Code, List<(string Name, string Value)> Headers)>? _interims;
     private List<(string Name, string Value)>? _headers;
     private List<(string Name, string Value)>? _trailers;
     private byte[]? _fallbackBody;
@@ -107,6 +110,9 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
         _closeAfter = false;
         _clientClose = clientClose;
         _collectingInterim = false;
+        _interimCode = 0;
+        _interimHeaders = null;
+        _interims = null;
         _headers = null;
         _trailers = null;
         _fallbackLength = 0;
@@ -134,6 +140,8 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
 
         _headers = null;
         _trailers = null;
+        _interimHeaders = null;
+        _interims = null;
         _error = null;
         lock (Gate)
         {
@@ -150,6 +158,31 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
         var wire = _wire;
         _wire = null;
         return wire;
+    }
+
+    internal List<(int Code, HeaderCollection Headers)>? CopyInterims()
+    {
+        if (_interims == null || _interims.Count == 0)
+            return null;
+        var copy = new List<(int Code, HeaderCollection Headers)>(_interims.Count);
+        for (var i = 0; i < _interims.Count; i++)
+        {
+            var headers = new HeaderCollection();
+            var fields = _interims[i].Headers;
+            for (var h = 0; h < fields.Count; h++)
+                headers.AddHeader(fields[h].Name, fields[h].Value);
+            copy.Add((_interims[i].Code, headers));
+        }
+
+        return copy;
+    }
+
+    private void CommitInterim()
+    {
+        _interims ??= new List<(int, List<(string, string)>)>();
+        _interims.Add((_interimCode, _interimHeaders ?? new List<(string, string)>()));
+        _interimHeaders = null;
+        _collectingInterim = false;
     }
 
     internal Http2OriginExchange BuildExchange()
@@ -194,12 +227,18 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
                 code = 502;
             if (code is >= 100 and < 200)
             {
+                if (_collectingInterim)
+                    CommitInterim();
                 _sawInterim = true;
                 _collectingInterim = true;
+                _interimCode = code;
+                _interimHeaders = new List<(string, string)>();
                 BecomeFallback();
                 return;
             }
 
+            if (_collectingInterim)
+                CommitInterim();
             _collectingInterim = false;
             _status = code;
             if (_headersFinished)
@@ -215,7 +254,11 @@ internal sealed class DirectH1PendingStream : IHeaderListener, IValueTaskSource<
         }
 
         if (_collectingInterim)
+        {
+            _interimHeaders ??= new List<(string, string)>();
+            _interimHeaders.Add((Encoding.ASCII.GetString(name.Span), Encoding.Latin1.GetString(value.Span)));
             return;
+        }
 
         if (_headersFinished)
         {

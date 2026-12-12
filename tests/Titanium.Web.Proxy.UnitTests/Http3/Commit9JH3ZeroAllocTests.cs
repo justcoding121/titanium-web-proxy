@@ -1170,6 +1170,16 @@ public sealed class Commit9JH3ZeroAllocTests
 
         public IPEndPoint RemoteEndPoint { get; } = new(IPAddress.Loopback, 9);
 
+        public bool SupportsDatagrams => false;
+
+        public long PeerMaxDatagramFrameSize => 0;
+
+        public ValueTask SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 

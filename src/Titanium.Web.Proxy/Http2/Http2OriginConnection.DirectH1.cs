@@ -1,11 +1,13 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Exceptions;
+using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Streams;
 
@@ -17,6 +19,7 @@ internal readonly struct DirectH1Send
     internal byte[]? Wire { get; init; }
     internal int WireLength { get; init; }
     internal Http2OriginExchange? Exchange { get; init; }
+    internal List<(int Code, HeaderCollection Headers)>? Interims { get; init; }
     internal int Status { get; init; }
     internal bool CloseAfter { get; init; }
 }
@@ -77,6 +80,7 @@ internal sealed partial class Http2OriginConnection
                     Http2Helper.EnqueueDataFrames(Writer, streamId, message.Slice(head.HeadLength, bodyLength),
                         endStream: true, SafeMaxFrameSize);
                     headersEnd = true;
+                    Interlocked.Increment(ref CoalescedBodySends);
                 }
                 else if (bodyLength > 0)
                 {
@@ -97,6 +101,7 @@ internal sealed partial class Http2OriginConnection
 
             await pending.WaitAsync().ConfigureAwait(false);
             Interlocked.Increment(ref DirectH1Sends);
+            var interims = pending.CopyInterims();
             if (pending.UseWire)
             {
                 var wire = pending.DetachWire(out var length);
@@ -105,6 +110,7 @@ internal sealed partial class Http2OriginConnection
                     UsedWire = true,
                     Wire = wire,
                     WireLength = length,
+                    Interims = interims,
                     Status = pending.Status,
                     CloseAfter = pending.CloseAfter || head.CloseAfter,
                 };
@@ -115,6 +121,7 @@ internal sealed partial class Http2OriginConnection
             {
                 UsedWire = false,
                 Exchange = exchange,
+                Interims = interims,
                 Status = exchange.Response.StatusCode,
                 CloseAfter = pending.CloseAfter || head.CloseAfter,
             };

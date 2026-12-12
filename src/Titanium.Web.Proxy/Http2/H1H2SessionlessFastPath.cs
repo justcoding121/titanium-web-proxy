@@ -574,7 +574,7 @@ internal static class H1H2SessionlessFastPath
 
         if (direct.Exchange == null)
             throw new IOException("The origin HTTP/2 response was empty.");
-        await WriteClientAsync(client, head, direct.Exchange, default, null, cancellationToken).ConfigureAwait(false);
+        await WriteClientAsync(client, head, direct.Exchange, default, direct.Interims, cancellationToken).ConfigureAwait(false);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
