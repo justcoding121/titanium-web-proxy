@@ -811,6 +811,12 @@ public class H1FlatWireRelayTests
         Assert.AreEqual(200, large.Status);
         Assert.AreEqual(70 * 1024, large.Body.Length);
 
+        var chunkBig = await RoundTrip(proxy.Port, "GET /chunkbig HTTP/1.1\r\nHost: h\r\n\r\n");
+        Assert.AreEqual(200, chunkBig.Status);
+        Assert.AreEqual(10000, chunkBig.Body.Length);
+        Assert.AreEqual((byte)'B', chunkBig.Body[0]);
+        Assert.AreEqual((byte)'B', chunkBig.Body[^1]);
+
         var eof = await RoundTrip(proxy.Port, "GET /eof HTTP/1.0\r\nHost: h\r\n\r\n");
         Assert.AreEqual(200, eof.Status);
         Assert.AreEqual("until-close", Encoding.ASCII.GetString(eof.Body));
@@ -2359,6 +2365,20 @@ public class H1FlatWireRelayTests
                         var head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n");
                         await stream.WriteAsync(head);
                         await stream.WriteAsync(body);
+                    }
+                    else if (path == "/chunkbig")
+                    {
+                        var payload = new byte[10000];
+                        payload.AsSpan().Fill((byte)'B');
+                        var framed = new byte[6 + payload.Length + 7];
+                        Encoding.ASCII.GetBytes("2710\r\n").CopyTo(framed, 0);
+                        payload.CopyTo(framed, 6);
+                        Encoding.ASCII.GetBytes("\r\n0\r\n\r\n").CopyTo(framed, 6 + payload.Length);
+                        var head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"u8.ToArray();
+                        var both = new byte[head.Length + framed.Length];
+                        head.CopyTo(both, 0);
+                        framed.CopyTo(both, head.Length);
+                        await stream.WriteAsync(both);
                     }
                     else if (path == "/eof")
                     {

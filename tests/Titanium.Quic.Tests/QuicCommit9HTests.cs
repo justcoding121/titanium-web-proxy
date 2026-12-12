@@ -1,5 +1,6 @@
 #pragma warning disable CA1416
 using System;
+using System.Buffers;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
@@ -224,6 +225,37 @@ public sealed class QuicCommit9HTests
         var stream = live.RentStream(0, QuicStreamType.Bidirectional);
         stream.WriteAsync(new byte[] { 1, 2, 3, 4 }, completeWrites: false).AsTask().GetAwaiter().GetResult();
         gate.TrySetResult(4);
+        live.Dispose();
+    }
+
+    [TestMethod]
+    public void ALargeSendCopiesOutsideTheGateAndAClosedSendReturnsTheBuffer()
+    {
+        using X509Certificate2 certificate = Certificate();
+        var clientCore = new QuicConnectionCore();
+        using var serverCore = new QuicConnectionCore();
+        Connect(clientCore, serverCore, certificate);
+        byte[] fin = ArrayPool<byte>.Shared.Rent(4);
+        Assert.AreEqual(0, clientCore.SendStreamOwned(4, fin, 0, completeWrites: true));
+
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        var sink = new CountingTransport();
+        var live = new QuicConnectionSession(clientCore, sink, sink.LocalEndpoint, remote, ownsTransport: false);
+        var payload = new byte[5000];
+        payload[0] = 9;
+        payload[^1] = 8;
+        live.Send(0, payload);
+        live.Send(0, new byte[] { 1, 2, 3 }, completeWrites: false);
+        live.Send(0, payload, completeWrites: false);
+        var outbound = live.RentStream(0, QuicStreamType.Bidirectional);
+        Assert.IsTrue(outbound.StreamCreditTight((long)(QuicFlow.ReceiveWindowBytes / 2)));
+        live.Close(0);
+        Assert.ThrowsException<QuicException>(() => live.Send(0, payload));
+        Assert.ThrowsException<QuicException>(() => live.Send(0, payload, completeWrites: true));
+        bool completed = false;
+        ulong written = 0;
+        Assert.ThrowsException<QuicException>(() =>
+            live.SendAndScheduleFlush(0, payload, completeWrites: false, ref completed, ref written));
         live.Dispose();
     }
 

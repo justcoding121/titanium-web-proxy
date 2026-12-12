@@ -1844,15 +1844,8 @@ internal static partial class H1FlatWireRelay
             {
                 while (!Done && _remain > 0)
                 {
-                    if (source.UnreadCount > 0)
-                    {
-                        var take = (int)Math.Min(_remain, source.UnreadCount);
-                        await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
-                        source.ConsumeUnread(take);
-                        _remain -= take;
-                        continue;
-                    }
-
+                    // The duplex start already consumed every byte that was buffered with the headers,
+                    // so the remainder is read straight from the transport.
                     var want = (int)Math.Min(_remain, batch.Length);
                     var n = await ReadTransportIntoAsync(source, batch.AsMemory(0, want), cancellationToken).ConfigureAwait(false);
                     if (n <= 0)

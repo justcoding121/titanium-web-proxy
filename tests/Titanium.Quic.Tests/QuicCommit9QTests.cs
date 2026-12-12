@@ -47,6 +47,13 @@ public sealed class QuicCommit9QTests
         Assert.AreEqual(0, flow.QueueOwned(id, rejected, 0, out bool missing));
         Assert.IsTrue(missing);
 
+        Assert.AreEqual(0, flow.QueueOwned(id, null!, 4, out bool nullBlocked));
+        Assert.IsTrue(nullBlocked);
+        flow.NoteLocalSendClosed(id);
+        byte[] closedSend = ArrayPool<byte>.Shared.Rent(8);
+        Assert.AreEqual(0, flow.QueueOwned(id, closedSend, 4, out bool closedBlocked));
+        Assert.IsFalse(closedBlocked);
+
         var quiet = new QuicFlow();
         quiet.SetLocal(Wide(), client: false);
         quiet.SetPeer(Wide());
