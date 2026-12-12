@@ -177,11 +177,14 @@ internal sealed class QuicLossRecovery
         internal readonly int PayloadLength;
         internal readonly bool Pooled;
 
-        internal SentTail(bool pmtu, int payloadLength, bool pooled)
+        internal readonly bool Unreliable;
+
+        internal SentTail(bool pmtu, int payloadLength, bool pooled, bool unreliable = false)
         {
             Pmtu = pmtu;
             PayloadLength = payloadLength;
             Pooled = pooled;
+            Unreliable = unreliable;
         }
 
         internal static SentTail Plain => new(false, -1, false);
@@ -196,6 +199,7 @@ internal sealed class QuicLossRecovery
         bool pmtu = tail.Pmtu;
         int payloadLength = tail.PayloadLength;
         bool pooled = tail.Pooled;
+        bool unreliable = tail.Unreliable;
         int space = Space(kind);
         _sent[space].Add(number);
         int length = payloadLength < 0 ? payload.Length : payloadLength;
@@ -215,6 +219,7 @@ internal sealed class QuicLossRecovery
             PayloadLength = length,
             Pooled = pooled,
             Pmtu = pmtu,
+            Unreliable = unreliable,
         });
         if (!pmtu)
         {
@@ -345,9 +350,12 @@ internal sealed class QuicLossRecovery
         QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, pooled: true);
     }
 
+    internal bool DatagramProbePending { get; set; }
+
     internal void OnTimeout(DateTimeOffset now)
     {
         Pending.Clear();
+        DatagramProbePending = false;
         if (HandshakeConfirmed)
         {
             // The peer has dropped Initial and Handshake keys, so another copy only fills the window.
@@ -376,7 +384,15 @@ internal sealed class QuicLossRecovery
                 continue;
             }
 
-            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            if (packet.Unreliable)
+            {
+                DatagramProbePending = true;
+            }
+            else
+            {
+                Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            }
+
             AddFinalFrame(probe);
             _lastAckEliciting[probe] = now;
         }
@@ -509,7 +525,15 @@ internal sealed class QuicLossRecovery
             }
 
             congestion.Add(packet);
-            Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            if (packet.Unreliable)
+            {
+                // RFC 9221 section 5: the loss still counts, and the DATAGRAM frame is not sent again.
+                QuicPayloadCopies.Release(packet.Payload, packet.PayloadLength, packet.Pooled);
+            }
+            else
+            {
+                Pending.Add(new QuicRetransmit { Kind = packet.Kind, Payload = packet.Payload, Length = packet.PayloadLength });
+            }
         }
 
         if (bytes > 0)
@@ -751,7 +775,7 @@ internal sealed class QuicLossRecovery
         ulong? oldest = Oldest(space)?.Number;
         foreach (Flight packet in _flight[space])
         {
-            if (packet.Pmtu || packet.Number == oldest || !IsFinalStream(packet.Payload, packet.PayloadLength))
+            if (packet.Pmtu || packet.Unreliable || packet.Number == oldest || !IsFinalStream(packet.Payload, packet.PayloadLength))
             {
                 continue;
             }
@@ -975,5 +999,7 @@ internal sealed class QuicLossRecovery
         internal bool Pooled;
 
         internal bool Pmtu;
+
+        internal bool Unreliable;
     }
 }

@@ -127,6 +127,23 @@ public class RunCommandListenerCoverageTests
         })!;
         Assert.IsTrue(bare.Options.RequireAuth);
 
+        var explicitQuic = (ExplicitQuicProxyEndPoint)Invoke("AddListener", proxy, new ListenerConfig
+        {
+            Host = "127.0.0.1",
+            Port = 0,
+            Type = "explicit-quic",
+            DecryptSsl = true,
+            MaxInboundBidirectionalStreams = 12,
+            MaxInboundUnidirectionalStreams = 4,
+            HandshakeTimeoutSeconds = 4,
+            IdleTimeoutSeconds = 15,
+        })!;
+        Assert.IsTrue(explicitQuic.EnableHttp3);
+        Assert.AreEqual(12, explicitQuic.MaxInboundBidirectionalStreams);
+        Assert.AreEqual(4, explicitQuic.MaxInboundUnidirectionalStreams);
+        Assert.AreEqual(TimeSpan.FromSeconds(4), explicitQuic.HandshakeTimeout);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), explicitQuic.IdleTimeout);
+
         var wtPasswordEnv = "TWP_WT_TEST_PASSWORD_" + Guid.NewGuid().ToString("N");
         Environment.SetEnvironmentVariable(wtPasswordEnv, "secret");
         try

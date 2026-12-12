@@ -118,7 +118,7 @@ public class Socks5UdpAssociateTests
     {
         using var echo = new UdpEcho();
         using var plain = new UdpEcho();
-        var proxy = BuildProxy(managedQuic: true);
+        var proxy = BuildProxy(managedQuic: true, decryptSsl: true);
         try
         {
             var socksPort = proxy.ProxyEndPoints[0].Port;
@@ -177,7 +177,7 @@ public class Socks5UdpAssociateTests
         }
     }
 
-    private static ProxyServer BuildProxy(bool blockLoopback = false, bool managedQuic = false)
+    private static ProxyServer BuildProxy(bool blockLoopback = false, bool managedQuic = false, bool decryptSsl = false)
     {
         var proxy = new ProxyServer(false, false, false)
         {
@@ -185,9 +185,10 @@ public class Socks5UdpAssociateTests
             UseManagedQuicStack = managedQuic,
             AllowManagedStackUnderFips = managedQuic,
         };
+        proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
         proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
         proxy.CertificateManager.SaveFakeCertificates = false;
-        proxy.AddEndPoint(new SocksProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false));
+        proxy.AddEndPoint(new SocksProxyEndPoint(IPAddress.Loopback, 0, decryptSsl));
         proxy.Start();
         return proxy;
     }

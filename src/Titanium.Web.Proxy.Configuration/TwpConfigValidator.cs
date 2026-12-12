@@ -28,7 +28,7 @@ public static class TwpConfigValidator
 
     private static readonly HashSet<string> KnownListenerTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "explicit", "transparent", "socks", "quic", "masque", "udp", "webtransport",
+        "explicit", "explicit-quic", "transparent", "transparent-quic", "socks", "quic", "masque", "udp", "webtransport",
     };
 
     private static readonly HashSet<string> KnownProxyTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -2312,7 +2312,7 @@ public static class TwpConfigValidator
 
         if (!string.IsNullOrWhiteSpace(listener.Type) && !KnownListenerTypes.Contains(listener.Type))
         {
-            errors.Add($"Listener type '{listener.Type}' is unknown (explicit, transparent, socks, quic, masque, udp, webtransport).");
+            errors.Add($"Listener type '{listener.Type}' is unknown (explicit, explicit-quic, transparent, transparent-quic, socks, quic, masque, udp, webtransport).");
         }
 
         if (listener.MaxCachedConnections is <= 0)
@@ -3559,10 +3559,12 @@ public static class TwpConfigValidator
                     $"Listener port {listener.Port}: acceptProxyProtocol is set with no trustedProxyProtocolSources. Any peer may send a preamble.");
             }
 
-            if (listener.AltSvc is not null && listener.EnableHttp3 == false)
+            if (listener.AltSvc is { Enabled: not false }
+                && listener.EnableHttp3 != true
+                && listener.AltSvc.Port is not (>= 1 and <= 65535))
             {
                 warnings.Add(
-                    $"Listener port {listener.Port}: altSvc is set but HTTP/3 is off, so the header is not injected.");
+                    $"Listener port {listener.Port}: altSvc is enabled without enableHttp3 or altSvc.port. Startup rejects that listener.");
             }
 
             if (string.Equals(listener.Type, "masque", StringComparison.OrdinalIgnoreCase)

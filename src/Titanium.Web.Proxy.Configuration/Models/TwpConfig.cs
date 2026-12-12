@@ -82,8 +82,10 @@ public sealed class ListenerConfig
     public bool DecryptSsl { get; set; }
 
     /// <summary>
-    ///     Endpoint kind: <c>explicit</c> (default when no forwardHost), <c>transparent</c>,
-    ///     <c>socks</c>, <c>quic</c>, <c>masque</c>, <c>udp</c>, or <c>webtransport</c>. When null, classic ForwardHost rules choose transparent vs explicit.
+    ///     Endpoint kind: <c>explicit</c> (default when no forwardHost), <c>explicit-quic</c>,
+    ///     <c>transparent</c>, <c>transparent-quic</c>, <c>socks</c>, <c>quic</c> (same as
+    ///     <c>transparent-quic</c>), <c>masque</c>, <c>udp</c>, or <c>webtransport</c>. When null,
+    ///     classic ForwardHost rules choose transparent vs explicit.
     /// </summary>
     public string? Type { get; set; }
 
@@ -246,6 +248,12 @@ public sealed class AltSvcConfig
 
     /// <summary>Advertised UDP port when it differs from the bound port.</summary>
     public int? Port { get; set; }
+
+    /// <summary>
+    ///     Authority host placed in the Alt-Svc value (<c>h3="host:port"</c>).
+    ///     Null keeps the same-host form (<c>h3=":port"</c>).
+    /// </summary>
+    public string? Host { get; set; }
 }
 
 /// <summary>One MASQUE basic-auth user. The password is read from the named environment variable, never from the file.</summary>

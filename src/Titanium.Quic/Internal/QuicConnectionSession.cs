@@ -119,6 +119,13 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         LocalEndPoint = local;
         RemoteEndPoint = remote;
         _ownsTransport = ownsTransport;
+        if (IPAddress.IsLoopback(local.Address) || IPAddress.IsLoopback(remote.Address))
+        {
+            // The unprobed QUIC path stays at 1200 bytes. Loopback can carry an inner QUIC packet
+            // (at least 1200, often ~1472) inside one DATAGRAM frame, which needs room for the outer header.
+            const int loopbackDatagramPacket = 2048;
+            _core.UseDatagramPacketBudget(Math.Min(transport.MaximumDatagramSize, loopbackDatagramPacket));
+        }
     }
 
     internal IPEndPoint LocalEndPoint { get; }
@@ -1217,6 +1224,94 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         lock (_gate)
         {
             _core.SendKeepAlive();
+        }
+    }
+
+    internal long PeerMaxDatagramFrameSize
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (long)_core.PeerMaxDatagramFrameSize;
+            }
+        }
+    }
+
+    internal long LocalMaxDatagramFrameSize
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (long)_core.LocalMaxDatagramFrameSize;
+            }
+        }
+    }
+
+    internal void SetLocalMaxDatagramFrameSize(ulong size)
+    {
+        lock (_gate)
+        {
+            _core.SetLocalMaxDatagramFrameSize(size);
+        }
+    }
+
+    internal void SendDatagram(ReadOnlySpan<byte> payload)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            switch (_core.TrySendDatagram(payload))
+            {
+                case DatagramSendStatus.Sent:
+                    return;
+                case DatagramSendStatus.NotNegotiated:
+                    throw new InvalidOperationException("The peer did not enable QUIC datagrams.");
+                case DatagramSendStatus.TooLarge:
+                    throw new ArgumentOutOfRangeException(nameof(payload), "The datagram does not fit the peer's max_datagram_frame_size or the path MTU.");
+                default:
+                    throw new QuicException(QuicError.InternalError, null, "QUIC datagrams require a completed handshake.");
+            }
+        }
+    }
+
+    internal async ValueTask<ReadOnlyMemory<byte>> ReceiveDatagramAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                if (_core.TryReceiveDatagram(out byte[] ready))
+                {
+                    return ready;
+                }
+
+                if (_core.IsClosed)
+                {
+                    throw PeerClosed();
+                }
+
+                wait = _core.ArmDatagramWait();
+            }
+
+            try
+            {
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_gate)
+                {
+                    _core.DisarmDatagramWait(wait);
+                }
+
+                throw;
+            }
         }
     }
 
@@ -3381,7 +3476,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         internal TaskCompletionSource<ulong> Waiter { get; } = waiter;
     }
 
-    internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0)
+    internal static byte[] Parameters(bool client, byte[] localId, ulong maxStreamsBidi = 16, ulong maxStreamsUni = 16, ulong idleTimeoutMs = 0, ulong maxDatagramFrameSize = 0)
     {
         var parameters = new QuicTransportParameters
         {
@@ -3393,6 +3488,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             InitialMaxStreamDataUni = 1 << 20,
             InitialMaxStreamsBidi = maxStreamsBidi,
             InitialMaxStreamsUni = maxStreamsUni,
+            MaxDatagramFrameSize = maxDatagramFrameSize,
         };
         if (!client)
         {

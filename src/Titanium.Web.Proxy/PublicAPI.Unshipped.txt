@@ -68,6 +68,8 @@ Titanium.Web.Proxy.Models.HttpInterceptionContext.HttpVersion.get -> System.Vers
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.AltSvcOptions() -> void
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.Enabled.get -> bool
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.Enabled.set -> void
+[TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.Host.get -> string?
+[TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.Host.set -> void
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds.get -> int?
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.MaxAgeSeconds.set -> void
 [TWP001]Titanium.Web.Proxy.Models.AltSvcOptions.Port.get -> int?
@@ -99,6 +101,28 @@ Titanium.Web.Proxy.Models.TransparentProxyEndPoint.BeforeHttpAuthenticate -> Tit
 [TWP001]Titanium.Web.Proxy.Models.TransparentProxyEndPoint.MaxInboundBidirectionalStreams.set -> void
 [TWP001]Titanium.Web.Proxy.Models.TransparentProxyEndPoint.MaxInboundUnidirectionalStreams.get -> int
 [TWP001]Titanium.Web.Proxy.Models.TransparentProxyEndPoint.MaxInboundUnidirectionalStreams.set -> void
+Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName.get -> string!
+Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.GenericCertificateName.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3.get -> bool
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.EnableHttp3.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc.get -> Titanium.Web.Proxy.Models.AltSvcOptions?
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.AltSvc.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint.get -> Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint?
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.Http3AltSvcEndPoint.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams.get -> int
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundBidirectionalStreams.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams.get -> int
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.MaxInboundUnidirectionalStreams.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout.get -> System.TimeSpan
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.HandshakeTimeout.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout.get -> System.TimeSpan
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.IdleTimeout.set -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.BeforeQuicAuthenticate -> Titanium.Web.Proxy.EventArguments.AsyncEventHandler<Titanium.Web.Proxy.EventArguments.BeforeQuicAuthenticateEventArgs!>?
+[TWP001]Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint
+[TWP001]Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int port) -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(int port, bool decryptSsl) -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(System.Net.IPAddress! ipAddress, int port) -> void
+[TWP001]Titanium.Web.Proxy.Models.ExplicitQuicProxyEndPoint.ExplicitQuicProxyEndPoint(System.Net.IPAddress! ipAddress, int port, bool decryptSsl) -> void
 static readonly Titanium.Web.Proxy.Http.KnownHeaders.AltSvc -> Titanium.Web.Proxy.Http.KnownHeader!
 Titanium.Web.Proxy.ProxyServer.BlockLoopbackDestinations.get -> bool
 Titanium.Web.Proxy.ProxyServer.BlockLoopbackDestinations.set -> void

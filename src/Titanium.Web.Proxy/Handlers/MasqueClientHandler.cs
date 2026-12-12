@@ -206,6 +206,15 @@ public partial class ProxyServer
                 return;
             }
 
+            var mitm = await ResolveConnectUdpQuicSetupAsync(endPoint, host, port, session: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (mitm.Denied)
+            {
+                await WriteHttp11Async(clientStream, 403, "Forbidden",
+                    "connect-udp target was rejected", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             client = clientConnection.RemoteEndPoint is IPEndPoint remote
                 ? MasqueProxyEndPoint.ClientKey(remote.Address)
                 : IPAddress.None;
@@ -240,7 +249,7 @@ public partial class ProxyServer
             try
             {
                 await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, clientStream, opened.Socket, logger,
-                    relayStop.Token, ConnectUdpQuicOrNull()).ConfigureAwait(false);
+                    relayStop.Token, mitm.Setup).ConfigureAwait(false);
             }
             finally
             {
@@ -472,6 +481,14 @@ public partial class ProxyServer
             return;
         }
 
+        var mitm = await ResolveConnectUdpQuicSetupAsync(endPoint, host, port, session, ctx.CancellationToken)
+            .ConfigureAwait(false);
+        if (mitm.Denied)
+        {
+            Reject(session, endPoint, 403, "connect-udp target was rejected");
+            return;
+        }
+
         var client = MasqueProxyEndPoint.ClientKey(session.ClientRemoteEndPoint.Address);
         if (!endPoint.TryAdmit(client))
         {
@@ -534,7 +551,7 @@ public partial class ProxyServer
         {
             try
             {
-                await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, body, udp, logger, token, ConnectUdpQuicOrNull()).ConfigureAwait(false);
+                await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, body, udp, logger, token, mitm.Setup).ConfigureAwait(false);
             }
             finally
             {

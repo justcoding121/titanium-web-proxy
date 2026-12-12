@@ -1,8 +1,10 @@
-> For operators who need an opaque UDP relay, and for .NET library users experimenting with CONNECT-UDP.
+> For operators who need a UDP relay, and for .NET library users using CONNECT-UDP.
 
-CONNECT-UDP (RFC 9298) is how a client sends one UDP flow through an HTTP proxy. The proxy opens a connected UDP socket to the target and copies datagrams both ways. It does not decrypt the payload. A QUIC session inside the tunnel stays end to end encrypted.
+CONNECT-UDP (RFC 9298) is how a client sends one UDP flow through an HTTP proxy. The proxy opens a connected UDP socket to the target and copies datagrams both ways. A QUIC payload inside that flow is terminated only when the managed QUIC stack is on and decryption is allowed. Otherwise the datagrams stay opaque and no certificate is minted.
 
-The listener type is `masque`. It is a TLS endpoint that speaks HTTP/2 (`h2`) and advertises extended CONNECT. The request is:
+## Listeners
+
+The dedicated listener type is `masque`. It is a TLS endpoint that speaks HTTP/2 (`h2`) and advertises extended CONNECT. The request is:
 
 ```http
 :method CONNECT
@@ -12,17 +14,29 @@ The listener type is `masque`. It is a TLS endpoint that speaks HTTP/2 (`h2`) an
 capsule-protocol: ?1
 ```
 
-Datagrams travel in RFC 9297 capsules on that stream. Context ID 0 is the UDP payload. Any other context is ignored. Unknown capsule types are skipped. A declared length above 2048 bytes is discarded as it arrives and is never buffered.
+On that HTTP/2 stream, datagrams travel in RFC 9297 capsules. Context ID 0 is the UDP payload. Any other context is ignored. Unknown capsule types are skipped. A declared length above 2048 bytes is discarded as it arrives and is never buffered.
 
-HTTP/1.1 Upgrade (RFC 9298 section 3.3) stays off unless `allowHttp11Upgrade` is true. With the flag on, the handshake offers `h2` and `http/1.1`. A client sends `GET` on the same path with `Connection: Upgrade`, `Upgrade: connect-udp`, and `Capsule-Protocol: ?1`. The listener answers `101 Switching Protocols` and then reads capsules on that connection until the tunnel ends, then closes it. With the flag off, the handshake offers only `h2`, which is the same as today.
+The same request is accepted on other listeners when `acceptConnectUdp` is true, including an HTTP/3 listener. That flag does not follow from WebSocket or WebTransport settings.
+
+HTTP/1.1 Upgrade (RFC 9298 section 3.3) stays off unless `allowHttp11Upgrade` is true. With the flag on, the handshake offers `h2` and `http/1.1`. A client sends `GET` on the same path with `Connection: Upgrade`, `Upgrade: connect-udp`, and `Capsule-Protocol: ?1`. The listener answers `101 Switching Protocols` and then reads capsules on that connection until the tunnel ends, then closes it. With the flag off, the handshake offers only `h2`.
+
+## Tunneled QUIC
+
+With `UseManagedQuicStack = true` and `DecryptSsl = true`, and when the target is not excluded and `BeforeTunnelConnectRequest` does not clear decryption or deny the tunnel, a QUIC payload is terminated with `ManagedQuicListener.CreateInjected`. The injected listener runs the HTTP/3 accept loop. Inner requests fire `BeforeRequest` and `BeforeResponse` and are forwarded with `Http3OriginBridge`.
+
+When `DecryptSsl = false`, the host is excluded, `BeforeTunnelConnectRequest` turns decryption off, or the payload is not QUIC, the relay stays opaque UDP. No certificate is minted for that flow. There is no separate `decryptTunneledHttp3` switch: decryption follows `DecryptSsl` and the connect event.
+
+On a `type: masque` listener the client still speaks HTTP/2 (or HTTP/1.1 when `allowHttp11Upgrade` is true). Termination applies to the QUIC inside the tunnel, not to an HTTP/3 hop between the client and this listener. SOCKS5 UDP ASSOCIATE uses the same injected terminator when the managed stack and decryption are on.
+
+## HTTP/3 datagrams
+
+On an HTTP/3 CONNECT-UDP stream, when both peers negotiate RFC 9221 `max_datagram_frame_size` and RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`), UDP rides QUIC DATAGRAM frames. Each datagram is a QUIC variable-length quarter stream ID, context ID 0, then the UDP payload. That path avoids head-of-line blocking on the request stream. If either peer does not negotiate those settings, the tunnel falls back to RFC 9297 capsules on the request stream. Capsules on a reliable stream still block behind a large body.
 
 ## What this listener does not do
 
-HTTP/3 between the client and the proxy is not available. `System.Net.Quic` has no datagram API (dotnet/runtime#53533), and this listener does not call MsQuic. Capsules on a reliable stream have head-of-line blocking. That is inherent to CONNECT-UDP over HTTP/2.
+The dedicated `masque` listener does not speak HTTP/3 to the client and does not advertise Alt-Svc. It does not implement CONNECT-IP. WebTransport is a separate listener. Without `acceptConnectUdp`, other listener types reject `connect-udp` with 501. Server-wide `BlockPrivateNetworkDestinations` and `BlockLoopbackDestinations` also apply: when every resolved address is blocked, CONNECT-UDP answers `403`.
 
-Existing explicit, transparent, SOCKS, and QUIC listeners reject `connect-udp` with 501 unless `acceptConnectUdp` is true. That flag uses the same `masque` policy block: authentication fails closed, ports default to 443, and private targets stay blocked. It does not follow from WebSocket or WebTransport settings. Server-wide `BlockPrivateNetworkDestinations` and `BlockLoopbackDestinations` also apply: when every resolved address is blocked, CONNECT-UDP answers `403`. On HTTP/3 the capsules ride the request stream, so a large body delays the next datagram (head-of-line). The proxy does not send a datagram setting. This listener does not advertise Alt-Svc, and it does not implement CONNECT-IP or SOCKS5 UDP ASSOCIATE. WebTransport is a separate listener.
-
-Client support for CONNECT-UDP over HTTP/2 is not verified against a shipping MASQUE client. The relay is covered by raw HTTP/2 tests. Treat production use as experimental (`TWP001`) until a real client is confirmed.
+Client support for CONNECT-UDP is covered by tests and remains experimental (`TWP001`).
 
 ## Safe defaults
 
@@ -51,10 +65,4 @@ listeners:
       maxBytesPerSecond: 1000000
 ```
 
-In code, add a `MasqueProxyEndPoint` and set `GenericCertificate` to a certificate clients trust. When the certificate is left unset, the listener generates a leaf for `localhost` from the proxy certificate manager.
-
-Decrypting a QUIC session inside the tunnel is not implemented. The listener relays each datagram opaquely, so the payload stays end to end encrypted. There is no `decryptTunneledHttp3` switch.
-
-## HTTP/3 later
-
-The relay talks to an internal datagram channel. Today's channel reads and writes capsules. A later build can add a QUIC datagram channel behind the same channel once .NET exposes datagrams, without changing target policy or the UDP socket. Direct MsQuic interop stays out: it would take ownership of the native QUIC callbacks that `System.Net.Quic` already owns.
+In code, add a `MasqueProxyEndPoint` and set `GenericCertificate` to a certificate clients trust. When the certificate is left unset, the listener generates a leaf for `localhost` from the proxy certificate manager. `DecryptSsl` defaults to true on this listener, so tunneled QUIC is terminated when `UseManagedQuicStack` is on.

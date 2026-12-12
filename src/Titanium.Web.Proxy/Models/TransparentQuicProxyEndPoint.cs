@@ -115,9 +115,10 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
-    ///     Documented for origin-upgrade scenarios; dual-listen reverse HTTP/3 on
-    ///     <see cref="TransparentProxyEndPoint.EnableHttp3" /> is the supported path for client-facing
-    ///     <c>Alt-Svc</c> discovery. This flag remains unused on UDP-only endpoints (no H1/H2 listen).
+    ///     No-op on this UDP-only listener. Dual-listen reverse HTTP/3
+    ///     (<see cref="TransparentProxyEndPoint.EnableHttp3" />) is the path that advertises
+    ///     <c>Alt-Svc</c> to clients. The member stays on the public surface so shipped callers
+    ///     keep compiling.
     ///     Default: <see langword="false" />.
     /// </summary>
     public bool AdvertiseToHttpClients { get; set; } = false;

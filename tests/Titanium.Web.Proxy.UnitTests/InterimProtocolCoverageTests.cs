@@ -140,6 +140,17 @@ public class InterimProtocolCoverageTests
         var replaced = new MasqueOptions { RequireAuth = false, BlockPrivateTargets = true };
         endPoint.ConnectUdpOptions = replaced;
         Assert.IsFalse(endPoint.ConnectUdpOptions.RequireAuth);
+
+        endPoint.BeforeTunnelConnectRequest += (_, args) =>
+        {
+            args.DenyConnect = true;
+            return Task.CompletedTask;
+        };
+        var rejected = Fresh("/.well-known/masque/udp/example.test/443/");
+        Assert.IsNull(await proxy.TryOpenConnectUdpAsync(rejected, CancellationToken.None));
+        Assert.AreEqual(403, rejected.HttpClient.Response.StatusCode);
+        var reason = Encoding.UTF8.GetString(rejected.HttpClient.Response.Body ?? []);
+        Assert.IsTrue(reason.Contains("rejected", StringComparison.Ordinal), reason);
     }
 
     [TestMethod]

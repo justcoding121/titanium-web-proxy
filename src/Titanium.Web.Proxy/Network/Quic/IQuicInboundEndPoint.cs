@@ -12,8 +12,10 @@ using Titanium.Web.Proxy.Models;
 namespace Titanium.Web.Proxy.Network.Quic;
 
 /// <summary>
-///     Internal surface shared by UDP-only <see cref="TransparentQuicProxyEndPoint" /> and
-///     dual-listen <see cref="TransparentProxyEndPoint" /> (when <c>EnableHttp3</c> is on).
+///     Internal surface shared by UDP-only QUIC endpoints
+///     (<see cref="TransparentQuicProxyEndPoint" />, <see cref="ExplicitQuicProxyEndPoint" />)
+///     and dual-listen endpoints (<see cref="TransparentProxyEndPoint" />,
+///     <see cref="ExplicitProxyEndPoint" /> when <c>EnableHttp3</c> is on).
 /// </summary>
 internal interface IQuicInboundEndPoint
 {

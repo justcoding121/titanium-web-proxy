@@ -78,6 +78,12 @@ public sealed class ManagedQuicClientConnectionOptions
     /// <summary>Gets or sets how many remotely opened unidirectional streams this connection accepts. The default is 16.</summary>
     public int MaxInboundUnidirectionalStreams { get; set; } = 16;
 
+    /// <summary>
+    /// RFC 9221 <c>max_datagram_frame_size</c> this endpoint is willing to receive, in bytes, including the frame type and length.
+    /// Zero, the default, does not advertise the parameter, so a received DATAGRAM frame is a protocol violation.
+    /// </summary>
+    public int MaxDatagramFrameSize { get; set; }
+
     /// <summary>Gets or sets the application error sent when a stream is released before its write side is finished. The default is 0.</summary>
     public long DefaultStreamErrorCode { get; set; }
 
@@ -197,4 +203,10 @@ public sealed class ManagedQuicServerConnectionOptions
 
     /// <summary>Ticket cache and anti-replay register shared with the client. Required before 0-RTT is accepted.</summary>
     public QuicEarlyDataSession? EarlyDataSession { get; set; }
+
+    /// <summary>
+    /// RFC 9221 <c>max_datagram_frame_size</c> this endpoint is willing to receive, in bytes, including the frame type and length.
+    /// Zero, the default, does not advertise the parameter, so a received DATAGRAM frame is a protocol violation.
+    /// </summary>
+    public int MaxDatagramFrameSize { get; set; }
 }

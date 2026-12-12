@@ -147,7 +147,7 @@ internal static class QuicTransportParametersCodec
             || !AppendInteger(0x0e, parameters.ActiveConnectionIdLimit, destination, ref at)
             || !Append(parameters.InitialSourceConnectionId, 0x0f, destination, ref at)
             || !Append(parameters.RetrySourceConnectionId, 0x10, destination, ref at)
-            || !AppendInteger(0x20, parameters.MaxDatagramFrameSize, destination, ref at)
+            || !AppendDatagram(parameters.MaxDatagramFrameSize, destination, ref at)
             || !AppendEmpty(parameters.GreaseQuicBit, 0x2ab2, destination, ref at))
         {
             return 0;
@@ -295,6 +295,10 @@ internal static class QuicTransportParametersCodec
     {
         return !present || AppendRaw(id, ReadOnlySpan<byte>.Empty, destination, ref at);
     }
+
+    /// <summary>RFC 9221: absent <c>max_datagram_frame_size</c> means datagrams are disabled. Zero is not written.</summary>
+    private static bool AppendDatagram(ulong value, Span<byte> destination, ref int at) =>
+        value == 0 || AppendInteger(0x20, value, destination, ref at);
 
     private static bool AppendInteger(ulong id, ulong value, Span<byte> destination, ref int at)
     {

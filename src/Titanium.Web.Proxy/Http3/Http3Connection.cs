@@ -97,6 +97,8 @@ internal sealed class Http3Connection
     /// </summary>
     private QuicClientConnection? _clientConnection;
 
+    private Http3DatagramRelay? _datagramRelay;
+
     private Http3Connection( // NOSONAR S107, CA1068 -- Existing connection wiring and token position are retained.
         IHttp3QuicConnection connection,
         ProxyEndPoint endPoint,
@@ -158,12 +160,19 @@ internal sealed class Http3Connection
                 QuicStreamType.Unidirectional, _connectionCts.Token);
             // ENABLE_CONNECT on this connection when the listener accepts connect-udp.
             // Admission of :protocol must use the same predicate so unknown tokens 501.
-            // No SETTINGS_H3_DATAGRAM: capsules share the request stream. Tiny-GET still
-            // keys off ProxyServer.EnableRfc8441, which this does not set.
+            // SETTINGS_H3_DATAGRAM is advertised only when the QUIC connection accepts datagrams.
+            // Tiny-GET still keys off ProxyServer.EnableRfc8441, which this does not set.
+            bool datagrams = _connection.SupportsDatagrams;
+            if (datagrams)
+            {
+                _datagramRelay = new Http3DatagramRelay(_connection);
+                _backgroundTasks.Track(_datagramRelay.DemuxAsync(_connectionCts.Token));
+            }
+
             await SendServerSettingsAsync(_serverControlStream, _qpackContext,
-                ExtendedConnectProtocols.AdvertisesHttp3ConnectProtocol(
-                    _server.EnableRfc8441, _endPoint.AcceptConnectUdp),
+                _server.AdvertisesHttp3ConnectProtocol(_endPoint),
                 _server.MaxDecodedHeaderListBytes,
+                datagrams,
                 _connectionCts.Token);
 
             // When dynamic table is enabled, open outbound QPACK encoder and decoder streams and
@@ -244,6 +253,7 @@ internal sealed class Http3Connection
         _logger.LogWarning(ex, "HTTP/3 connection-level error, closing connection: {ErrorCode}", errorCode);
         try
         {
+            _datagramRelay?.FailSettings();
             await _connection.CloseAsync((long)errorCode, CancellationToken.None);
         }
         catch (Exception closeEx)
@@ -301,7 +311,7 @@ internal sealed class Http3Connection
     ///     Opens the server-side outbound control stream and sends the SETTINGS frame.
     /// </summary>
     private static async Task SendServerSettingsAsync(Http3QuicStream controlStream, QpackContext? qpackContext,
-        bool enableConnectProtocol, int maxDecodedHeaderListBytes, CancellationToken ct)
+        bool enableConnectProtocol, int maxDecodedHeaderListBytes, bool enableH3Datagram, CancellationToken ct)
     {
         // Write the stream type byte (0x00 = control stream).
         var streamTypeBuf = new byte[1];
@@ -322,6 +332,7 @@ internal sealed class Http3Connection
         }
 
         settings.SetEnableConnectProtocol(enableConnectProtocol);
+        settings.SetEnableH3Datagram(enableH3Datagram);
 
         var payload = settings.Serialize();
         await Http3Frame.WriteAsync(controlStream, Http3FrameType.Settings, payload, ct);
@@ -444,6 +455,7 @@ internal sealed class Http3Connection
                             throw new Http3ConnectionException(Http3ErrorCode.FrameUnexpected,
                                 "Received duplicate SETTINGS on control stream.");
                         _clientSettings = Http3Settings.Parse(frame.Payload.Span);
+                        _datagramRelay?.NotePeerSettings(_clientSettings);
                         receivedSettings = true;
                         // If the client sets QPACK_MAX_TABLE_CAPACITY = 0, disable outbound dynamic table
                         // encoding so we never reference entries the peer will not maintain.
@@ -505,7 +517,8 @@ internal sealed class Http3Connection
                 },
                 _onBeforeRequest, _onBeforeResponse, _onAfterResponse,
                 qpackContext: _qpackContext,
-                clientConnection: _clientConnection!);
+                clientConnection: _clientConnection!,
+                datagrams: _datagramRelay);
         }
         catch (Http3ConnectionException ex)
         {

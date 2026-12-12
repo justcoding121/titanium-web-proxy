@@ -65,7 +65,7 @@ public partial class ProxyServer
             try
             {
                 await MasqueTunnel.RelayAsync(admission.Host, streamState.InboundTunnelChannel.Reader, body,
-                    admission.Open.Socket, logger, token, ConnectUdpQuicOrNull()).ConfigureAwait(false);
+                    admission.Open.Socket, logger, token, admission.Quic).ConfigureAwait(false);
             }
             finally
             {
@@ -105,6 +105,14 @@ public partial class ProxyServer
             return null;
         }
 
+        var mitm = await ResolveConnectUdpQuicSetupAsync(endPoint, targetHost, targetPort, session, cancellationToken)
+            .ConfigureAwait(false);
+        if (mitm.Denied)
+        {
+            session.GenericResponse("connect-udp target was rejected", HttpStatusCode.Forbidden);
+            return null;
+        }
+
         var client = MasqueProxyEndPoint.ClientKey(session.ClientRemoteEndPoint.Address);
         if (!host.TryAdmit(client))
         {
@@ -122,7 +130,7 @@ public partial class ProxyServer
             return null;
         }
 
-        return new ConnectUdpAdmission(host, opened, client);
+        return new ConnectUdpAdmission(host, opened, client, mitm.Setup);
     }
 
     /// <summary>
@@ -182,11 +190,13 @@ internal sealed class ConnectUdpAdmission
 {
     private int released;
 
-    internal ConnectUdpAdmission(MasqueProxyEndPoint host, MasqueTunnelOpen open, System.Net.IPAddress client)
+    internal ConnectUdpAdmission(MasqueProxyEndPoint host, MasqueTunnelOpen open, System.Net.IPAddress client,
+        ConnectUdpQuicSetup? quic)
     {
         Host = host;
         Open = open;
         Client = client;
+        Quic = quic;
     }
 
     internal MasqueProxyEndPoint Host { get; }
@@ -194,6 +204,8 @@ internal sealed class ConnectUdpAdmission
     internal MasqueTunnelOpen Open { get; }
 
     internal System.Net.IPAddress Client { get; }
+
+    internal ConnectUdpQuicSetup? Quic { get; }
 
     internal void Release()
     {

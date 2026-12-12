@@ -9,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic;
 using Titanium.Web.Proxy.Masque;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy;
@@ -20,7 +22,7 @@ public partial class ProxyServer
     ///     Closing it tears the relay down. This is not <c>UdpRelayListener</c>.
     /// </summary>
     private async Task RunSocks5UdpAssociateAsync(System.IO.Stream control, TcpClientConnection client,
-        IPAddress? requestedClient, CancellationToken cancellationToken)
+        IPAddress? requestedClient, SocksProxyEndPoint endPoint, CancellationToken cancellationToken)
     {
         var local = client.LocalEndPoint as IPEndPoint;
         var bindAddress = local?.Address.AddressFamily == AddressFamily.InterNetworkV6
@@ -48,7 +50,7 @@ public partial class ProxyServer
         var watch = WatchSocksControlAsync(control, relay, stop);
         try
         {
-            await RelaySocksUdpAsync(relay, expected, stop.Token).ConfigureAwait(false);
+            await RelaySocksUdpAsync(relay, expected, endPoint, stop.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
         {
@@ -107,12 +109,13 @@ public partial class ProxyServer
         }
     }
 
-    private async Task RelaySocksUdpAsync(Socket relay, IPAddress? expectedClient, CancellationToken cancellationToken)
+    private async Task RelaySocksUdpAsync(Socket relay, IPAddress? expectedClient, SocksProxyEndPoint endPoint,
+        CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(65535);
         var outbound = ArrayPool<byte>.Shared.Rent(65535);
-        Dictionary<string, ManagedQuicListener>? quic = UseManagedQuicStack
-            ? new Dictionary<string, ManagedQuicListener>(StringComparer.Ordinal)
+        Dictionary<string, InjectedQuicMitm>? quic = UseManagedQuicStack && endPoint.DecryptSsl
+            ? new Dictionary<string, InjectedQuicMitm>(StringComparer.Ordinal)
             : null;
         IPEndPoint? client = null;
         try
@@ -127,7 +130,7 @@ public partial class ProxyServer
 
                 client = await DispatchSocksDatagramAsync(
                     relay, expectedClient, client,
-                    new SocksDatagram { Buffer = buffer, Outbound = outbound, Quic = quic, Received = received.Value },
+                    new SocksDatagram { Buffer = buffer, Outbound = outbound, Quic = quic, EndPoint = endPoint, Received = received.Value },
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -135,7 +138,7 @@ public partial class ProxyServer
         {
             if (quic is not null)
             {
-                foreach (ManagedQuicListener listener in quic.Values)
+                foreach (InjectedQuicMitm listener in quic.Values)
                 {
                     await listener.DisposeAsync().ConfigureAwait(false);
                 }
@@ -169,7 +172,9 @@ public partial class ProxyServer
 
         internal byte[] Outbound { get; init; }
 
-        internal Dictionary<string, ManagedQuicListener>? Quic { get; init; }
+        internal Dictionary<string, InjectedQuicMitm>? Quic { get; init; }
+
+        internal SocksProxyEndPoint EndPoint { get; init; }
 
         internal SocketReceiveFromResult Received { get; init; }
     }
@@ -179,7 +184,7 @@ public partial class ProxyServer
     {
         byte[] buffer = datagram.Buffer;
         byte[] outbound = datagram.Outbound;
-        Dictionary<string, ManagedQuicListener>? quic = datagram.Quic;
+        Dictionary<string, InjectedQuicMitm>? quic = datagram.Quic;
         SocketReceiveFromResult received = datagram.Received;
         if (received.RemoteEndPoint is not IPEndPoint from)
         {
@@ -198,7 +203,7 @@ public partial class ProxyServer
 
         if (from.Equals(client))
         {
-            await SendClientSocksDatagramAsync(relay, from, buffer, outbound, quic, received.ReceivedBytes, cancellationToken)
+            await SendClientSocksDatagramAsync(relay, from, buffer, outbound, quic, datagram.EndPoint, received.ReceivedBytes, cancellationToken)
                 .ConfigureAwait(false);
         }
         else
@@ -211,8 +216,8 @@ public partial class ProxyServer
     }
 
     private async Task SendClientSocksDatagramAsync(
-        Socket relay, IPEndPoint client, byte[] buffer, byte[] outbound, Dictionary<string, ManagedQuicListener>? quic,
-        int receivedBytes, CancellationToken cancellationToken)
+        Socket relay, IPEndPoint client, byte[] buffer, byte[] outbound, Dictionary<string, InjectedQuicMitm>? quic,
+        SocksProxyEndPoint endPoint, int receivedBytes, CancellationToken cancellationToken)
     {
         if (!TryParseSocksUdp(buffer.AsSpan(0, receivedBytes), out var host, out var port, out var headerLength))
         {
@@ -239,7 +244,12 @@ public partial class ProxyServer
         }
 
         var target = new IPEndPoint(targetAddress, port);
-        if (quic is not null && (quic.ContainsKey(target.ToString()) || IsQuicDatagram(buffer.AsSpan(headerLength, payloadLength))))
+        var payloadSpan = buffer.AsSpan(headerLength, payloadLength);
+        var key = target.ToString();
+        var connectionStarted = quic is not null && quic.ContainsKey(key);
+        if (quic is not null
+            && !IsConnectUdpHostExcluded(host)
+            && QuicDatagramShape.Owns(payloadSpan, connectionStarted))
         {
             await InjectSocksQuicAsync(
                 relay, client, target, host,
@@ -248,6 +258,7 @@ public partial class ProxyServer
                     Buffer = buffer,
                     Outbound = outbound,
                     Quic = quic,
+                    EndPoint = endPoint,
                     HeaderLength = headerLength,
                     PayloadLength = payloadLength,
                 },
@@ -265,7 +276,9 @@ public partial class ProxyServer
 
         internal byte[] Outbound { get; init; }
 
-        internal Dictionary<string, ManagedQuicListener> Quic { get; init; }
+        internal Dictionary<string, InjectedQuicMitm> Quic { get; init; }
+
+        internal SocksProxyEndPoint EndPoint { get; init; }
 
         internal int HeaderLength { get; init; }
 
@@ -277,31 +290,27 @@ public partial class ProxyServer
     {
         byte[] buffer = payload.Buffer;
         byte[] outbound = payload.Outbound;
-        Dictionary<string, ManagedQuicListener> quic = payload.Quic;
+        Dictionary<string, InjectedQuicMitm> quic = payload.Quic;
         int headerLength = payload.HeaderLength;
         int payloadLength = payload.PayloadLength;
         string key = target.ToString();
-        if (!quic.TryGetValue(key, out ManagedQuicListener? listener))
+        if (!quic.TryGetValue(key, out InjectedQuicMitm? mitm))
         {
-            listener = ManagedQuicListener.CreateInjected(
-                new ManagedQuicListenerOptions
-                {
-                    ListenEndPoint = target,
-                    AllowManagedStackUnderFips = AllowManagedStackUnderFips,
-                    ConnectionOptionsCallback = (_, hello, token) => SocksQuicOptionsAsync(host, hello, token),
-                },
+            mitm = new InjectedQuicMitm(
+                this,
+                payload.EndPoint,
                 target,
+                host,
+                target.Port,
+                AllowManagedStackUnderFips,
                 (datagram, _, token) => SendSocksQuicReplyAsync(relay, outbound, datagram, target, client, token));
-            quic.Add(key, listener);
+            quic.Add(key, mitm);
         }
 
-        await listener.HandleDatagramAsync(buffer.AsMemory(headerLength, payloadLength), client, cancellationToken)
+        await mitm.Listener.HandleDatagramAsync(buffer.AsMemory(headerLength, payloadLength), client, cancellationToken)
             .ConfigureAwait(false);
-        await listener.DriveAsync(cancellationToken).ConfigureAwait(false);
+        await mitm.Listener.DriveAsync(cancellationToken).ConfigureAwait(false);
     }
-
-    internal ConnectUdpQuicSetup? ConnectUdpQuicOrNull() =>
-        UseManagedQuicStack ? new ConnectUdpQuicSetup(AllowManagedStackUnderFips, SocksQuicOptionsAsync) : null;
 
     internal async ValueTask<ManagedQuicServerConnectionOptions> SocksQuicOptionsAsync(
         string host, SslClientHelloInfo hello, CancellationToken cancellationToken)
@@ -313,6 +322,7 @@ public partial class ProxyServer
         return new ManagedQuicServerConnectionOptions
         {
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
+            MaxDatagramFrameSize = ManagedQuicDatagram.MaxFrameSize,
             ServerAuthenticationOptions = new SslServerAuthenticationOptions
             {
                 ServerCertificate = cert,
@@ -323,9 +333,6 @@ public partial class ProxyServer
             },
         };
     }
-
-    private static bool IsQuicDatagram(ReadOnlySpan<byte> payload) =>
-        payload.Length >= 1200 && (payload[0] & 0x80) != 0;
 
     private static async ValueTask SendSocksQuicReplyAsync(
         Socket relay, byte[] outbound, ReadOnlyMemory<byte> datagram, IPEndPoint target, IPEndPoint client,

@@ -96,10 +96,11 @@ internal static class MasqueTunnel
     }
 
     public static async Task RelayAsync(MasqueProxyEndPoint endPoint, ChannelReader<ReadOnlyMemory<byte>> inbound,
-        Stream body, Socket udp, ILogger logger, CancellationToken cancellationToken, ConnectUdpQuicSetup? quic = null)
+        Stream body, Socket udp, ILogger logger, CancellationToken cancellationToken, ConnectUdpQuicSetup? quic = null,
+        IHttpDatagramChannel? transport = null)
     {
         using var relay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var channel = new CapsuleDatagramChannel(inbound, body);
+        IHttpDatagramChannel channel = transport ?? new CapsuleDatagramChannel(inbound, body);
         var budget = new DatagramBudget(endPoint.Options.MaxDatagramsPerSecond, endPoint.Options.MaxBytesPerSecond);
         var idle = new IdleClock();
         var idleMs = (long)endPoint.Options.IdleTimeout.TotalMilliseconds;
@@ -159,7 +160,7 @@ internal static class MasqueTunnel
         }
     }
 
-    private static Task StartTerminating(CapsuleDatagramChannel channel, Socket udp, MasqueProxyEndPoint endPoint,
+    private static Task StartTerminating(IHttpDatagramChannel channel, Socket udp, MasqueProxyEndPoint endPoint,
         ConnectUdpQuic quic, DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken) =>
         channel.RunClientToTargetAsync(async (payload, token) =>
         {
@@ -268,10 +269,10 @@ internal static class MasqueTunnel
         }
     }
 
-    private static Task StartClientToTarget(CapsuleDatagramChannel channel, DatagramSend send, CancellationToken cancellationToken) =>
+    private static Task StartClientToTarget(IHttpDatagramChannel channel, DatagramSend send, CancellationToken cancellationToken) =>
         channel.RunClientToTargetAsync(send, cancellationToken).AsTask();
 
-    private static Task StartWriter(CapsuleDatagramChannel channel, CancellationToken cancellationToken) =>
+    private static Task StartWriter(IHttpDatagramChannel channel, CancellationToken cancellationToken) =>
         channel.WriteQueuedAsync(cancellationToken).AsTask();
 
     private static async Task ObserveRelayAsync(Task task, ILogger logger)
@@ -290,7 +291,7 @@ internal static class MasqueTunnel
         }
     }
 
-    private static async Task ReceiveTargetAsync(MasqueProxyEndPoint endPoint, CapsuleDatagramChannel channel,
+    private static async Task ReceiveTargetAsync(MasqueProxyEndPoint endPoint, IHttpDatagramChannel channel,
         Socket udp, DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(CapsuleReader.DefaultMaxDatagramBytes);

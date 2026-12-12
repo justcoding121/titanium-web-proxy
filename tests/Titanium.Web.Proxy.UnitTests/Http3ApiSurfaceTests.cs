@@ -36,7 +36,8 @@ public class SessionEventArgsOverridePropertyTests
     {
         using var proxy = new ProxyServer();
         var enabled = proxy.TryEnableHttp3IfSupported();
-        Assert.AreEqual(System.Net.Quic.QuicListener.IsSupported, enabled);
+        var expected = proxy.UseManagedQuicStack || System.Net.Quic.QuicListener.IsSupported;
+        Assert.AreEqual(expected, enabled);
         Assert.AreEqual(enabled, proxy.EnableHttp3);
     }
 
@@ -47,8 +48,9 @@ public class SessionEventArgsOverridePropertyTests
         proxy.TryEnableHttp3IfSupported();
         Assert.IsFalse(proxy.SetHttp3Enabled(false));
         Assert.IsFalse(proxy.EnableHttp3);
-        Assert.AreEqual(System.Net.Quic.QuicListener.IsSupported, proxy.SetHttp3Enabled(true));
-        Assert.AreEqual(System.Net.Quic.QuicListener.IsSupported, proxy.EnableHttp3);
+        var expected = proxy.UseManagedQuicStack || System.Net.Quic.QuicListener.IsSupported;
+        Assert.AreEqual(expected, proxy.SetHttp3Enabled(true));
+        Assert.AreEqual(expected, proxy.EnableHttp3);
     }
 
     [TestMethod]

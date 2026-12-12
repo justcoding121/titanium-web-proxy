@@ -172,7 +172,7 @@ public partial class ProxyServer
                         requested = parsed;
                     }
 
-                    await RunSocks5UdpAssociateAsync(stream, clientConnection, requested, cancellationToken);
+                    await RunSocks5UdpAssociateAsync(stream, clientConnection, requested, endPoint, cancellationToken);
                     return;
                 }
 

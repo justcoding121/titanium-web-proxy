@@ -407,6 +407,9 @@
               "enabled": {
                 "type": "boolean"
               },
+              "host": {
+                "type": "string"
+              },
               "maxAgeSeconds": {
                 "type": "integer"
               },

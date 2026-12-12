@@ -12,7 +12,8 @@ namespace Titanium.Web.Proxy.Models;
 /// <summary>
 ///     TLS listener for CONNECT-UDP (RFC 9298). Clients speak ALPN h2 unless
 ///     <see cref="MasqueOptions.AllowHttp11Upgrade"/> is set.
-///     The relay is opaque: tunneled QUIC stays encrypted. Experimental.
+///     Tunneled QUIC is terminated when <see cref="ProxyServer.UseManagedQuicStack"/> is on and
+///     <see cref="ProxyEndPoint.DecryptSsl"/> is true. Otherwise the relay stays opaque UDP. Experimental.
 /// </summary>
 [Experimental("TWP001")]
 public sealed class MasqueProxyEndPoint : ProxyEndPoint
