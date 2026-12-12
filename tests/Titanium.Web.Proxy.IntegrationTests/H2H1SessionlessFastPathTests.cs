@@ -458,6 +458,26 @@ public class H2H1SessionlessFastPathTests
         Assert.AreEqual("next", nextBody.ToString());
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FastPath_EarlyPost_ResetsWhenTheOriginCloses()
+    {
+        using var origin = new EarlyH1Origin();
+        await origin.Start();
+        await using var started = await StartAsync(origin.Port);
+        using var raw = await Http2RawClient.ConnectDirectAsync(started.Port, "localhost");
+        var encoder = new Encoder(4096);
+        var block = Http2RawFrame.EncodeHeaderBlock(encoder,
+            new[] { (":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/drop") },
+            Array.Empty<(string, string)>());
+        await raw.Connection.WriteHeaderBlockAsync(1, block, false);
+        await raw.Connection.WriteFrameAsync(Http2FrameType.Data, 1, 0, new byte[64]);
+        var headers = await raw.Connection.ReadHeadersOrRstAsync(1).WaitAsync(TimeSpan.FromSeconds(8));
+        var failed = headers.ErrorCode != Http2ErrorCode.NoError
+            || string.Equals(Header(headers.Headers, ":status"), "502", StringComparison.Ordinal);
+        Assert.IsTrue(failed);
+    }
+
     private static HttpRequestMessage H2(HttpMethod method, string url, byte[]? body = null)
     {
         var message = new HttpRequestMessage(method, url)
@@ -673,6 +693,8 @@ public class H2H1SessionlessFastPathTests
                 var head = Encoding.ASCII.GetString(raw, 0, headEnd);
                 var path = head.Split(' ', 3)[1];
                 Drop(pending, headEnd + 4);
+                if (path == "/drop")
+                    return;
                 if (path == "/next")
                 {
                     await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"u8.ToArray());
