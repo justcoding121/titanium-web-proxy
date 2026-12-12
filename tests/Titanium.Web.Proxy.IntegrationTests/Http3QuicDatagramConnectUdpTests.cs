@@ -133,6 +133,53 @@ public sealed class Http3QuicDatagramConnectUdpTests
         Assert.IsTrue(hits > 0, "The origin did not see the forwarded request.");
     }
 
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ConnectUdp_QuicDatagrams_DecryptSslFalse_StaysOpaque()
+    {
+        using var echo = new UdpEcho();
+        var innerGets = 0;
+        using var proxy = StartExplicit(
+            echo.Port,
+            () => Interlocked.Increment(ref innerGets),
+            () => { },
+            decryptSsl: false);
+        var endpoint = (ExplicitProxyEndPoint)proxy.ProxyEndPoints[0];
+        Assert.IsFalse(endpoint.DecryptSsl);
+        Assert.IsTrue(endpoint.AcceptConnectUdp);
+        var certificates = proxy.CertificateManager.CachedCertificateCount;
+
+        await using var session = await ManagedH3.ConnectAsync(endpoint.Port, h3Datagram: true);
+        var path = $"/.well-known/masque/udp/127.0.0.1/{echo.Port}/";
+        ManagedQuicStream stream = await session.OpenConnectUdpAsync(path);
+        Assert.AreEqual(200, await session.ReadStatusAsync(stream));
+
+        var duringRelay = 0;
+        proxy.BeforeRequest += (_, _) =>
+        {
+            Interlocked.Increment(ref duringRelay);
+            return Task.CompletedTask;
+        };
+
+        var initial = new byte[1200];
+        initial[0] = 0xC0;
+        initial[1] = 0x11;
+        initial[^1] = 0x5A;
+        Assert.IsTrue(await session.SendUdpAsync(stream.Id, initial));
+        byte[] echoedInitial = await session.ReceiveUdpAsync(stream.Id, TimeSpan.FromSeconds(10));
+        CollectionAssert.AreEqual(initial, echoedInitial);
+
+        byte[] payload = [1, 2, 3, 4];
+        Assert.IsTrue(await session.SendUdpAsync(stream.Id, payload));
+        byte[] echoed = await session.ReceiveUdpAsync(stream.Id, TimeSpan.FromSeconds(10));
+        CollectionAssert.AreEqual(payload, echoed);
+
+        Assert.IsTrue(echo.Received >= 2, "The UDP socket did not receive the opaque datagrams.");
+        Assert.AreEqual(0, duringRelay, "QUIC datagrams fired BeforeRequest.");
+        Assert.AreEqual(0, innerGets, "An inner request was decrypted.");
+        Assert.AreEqual(certificates, proxy.CertificateManager.CachedCertificateCount);
+    }
+
     private static ProxyServer StartTransparent(int echoPort, out int port)
     {
         using var testSuite = new TestSuite();
@@ -163,7 +210,7 @@ public sealed class Http3QuicDatagramConnectUdpTests
         return proxy;
     }
 
-    private static ProxyServer StartExplicit(int allowedPort, Action onGet, Action onResponse)
+    private static ProxyServer StartExplicit(int allowedPort, Action onGet, Action onResponse, bool decryptSsl = true)
     {
         var proxy = new ProxyServer(false, false, false)
         {
@@ -194,7 +241,7 @@ public sealed class Http3QuicDatagramConnectUdpTests
             return Task.CompletedTask;
         };
 
-        var endpoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true)
+        var endpoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl)
         {
             AcceptConnectUdp = true,
             EnableHttp3 = true,

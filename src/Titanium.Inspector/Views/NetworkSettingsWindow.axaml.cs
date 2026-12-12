@@ -31,7 +31,6 @@ public partial class NetworkSettingsWindow : Window
         ProxyRadio.IsCheckedChanged += (_, _) => UpdateFieldsEnabled();
         Http2Check.IsCheckedChanged += (_, _) => UpdateSummary();
         Http3Check.IsCheckedChanged += (_, _) => UpdateSummary();
-        ExplicitHttp3Check.IsCheckedChanged += (_, _) => UpdateExplicitHttp3Fields();
         TlsCombo.SelectionChanged += (_, _) => UpdateTlsWarning();
         SaveButton.Click += OnSave;
         CancelButton.Click += (_, _) => Close();
@@ -44,20 +43,19 @@ public partial class NetworkSettingsWindow : Window
             Http2Check.IsChecked = true;
             Http3Check.IsChecked = true;
             ExplicitHttp3Check.IsChecked = false;
-            ExplicitHttp3AltSvcCheck.IsChecked = false;
             SelectTls(InspectorNetworkSettings.TlsDefault);
             ReuseCheck.IsChecked = true;
             LoadStackChoice(managed: false);
             WinAuthBox.Text = string.Empty;
             StatusText.Text = string.Empty;
             UpdateFieldsEnabled();
-            UpdateExplicitHttp3Fields();
             UpdateSummary();
             UpdateTlsWarning();
         };
         WinAuthSection.IsVisible = OperatingSystem.IsWindows();
         var quic = InterceptionService.IsHttp3Supported;
         Http3Check.IsEnabled = quic;
+        ExplicitHttp3Check.IsEnabled = quic;
         var mismatch = MacHttp3NativeArch.DetectMismatch();
         if (mismatch != MacHttp3NativeMismatchKind.None)
         {
@@ -73,7 +71,6 @@ public partial class NetworkSettingsWindow : Window
         }
 
         UpdateFieldsEnabled();
-        UpdateExplicitHttp3Fields();
         UpdateSummary();
         UpdateTlsWarning();
     }
@@ -105,7 +102,6 @@ public partial class NetworkSettingsWindow : Window
         Http2Check.IsChecked = s.EnableHttp2;
         Http3Check.IsChecked = s.EnableHttp3;
         ExplicitHttp3Check.IsChecked = s.EnableExplicitHttp3;
-        ExplicitHttp3AltSvcCheck.IsChecked = s.AdvertiseExplicitHttp3AltSvc;
         SelectTls(s.OutboundTlsPreset);
         ReuseCheck.IsChecked = s.ReuseServerConnections;
         WinAuthBox.Text = s.WinAuthHosts;
@@ -160,18 +156,6 @@ public partial class NetworkSettingsWindow : Window
 
     private string SelectedTlsPreset() =>
         (TlsCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? InspectorNetworkSettings.TlsDefault;
-
-    private void UpdateExplicitHttp3Fields()
-    {
-        var quic = InterceptionService.IsHttp3Supported;
-        ExplicitHttp3Check.IsEnabled = quic;
-        var accept = quic && ExplicitHttp3Check.IsChecked == true;
-        ExplicitHttp3AltSvcCheck.IsEnabled = accept;
-        if (!accept)
-        {
-            ExplicitHttp3AltSvcCheck.IsChecked = false;
-        }
-    }
 
     private void UpdateSummary()
     {
@@ -232,8 +216,6 @@ public partial class NetworkSettingsWindow : Window
         s.EnableHttp2 = Http2Check.IsChecked == true;
         s.EnableHttp3 = Http3Check.IsEnabled && Http3Check.IsChecked == true;
         s.EnableExplicitHttp3 = ExplicitHttp3Check.IsEnabled && ExplicitHttp3Check.IsChecked == true;
-        s.AdvertiseExplicitHttp3AltSvc = s.EnableExplicitHttp3
-            && ExplicitHttp3AltSvcCheck.IsChecked == true;
         s.OutboundTlsPreset = SelectedTlsPreset();
         s.ReuseServerConnections = ReuseCheck.IsChecked == true;
         s.UseManagedStack = !StackChoiceForced() && ManagedStackRadio.IsChecked == true;

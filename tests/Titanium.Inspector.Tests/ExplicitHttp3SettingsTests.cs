@@ -20,12 +20,10 @@ public class ExplicitHttp3SettingsTests
     {
         var settings = new InspectorSettings();
         Assert.IsFalse(settings.EnableExplicitHttp3);
-        Assert.IsFalse(settings.AdvertiseExplicitHttp3AltSvc);
         Assert.IsTrue(settings.EnableHttp3);
 
         using var interception = new InterceptionService(new RecordingSystemProxyController());
         Assert.IsFalse(interception.EnableExplicitHttp3);
-        Assert.IsFalse(interception.AdvertiseExplicitHttp3AltSvc);
         Assert.IsTrue(interception.PreferHttp3);
     }
 
@@ -40,23 +38,21 @@ public class ExplicitHttp3SettingsTests
             File.WriteAllText(path, """{"bindAddress":"127.0.0.1","bindPort":8866}""");
             var missing = new SettingsService(path);
             Assert.IsFalse(missing.Current.EnableExplicitHttp3);
-            Assert.IsFalse(missing.Current.AdvertiseExplicitHttp3AltSvc);
             Assert.IsTrue(missing.Current.EnableHttp3);
 
             missing.Current.EnableHttp3 = false;
             missing.Current.EnableExplicitHttp3 = true;
-            missing.Current.AdvertiseExplicitHttp3AltSvc = true;
             missing.Save();
 
             var loaded = new SettingsService(path).Current;
             Assert.IsFalse(loaded.EnableHttp3);
             Assert.IsTrue(loaded.EnableExplicitHttp3);
-            Assert.IsTrue(loaded.AdvertiseExplicitHttp3AltSvc);
 
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             Assert.IsTrue(doc.RootElement.GetProperty("enableExplicitHttp3").GetBoolean());
-            Assert.IsTrue(doc.RootElement.GetProperty("advertiseExplicitHttp3AltSvc").GetBoolean());
             Assert.IsFalse(doc.RootElement.GetProperty("enableHttp3").GetBoolean());
+            Assert.IsFalse(doc.RootElement.TryGetProperty("advertiseExplicitHttp3AltSvc", out _));
+            Assert.IsFalse(doc.RootElement.TryGetProperty("AdvertiseExplicitHttp3AltSvc", out _));
         }
         finally
         {
@@ -72,24 +68,53 @@ public class ExplicitHttp3SettingsTests
     }
 
     [TestMethod]
-    public void ApplyTo_CopiesExplicitFlags_WithoutChangingOriginPreference()
+    public void LegacyJson_AdvertiseExplicitHttp3AltSvc_LoadsWithoutError()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "ti-explicit-h3-legacy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            File.WriteAllText(path, """{"enableExplicitHttp3":true,"AdvertiseExplicitHttp3AltSvc":true}""");
+            var pascal = new SettingsService(path).Current;
+            Assert.IsTrue(pascal.EnableExplicitHttp3, "A legacy Alt-Svc property must not fail the load.");
+            Assert.IsTrue(pascal.EnableHttp3);
+
+            File.WriteAllText(path, """{"enableExplicitHttp3":false,"advertiseExplicitHttp3AltSvc":true}""");
+            var camel = new SettingsService(path).Current;
+            Assert.IsFalse(camel.EnableExplicitHttp3);
+            Assert.IsTrue(camel.EnableHttp3);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Temp cleanup is best-effort.
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ApplyTo_CopiesExplicitFlag_WithoutChangingOriginPreference()
     {
         var settings = new InspectorSettings
         {
             EnableHttp3 = false,
             EnableExplicitHttp3 = true,
-            AdvertiseExplicitHttp3AltSvc = true,
         };
         using var interception = new InterceptionService(new RecordingSystemProxyController());
         InspectorNetworkSettings.ApplyTo(interception, settings);
         Assert.IsFalse(interception.PreferHttp3);
         Assert.IsFalse(interception.Http3Enabled);
         Assert.IsTrue(interception.EnableExplicitHttp3);
-        Assert.IsTrue(interception.AdvertiseExplicitHttp3AltSvc);
     }
 
     [TestMethod]
-    public void ViewModel_Load_AppliesExplicitFlags()
+    public void ViewModel_Load_AppliesExplicitFlag()
     {
         var dir = Path.Combine(Path.GetTempPath(), "ti-explicit-h3-vm-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -99,7 +124,6 @@ public class ExplicitHttp3SettingsTests
             settings.Current.AutoStartCapture = false;
             settings.Current.EnableHttp3 = true;
             settings.Current.EnableExplicitHttp3 = true;
-            settings.Current.AdvertiseExplicitHttp3AltSvc = false;
             settings.Save();
 
             using var interception = new InterceptionService(new RecordingSystemProxyController())
@@ -118,7 +142,6 @@ public class ExplicitHttp3SettingsTests
 
             Assert.IsTrue(interception.PreferHttp3);
             Assert.IsTrue(interception.EnableExplicitHttp3);
-            Assert.IsFalse(interception.AdvertiseExplicitHttp3AltSvc);
         }
         finally
         {
@@ -156,13 +179,12 @@ public class ExplicitHttp3SettingsTests
     }
 
     [TestMethod]
-    public void OptIn_EnablesSamePortHttp3_WithoutAltSvc_AndKeepsOriginOff()
+    public void OptIn_EnablesSamePortHttp3_AndAltSvc_WithoutChangingOrigin()
     {
         using var held = HoldProxy(new InterceptionService(new RecordingSystemProxyController())
         {
             PreferHttp3 = false,
             EnableExplicitHttp3 = true,
-            AdvertiseExplicitHttp3AltSvc = false,
         });
         var endpoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true);
         ApplyExplicit(held.Interception, endpoint);
@@ -171,47 +193,29 @@ public class ExplicitHttp3SettingsTests
         Assert.IsFalse(held.Interception.Http3Enabled);
         Assert.AreEqual(supported, endpoint.EnableHttp3);
         Assert.AreEqual(supported, held.Proxy.EnableHttp3);
-        Assert.IsNull(endpoint.AltSvc);
+        if (supported)
+        {
+            Assert.IsNotNull(endpoint.AltSvc);
+            Assert.IsTrue(endpoint.AltSvc!.Enabled);
+            Assert.IsNull(endpoint.AltSvc.Port);
+        }
+        else
+        {
+            Assert.IsFalse(endpoint.EnableHttp3);
+            Assert.IsNull(endpoint.AltSvc);
+        }
 
         held.Interception.ApplyHttpProtocols();
         Assert.IsFalse(held.Interception.Http3Enabled);
         Assert.AreEqual(supported, held.Proxy.EnableHttp3);
-    }
 
-    [TestMethod]
-    public void OptInAltSvc_AdvertisesSamePort_AndIsIgnoredWhenExplicitIsOff()
-    {
-        using var on = HoldProxy(new InterceptionService(new RecordingSystemProxyController())
-        {
-            PreferHttp3 = false,
-            EnableExplicitHttp3 = true,
-            AdvertiseExplicitHttp3AltSvc = true,
-        });
-        var advertised = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true);
-        ApplyExplicit(on.Interception, advertised);
-        if (InterceptionService.IsHttp3Supported)
-        {
-            Assert.IsTrue(advertised.EnableHttp3);
-            Assert.IsNotNull(advertised.AltSvc);
-            Assert.IsTrue(advertised.AltSvc!.Enabled);
-            Assert.IsNull(advertised.AltSvc.Port);
-            Assert.IsTrue(on.Proxy.EnableHttp3);
-        }
-        else
-        {
-            Assert.IsFalse(advertised.EnableHttp3);
-            Assert.IsNull(advertised.AltSvc);
-            Assert.IsFalse(on.Proxy.EnableHttp3);
-        }
-
-        using var silent = HoldProxy(new InterceptionService(new RecordingSystemProxyController())
+        using var off = HoldProxy(new InterceptionService(new RecordingSystemProxyController())
         {
             PreferHttp3 = true,
             EnableExplicitHttp3 = false,
-            AdvertiseExplicitHttp3AltSvc = true,
         });
         var quiet = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true);
-        ApplyExplicit(silent.Interception, quiet);
+        ApplyExplicit(off.Interception, quiet);
         Assert.IsFalse(quiet.EnableHttp3);
         Assert.IsNull(quiet.AltSvc);
     }
@@ -223,60 +227,69 @@ public class ExplicitHttp3SettingsTests
         {
             EnableHttp3 = true,
             EnableExplicitHttp3 = true,
-            AdvertiseExplicitHttp3AltSvc = true,
         };
         var keys = CustomSettingsReport.ListDeviations(settings).Select(item => item.TextKey).ToArray();
         CollectionAssert.Contains(keys, CustomSettingsReport.ExplicitHttp3On);
-        CollectionAssert.Contains(keys, CustomSettingsReport.ExplicitHttp3AltSvc);
-
-        settings.AdvertiseExplicitHttp3AltSvc = false;
-        keys = CustomSettingsReport.ListDeviations(settings).Select(item => item.TextKey).ToArray();
-        CollectionAssert.Contains(keys, CustomSettingsReport.ExplicitHttp3On);
-        CollectionAssert.DoesNotContain(keys, CustomSettingsReport.ExplicitHttp3AltSvc);
+        CollectionAssert.DoesNotContain(keys, "custom.explicitHttp3AltSvc");
 
         settings.EnableExplicitHttp3 = false;
-        settings.AdvertiseExplicitHttp3AltSvc = true;
         Assert.IsFalse(CustomSettingsReport.ListDeviations(settings).Any(item =>
-            item.TextKey is CustomSettingsReport.ExplicitHttp3On or CustomSettingsReport.ExplicitHttp3AltSvc));
+            item.TextKey == CustomSettingsReport.ExplicitHttp3On));
 
         settings.EnableExplicitHttp3 = true;
-        settings.AdvertiseExplicitHttp3AltSvc = true;
         CustomSettingsReport.RestoreDefaults(settings);
         Assert.IsTrue(settings.EnableHttp3);
         Assert.IsFalse(settings.EnableExplicitHttp3);
-        Assert.IsFalse(settings.AdvertiseExplicitHttp3AltSvc);
         Assert.AreEqual(0, CustomSettingsReport.ListDeviations(settings).Count);
 
+        settings.EnableExplicitHttp3 = true;
         InspectorNetworkSettings.ResetToDefaults(settings);
         Assert.IsFalse(settings.EnableExplicitHttp3);
-        Assert.IsFalse(settings.AdvertiseExplicitHttp3AltSvc);
         Assert.IsTrue(settings.EnableHttp3);
+        Assert.AreEqual(0, CustomSettingsReport.ListDeviations(settings).Count);
     }
 
     [TestMethod]
-    public async Task NetworkSettings_ExplicitHttp3Toggle_ClearsAltSvcWhenAcceptIsOff_AndSavesBoth()
+    public async Task NetworkSettings_LoadsResetsAndSavesExplicitHttp3()
     {
         using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
         var dir = Path.Combine(Path.GetTempPath(), "ti-explicit-h3-ui-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var settings = new SettingsService(Path.Combine(dir, "settings.json"));
+        settings.Current.EnableExplicitHttp3 = true;
+        settings.Save();
         try
         {
             await session.Dispatch(() =>
             {
+                Assert.IsNull(typeof(NetworkSettingsWindow).GetField(
+                    "ExplicitHttp3AltSvcCheck",
+                    System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic));
+
                 var window = new NetworkSettingsWindow(settings, "127.0.0.1", 8866, captureRunning: false);
                 window.Show();
+                Assert.IsTrue(window.ExplicitHttp3Check.IsChecked == true);
+                Assert.AreEqual(InterceptionService.IsHttp3Supported, window.ExplicitHttp3Check.IsEnabled);
 
-                window.ExplicitHttp3Check.IsChecked = true;
-                Assert.IsTrue(window.ExplicitHttp3AltSvcCheck.IsEnabled);
-                window.ExplicitHttp3AltSvcCheck.IsChecked = true;
-                window.ExplicitHttp3Check.IsChecked = false;
-                Assert.IsFalse(window.ExplicitHttp3AltSvcCheck.IsChecked == true,
-                    "Turning accept off must clear the Alt-Svc advertisement.");
-                window.ExplicitHttp3Check.IsChecked = true;
-                window.ExplicitHttp3AltSvcCheck.IsChecked = true;
+                window.ResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.IsFalse(window.ExplicitHttp3Check.IsChecked == true);
                 window.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             }, CancellationToken.None);
+
+            Assert.IsFalse(settings.Current.EnableExplicitHttp3);
+
+            await session.Dispatch(() =>
+            {
+                var window = new NetworkSettingsWindow(settings, "127.0.0.1", 8866, captureRunning: false);
+                window.Show();
+                Assert.IsFalse(window.ExplicitHttp3Check.IsChecked == true);
+                window.ExplicitHttp3Check.IsChecked = true;
+                window.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }, CancellationToken.None);
+
+            Assert.AreEqual(InterceptionService.IsHttp3Supported, settings.Current.EnableExplicitHttp3);
         }
         finally
         {
@@ -289,9 +302,6 @@ public class ExplicitHttp3SettingsTests
                 // Temp cleanup is best-effort.
             }
         }
-
-        Assert.IsTrue(settings.Current.EnableExplicitHttp3);
-        Assert.IsTrue(settings.Current.AdvertiseExplicitHttp3AltSvc);
     }
 
     private static (Titanium.Web.Proxy.ProxyServer Proxy, ExplicitProxyEndPoint Endpoint) ListenerOf(

@@ -145,7 +145,11 @@ public partial class ExcludedHostsWindow : Window
                       ?? Array.Empty<DecryptFailureBypassEntry>();
         var active = entries.Where(e => e.BypassActive).ToList();
         LearnedList.ItemsSource = active
-            .Select(e => FormatLearnedDisplay(e))
+            .Select(e => FormatLearnedDisplay(
+                e,
+                SessionDisplayFormat.Clock,
+                TimeZoneInfo.Local,
+                _interception?.GetLearnedBypassProcessInfo(e.Host)))
             .ToList();
         LearnedList.Tag = active;
         LearnedEmptyText.IsVisible = active.Count == 0;
@@ -171,7 +175,30 @@ public partial class ExcludedHostsWindow : Window
         FormatLearnedDisplay(e, SessionDisplayFormat.Clock, TimeZoneInfo.Local);
 
     internal static string FormatLearnedDisplay(DecryptFailureBypassEntry e, InspectorClock clock, TimeZoneInfo zone) =>
-        $"{e.Host}  ·  Decrypt failure  ·  {SessionDisplayFormat.FormatAbsolute(SessionDisplayFormat.AsUtc(e.LearnedAtUtc), clock, zone)}";
+        FormatLearnedDisplay(e, clock, zone, process: null);
+
+    internal static string FormatLearnedDisplay(
+        DecryptFailureBypassEntry e,
+        InspectorClock clock,
+        TimeZoneInfo zone,
+        LearnedBypassProcessInfo? process)
+    {
+        var when = SessionDisplayFormat.FormatAbsolute(SessionDisplayFormat.AsUtc(e.LearnedAtUtc), clock, zone);
+        var label = FormatProcessLabel(process);
+        if (label is null)
+            return $"{e.Host}  ·  Decrypt failure  ·  {when}";
+
+        return $"{e.Host}  ·  {label}  ·  Decrypt failure  ·  {when}";
+    }
+
+    private static string? FormatProcessLabel(LearnedBypassProcessInfo? process)
+    {
+        if (process is null || string.IsNullOrWhiteSpace(process.ProcessName))
+            return null;
+
+        var kind = process.IsBrowser ? "browser" : "app";
+        return process.ProcessName + " (" + kind + ")";
+    }
 
     private DecryptFailureBypassEntry? SelectedLearned()
     {
