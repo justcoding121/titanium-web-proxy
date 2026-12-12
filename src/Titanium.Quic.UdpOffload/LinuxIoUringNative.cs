@@ -95,6 +95,9 @@ internal static unsafe partial class LinuxIoUringNative // NOSONAR S6640 -- kern
 
     internal const int Eperm = 1;
 
+    /// <summary>Linux <c>ENOENT</c>. <c>IORING_OP_ASYNC_CANCEL</c> returns this when the target request is not in the kernel.</summary>
+    internal const int Enoent = 2;
+
     internal const int Eintr = 4;
 
     internal const int Ebadf = 9;
@@ -145,6 +148,21 @@ internal static unsafe partial class LinuxIoUringNative // NOSONAR S6640 -- kern
     internal const int KindCancel = 6;
 
     internal const int KindTimeout = 7;
+
+    /// <summary>Cancel of a recv. The packed generation and id are the target registration, and <c>sqe.addr</c> stays the target <c>user_data</c>.</summary>
+    internal const int KindCancelRecv = 8;
+
+    /// <summary>Cancel of a send. The packed id is the send ticket, matching the target <c>user_data</c>.</summary>
+    internal const int KindCancelSend = 9;
+
+    /// <summary>
+    /// <c>IORING_ASYNC_CANCEL_ALL</c> (<c>1U &lt;&lt; 0</c>) from <c>include/uapi/linux/io_uring.h</c>.
+    /// <c>IORING_ASYNC_CANCEL_FD</c> is <c>1U &lt;&lt; 1</c>, <c>IORING_ASYNC_CANCEL_ANY</c> is <c>1U &lt;&lt; 2</c>,
+    /// <c>IORING_ASYNC_CANCEL_FD_FIXED</c> is <c>1U &lt;&lt; 3</c>, and <c>IORING_ASYNC_CANCEL_USERDATA</c> is <c>1U &lt;&lt; 4</c>.
+    /// Multishot <c>IORING_OP_RECV</c> stays armed unless every match is cancelled. User-data matching is already the default
+    /// when the fd and opcode flags are clear, so <c>IORING_ASYNC_CANCEL_USERDATA</c> stays unset.
+    /// </summary>
+    internal const uint AsyncCancelAll = 1;
 
     [LibraryImport("libc", EntryPoint = "syscall", SetLastError = true)]
     internal static partial nint Syscall(nint number, nint arg1, nint arg2, nint arg3, nint arg4, nint arg5, nint arg6);
@@ -239,6 +257,7 @@ internal static unsafe partial class LinuxIoUringNative // NOSONAR S6640 -- kern
         sqe[0] = OpAsyncCancel;
         WriteI32(sqe + 4, -1);
         WriteU64(sqe + 16, target);
+        WriteU32(sqe + 28, AsyncCancelAll);
         WriteU64(sqe + 32, userData);
     }
 

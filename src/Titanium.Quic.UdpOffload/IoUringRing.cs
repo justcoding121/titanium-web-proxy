@@ -44,6 +44,8 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private int _wakePollsQueued;
 
+    private int _pokes;
+
     private byte* _timeoutSpec;
 
     private byte* _enterTimeout;
@@ -143,6 +145,34 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         ring._sqes = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(entries * LinuxIoUringNative.SqeBytes));
         ring._localPages = 1;
         return ring;
+    }
+
+    internal void ReadPendingSqeForTests(int index, out byte opcode, out ulong address, out uint word28, out ulong userData)
+    {
+        uint slot = (_publishedTail + (uint)index) & _sqMask;
+        byte* sqe = _sqes + (slot * LinuxIoUringNative.SqeBytes);
+        opcode = sqe[0];
+        address = *(ulong*)(sqe + 16);
+        word28 = *(uint*)(sqe + 28);
+        userData = *(ulong*)(sqe + 32);
+    }
+
+    internal void PostCompletionForTests(ulong userData, int result, uint flags)
+    {
+        if (_cq == null)
+        {
+            _cq = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(512);
+            _cqTailOffset = 0;
+            _cqHeadOffset = 4;
+            _cqesOffset = 64;
+        }
+
+        uint tail = Volatile.Read(ref Unsafe.AsRef<uint>(_cq + _cqTailOffset));
+        byte* cqe = _cq + _cqesOffset + ((tail & _cqMask) * LinuxIoUringNative.CqeBytes);
+        *(ulong*)cqe = userData;
+        *(int*)(cqe + 8) = result;
+        *(uint*)(cqe + 12) = flags;
+        Volatile.Write(ref Unsafe.AsRef<uint>(_cq + _cqTailOffset), tail + 1);
     }
 
     internal byte* Prepare()
@@ -346,8 +376,11 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         }
     }
 
+    internal int PokesForTests => Volatile.Read(ref _pokes);
+
     internal void Poke()
     {
+        Interlocked.Increment(ref _pokes);
         if (_eventDescriptor < 0)
         {
             return;
@@ -565,6 +598,12 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
             {
                 System.Runtime.InteropServices.NativeMemory.Free(_sqes);
                 _sqes = null;
+            }
+
+            if (_cq != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_cq);
+                _cq = null;
             }
 
             return;

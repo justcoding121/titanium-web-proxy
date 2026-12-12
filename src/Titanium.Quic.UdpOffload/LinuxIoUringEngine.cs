@@ -734,7 +734,11 @@ internal static class LinuxIoUringEngine
                     break;
                 }
 
-                LinuxIoUringNative.PrepareCancel(sqe, target, LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancel, 0, 0));
+                LinuxIoUringNative.Unpack(target, out int targetKind, out int generation, out int id);
+                int cancelKind = targetKind == LinuxIoUringNative.KindSend
+                    ? LinuxIoUringNative.KindCancelSend
+                    : LinuxIoUringNative.KindCancelRecv;
+                LinuxIoUringNative.PrepareCancel(sqe, target, LinuxIoUringNative.Pack(cancelKind, generation, id));
             }
 
             return any;
@@ -761,7 +765,8 @@ internal static class LinuxIoUringEngine
                     continue;
                 }
 
-                if (kind == LinuxIoUringNative.KindSend || kind == LinuxIoUringNative.KindRecv)
+                if (kind == LinuxIoUringNative.KindSend || kind == LinuxIoUringNative.KindRecv
+                    || kind == LinuxIoUringNative.KindCancelRecv || kind == LinuxIoUringNative.KindCancelSend)
                 {
                     Dispatch(userData, result, flags);
                 }
@@ -784,7 +789,58 @@ internal static class LinuxIoUringEngine
             if (kind == LinuxIoUringNative.KindRecv)
             {
                 AcceptRecv(id, generation, result, flags);
+                return;
             }
+
+            if (kind == LinuxIoUringNative.KindCancelRecv)
+            {
+                ReleaseRecvCancel(id, generation, result);
+                return;
+            }
+
+            if (kind == LinuxIoUringNative.KindCancelSend)
+            {
+                ReleaseSendCancel(id, generation, result);
+            }
+        }
+
+        /// <summary>
+        /// <c>IORING_ASYNC_CANCEL_ALL</c> completes with the match count (Linux 6.6 <c>__io_async_cancel</c>).
+        /// Zero means the target is not in the kernel, so no <c>-ECANCELED</c> completion will follow and the
+        /// descriptor is not in a kernel request. <c>-ENOENT</c> is that same fact on the single-cancel path.
+        /// A result of zero on the single-cancel path means the op was cancelled and its <c>-ECANCELED</c>
+        /// completion is already queued; releasing here is idempotent with that completion.
+        /// A positive count leaves the hold for those <c>-ECANCELED</c> completions. <c>-EALREADY</c> means the request is still running.
+        /// </summary>
+        private static bool CancelDropsHold(int result)
+        {
+            return result == 0 || result == -LinuxIoUringNative.Enoent || result == -LinuxIoUringNative.Ecanceled;
+        }
+
+        private void ReleaseRecvCancel(int id, int generation, int result)
+        {
+            if (!CancelDropsHold(result) || (uint)id >= (uint)_slots.Length)
+            {
+                return;
+            }
+
+            Registration? registration = _slots[id];
+            if (registration == null || registration.Generation != generation)
+            {
+                return;
+            }
+
+            registration.ReleaseCancelledRecv();
+        }
+
+        private void ReleaseSendCancel(int id, int generation, int result)
+        {
+            if (!CancelDropsHold(result) || !_live.TryGetValue(id, out Ticket? ticket) || ticket.Generation != generation)
+            {
+                return;
+            }
+
+            ticket.Complete(result == 0 ? -LinuxIoUringNative.Ecanceled : result);
         }
 
         private void AcceptRecv(int id, int generation, int result, uint flags)
@@ -849,10 +905,10 @@ internal static class LinuxIoUringEngine
 
         private void Wake()
         {
-            if (Interlocked.Exchange(ref _asleep, 0) == 1)
-            {
-                _ring?.Poke();
-            }
+            // A cancel queued while the reactor is between its idle check and io_uring_enter never sees _asleep == 1.
+            // Always write the eventfd, matching WakeForStop, or that cancel waits out the one-second enter timeout.
+            Volatile.Write(ref _asleep, 0);
+            _ring?.Poke();
         }
 
         private void WakeForStop()
@@ -871,6 +927,12 @@ internal static class LinuxIoUringEngine
         internal void AttachRingForTests(IoUringRing ring) => _ring = ring;
 
         internal bool DrainForTests() => Drain();
+
+        internal bool ReapForTests() => Reap();
+
+        internal int AsleepForTests => Volatile.Read(ref _asleep);
+
+        internal void SetAsleepForTests(int asleep) => Volatile.Write(ref _asleep, asleep);
 
         internal int FillRingForTests()
         {
@@ -1681,6 +1743,15 @@ internal static class LinuxIoUringEngine
             }
 
             return !more && result != 0;
+        }
+
+        internal void ReleaseCancelledRecv()
+        {
+            lock (_gate)
+            {
+                _recvInKernel = 0;
+                ReleaseRecvHold();
+            }
         }
 
         private void ReleaseRecvHold()

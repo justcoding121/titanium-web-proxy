@@ -368,6 +368,126 @@ public sealed class LinuxIoUringSlotReuseTests
         Assert.AreEqual(0, resets);
     }
 
+    [TestMethod]
+    [Timeout(15000)]
+    public void Wake_PokesWhileAwakeAndCancelSqeCarriesAllAndTheTarget()
+    {
+        using var drive = new Drive();
+        Assert.AreEqual(0, drive.Shard.AsleepForTests);
+        int before = drive.Ring.PokesForTests;
+        ulong recvTarget = LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, 3, 5);
+        drive.Shard.RequestCancel(recvTarget);
+        Assert.AreEqual(before + 1, drive.Ring.PokesForTests);
+        Assert.AreEqual(0, drive.Shard.AsleepForTests);
+
+        drive.Shard.SetAsleepForTests(1);
+        ulong sendTarget = LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, 1, 9);
+        drive.Shard.RequestCancel(sendTarget);
+        Assert.AreEqual(before + 2, drive.Ring.PokesForTests);
+        Assert.AreEqual(0, drive.Shard.AsleepForTests);
+        Assert.AreEqual(1u, LinuxIoUringNative.AsyncCancelAll);
+
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        drive.Ring.ReadPendingSqeForTests(0, out byte opcode, out ulong address, out uint flags, out ulong userData);
+        Assert.AreEqual(LinuxIoUringNative.OpAsyncCancel, opcode);
+        Assert.AreEqual(LinuxIoUringNative.AsyncCancelAll, flags);
+        Assert.AreEqual(recvTarget, address);
+        LinuxIoUringNative.Unpack(userData, out int kind, out int generation, out int id);
+        Assert.AreEqual(LinuxIoUringNative.KindCancelRecv, kind);
+        Assert.AreEqual(3, generation);
+        Assert.AreEqual(5, id);
+
+        drive.Ring.ReadPendingSqeForTests(1, out _, out ulong sendAddress, out uint sendFlags, out ulong sendData);
+        Assert.AreEqual(LinuxIoUringNative.AsyncCancelAll, sendFlags);
+        Assert.AreEqual(sendTarget, sendAddress);
+        LinuxIoUringNative.Unpack(sendData, out int cancelKind, out int sendGeneration, out int sendId);
+        Assert.AreEqual(LinuxIoUringNative.KindCancelSend, cancelKind);
+        Assert.AreEqual(1, sendGeneration);
+        Assert.AreEqual(9, sendId);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void CancelEnoent_ReleasesTheRecvHoldIdempotently()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        drive.Shard.RequestArm(registration);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+        ulong cancel = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelRecv, registration.Generation, registration.Slot);
+        ulong stale = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelRecv, registration.Generation + 1, registration.Slot);
+        drive.Ring.PostCompletionForTests(stale, -LinuxIoUringNative.Enoent, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+        drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(0, registration.InFlightForTests);
+        drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(0, registration.InFlightForTests);
+
+        drive.Shard.RequestArm(registration);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+        drive.Ring.PostCompletionForTests(cancel, 0, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(0, registration.InFlightForTests);
+        drive.Shard.DeliverForTests(registration.ArmedRecvUserDataForTests, -LinuxIoUringNative.Ecanceled, 0);
+        Assert.AreEqual(0, registration.InFlightForTests);
+        drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Ecanceled, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(0, registration.InFlightForTests);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task CancelCount_LeavesTheRecvHoldForTheCanceledCompletion()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        drive.Shard.RequestArm(registration);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        ulong recv = registration.ArmedRecvUserDataForTests;
+        ulong cancel = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelRecv, registration.Generation, registration.Slot);
+        drive.Ring.PostCompletionForTests(cancel, 1, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+
+        var finished = Task.Run(() => registration.Dispose());
+        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
+        drive.Shard.DeliverForTests(recv, -LinuxIoUringNative.Ecanceled, 0);
+        Assert.IsTrue(finished.Wait(TimeSpan.FromSeconds(2)));
+        await finished;
+        Assert.AreEqual(0, registration.InFlightForTests);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task CancelEnoent_ReleasesTheSendHoldIdempotently()
+    {
+        using var drive = new Drive();
+        LinuxIoUringEngine.Registration registration = drive.Adopt();
+        registration.SendProbeForTests = static _ => 0;
+        ValueTask write = registration.WriteAsync(new byte[] { 1, 2, 3, 4 }, CancellationToken.None);
+        Assert.IsTrue(drive.Shard.DrainForTests());
+        Assert.AreEqual(1, registration.InFlightForTests);
+        ulong send = registration.PostedSendUserDataForTests;
+        LinuxIoUringNative.Unpack(send, out _, out int generation, out int id);
+        ulong cancel = LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancelSend, generation, id);
+
+        var finished = Task.Run(() => registration.Dispose());
+        Assert.IsTrue(SpinWait.SpinUntil(() => registration.IsQuiescingForTests, TimeSpan.FromSeconds(2)));
+        drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        drive.Ring.PostCompletionForTests(cancel, -LinuxIoUringNative.Enoent, 0);
+        Assert.IsTrue(drive.Shard.ReapForTests());
+        Assert.AreEqual(0, registration.InFlightForTests);
+        Assert.IsTrue(finished.Wait(TimeSpan.FromSeconds(2)));
+        await finished;
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () => await write);
+    }
+
     private static Socket Listen()
     {
         var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);

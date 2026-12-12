@@ -388,6 +388,69 @@ public sealed class MacUdpTests
     }
 
     [TestMethod]
+    public async Task SendAsyncPrefersTheMacProbeOverTheLinuxSend()
+    {
+        using UdpSocketTransport sender = Open(AddressFamily.InterNetwork);
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        byte[] payload = [1, 2, 3, 4];
+        int linuxCalls = 0;
+        int macCalls = 0;
+        try
+        {
+            LinuxUdp.Probe = (ReadOnlySpan<byte> datagram, IPEndPoint _, out int sent) =>
+            {
+                linuxCalls++;
+                sent = datagram.Length;
+                return LinuxUdp.LinuxSendDisposition.Sent;
+            };
+            MacUdp.SendProbe = (out int error) =>
+            {
+                macCalls++;
+                error = 0;
+                return payload.Length;
+            };
+            int sentBytes = await sender.SendAsync(payload, receiver.LocalEndpoint, CancellationToken.None);
+            Assert.AreEqual(payload.Length, sentBytes);
+            Assert.AreEqual(1, macCalls);
+            Assert.AreEqual(0, linuxCalls);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+            LinuxUdp.Probe = null;
+        }
+    }
+
+    [TestMethod]
+    public void ReceiveQueuedPrefersTheMacProbeOverTheBatchRead()
+    {
+        using UdpSocketTransport receiver = Open(AddressFamily.InterNetwork);
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.41"), 4500);
+        byte[] payload = [7, 7, 7, 7];
+        Assert.AreEqual(0, receiver.ReceiveQueued(1));
+        int calls = 0;
+        try
+        {
+            MacUdp.ReceiveProbe = (Span<byte> buffer, Span<byte> rawAddress, out int addressLength, out int error) =>
+            {
+                calls++;
+                payload.AsSpan().CopyTo(buffer);
+                Assert.IsTrue(MacUdp.TryPackAddress(peer, rawAddress, out addressLength));
+                error = 0;
+                return payload.Length;
+            };
+            Assert.AreEqual(1, receiver.ReceiveQueued(1));
+            Assert.AreEqual(1, calls);
+            CollectionAssert.AreEqual(payload, receiver.QueuedDatagram(0).ToArray());
+            receiver.ReleaseQueued();
+        }
+        finally
+        {
+            MacUdp.ReceiveProbe = null;
+        }
+    }
+
+    [TestMethod]
     public async Task SendAsyncCompletesInlineOrFallsBackThroughTheProbe()
     {
         using UdpSocketTransport sender = Open(AddressFamily.InterNetwork);
@@ -790,7 +853,7 @@ public sealed class MacUdpTests
             };
             sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
             Assert.AreEqual(8, sent);
-            Assert.IsTrue(calls >= 3, $"probe calls {calls}");
+            Assert.AreEqual(1, calls);
         }
         finally
         {

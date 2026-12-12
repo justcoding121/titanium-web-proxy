@@ -477,13 +477,18 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             return SendSerializedAsync(datagram, destination, cancellationToken);
         }
 
+        // A test probe stands in for sendto so this path runs on every operating system, ahead of the Linux batch.
+        if (MacUdp.SendProbe != null)
+        {
+            return SendMacNow(datagram, destination, cancellationToken);
+        }
+
         if ((OperatingSystem.IsLinux() && !_syncSend) || LinuxUdp.Probe != null || LinuxUdp.SendHook != null)
         {
             return SendLinuxNow(datagram, destination, cancellationToken);
         }
 
-        // A test probe stands in for sendto so this path runs on every operating system.
-        if (OperatingSystem.IsMacOS() || MacUdp.SendProbe != null)
+        if (OperatingSystem.IsMacOS())
         {
             return SendMacNow(datagram, destination, cancellationToken);
         }
@@ -772,7 +777,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private ValueTask<int> SendBatchMac(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
     {
-        if (MacUdp.TrySendBatch(_socket, datagrams, destination, out int macSent, out int macBytes, out _))
+        if (MacUdp.TrySendBatch(_socket, datagrams, destination, out int macSent, out int macBytes, out bool wouldBlock))
         {
             if (QuicPathCounters.Enabled)
             {
@@ -784,7 +789,8 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 return new ValueTask<int>(macBytes);
             }
 
-            if (macSent > 0)
+            // A full queue continues on the portable send. macSent is zero when the first datagram would block.
+            if (wouldBlock || macSent > 0)
             {
                 return SendPortableRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
             }
@@ -1317,6 +1323,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public int ReceiveQueued(int limit)
     {
+        if (MacUdp.ReceiveProbe != null)
+        {
+            return ReceiveQueuedPlain(limit);
+        }
+
         if (_gro || (_bulk && StartCoalescing()))
         {
             return ReceiveQueuedCoalesced(limit);
