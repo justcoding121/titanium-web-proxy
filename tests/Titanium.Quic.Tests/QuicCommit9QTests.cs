@@ -10,7 +10,7 @@ public sealed class QuicCommit9QTests
     [TestMethod]
     public void FlightCapAndReceiveWindowCoverABurstOf64KiBStreams()
     {
-        Assert.AreEqual(512 * 1024, QuicFlow.ApplicationFlightCap);
+        Assert.AreEqual(64 * 1024, QuicFlow.ApplicationFlightCap);
         Assert.AreEqual(2UL << 20, QuicFlow.ReceiveWindowBytes);
         Assert.IsTrue(QuicFlow.ApplicationFlightCap < 4 * 1024 * 1024);
         Assert.IsTrue(QuicFlow.ReceiveWindowBytes <= 4UL << 20);
@@ -73,6 +73,58 @@ public sealed class QuicCommit9QTests
         Assert.IsTrue(credit.TryExtendReadWindow(remote, consumed, out ulong streamLimit, out ulong connectionLimit));
         Assert.IsTrue(streamLimit >= (ulong)consumed + QuicFlow.ReceiveWindowBytes - 1);
         Assert.IsTrue(connectionLimit > (ulong)consumed);
+    }
+
+    [TestMethod]
+    public void AnAdoptedPayloadAfterAPartialSlabKeepsTheStreamBytes()
+    {
+        var flow = new QuicFlow();
+        flow.SetLocal(Wide(), client: true);
+        flow.SetPeer(Wide());
+        Assert.IsTrue(flow.TryAllocateLocal(unidirectional: false, out ulong id));
+
+        byte[] head = new byte[100];
+        for (int i = 0; i < head.Length; i++)
+            head[i] = (byte)(i + 1);
+        Assert.AreEqual(head.Length, flow.Queue(id, head, out bool headBlocked));
+        Assert.IsFalse(headBlocked);
+
+        const int bodyLength = 5000;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(bodyLength);
+        for (int i = 0; i < bodyLength; i++)
+            rented[i] = (byte)(i * 7 + 3);
+        if (rented.Length > bodyLength)
+            rented.AsSpan(bodyLength).Fill(0xEE);
+        Assert.AreEqual(bodyLength, flow.QueueOwned(id, rented, bodyLength, out bool bodyBlocked));
+        Assert.IsFalse(bodyBlocked);
+
+        var ready = flow.TakeReady();
+        Assert.AreEqual(1, ready.Count);
+        Assert.AreEqual(head.Length + bodyLength, ready[0].Length);
+        byte[] got = ReadLikePacker(ready[0]);
+        var expected = new byte[head.Length + bodyLength];
+        head.CopyTo(expected, 0);
+        for (int i = 0; i < bodyLength; i++)
+            expected[head.Length + i] = (byte)(i * 7 + 3);
+        CollectionAssert.AreEqual(expected, got);
+    }
+
+    private static byte[] ReadLikePacker(Outgoing outgoing)
+    {
+        var got = new byte[outgoing.Length];
+        long at = outgoing.Offset;
+        long end = at + outgoing.Length;
+        int written = 0;
+        while (at < end)
+        {
+            int chunk = (int)Math.Min(end - at, outgoing.UntilBlockEnd(at));
+            Assert.IsTrue(chunk > 0);
+            outgoing.Slice(at, chunk).CopyTo(got.AsSpan(written, chunk));
+            written += chunk;
+            at += chunk;
+        }
+
+        return got;
     }
 
     [TestMethod]

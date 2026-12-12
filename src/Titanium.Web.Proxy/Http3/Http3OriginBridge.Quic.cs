@@ -1,5 +1,6 @@
 #pragma warning disable CA1416
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -392,11 +393,13 @@ internal static partial class Http3OriginBridge
                 && response.ContentLength <= eagerBodyThreshold
                 && !server.HasOnResponseBodyWriteSubscribers)
             {
-                var bodyBytes = response.ContentLength == 0
-                    ? Array.Empty<byte>()
-                    : new byte[response.ContentLength];
+                var length = response.ContentLength == 0 ? 0 : (int)response.ContentLength;
+                byte[]? rented = length == 0 ? null : ArrayPool<byte>.Shared.Rent(length);
+                var bodyBytes = rented ?? Array.Empty<byte>();
                 var offset = 0;
-                while (offset < bodyBytes.Length)
+                try
+                {
+                while (offset < length)
                 {
                     var header = await Http3Frame.ReadFrameHeaderAsync(originStream, cancellationToken);
                     if (header is null)
@@ -420,7 +423,7 @@ internal static partial class Http3OriginBridge
                         }
                         if (frame.Type != Http3FrameType.Data || frame.Payload.Length == 0)
                             continue;
-                        var toCopy = Math.Min(frame.Payload.Length, bodyBytes.Length - offset);
+                        var toCopy = Math.Min(frame.Payload.Length, length - offset);
                         frame.Payload.Span[..toCopy].CopyTo(bodyBytes.AsSpan(offset));
                         offset += toCopy;
                     }
@@ -444,13 +447,24 @@ internal static partial class Http3OriginBridge
                     frame.ReturnPayload();
                 }
 
-                if (offset != bodyBytes.Length)
-                    Array.Resize(ref bodyBytes, offset);
-
-                response.Body = bodyBytes;
-                response.BodyIsWireEncoded = true;
-                response.IsBodyRead = true;
-                response.ContentLength = bodyBytes.Length;
+                if (rented is null)
+                {
+                    response.Body = bodyBytes;
+                    response.BodyIsWireEncoded = true;
+                    response.IsBodyRead = true;
+                    response.ContentLength = 0;
+                }
+                else
+                {
+                    response.AdoptPooledBody(rented, offset);
+                    rented = null;
+                }
+                }
+                finally
+                {
+                    if (rented != null)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
                 response.Headers.RemoveHeader(KnownHeaders.TransferEncoding);
                 sessionArgs.HttpClient.Response = response;
                 await originStream.DisposeAsync();

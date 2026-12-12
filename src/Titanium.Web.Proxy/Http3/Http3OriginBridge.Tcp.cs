@@ -1,5 +1,6 @@
 #pragma warning disable CA1416
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.IO;
@@ -1304,11 +1305,11 @@ internal static partial class Http3OriginBridge
 
             // Phase 3: when streaming an upload, start reading client DATA into a channel in
             // parallel with the origin TCP/TLS connect so MsQuic is not stalled on a full window.
-            Channel<ReadOnlyMemory<byte>>? earlyBodyChannel = null;
+            Channel<(byte[] Buffer, int Length)>? earlyBodyChannel = null;
             Task? earlyBodyPump = null;
             if (streamRequestBody && request.HasBody && sessionArgs.Http3RequestBodyPump != null)
             {
-                earlyBodyChannel = Channel.CreateBounded<ReadOnlyMemory<byte>>(
+                earlyBodyChannel = Channel.CreateBounded<(byte[] Buffer, int Length)>(
                     new BoundedChannelOptions(256)
                     {
                         SingleReader = true,
@@ -1322,11 +1323,22 @@ internal static partial class Http3OriginBridge
                     {
                         if (data.IsEmpty)
                             return;
-                        // Copy before enqueue: StreamRequestBodyToWriteAsync returns the frame's
+                        // Rent before enqueue: StreamRequestBodyToWriteAsync returns the frame's
                         // ArrayPool buffer after writeData completes — Channel.WriteAsync only
                         // queues the Memory, so returning early would corrupt the upload.
-                        var owned = data.ToArray();
-                        await writer.WriteAsync(owned, ct);
+                        // The reader returns this rent after the origin write consumes it.
+                        byte[]? rented = ArrayPool<byte>.Shared.Rent(data.Length);
+                        try
+                        {
+                            data.Span.CopyTo(rented);
+                            await writer.WriteAsync((rented, data.Length), ct);
+                            rented = null;
+                        }
+                        finally
+                        {
+                            if (rented != null)
+                                ArrayPool<byte>.Shared.Return(rented);
+                        }
                     },
                     cancellationToken).ContinueWith(t =>
                 {
@@ -1398,8 +1410,15 @@ internal static partial class Http3OriginBridge
                             {
                                 await foreach (var chunk in earlyChannel.Reader.ReadAllAsync(cancellationToken))
                                 {
-                                    if (!chunk.IsEmpty)
-                                        await bodyWriter.WriteAsync(chunk, cancellationToken);
+                                    try
+                                    {
+                                        if (chunk.Length > 0)
+                                            await bodyWriter.WriteAsync(chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken);
+                                    }
+                                    finally
+                                    {
+                                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
+                                    }
                                 }
 
                                 if (earlyPump != null)
@@ -1421,6 +1440,12 @@ internal static partial class Http3OriginBridge
                         catch (Exception ex)
                         {
                             earlyChannel?.Writer.TryComplete(ex);
+                            if (earlyChannel != null)
+                            {
+                                while (earlyChannel.Reader.TryRead(out var leftover))
+                                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
+                            }
+
                             throw;
                         }
                     }
@@ -1499,29 +1524,43 @@ internal static partial class Http3OriginBridge
                 }
                 else
                 {
-                    // Read CL bytes directly — avoids LimitedStream wrapper for small known-CL bodies.
-                    bodyBytes = new byte[response.ContentLength];
-                    var offset = 0;
-                    while (offset < bodyBytes.Length)
+                    // Read CL bytes directly into a pooled buffer — avoids LimitedStream and a
+                    // fresh 64 KiB array on every known-length response.
+                    var length = (int)response.ContentLength;
+                    byte[]? rented = ArrayPool<byte>.Shared.Rent(length);
+                    try
                     {
-                        var read = await connection.Stream.ReadAsync(
-                            bodyBytes.AsMemory(offset), cancellationToken);
-                        if (read == 0)
-                            break;
-                        offset += read;
+                        var offset = 0;
+                        while (offset < length)
+                        {
+                            var read = await connection.Stream.ReadAsync(
+                                rented.AsMemory(offset, length - offset), cancellationToken);
+                            if (read == 0)
+                                break;
+                            offset += read;
+                        }
+
+                        if (offset != length)
+                            closeConnection = true;
+                        response.AdoptPooledBody(rented, offset);
+                        rented = null;
+                    }
+                    finally
+                    {
+                        if (rented != null)
+                            ArrayPool<byte>.Shared.Return(rented);
                     }
 
-                    if (offset != bodyBytes.Length)
-                    {
-                        closeConnection = true;
-                        Array.Resize(ref bodyBytes, offset);
-                    }
+                    bodyBytes = response.Body;
                 }
 
-                response.Body = bodyBytes;
-                response.BodyIsWireEncoded = true;
-                response.IsBodyRead = true;
-                response.ContentLength = bodyBytes.Length;
+                if (!response.ReleaseBodyToArrayPool)
+                {
+                    response.Body = bodyBytes;
+                    response.BodyIsWireEncoded = true;
+                    response.IsBodyRead = true;
+                    response.ContentLength = bodyBytes.Length;
+                }
                 response.Headers.RemoveHeader(KnownHeaders.TransferEncoding);
                 response.StreamBodyWriter = null;
             }

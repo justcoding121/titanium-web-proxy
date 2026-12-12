@@ -698,7 +698,7 @@ internal sealed partial class TlsEngine
 
             if (LocalCertificate is not null && ClientCertificateCanBeSigned())
             {
-                certificateMessage = CertificateMessage(LocalCertificate.RawData);
+                certificateMessage = CertificateMessage(LocalCertificate);
                 _transcript.Append(certificateMessage);
                 _transcript.CurrentHash(hash);
                 verifyMessage = SignClientCertificate(hash[..hashLength]);
@@ -998,18 +998,33 @@ internal sealed partial class TlsEngine
         while (!plaintext.IsEmpty)
         {
             int count = Math.Min(plaintext.Length, TlsRecordProtector.MaxPlaintext);
-            var encrypted = new byte[count + 64];
-            int written = protector!.Protect(contentType, plaintext[..count], encrypted);
-            output.AddBytes(encrypted.AsSpan(0, written));
+            byte[] encrypted = ArrayPool<byte>.Shared.Rent(count + 64);
+            try
+            {
+                int written = protector!.Protect(contentType, plaintext[..count], encrypted);
+                output.AddBytes(encrypted.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(encrypted);
+            }
+
             plaintext = plaintext[count..];
         }
     }
 
     private void ProtectHandshakeRecord(TlsOutput output, ReadOnlySpan<byte> plaintext)
     {
-        var encrypted = new byte[plaintext.Length + 64];
-        int written = _write!.Protect(22, plaintext, encrypted);
-        output.AddBytes(encrypted.AsSpan(0, written));
+        byte[] encrypted = ArrayPool<byte>.Shared.Rent(plaintext.Length + 64);
+        try
+        {
+            int written = _write!.Protect(22, plaintext, encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(encrypted);
+        }
     }
 
     private void WriteProfileHello(TlsOutput output)
@@ -1512,12 +1527,23 @@ internal sealed partial class TlsEngine
 
         if (group != _shareGroup)
         {
+            _share?.Dispose();
+            _share = null;
+            _extraShare?.Dispose();
+            _extraShare = null;
             secret = [];
             return false;
         }
 
         secret = new byte[KeyExchangeGroups.Create((NamedGroup)_shareGroup).SharedSecretLength];
-        if (!_share!.TryComputeSharedSecret(key, secret, out int written) || written != secret.Length)
+        bool agreed = _share!.TryComputeSharedSecret(key, secret, out int written) && written == secret.Length;
+        // The shared secret is the only value the key schedule needs. The ephemeral share, including
+        // the ML-KEM decapsulation key, is dead as soon as that secret exists.
+        _share.Dispose();
+        _share = null;
+        _extraShare?.Dispose();
+        _extraShare = null;
+        if (!agreed)
         {
             CryptographicOperations.ZeroMemory(secret);
             secret = [];

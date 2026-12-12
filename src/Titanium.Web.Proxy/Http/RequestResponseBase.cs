@@ -335,6 +335,68 @@ public abstract class RequestResponseBase
     /// </summary>
     internal bool BodyIsWireEncoded { get; set; }
 
+    /// <summary>Valid prefix of <see cref="BodyInternal"/> when that array was rented from <see cref="ArrayPool{T}"/>.</summary>
+    internal int PooledBodyCount { get; set; }
+
+    /// <summary>True when <see cref="BodyInternal"/> must be returned to <see cref="ArrayPool{T}"/> after it is written.</summary>
+    internal bool ReleaseBodyToArrayPool { get; set; }
+
+    /// <summary>
+    ///     Takes a rented buffer as the wire body. Callers that write <see cref="Body"/> use the array
+    ///     length, so a longer pool bucket is copied into an exact array and returned. A bucket that
+    ///     already matches <paramref name="count"/> (the 64 KiB response) stays rented until
+    ///     <see cref="ReturnPooledBody"/>.
+    /// </summary>
+    internal void AdoptPooledBody(byte[] rented, int count)
+    {
+        if ((uint)count > (uint)rented.Length)
+        {
+            count = rented.Length;
+        }
+
+        if (rented.Length != count)
+        {
+            var exact = count == 0 ? Array.Empty<byte>() : new byte[count];
+            if (count > 0)
+            {
+                rented.AsSpan(0, count).CopyTo(exact);
+            }
+
+            ArrayPool<byte>.Shared.Return(rented);
+            Body = exact;
+            BodyIsWireEncoded = true;
+            IsBodyRead = true;
+            ContentLength = count;
+            return;
+        }
+
+        Body = rented;
+        ReleaseBodyToArrayPool = true;
+        PooledBodyCount = count;
+        ContentLength = count;
+        BodyIsWireEncoded = true;
+        IsBodyRead = true;
+    }
+
+    /// <summary>Returns a body rented by <see cref="AdoptPooledBody"/> and drops the reference.</summary>
+    internal void ReturnPooledBody()
+    {
+        if (!ReleaseBodyToArrayPool)
+        {
+            return;
+        }
+
+        byte[]? buffer = BodyInternal;
+        ReleaseBodyToArrayPool = false;
+        PooledBodyCount = 0;
+        BodyInternal = null;
+        bodyString = null;
+        if (buffer is { Length: > 0 })
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     internal abstract void EnsureBodyAvailable(bool throwWhenNotReadYet = true);
 
     /// <summary>

@@ -397,8 +397,8 @@ internal sealed partial class TlsEngine : IDisposable
             output.AddEvent(TlsEventKind.NeedMoreData);
         }
 
-        // Handshake scratch goes away once the handshake is idle. After the first application
-        // record the stash stays rented so the next record does not take another slab.
+        // Handshake scratch goes away once the handshake is idle. An empty record stash is
+        // returned too; the next partial record rents one again.
         ReleaseHandshakeBuffers();
     }
 
@@ -781,8 +781,8 @@ internal sealed partial class TlsEngine : IDisposable
         }
 
         // The body and the reassembler are one page. The record stash is rented only when a
-        // record needs it, and returned unless application data is still using it.
-        _body = new byte[4096];
+        // record needs it, and returned once that record has been consumed.
+        _body = ArrayPool<byte>.Shared.Rent(4096);
         _handshake = new HandshakeReassembler(_maxHandshakeMessage);
         _buffersReady = true;
     }
@@ -805,8 +805,13 @@ internal sealed partial class TlsEngine : IDisposable
             size = _maxHandshakeMessage;
         }
 
-        byte[] next = new byte[size];
-        CryptographicOperations.ZeroMemory(_body);
+        byte[] next = ArrayPool<byte>.Shared.Rent(size);
+        if (_body.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(_body);
+            ArrayPool<byte>.Shared.Return(_body);
+        }
+
         _body = next;
     }
 
@@ -839,6 +844,15 @@ internal sealed partial class TlsEngine : IDisposable
         _schedule = null;
         _transcript?.Dispose();
         _transcript = null;
+        _profileRetry = null;
+        // The ClientHello bytes are only needed while the handshake is built. Tickets and the
+        // stream's target host keep the server name, not the raw hello.
+        _firstHello = null;
+        if (_clientHelloInfo is not null)
+        {
+            _clientHelloInfo = new TlsClientHelloInfo(_clientHelloInfo.ServerName, []);
+        }
+
         ReleaseTls12Material();
     }
 
@@ -863,7 +877,7 @@ internal sealed partial class TlsEngine : IDisposable
             return;
         }
 
-        // Early data still needs the scratch. Application data keeps the stash only.
+        // Early data still needs the scratch until the handshake finishes.
         if (_keepRecordBuffer && State != TlsEngineState.Connected)
         {
             return;
@@ -877,6 +891,10 @@ internal sealed partial class TlsEngine : IDisposable
                 _transcript?.DropRawBytes();
             }
 
+            // Plaintext was copied out. Keeping the ciphertext slab would pin one full record
+            // buffer on every connection that has passed application data.
+            ReturnStash();
+            _keepRecordBuffer = false;
             return;
         }
 
@@ -893,6 +911,7 @@ internal sealed partial class TlsEngine : IDisposable
         if (_body.Length > 0)
         {
             CryptographicOperations.ZeroMemory(_body);
+            ArrayPool<byte>.Shared.Return(_body);
             _body = [];
         }
 
