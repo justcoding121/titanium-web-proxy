@@ -247,7 +247,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private const int SmallUnaryFrameBytes = 2048;
 
     /// <summary>
-    ///     DATA (0) and HEADERS (1) under <see cref="SmallUnaryFrameBytes"/> wait through one yield so a
+    ///     DATA (0) and HEADERS (1) under <see cref="SmallUnaryFrameBytes"/> take one short spin so a
     ///     sibling frame already in the intake buffer joins this write. Control frames do not.
     /// </summary>
     internal static int ExtraCoalesceYields(ArraySegment<byte> frame)
@@ -263,21 +263,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (reader.TryPeek(out _))
             return;
 
-        var passes = 1 + (extraYields > 0 ? 1 : 0);
-        for (var pass = 0; pass < passes; pass++)
-        {
-            var spinner = new SpinWait();
-            while (!spinner.NextSpinWillYield)
-            {
-                if (reader.TryPeek(out _))
-                    return;
-                spinner.SpinOnce();
-            }
-
-            if (pass + 1 >= passes || reader.TryPeek(out _))
-                break;
-            spinner.SpinOnce();
-        }
+        // An empty queue must not yield or spin for a full pass. One short spin is enough for a
+        // sibling frame that is already being enqueued.
+        if (extraYields > 0)
+            Thread.SpinWait(8);
     }
 
     private ValueTask WriteLockedAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken)

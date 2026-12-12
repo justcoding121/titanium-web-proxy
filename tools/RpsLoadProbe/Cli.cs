@@ -246,6 +246,10 @@ internal static class Cli
                 case "--linux-transport":
                     linuxTransport = RequireValue(args, ref i, "--linux-transport");
                     break;
+                case "--client-tls":
+                    if (!TryApplyClientTls(RequireValue(args, ref i, "--client-tls")))
+                        return Fail("--client-tls must be managed or dotnet");
+                    break;
                 case "--compare-managed-vs-platform":
                     compareManagedVsPlatform = true;
                     break;
@@ -287,6 +291,13 @@ internal static class Cli
                     if (args[i].StartsWith("--linux-transport=", StringComparison.Ordinal))
                     {
                         linuxTransport = args[i]["--linux-transport=".Length..];
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--client-tls=", StringComparison.Ordinal))
+                    {
+                        if (!TryApplyClientTls(args[i]["--client-tls=".Length..]))
+                            return Fail("--client-tls must be managed or dotnet");
                         break;
                     }
 
@@ -475,6 +486,24 @@ internal static class Cli
         }
 
         return RampOrchestrator.RunAsync(options, ct).GetAwaiter().GetResult();
+    }
+
+    private static bool TryApplyClientTls(string value)
+    {
+        if (value.Equals("managed", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, "managed");
+            return true;
+        }
+
+        if (value.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, null);
+            return true;
+        }
+
+        return false;
     }
 
     private static int Fail(string message)
@@ -1137,6 +1166,11 @@ internal static class Cli
                                       caps. Library arms set both flags false before Start; CLI arms pass
                                       --managed-stack=false. Charts stay on the managed default; publish this
                                       arm as a Platform/Managed ratio.
+              --client-tls managed|dotnet
+                                      Load-generator TLS. managed uses TitaniumHttpHandler and labels
+                                      the CSV titanium-httpclient, so a macOS peer run can skip the
+                                      platform HTTP stack. Default is dotnet-httpclient.
+                                      TWP_PROBE_CLIENT_TLS=managed selects the same client.
               --linux-transport MODE  Auto, Epoll, IoUring, or NetworkStream (TWP_RPS_LINUX_TRANSPORT).
                                       Library arms set ProxyServer.LinuxTransport. CLI arms pass
                                       --linux-transport. Other operating systems keep the socket stream.

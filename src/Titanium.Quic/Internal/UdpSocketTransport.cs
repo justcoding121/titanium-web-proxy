@@ -716,6 +716,13 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             ThrowIfClosed();
         }
 
+        // A test probe stands in for sendto, including on Windows, so the Darwin batch is covered everywhere.
+        // Production Windows and Linux keep their own batch syscalls.
+        if ((OperatingSystem.IsMacOS() || MacUdp.SendProbe != null) && datagrams.Length > 1)
+        {
+            return SendBatchMac(datagrams, destination, cancellationToken);
+        }
+
         if (_windowsSend && datagrams.Length > 1)
         {
             return SendBatchWindows(datagrams, destination, cancellationToken);
@@ -749,6 +756,29 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         // A batch that the offload refused is still one send per datagram, on this connection's own end point.
         return SendPortableRangeAsync(datagrams, 0, 0, destination, cancellationToken);
+    }
+
+    private ValueTask<int> SendBatchMac(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)
+    {
+        if (MacUdp.TrySendBatch(_socket, datagrams, destination, out int macSent, out int macBytes, out _))
+        {
+            if (QuicPathCounters.Enabled)
+            {
+                QuicPathCounters.Send(macSent);
+            }
+
+            if (macSent >= datagrams.Length)
+            {
+                return new ValueTask<int>(macBytes);
+            }
+
+            if (macSent > 0)
+            {
+                return SendPortableRangeAsync(datagrams, macSent, macBytes, destination, cancellationToken);
+            }
+        }
+
+        return SendBatchOffload(datagrams, destination, cancellationToken);
     }
 
     private ValueTask<int> SendBatchOffload(ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, CancellationToken cancellationToken)

@@ -547,6 +547,167 @@ public sealed class MacUdpTests
         }
     }
 
+    [TestMethod]
+    public void TrySendBatchSendsEveryDatagramWithOneAddressPack()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<byte> first = new byte[] { 1, 2, 3, 4 };
+        ReadOnlyMemory<byte> second = new byte[] { 5, 6, 7, 8 };
+        ReadOnlyMemory<byte> third = new byte[] { 9, 9 };
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new[] { first, second, third };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                error = 0;
+                return calls switch
+                {
+                    1 => 4,
+                    2 => 4,
+                    _ => 2
+                };
+            };
+
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock));
+            Assert.AreEqual(3, calls);
+            Assert.AreEqual(3, sentDatagrams);
+            Assert.AreEqual(10, sentBytes);
+            Assert.IsFalse(wouldBlock);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public void TrySendBatchStopsOnWouldBlockAndKeepsAcceptedDatagrams()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            new byte[] { 1, 2, 3, 4 },
+            new byte[] { 5, 6, 7, 8 },
+            new byte[] { 9, 9, 9, 9 }
+        };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                if (calls < 3)
+                {
+                    error = 0;
+                    return 4;
+                }
+
+                error = MacUdp.Again;
+                return -1;
+            };
+
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock));
+            Assert.AreEqual(3, calls);
+            Assert.AreEqual(2, sentDatagrams);
+            Assert.AreEqual(8, sentBytes);
+            Assert.IsTrue(wouldBlock);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public void TrySendBatchRetriesEintrThenContinuesTheBatch()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            new byte[] { 1, 2, 3, 4 },
+            new byte[] { 5, 6 }
+        };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    error = MacUdp.Interrupted;
+                    return -1;
+                }
+
+                error = 0;
+                return calls == 2 ? 4 : 2;
+            };
+
+            Assert.IsTrue(MacUdp.TrySendBatch(socket, batch, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock));
+            Assert.AreEqual(3, calls);
+            Assert.AreEqual(2, sentDatagrams);
+            Assert.AreEqual(6, sentBytes);
+            Assert.IsFalse(wouldBlock);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
+    public async Task SendBatchAsyncUsesTheDarwinBatchAndContinuesAfterAPartialWouldBlock()
+    {
+        using UdpSocketTransport transport = Open(AddressFamily.InterNetwork);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[]
+        {
+            new byte[] { 1, 2, 3, 4 },
+            new byte[] { 5, 6, 7, 8 }
+        };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                error = 0;
+                return 4;
+            };
+
+            int sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
+            Assert.AreEqual(8, sent);
+            Assert.AreEqual(2, calls);
+
+            calls = 0;
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    error = 0;
+                    return 4;
+                }
+
+                error = MacUdp.Again;
+                return -1;
+            };
+
+            sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
+            Assert.AreEqual(8, sent);
+            Assert.AreEqual(2, calls);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
     private static void RoundTrip(AddressFamily family)
     {
         using Socket sender = Bind(family, out IPEndPoint senderLocal);

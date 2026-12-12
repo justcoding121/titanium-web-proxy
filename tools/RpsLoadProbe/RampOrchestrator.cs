@@ -2868,7 +2868,9 @@ internal static class RampOrchestrator
                     ? GrpcLoadGenerator.GeneratorName
                     : useBombardier
                         ? BombardierLoadGenerator.GeneratorName
-                        : "dotnet-httpclient";
+                        : EmbeddedLoadGenerator.UseManagedClientTls
+                            ? EmbeddedLoadGenerator.ManagedGeneratorName
+                            : EmbeddedLoadGenerator.DotNetGeneratorName;
             var loadOptions = new LoadRequestOptions
             {
                 Target = targetUri,

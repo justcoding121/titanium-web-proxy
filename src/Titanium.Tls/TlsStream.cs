@@ -26,7 +26,11 @@ public sealed class TlsStream : Stream
     private readonly SingleFlightGate _readGate = new();
     private readonly SingleFlightGate _writeGate = new();
     private int _slowReadClaim;
+    private int _slowReadFallbacks;
     private SlowReadSource? _slowRead;
+
+    /// <summary>Times a read fell back to the async state machine because the reusable source was busy.</summary>
+    internal int SlowReadFallbacks => _slowReadFallbacks;
     private byte[]? _encryptStorage;
     private byte[] _encrypt => _encryptStorage ??= InboundBufferPool.Rent();
     private const int MaxRecordLength = TlsRecordProtector.Tls12MaxRecordLength;
@@ -403,6 +407,7 @@ public sealed class TlsStream : Stream
     {
         if (Interlocked.CompareExchange(ref _slowReadClaim, 1, 0) != 0)
         {
+            Interlocked.Increment(ref _slowReadFallbacks);
             return ReadAsyncSlow(buffer, cancellationToken);
         }
 
@@ -2048,7 +2053,8 @@ public sealed class TlsStream : Stream
 
     /// <summary>
     /// Drives <see cref="ReadAsyncSlow"/> without a new state-machine box. The async method remains the
-    /// overlap fallback. Continuations are queued so a caller can reuse this source from <see cref="GetResult"/>.
+    /// overlap fallback. Completions run inline. <see cref="GetResult"/> releases the claim before it
+    /// returns, so that continuation can start another read on this same source.
     /// </summary>
     private sealed class SlowReadSource : IValueTaskSource<int>
     {
@@ -2084,7 +2090,7 @@ public sealed class TlsStream : Stream
         {
             _owner = owner;
             _resume = Resume;
-            _core.RunContinuationsAsynchronously = true;
+            _core.RunContinuationsAsynchronously = false;
         }
 
         internal ValueTask<int> Run(Memory<byte> buffer, CancellationToken cancellationToken)
@@ -2117,14 +2123,19 @@ public sealed class TlsStream : Stream
 
         public int GetResult(short token)
         {
+            // Release the claim before returning. An inline continuation calls ReadAsync on this
+            // same stack, and it must be able to claim the source again.
+            int result;
             try
             {
-                return _core.GetResult(token);
+                result = _core.GetResult(token);
             }
             finally
             {
                 _owner.ReleaseSlowReadClaim();
             }
+
+            return result;
         }
 
         private void Resume()

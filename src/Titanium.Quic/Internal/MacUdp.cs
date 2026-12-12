@@ -178,6 +178,35 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
     }
 
     /// <summary>
+    /// Several non-blocking <c>sendto</c> calls to one destination. The socket handle is pinned once and the
+    /// <c>sockaddr</c> is packed once for the whole batch. <paramref name="wouldBlock"/> is true when a later
+    /// datagram sees <c>EAGAIN</c>. Datagrams already accepted stay in <paramref name="sentDatagrams"/>.
+    /// </summary>
+    internal static bool TrySendBatch(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, IPEndPoint destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock)
+    {
+        sentDatagrams = 0;
+        sentBytes = 0;
+        wouldBlock = false;
+        if (datagrams.Length == 0)
+        {
+            return false;
+        }
+
+        Span<byte> raw = stackalloc byte[AddressLengthV6];
+        if (!TryPackAddress(destination, raw, out int addressLength))
+        {
+            return false;
+        }
+
+        if (SendProbe == null && !OperatingSystem.IsMacOS())
+        {
+            return false;
+        }
+
+        return SendBatchLeased(socket, datagrams, raw.Slice(0, addressLength), out sentDatagrams, out sentBytes, out wouldBlock);
+    }
+
+    /// <summary>
     /// One non-blocking <c>recvfrom</c>. True when a datagram was copied. False on <c>EAGAIN</c> or any other error,
     /// with no <see cref="SocketException"/> allocated for an empty queue.
     /// </summary>
@@ -248,6 +277,89 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- sendto and recvf
             }
 
             return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (added)
+            {
+                handle!.DangerousRelease();
+            }
+        }
+    }
+
+    private static bool SendBatchLeased(Socket socket, ReadOnlyMemory<ReadOnlyMemory<byte>> datagrams, ReadOnlySpan<byte> address, out int sentDatagrams, out int sentBytes, out bool wouldBlock)
+    {
+        sentDatagrams = 0;
+        sentBytes = 0;
+        wouldBlock = false;
+        SafeSocketHandle? handle = null;
+        bool added = false;
+        try
+        {
+            handle = socket.SafeHandle;
+            handle.DangerousAddRef(ref added);
+            if (!added)
+            {
+                return false;
+            }
+
+            bool haveFd = TryDescriptor(socket, out int fd);
+            if (SendProbe == null && !haveFd)
+            {
+                wouldBlock = true;
+                return false;
+            }
+
+            for (int i = 0; i < datagrams.Length; i++)
+            {
+                ReadOnlySpan<byte> datagram = datagrams.Span[i].Span;
+                if (datagram.IsEmpty)
+                {
+                    return sentDatagrams > 0;
+                }
+
+                bool accepted = false;
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    int result;
+                    int error;
+                    if (SendProbe != null)
+                    {
+                        result = SendProbe(out error);
+                    }
+                    else
+                    {
+                        result = MacUdpNative.Send(fd, datagram, address, MessageDontWait, out error);
+                    }
+
+                    if (result >= 0)
+                    {
+                        sentDatagrams++;
+                        sentBytes += result;
+                        accepted = true;
+                        break;
+                    }
+
+                    if (error == Interrupted)
+                    {
+                        continue;
+                    }
+
+                    wouldBlock = error == Again;
+                    return sentDatagrams > 0 || wouldBlock;
+                }
+
+                if (!accepted)
+                {
+                    return sentDatagrams > 0;
+                }
+            }
+
+            return true;
         }
         catch (ObjectDisposedException)
         {
