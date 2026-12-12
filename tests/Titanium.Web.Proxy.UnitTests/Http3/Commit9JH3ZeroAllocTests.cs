@@ -234,8 +234,18 @@ public sealed class Commit9JH3ZeroAllocTests
             {
                 using var client = await listener.AcceptTcpClientAsync();
                 await using var stream = client.GetStream();
-                var scratch = new byte[512];
-                _ = await stream.ReadAsync(scratch);
+                var scratch = new byte[1024];
+                var got = new System.IO.MemoryStream();
+                while (got.Length < 8192)
+                {
+                    var n = await stream.ReadAsync(scratch);
+                    if (n == 0)
+                        break;
+                    got.Write(scratch, 0, n);
+                    if (Encoding.ASCII.GetString(got.GetBuffer(), 0, (int)got.Length).Contains("hello-stream"))
+                        break;
+                }
+
                 if (rawReply != null)
                 {
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(rawReply));
