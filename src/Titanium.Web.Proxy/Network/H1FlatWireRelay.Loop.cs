@@ -1776,41 +1776,17 @@ internal static partial class H1FlatWireRelay
         Http.HeaderWirePatch responsePatch,
         CancellationToken cancellationToken)
     {
-        var prefix = buffered.PrefixLength;
-        if (prefix < 0)
-            prefix = 0;
-        if (prefix > origin.UnreadCount)
-            prefix = origin.UnreadCount;
+        _ = responsePatch;
+        var prefix = Math.Clamp(buffered.PrefixLength, 0, Math.Max(origin.UnreadCount, 0));
         var tail = buffered.Tail == null || buffered.TailLength <= 0
             ? ReadOnlyMemory<byte>.Empty
             : buffered.Tail.AsMemory(0, buffered.TailLength);
         try
         {
-            if (prefix == 0 && tail.IsEmpty)
-                return;
-
-            if (responsePatch.IsEmpty)
+            if (prefix > 0 || !tail.IsEmpty)
             {
                 await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, prefix), tail, cancellationToken)
                     .ConfigureAwait(false);
-            }
-            else
-            {
-                var joinedLength = prefix + tail.Length;
-                var joined = ArrayPool<byte>.Shared.Rent(Math.Max(joinedLength, 1));
-                try
-                {
-                    if (prefix > 0)
-                        origin.UnreadSpan.Slice(0, prefix).CopyTo(joined);
-                    if (!tail.IsEmpty)
-                        tail.Span.CopyTo(joined.AsSpan(prefix));
-                    await WriteWireResponseAsync(client, joined.AsMemory(0, joinedLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(joined);
-                }
             }
         }
         finally
@@ -2491,11 +2467,8 @@ internal static partial class H1FlatWireRelay
     private static bool EnforceHeaderCount(ProxyServer server, int count, bool isRequest)
     {
         var mode = server.PolicyModes[PolicyFamily.HeaderLimits];
-        if (mode == PolicyMode.Disabled)
-            return false;
-
         var limit = server.ResourceLimits.MaxHeaderCount;
-        if ((uint)count <= (uint)limit)
+        if (mode == PolicyMode.Disabled || (uint)count <= (uint)limit)
             return false;
 
         ProxyLog.LimitExceeded(
