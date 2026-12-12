@@ -42,6 +42,7 @@ internal struct H1FlatRequestHead
     public bool IsIdempotent;
     public bool IsHead;
     public bool IsHttp10;
+    public bool IsChunked;
     public bool HasConnection;
     public bool ConnectionKeepAlive;
     public int HostValueOffset;
@@ -377,7 +378,13 @@ internal static partial class H1FlatWireRelay
                     return false;
                 contentLength = parsed;
             }
-            else if (NameIs(name, "transfer-encoding"u8) || NameIs(name, "upgrade"u8))
+            else if (NameIs(name, "transfer-encoding"u8))
+            {
+                if (!TryFinalChunked(value, out var chunked) || !chunked)
+                    return false;
+                head.IsChunked = true;
+            }
+            else if (NameIs(name, "upgrade"u8))
             {
                 return false;
             }
@@ -402,8 +409,16 @@ internal static partial class H1FlatWireRelay
             pos += next + 2;
         }
 
-        if (contentLength is { } length)
+        if (head.IsChunked)
+        {
+            if (contentLength != null)
+                return false;
+            head.ContentLength = -1;
+        }
+        else if (contentLength is { } length)
+        {
             head.ContentLength = length;
+        }
 
         return true;
     }

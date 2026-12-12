@@ -23,6 +23,18 @@ internal sealed class FastStreamIntTable
 
     public bool HasOverflow => _overflow != null;
 
+    /// <summary>
+    /// Drops unflushed receive credit for a stream that ended on trailer HEADERS.
+    /// A missing id is a no-op, so every HEADERS end-of-stream site can call this.
+    /// </summary>
+    internal static void ReleaseClosed(FastStreamIntTable table, object gate, int streamId)
+    {
+        if (streamId <= 0)
+            return;
+        lock (gate)
+            table.Remove(streamId);
+    }
+
     public int this[int streamId]
     {
         get

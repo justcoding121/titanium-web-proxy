@@ -1100,7 +1100,8 @@ internal static partial class Http3OriginBridge
         string method,
         string path,
         string hostHeader,
-        List<(string Name, string Value)> headers)
+        List<(string Name, string Value)> headers,
+        bool chunkedBody = false)
     {
         builder.WriteRequestLine(method, string.IsNullOrEmpty(path) ? "/" : path, HttpHeader.Version11);
         var wroteHost = false;
@@ -1109,6 +1110,8 @@ internal static partial class Http3OriginBridge
             if (name.Equals("connection", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("keep-alive", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("proxy-connection", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (chunkedBody && name.Equals("content-length", StringComparison.OrdinalIgnoreCase))
                 continue;
             if (name.Equals("host", StringComparison.OrdinalIgnoreCase))
             {
@@ -1122,6 +1125,8 @@ internal static partial class Http3OriginBridge
 
         if (!wroteHost && hostHeader.Length > 0)
             builder.WriteHeader("host", hostHeader);
+        if (chunkedBody)
+            builder.WriteHeader("transfer-encoding", "chunked");
         builder.WriteLine();
     }
 

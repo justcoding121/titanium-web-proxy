@@ -186,7 +186,7 @@ internal static partial class H1FlatWireRelay
                     return H1FlatLoopResult.Handoff;
                 }
 
-                if (request.Head.ContentLength > MaxFlatBodyBytes)
+                if (request.Head.IsChunked || request.Head.ContentLength > MaxFlatBodyBytes)
                 {
                     NoteHandoff();
                     return H1FlatLoopResult.Handoff;
@@ -569,13 +569,24 @@ internal static partial class H1FlatWireRelay
 
                 var bodyLength = head.ContentLength < 0 ? 0 : (int)head.ContentLength;
                 var total = head.HeadLength + bodyLength;
+                var streaming = head.IsChunked || (bodyLength > 0 && client.UnreadCount < total);
                 byte[]? tail = null;
                 byte[]? rented = null;
                 var tailLength = 0;
                 var prefix = total;
                 try
                 {
-                    if (client.UnreadCount < total)
+                    if (streaming)
+                    {
+                        // Headers (and any body bytes already buffered) go out now. The rest is copied
+                        // while the origin response is read, so an early reply is not stuck behind the body.
+                        prefix = head.IsChunked
+                            ? head.HeadLength
+                            : Math.Min(client.UnreadCount, total);
+                        if (prefix < head.HeadLength)
+                            prefix = head.HeadLength;
+                    }
+                    else if (client.UnreadCount < total)
                     {
                         var buffered = await BufferBodySlowAsync(client, total, cancellationToken).ConfigureAwait(false);
                         if (!buffered.Ok)
@@ -660,6 +671,43 @@ internal static partial class H1FlatWireRelay
                     catch (Exception ex) when (IsTransportFault(ex))
                     {
                         wrote = false;
+                    }
+
+                    if (streaming && wrote)
+                    {
+                        client.ConsumeUnread(prefix);
+                        var streamed = await DuplexFlatExchangeAsync(
+                            client, origin, head, prefix, bodyLength, responsePatch, cancellationToken)
+                            .ConfigureAwait(false);
+                        var returned = origin;
+                        origin = null;
+                        if (streamed.Failed)
+                        {
+                            await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+                            _ = server.TcpConnectionFactory.Release(returned, true);
+                            NoteFlatExchange(server, 502, nameof(Abstractions.Diagnostics.ForwarderError.Other),
+                                accessStarted, prefix, 0, client, head, hop, clientCache.ClientIp);
+                            return H1FlatLoopResult.Closed;
+                        }
+
+                        if (streamed.CanPool && !head.CloseAfter && !client.IsWriteClosed && StickyReusable(returned, idleTimeout))
+                        {
+                            returned.MarkPoolAccess();
+                            stickyOrigin = returned;
+                        }
+                        else
+                        {
+                            _ = server.TcpConnectionFactory.Release(returned, !streamed.CanPool);
+                            poolCache.Remember(returned);
+                        }
+
+                        NoteFlatExchange(server, streamed.Status, nameof(Abstractions.Diagnostics.ForwarderError.None),
+                            accessStarted, head.IsChunked ? prefix : head.HeadLength + bodyLength, 0, client, head, hop, clientCache.ClientIp);
+                        if (client.UnreadCount > 0)
+                            client.ShiftUnreadToStart();
+                        if (streamed.CloseClient || head.CloseAfter || client.IsWriteClosed)
+                            return H1FlatLoopResult.Closed;
+                        continue;
                     }
 
                     var ready = wrote && origin.Stream.UnreadCount > 0 && HeadBoundary(origin.Stream.UnreadSpan);
@@ -1636,7 +1684,330 @@ internal static partial class H1FlatWireRelay
             throw new IOException("The origin closed before the response body finished.");
     }
 
-    private static async Task<bool> CopyChunkedAsync(HttpStream source, Stream destination, int headLength, CancellationToken cancellationToken)
+    private readonly struct StreamedExchange
+    {
+        public bool Failed { get; init; }
+        public bool CloseClient { get; init; }
+        public bool CanPool { get; init; }
+        public int Status { get; init; }
+    }
+
+    private readonly struct StreamingForward
+    {
+        public bool Ok { get; init; }
+        public int Status { get; init; }
+        public bool CloseClient { get; init; }
+        public bool CloseOrigin { get; init; }
+    }
+
+    /// <summary>
+    /// Writes the rest of a request body while the origin response is copied back.
+    /// An origin that replies after the first bytes is forwarded before the client finishes.
+    /// </summary>
+    private static async Task<StreamedExchange> DuplexFlatExchangeAsync(
+        HttpClientStream client,
+        TcpServerConnection origin,
+        H1FlatRequestHead head,
+        int prefix,
+        int bodyLength,
+        Http.HeaderWirePatch responsePatch,
+        CancellationToken cancellationToken)
+    {
+        // One thread owns both sockets. Bytes the client already sent are written before the
+        // origin is read, then the reply is taken as soon as it is readable, then the rest of
+        // the body follows. Overlapping a read and a write on the same socket drops the window
+        // that carries an early reply.
+        var body = new StreamingBody(head, prefix, bodyLength);
+        var forwarded = default(StreamingForward);
+        var responseDone = false;
+        while (!body.Failed && (!body.Done || !responseDone))
+        {
+            if (!body.Done)
+                await body.PumpAsync(client, origin.Stream.Transport, block: false, cancellationToken).ConfigureAwait(false);
+            if (body.Failed)
+                break;
+
+            if (!responseDone && (body.Done || SocketReady(origin.Stream)))
+            {
+                forwarded = await ForwardStreamingResponseAsync(
+                    origin.Stream, client.Transport, head, responsePatch, cancellationToken).ConfigureAwait(false);
+                responseDone = true;
+                if (!forwarded.Ok || body.Done)
+                    break;
+                continue;
+            }
+
+            if (!body.Progress)
+                await WaitSocketsAsync(client, origin.Stream, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!body.Done && !body.Failed && forwarded.Ok)
+            await body.PumpAsync(client, origin.Stream.Transport, block: true, cancellationToken).ConfigureAwait(false);
+
+        var bodyOk = body.Done && !body.Failed;
+
+        var canPool = bodyOk
+                      && forwarded.Ok
+                      && !forwarded.CloseClient
+                      && !forwarded.CloseOrigin
+                      && origin.Stream.UnreadCount == 0
+                      && !origin.Stream.IsClosed
+                      && !origin.Stream.IsWriteClosed;
+        return new StreamedExchange
+        {
+            Failed = !forwarded.Ok,
+            CloseClient = forwarded.CloseClient || (!bodyOk && head.IsChunked),
+            CanPool = canPool,
+            Status = forwarded.Status,
+        };
+    }
+
+    private static bool SocketReady(HttpStream stream) =>
+        stream.UnreadCount > 0 || stream.Transport is NetworkStream network && network.DataAvailable;
+
+    private static Task WaitSocketsAsync(HttpStream client, HttpStream origin, CancellationToken cancellationToken)
+    {
+        // Socket.Select on a stream that has already completed an async read can sit forever.
+        // A short delay lets the next DataAvailable check observe bytes that landed meanwhile.
+        _ = client;
+        _ = origin;
+        return Task.Delay(2, cancellationToken);
+    }
+
+    /// <summary>
+    /// Copies a request body that is still arriving. <see cref="PumpAsync"/> with
+    /// <c>block: false</c> stops instead of waiting when the client socket has nothing queued.
+    /// </summary>
+    private sealed class StreamingBody
+    {
+        private enum Phase : byte { Size, Payload, Delimiter, Trailers }
+
+        private readonly bool _chunked;
+        private long _remain;
+        private Phase _phase;
+        private int _left;
+
+        public StreamingBody(H1FlatRequestHead head, int prefix, int bodyLength)
+        {
+            _chunked = head.IsChunked;
+            if (_chunked)
+                return;
+            _remain = (long)bodyLength - (prefix - head.HeadLength);
+            if (_remain <= 0)
+                Done = true;
+        }
+
+        public bool Done { get; private set; }
+        public bool Failed { get; private set; }
+        public bool Progress { get; private set; }
+
+        public async Task PumpAsync(HttpStream source, Stream destination, bool block, CancellationToken cancellationToken)
+        {
+            Progress = false;
+            try
+            {
+                if (_chunked)
+                    await PumpChunkedAsync(source, destination, block, cancellationToken).ConfigureAwait(false);
+                else
+                    await PumpFixedAsync(source, destination, block, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsTransportFault(ex))
+            {
+                Failed = true;
+            }
+        }
+
+        private async Task PumpFixedAsync(HttpStream source, Stream destination, bool block, CancellationToken cancellationToken)
+        {
+            while (!Done && _remain > 0)
+            {
+                if (source.UnreadCount == 0)
+                {
+                    if (!block && !SocketReady(source))
+                        return;
+                    if (await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
+                    {
+                        Failed = true;
+                        return;
+                    }
+                    Progress = true;
+                }
+
+                var take = (int)Math.Min(_remain, source.UnreadCount);
+                if (take <= 0)
+                {
+                    Failed = true;
+                    return;
+                }
+
+                await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
+                source.ConsumeUnread(take);
+                _remain -= take;
+                Progress = true;
+            }
+
+            if (_remain <= 0)
+                Done = true;
+        }
+
+        private async Task PumpChunkedAsync(HttpStream source, Stream destination, bool block, CancellationToken cancellationToken)
+        {
+            while (!Done)
+            {
+                if (_phase == Phase.Size)
+                {
+                    var unread = source.UnreadSpan;
+                    var crlf = unread.IndexOf("\r\n"u8);
+                    if (crlf < 0)
+                    {
+                        if (unread.Length > 4096)
+                        {
+                            Failed = true;
+                            return;
+                        }
+                        if (!await FillAsync(source, block, cancellationToken).ConfigureAwait(false))
+                            return;
+                        continue;
+                    }
+
+                    if (!TryChunkSize(unread.Slice(0, crlf), out var size))
+                    {
+                        Failed = true;
+                        return;
+                    }
+
+                    await destination.WriteAsync(source.UnreadMemory.Slice(0, crlf + 2), cancellationToken).ConfigureAwait(false);
+                    source.ConsumeUnread(crlf + 2);
+                    Progress = true;
+                    if (size == 0)
+                    {
+                        _phase = Phase.Trailers;
+                        continue;
+                    }
+
+                    _left = size;
+                    _phase = Phase.Payload;
+                }
+
+                if (_phase is Phase.Payload or Phase.Delimiter)
+                {
+                    if (!await CopyCountAsync(source, destination, block, cancellationToken).ConfigureAwait(false))
+                        return;
+                    if (_phase == Phase.Payload)
+                    {
+                        _phase = Phase.Delimiter;
+                        _left = 2;
+                        continue;
+                    }
+
+                    _phase = Phase.Size;
+                    continue;
+                }
+
+                var trailer = source.UnreadSpan;
+                var end = trailer.IndexOf("\r\n"u8);
+                if (end < 0)
+                {
+                    if (trailer.Length > 65536)
+                    {
+                        Failed = true;
+                        return;
+                    }
+                    if (!await FillAsync(source, block, cancellationToken).ConfigureAwait(false))
+                        return;
+                    continue;
+                }
+
+                await destination.WriteAsync(source.UnreadMemory.Slice(0, end + 2), cancellationToken).ConfigureAwait(false);
+                source.ConsumeUnread(end + 2);
+                Progress = true;
+                if (end == 0)
+                    Done = true;
+            }
+        }
+
+        private async Task<bool> CopyCountAsync(
+            HttpStream source, Stream destination, bool block, CancellationToken cancellationToken)
+        {
+            while (_left > 0)
+            {
+                if (source.UnreadCount == 0 && !await FillAsync(source, block, cancellationToken).ConfigureAwait(false))
+                    return false;
+                var take = Math.Min(_left, source.UnreadCount);
+                if (take <= 0)
+                {
+                    Failed = true;
+                    return false;
+                }
+
+                await destination.WriteAsync(source.UnreadMemory.Slice(0, take), cancellationToken).ConfigureAwait(false);
+                source.ConsumeUnread(take);
+                _left -= take;
+                Progress = true;
+            }
+
+            return true;
+        }
+
+        private async Task<bool> FillAsync(HttpStream source, bool block, CancellationToken cancellationToken)
+        {
+            var more = source.Transport is NetworkStream network && network.DataAvailable;
+            if (!block && !more)
+                return false;
+            if (await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
+            {
+                Failed = true;
+                return false;
+            }
+
+            Progress = true;
+            return true;
+        }
+    }
+
+    private static async Task<StreamingForward> ForwardStreamingResponseAsync(
+        HttpStream origin,
+        Stream client,
+        H1FlatRequestHead request,
+        Http.HeaderWirePatch responsePatch,
+        CancellationToken cancellationToken)
+    {
+        var read = await ReadResponseHeadAsync(origin, cancellationToken).ConfigureAwait(false);
+        if (read.Kind != OriginReadKind.Ready)
+            return default;
+
+        var outcome = await ContinueResponseAsync(
+            origin, client, read.Head, request.IsHead, cancellationToken, responsePatch).ConfigureAwait(false);
+        if (outcome.Kind != OriginReadKind.Ready)
+            return default;
+
+        return new StreamingForward
+        {
+            Ok = true,
+            Status = outcome.Head.StatusCode,
+            CloseClient = outcome.CloseClient,
+            CloseOrigin = outcome.Head.CloseAfter,
+        };
+    }
+
+    private static async Task DiscardExactAsync(HttpStream source, long count, CancellationToken cancellationToken)
+    {
+        while (count > 0)
+        {
+            if (source.UnreadCount == 0
+                && await ReadTransportAsync(source, cancellationToken).ConfigureAwait(false) != FillStop.Data)
+                return;
+
+            var take = (int)Math.Min(count, source.UnreadCount);
+            if (take <= 0)
+                return;
+            source.ConsumeUnread(take);
+            count -= take;
+        }
+    }
+
+    private static async Task<bool> CopyChunkedAsync(
+        HttpStream source, Stream destination, int headLength, CancellationToken cancellationToken)
     {
         if (source.UnreadCount < headLength)
             return false;
@@ -1657,7 +2028,8 @@ internal static partial class H1FlatWireRelay
         }
     }
 
-    private static async Task<int> TakeChunkSizeAsync(HttpStream source, Stream destination, CancellationToken cancellationToken)
+    private static async Task<int> TakeChunkSizeAsync(
+        HttpStream source, Stream destination, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -1726,7 +2098,8 @@ internal static partial class H1FlatWireRelay
         return value.Slice(start, end - start);
     }
 
-    private static async Task<bool> CopyTrailersAsync(HttpStream source, Stream destination, CancellationToken cancellationToken)
+    private static async Task<bool> CopyTrailersAsync(
+        HttpStream source, Stream destination, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -1748,7 +2121,8 @@ internal static partial class H1FlatWireRelay
         }
     }
 
-    private static async Task<bool> CopyExactAsync(HttpStream source, Stream destination, long count, CancellationToken cancellationToken)
+    private static async Task<bool> CopyExactAsync(
+        HttpStream source, Stream destination, long count, CancellationToken cancellationToken)
     {
         while (count > 0)
         {

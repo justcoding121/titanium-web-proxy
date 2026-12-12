@@ -170,6 +170,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                         if (!reader.TryPeek(out _))
                         {
                             await WriteLockedAsync(first.AsMemory(), cancellationToken).ConfigureAwait(false);
+                            if (firstItem.FlushImmediately
+                                || (first.Count > 4 && (first[3] == 1 || (first[4] & 0x1) != 0)))
+                                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                             ArrayPool<byte>.Shared.Return(first.Array!);
                             continue;
                         }

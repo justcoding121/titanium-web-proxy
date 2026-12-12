@@ -37,7 +37,7 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
-    public async Task FlatGetsReuseTheRunnerAndAPostFallsBack()
+    public async Task FlatGetsReuseTheRunnerAndAStreamingPostCompletes()
     {
         using var listener = StartOrigin(out int port, chunked: false);
         using var proxy = new ProxyServer(false, false, false);
@@ -78,9 +78,9 @@ public sealed class Commit9JH3ZeroAllocTests
             Assert.IsTrue(perRequest < 8192, "flat request allocated {0} bytes", perRequest);
             Assert.AreEqual(0, connection.ActiveStreamCountForTest);
 
-            long posts = H3FlatRequestRunner.Handoffs;
+            long posts = H3FlatRequestRunner.Completions;
             await Exchange(connection, port, "POST", atReadEnd: false, cts.Token);
-            Assert.IsTrue(H3FlatRequestRunner.Handoffs > posts);
+            Assert.IsTrue(H3FlatRequestRunner.Completions > posts);
             Assert.AreEqual(0, connection.ActiveStreamCountForTest);
         }
         finally

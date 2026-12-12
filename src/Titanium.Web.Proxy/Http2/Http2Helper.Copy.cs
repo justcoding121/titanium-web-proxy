@@ -1199,7 +1199,11 @@ namespace Titanium.Web.Proxy.Http2
                             if (!relayTask.IsCompletedSuccessfully)
                                 connectionState.PendingSynthetics.Track(relayTask);
                             if (endStreamFlag)
+                            {
                                 endStream = true;
+                                var creditId = originReceiveLeg != null && peerStreamId != 0 ? peerStreamId : streamId;
+                                FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, creditId);
+                            }
                         }
                         else
                         {
@@ -1269,7 +1273,11 @@ namespace Titanium.Web.Proxy.Http2
                                 pendingSynthetics.Track(sessionlessTask);
                             sendPacket = false;
                             if (endStreamFlag)
+                            {
                                 endStream = true;
+                                var creditId = originReceiveLeg != null && peerStreamId != 0 ? peerStreamId : streamId;
+                                FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, creditId);
+                            }
                             sessionlessOwned = true;
                         }
                     }
@@ -1352,6 +1360,8 @@ namespace Titanium.Web.Proxy.Http2
                         if (endStreamFlag && !isInterim)
                         {
                             endStream = true;
+                            var creditId = originReceiveLeg != null && peerStreamId != 0 ? peerStreamId : streamId;
+                            FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, creditId);
 
                             // Matches HTTP/1.x's RequestSentAt timing mark for the client leg, and finalizes
                             // timing for the response leg (see MarkComplete's remarks on OnAfterResponse -
@@ -1469,8 +1479,10 @@ namespace Titanium.Web.Proxy.Http2
                                 endStream = true;
                                 // gRPC trailers are HEADERS+END_STREAM with no following DATA. Drop the
                                 // stream's unflushed receive credit or closed ids accumulate forever.
-                                lock (receiveCreditGate)
-                                    pendingStreamReceiveCredit.Remove(pStreamId);
+                                var creditId = originReceiveLeg != null && peerStreamId != 0 ? peerStreamId : pStreamId;
+                                FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, creditId);
+                                if (pStreamId != creditId)
+                                    FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, pStreamId);
                             }
                         }
                         else
@@ -1487,6 +1499,10 @@ namespace Titanium.Web.Proxy.Http2
                         if (pEndStream && !isInterim)
                         {
                             endStream = true;
+                            var creditId = originReceiveLeg != null && peerStreamId != 0 ? peerStreamId : pStreamId;
+                            FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, creditId);
+                            if (pStreamId != creditId)
+                                FastStreamIntTable.ReleaseClosed(pendingStreamReceiveCredit, receiveCreditGate, pStreamId);
 
                             // Matches HTTP/1.x's RequestSentAt/MarkComplete timing marks (see
                             // RequestHandler.HandleHttpSessionRequest / ResponseHandler.OnAfterResponse)

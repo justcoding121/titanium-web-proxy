@@ -69,12 +69,18 @@ public class H1FlatWireRelayTests
         Assert.IsTrue(delete.IsIdempotent);
         var put = Scan("PUT /item HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n");
         Assert.AreEqual(0, put.ContentLength);
+
+        var chunked = Scan("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+        Assert.AreEqual(H1FlatHeadKind.Ready, chunked.Kind);
+        Assert.IsTrue(chunked.IsChunked);
+        Assert.AreEqual(-1, chunked.ContentLength);
     }
 
     [TestMethod]
     public void Scanner_RejectsSmugglingAndFraming()
     {
         AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
+        AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n");
         AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n");
         AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: -1\r\n\r\n");
         AssertFallback("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: abc\r\n\r\n");
@@ -416,6 +422,67 @@ public class H1FlatWireRelayTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task Transparent_Early64K_StreamsContentLengthAndChunkedBeforeTheBodyFinishes()
+    {
+        await AssertEarly64K(contentLength: true);
+        await AssertEarly64K(contentLength: false);
+    }
+
+    private static async Task AssertEarly64K(bool contentLength)
+    {
+        var payload = new byte[65536];
+        payload.AsSpan().Fill((byte)'Q');
+        payload[0] = (byte)'A';
+        payload[^1] = (byte)'Z';
+        await using var origin = await EarlyBodyOrigin.Start();
+        using var proxy = StartTransparent(origin.Port);
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        var stream = client.GetStream();
+        var head = contentLength
+            ? $"POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: {payload.Length}\r\n\r\n"
+            : "POST /early HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
+        var first = contentLength
+            ? payload.AsMemory(0, 8192)
+            : ChunkBytes(payload.AsMemory(0, 8192));
+        await stream.WriteAsync(first);
+        await stream.FlushAsync();
+
+        var early = await ReadHttpResponse(stream).WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.AreEqual(200, early.Status, contentLength ? "content-length" : "chunked");
+        Assert.AreEqual("pong", Encoding.ASCII.GetString(early.Body));
+
+        if (contentLength)
+            await stream.WriteAsync(payload.AsMemory(8192));
+        else
+        {
+            await stream.WriteAsync(ChunkBytes(payload.AsMemory(8192)));
+            await stream.WriteAsync("0\r\n\r\n"u8.ToArray());
+        }
+
+        await stream.WriteAsync("GET /next HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"u8.ToArray());
+        var next = await ReadHttpResponse(stream);
+        Assert.AreEqual(200, next.Status);
+        Assert.AreEqual("next", Encoding.ASCII.GetString(next.Body));
+        Assert.AreEqual(65536, origin.BodyLength);
+        Assert.AreEqual((byte)'A', origin.First);
+        Assert.AreEqual((byte)'Z', origin.Last);
+    }
+
+    private static byte[] ChunkBytes(ReadOnlyMemory<byte> data)
+    {
+        var hex = Encoding.ASCII.GetBytes(data.Length.ToString("x") + "\r\n");
+        var bytes = new byte[hex.Length + data.Length + 2];
+        hex.CopyTo(bytes, 0);
+        data.Span.CopyTo(bytes.AsSpan(hex.Length));
+        bytes[^2] = (byte)'\r';
+        bytes[^1] = (byte)'\n';
+        return bytes;
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task Transparent_204_304_KeepAlive_Pipeline_Close_AndHttp10()
     {
         await using var origin = await Origin.Start();
@@ -489,7 +556,6 @@ public class H1FlatWireRelayTests
                      "GET / HTTP/1.1\nHost: h\n\n",
                      "GET / HTTP/1.1\r\nHost: h\r\n Fold: x\r\n\r\n",
                      "GET / HTTP/1.1\r\nHost : h\r\n\r\n",
-                     "POST /chunk HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
                      "POST /expect HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\nbody",
                  })
         {
@@ -499,6 +565,7 @@ public class H1FlatWireRelayTests
             CollectionAssert.AreEqual(right.Body, left.Body, raw);
         }
 
+        await RoundTrip(flat.Port, "POST /chunk HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
         Assert.IsTrue(origin.Bodies.Exists(static body => body.Contains("hello", StringComparison.Ordinal)));
         Assert.IsTrue(origin.Bodies.Exists(static body => body.Contains("body", StringComparison.Ordinal)));
     }
@@ -1678,6 +1745,281 @@ public class H1FlatWireRelayTests
         {
             Server.Stop();
             Server.Dispose();
+        }
+    }
+
+    private sealed class EarlyBodyOrigin : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _loop;
+
+        private EarlyBodyOrigin()
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _loop = Task.Run(AcceptAsync);
+        }
+
+        public int Port { get; }
+        public int BodyLength { get; private set; }
+        public byte First { get; private set; }
+        public byte Last { get; private set; }
+
+        public static Task<EarlyBodyOrigin> Start() => Task.FromResult(new EarlyBodyOrigin());
+
+        public async ValueTask DisposeAsync()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            try
+            {
+                await _loop.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+            {
+            }
+        }
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using (client)
+            await using (var stream = client.GetStream())
+            {
+                var pending = new MemoryStream();
+                var scratch = new byte[8192];
+                while (!_stop.IsCancellationRequested)
+                {
+                    var request = await ReadHeadersAsync(stream, pending, scratch);
+                    if (request == null)
+                        return;
+                    var text = Encoding.ASCII.GetString(request);
+                    var headEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headEnd < 0)
+                        return;
+                    var head = text[..headEnd];
+                    var path = head.Split(' ', 3)[1];
+                    if (path == "/next")
+                    {
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnext"u8.ToArray());
+                        return;
+                    }
+
+                    var prelude = request.Length - (headEnd + 4);
+                    if (head.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
+                        await ReadChunkedAsync(stream, pending, scratch, prelude);
+                    else
+                    {
+                        var length = HeaderInt(head, "Content-Length:");
+                        await ReadFixedAsync(stream, pending, scratch, prelude, length);
+                    }
+
+                    if (path != "/early")
+                        return;
+                }
+            }
+        }
+
+        private async Task ReadFixedAsync(NetworkStream stream, MemoryStream pending, byte[] scratch, int already, int length)
+        {
+            var prefix = Math.Min(already, length);
+            if (prefix > 0)
+            {
+                NoteBytes(pending.GetBuffer().AsSpan(0, prefix));
+                Drop(pending, prefix);
+            }
+            var got = prefix;
+            var replied = got >= 8192;
+            if (replied)
+                await WritePongAsync(stream);
+            while (got < length)
+            {
+                var n = await stream.ReadAsync(scratch.AsMemory(0, Math.Min(scratch.Length, length - got)));
+                if (n == 0)
+                    return;
+                NoteBytes(scratch.AsSpan(0, n));
+                got += n;
+                if (!replied && got >= 8192)
+                {
+                    replied = true;
+                    await WritePongAsync(stream);
+                }
+            }
+        }
+
+        private async Task ReadChunkedAsync(NetworkStream stream, MemoryStream pending, byte[] scratch, int already)
+        {
+            var window = new MemoryStream();
+            if (already > 0)
+            {
+                window.Write(pending.GetBuffer(), (int)pending.Length - already, already);
+                pending.SetLength(Math.Max(0, pending.Length - already));
+            }
+            var payload = 0;
+            var replied = false;
+            while (true)
+            {
+                var size = await ChunkSizeAsync(stream, window, scratch);
+                if (size < 0)
+                    return;
+                if (size == 0)
+                {
+                    await ConsumeAsync(stream, window, scratch, 2);
+                    // A read that finishes the last chunk can also contain the next request.
+                    if (window.Length > 0)
+                        pending.Write(window.GetBuffer(), 0, (int)window.Length);
+                    return;
+                }
+
+                var data = await TakeAsync(stream, window, scratch, size);
+                if (data == null)
+                    return;
+                NoteBytes(data);
+                payload += data.Length;
+                if (!replied && payload >= 8192)
+                {
+                    replied = true;
+                    await WritePongAsync(stream);
+                }
+
+                if (await ConsumeAsync(stream, window, scratch, 2) < 2)
+                    return;
+            }
+        }
+
+        private void NoteBytes(ReadOnlySpan<byte> data)
+        {
+            foreach (var b in data)
+            {
+                if (BodyLength == 0)
+                    First = b;
+                Last = b;
+                BodyLength++;
+            }
+        }
+
+        private static async Task WritePongAsync(NetworkStream stream)
+        {
+            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"u8.ToArray());
+            await stream.FlushAsync();
+        }
+
+        private static int HeaderInt(string head, string name)
+        {
+            var at = head.IndexOf(name, StringComparison.OrdinalIgnoreCase);
+            if (at < 0)
+                return 0;
+            var start = at + name.Length;
+            var end = head.IndexOf('\r', start);
+            if (end < 0)
+                end = head.IndexOf('\n', start);
+            if (end < 0)
+                end = head.Length;
+            return int.Parse(head.AsSpan(start, end - start).Trim());
+        }
+
+        private static async Task<byte[]?> ReadHeadersAsync(NetworkStream stream, MemoryStream pending, byte[] scratch)
+        {
+            while (IndexOf(pending, "\r\n\r\n"u8) < 0)
+            {
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return pending.Length == 0 ? null : pending.ToArray();
+                pending.Write(scratch, 0, n);
+                if (pending.Length > 1024 * 1024)
+                    break;
+            }
+
+            var end = IndexOf(pending, "\r\n\r\n"u8);
+            if (end < 0)
+                return null;
+            var request = pending.ToArray();
+            var rest = request.Length - (end + 4);
+            pending.SetLength(0);
+            if (rest > 0)
+                pending.Write(request, end + 4, rest);
+            return request;
+        }
+
+        private static async Task<int> ChunkSizeAsync(NetworkStream stream, MemoryStream window, byte[] scratch)
+        {
+            while (true)
+            {
+                var line = IndexOf(window, "\r\n"u8);
+                if (line >= 0)
+                {
+                    var text = Encoding.ASCII.GetString(window.GetBuffer(), 0, line);
+                    var semi = text.IndexOf(';');
+                    if (semi >= 0)
+                        text = text[..semi];
+                    var size = Convert.ToInt32(text.Trim(), 16);
+                    Drop(window, line + 2);
+                    return size;
+                }
+
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return -1;
+                window.Write(scratch, 0, n);
+            }
+        }
+
+        private static async Task<byte[]?> TakeAsync(NetworkStream stream, MemoryStream window, byte[] scratch, int count)
+        {
+            while (window.Length < count)
+            {
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return null;
+                window.Write(scratch, 0, n);
+            }
+
+            var data = window.GetBuffer().AsSpan(0, count).ToArray();
+            Drop(window, count);
+            return data;
+        }
+
+        private static async Task<int> ConsumeAsync(NetworkStream stream, MemoryStream window, byte[] scratch, int count)
+        {
+            while (window.Length < count)
+            {
+                var n = await stream.ReadAsync(scratch);
+                if (n == 0)
+                    return (int)window.Length;
+                window.Write(scratch, 0, n);
+            }
+
+            Drop(window, count);
+            return count;
+        }
+
+        private static void Drop(MemoryStream window, int count)
+        {
+            var rest = (int)window.Length - count;
+            if (rest > 0)
+                Buffer.BlockCopy(window.GetBuffer(), count, window.GetBuffer(), 0, rest);
+            window.SetLength(rest);
+        }
+
+        private static int IndexOf(MemoryStream data, ReadOnlySpan<byte> needle)
+        {
+            var buffer = data.GetBuffer().AsSpan(0, (int)data.Length);
+            return buffer.IndexOf(needle);
         }
     }
 
