@@ -54,6 +54,8 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private int _pollUnsupported;
 
+    private int _localPages;
+
     private IoUringRing(int descriptor, uint sqEntries, uint cqMask, int bufferCount, int bufferLength, ushort group)
     {
         _descriptor = descriptor;
@@ -127,6 +129,19 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
             return null;
         }
 
+        return ring;
+    }
+
+    /// <summary>
+    /// In-process submission queue for dispose tests. No kernel ring is created, so <see cref="Prepare" /> can run on Windows.
+    /// </summary>
+    internal static IoUringRing CreateLocalForTests()
+    {
+        const int entries = 8;
+        var ring = new IoUringRing(-1, entries, entries - 1, entries, 4096, 1);
+        ring._sq = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128);
+        ring._sqes = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(entries * LinuxIoUringNative.SqeBytes));
+        ring._localPages = 1;
         return ring;
     }
 
@@ -236,7 +251,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     internal void Recycle(ushort bid)
     {
-        if (bid >= _bufferCount)
+        if (_buffers == null || bid >= _bufferCount)
         {
             return;
         }
@@ -538,6 +553,23 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private void Unmap()
     {
+        if (_localPages != 0)
+        {
+            if (_sq != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_sq);
+                _sq = null;
+            }
+
+            if (_sqes != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_sqes);
+                _sqes = null;
+            }
+
+            return;
+        }
+
         if (_sq != null)
         {
             _ = LinuxIoUringNative.Unmap(_sq, _sqBytes);
