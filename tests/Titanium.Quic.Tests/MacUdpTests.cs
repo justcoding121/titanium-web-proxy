@@ -661,6 +661,77 @@ public sealed class MacUdpTests
     }
 
     [TestMethod]
+    public void TrySendBatchRejectsAnEmptyBatchAMissingProbeAnEmptyDatagramAndADisposedSocket()
+    {
+        using Socket socket = Bind(AddressFamily.InterNetwork, out _);
+        var destination = new IPEndPoint(IPAddress.Loopback, 9);
+        ReadOnlyMemory<ReadOnlyMemory<byte>> none = Array.Empty<ReadOnlyMemory<byte>>();
+        Assert.IsFalse(MacUdp.TrySendBatch(socket, none, destination, out int sentDatagrams, out int sentBytes, out bool wouldBlock));
+        Assert.AreEqual(0, sentDatagrams);
+        Assert.AreEqual(0, sentBytes);
+        Assert.IsFalse(wouldBlock);
+
+        if (!OperatingSystem.IsMacOS())
+        {
+            ReadOnlyMemory<ReadOnlyMemory<byte>> one = new ReadOnlyMemory<byte>[] { new byte[] { 1, 2, 3, 4 } };
+            Assert.IsFalse(MacUdp.TrySendBatch(socket, one, destination, out _, out _, out wouldBlock));
+            Assert.IsFalse(wouldBlock);
+        }
+
+        ReadOnlyMemory<ReadOnlyMemory<byte>> emptyThen = new ReadOnlyMemory<byte>[]
+        {
+            ReadOnlyMemory<byte>.Empty,
+            new byte[] { 1, 2, 3, 4 }
+        };
+        int calls = 0;
+        try
+        {
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                error = 0;
+                return 4;
+            };
+            Assert.IsFalse(MacUdp.TrySendBatch(socket, emptyThen, destination, out sentDatagrams, out sentBytes, out wouldBlock));
+            Assert.AreEqual(0, calls);
+            Assert.AreEqual(0, sentDatagrams);
+
+            calls = 0;
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                error = MacUdp.Interrupted;
+                return -1;
+            };
+            ReadOnlyMemory<ReadOnlyMemory<byte>> interrupted = new ReadOnlyMemory<byte>[] { new byte[] { 1, 2, 3, 4 } };
+            Assert.IsFalse(MacUdp.TrySendBatch(socket, interrupted, destination, out sentDatagrams, out _, out wouldBlock));
+            Assert.AreEqual(5, calls);
+            Assert.AreEqual(0, sentDatagrams);
+            Assert.IsFalse(wouldBlock);
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+
+        socket.Dispose();
+        MacUdp.SendProbe = static (out int error) =>
+        {
+            error = 0;
+            return 4;
+        };
+        try
+        {
+            ReadOnlyMemory<ReadOnlyMemory<byte>> batch = new ReadOnlyMemory<byte>[] { new byte[] { 1, 2, 3, 4 } };
+            Assert.IsFalse(MacUdp.TrySendBatch(socket, batch, destination, out _, out _, out _));
+        }
+        finally
+        {
+            MacUdp.SendProbe = null;
+        }
+    }
+
+    [TestMethod]
     public async Task SendBatchAsyncUsesTheDarwinBatchAndContinuesAfterAPartialWouldBlock()
     {
         using UdpSocketTransport transport = Open(AddressFamily.InterNetwork);
@@ -671,8 +742,10 @@ public sealed class MacUdpTests
             new byte[] { 5, 6, 7, 8 }
         };
         int calls = 0;
+        bool counters = QuicPathCounters.Enabled;
         try
         {
+            QuicPathCounters.Enabled = true;
             MacUdp.SendProbe = (out int error) =>
             {
                 calls++;
@@ -701,10 +774,28 @@ public sealed class MacUdpTests
             sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
             Assert.AreEqual(8, sent);
             Assert.AreEqual(2, calls);
+
+            calls = 0;
+            MacUdp.SendProbe = (out int error) =>
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    error = MacUdp.Again;
+                    return -1;
+                }
+
+                error = 0;
+                return 4;
+            };
+            sent = await transport.SendBatchAsync(batch, destination, CancellationToken.None);
+            Assert.AreEqual(8, sent);
+            Assert.IsTrue(calls >= 3, $"probe calls {calls}");
         }
         finally
         {
             MacUdp.SendProbe = null;
+            QuicPathCounters.Enabled = counters;
         }
     }
 
