@@ -56,6 +56,7 @@ internal struct H1FlatRequestHead
     public int Hop2Length;
     public int Hop3Offset;
     public int Hop3Length;
+    public int HeaderCount;
 
     public ReadOnlySpan<byte> HopName(int index, ReadOnlySpan<byte> source)
     {
@@ -82,6 +83,7 @@ internal struct H1FlatResponseHead
     public bool CloseAfter;
     public bool IsChunked;
     public bool IsInterim;
+    public int HeaderCount;
 }
 
 internal struct H1FlatRewrite
@@ -357,6 +359,7 @@ internal static partial class H1FlatWireRelay
         pos += 2;
         var end = head.HeadLength - 2;
         long? contentLength = null;
+        var headerCount = 0;
         while (pos < end)
         {
             if (pos < data.Length && (data[pos] == (byte)' ' || data[pos] == (byte)'\t'))
@@ -370,6 +373,7 @@ internal static partial class H1FlatWireRelay
             if (!TrySplitHeader(line, out var name, out var value))
                 return false;
 
+            headerCount++;
             if (NameIs(name, "content-length"u8))
             {
                 if (!TryParseContentLength(value, out var parsed))
@@ -420,6 +424,7 @@ internal static partial class H1FlatWireRelay
             head.ContentLength = length;
         }
 
+        head.HeaderCount = headerCount;
         return true;
     }
 
@@ -433,6 +438,7 @@ internal static partial class H1FlatWireRelay
         var end = head.HeadLength - 2;
         long? contentLength = null;
         var chunked = false;
+        var headerCount = 0;
         while (pos < end)
         {
             if (pos < data.Length && (data[pos] == (byte)' ' || data[pos] == (byte)'\t'))
@@ -446,6 +452,7 @@ internal static partial class H1FlatWireRelay
             if (!TrySplitHeader(line, out var name, out var value))
                 return false;
 
+            headerCount++;
             if (NameIs(name, "content-length"u8))
             {
                 if (!TryParseContentLength(value, out var parsed))
@@ -480,6 +487,7 @@ internal static partial class H1FlatWireRelay
             head.ContentLength = length;
         }
 
+        head.HeaderCount = headerCount;
         return true;
     }
 

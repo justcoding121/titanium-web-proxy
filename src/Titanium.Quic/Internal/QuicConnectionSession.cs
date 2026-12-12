@@ -1655,18 +1655,23 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
             }
 
             bool idle;
+            bool dirty;
             try
             {
                 idle = Volatile.Read(ref _actorState) == ActorIdle;
+                dirty = HasDirty;
             }
             finally
             {
                 Monitor.Exit(_gate);
             }
 
-            if (!idle)
+            // Dirty streams are already staged. An inline drain would seal one datagram per writer.
+            // The actor turn packs every stream that lands before it runs.
+            if (!idle || dirty)
             {
-                QueuedFlushes++;
+                if (!idle)
+                    QueuedFlushes++;
                 ScheduleActor();
                 return default;
             }
@@ -1853,6 +1858,7 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
 
         try
         {
+            AwaitCoalescedBurst();
             ValueTask flush = Pump(wait: false);
             if (flush.IsCompletedSuccessfully)
             {
@@ -1895,6 +1901,42 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
     }
 
     private bool HasDirty => Volatile.Read(ref _dirtyHead) is not null;
+
+    // Writers stage without the gate. When many bidirectional streams are open, wait until that
+    // burst stops growing so one StageReady packs them instead of sealing one datagram each.
+    private void AwaitCoalescedBurst()
+    {
+        if (!CoalesceWrites || ActiveBidirectionalStreams <= 1)
+        {
+            return;
+        }
+
+        int previous = -1;
+        int active = ActiveBidirectionalStreams;
+        for (int i = 0; i < 32; i++)
+        {
+            int queued = CountDirty();
+            if (queued >= active || (queued > 0 && queued == previous))
+            {
+                return;
+            }
+
+            previous = queued;
+            Thread.SpinWait(64);
+            Thread.Yield();
+        }
+    }
+
+    private int CountDirty()
+    {
+        int count = 0;
+        for (ManagedQuicStream? node = Volatile.Read(ref _dirtyHead); node is not null && count < 128; node = node.ActorNext)
+        {
+            count++;
+        }
+
+        return count;
+    }
 
     // The caller holds _gate.
     private void IngestDirtyLocked()

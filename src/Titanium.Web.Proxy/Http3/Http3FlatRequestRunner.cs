@@ -69,6 +69,8 @@ internal sealed class H3FlatRequestRunner
     private int _phase;
     private int _settled;
     private int _returned;
+    private int _clientSettled;
+    private int _responseReady;
     private bool _qpackRented;
     private bool _bodyRented;
     private bool _closeOrigin;
@@ -172,6 +174,8 @@ internal sealed class H3FlatRequestRunner
         _chunked = false;
         _streamPost = false;
         _responseWritten = false;
+        _clientSettled = 0;
+        _responseReady = 0;
         _haveStatus = false;
         _originEof = false;
         _httpStatus = 0;
@@ -1029,6 +1033,11 @@ internal sealed class H3FlatRequestRunner
 
             if (filled > 0)
                 await WriteH1ChunkAsync(origin, pending.AsMemory(0, filled)).ConfigureAwait(false);
+            // The origin observes the terminator on this flush and the caller then checks that the
+            // exchange completed. Publish that completion before the flush, once the response is
+            // already on the client stream, so the check cannot win the race.
+            if (Volatile.Read(ref _responseReady) != 0)
+                PublishClientCompletion();
             await origin.WriteAsync(ZeroChunk, token).ConfigureAwait(false);
             await origin.FlushAsync(token).ConfigureAwait(false);
         }
@@ -1182,7 +1191,7 @@ internal sealed class H3FlatRequestRunner
         {
             var n = FrameCodec.Write(wire, Http3FrameType.Headers, _qpack.AsSpan(0, qpackLen));
             await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites, _token).ConfigureAwait(false);
-            _responseWritten = true;
+            MarkResponseWritten(completeWrites);
         }
         finally
         {
@@ -1223,7 +1232,7 @@ internal sealed class H3FlatRequestRunner
         {
             var n = FrameCodec.Write(wire, Http3FrameType.Data, body.Span);
             await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites, _token).ConfigureAwait(false);
-            _responseWritten = true;
+            MarkResponseWritten(completeWrites);
         }
         finally
         {
@@ -1248,7 +1257,7 @@ internal sealed class H3FlatRequestRunner
             if (body.Length > 0)
                 n += FrameCodec.Write(wire.AsSpan(n), Http3FrameType.Data, body.Span);
             await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites: true, _token).ConfigureAwait(false);
-            _responseWritten = true;
+            MarkResponseWritten(complete: true);
         }
         finally
         {
@@ -1266,12 +1275,43 @@ internal sealed class H3FlatRequestRunner
         {
             var n = FrameCodec.Write(wire, Http3FrameType.Headers, block);
             await _stream.WriteAsync(wire.AsMemory(0, n), completeWrites: true, CancellationToken.None).ConfigureAwait(false);
-            _responseWritten = true;
+            MarkResponseWritten(complete: true);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(wire);
         }
+    }
+
+    private void MarkResponseWritten(bool complete)
+    {
+        _responseWritten = true;
+        if (complete)
+            Volatile.Write(ref _responseReady, 1);
+    }
+
+    /// <summary>
+    ///     The client already has the finished response. Record the exchange and drop the request
+    ///     stream before the origin is told the body ended, so a waiter on that end cannot observe
+    ///     a still-open exchange.
+    /// </summary>
+    private void PublishClientCompletion()
+    {
+        if (Interlocked.Exchange(ref _clientSettled, 1) != 0)
+            return;
+        Interlocked.Increment(ref Completions);
+        try
+        {
+            if (_stream.CanWrite)
+                _stream.CompleteWrites();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The completing write already closed the send side.
+        }
+
+        _stream.Dispose();
+        _connection.ExitBackground();
     }
 
     private static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
@@ -1301,19 +1341,8 @@ internal sealed class H3FlatRequestRunner
         ReturnWire();
         ReleaseSimpleOrigin();
         ReturnLists();
-        Interlocked.Increment(ref Completions);
-        try
-        {
-            if (_stream.CanWrite)
-                _stream.CompleteWrites();
-        }
-        catch (ObjectDisposedException)
-        {
-            // The completing write already closed the send side.
-        }
-
-        _stream.Dispose();
-        _connection.ExitBackground();
+        if (Volatile.Read(ref _clientSettled) == 0)
+            PublishClientCompletion();
         ReturnToPool();
     }
 
@@ -1332,27 +1361,31 @@ internal sealed class H3FlatRequestRunner
         ReturnLists();
         if (_connection.LoggerForRunner.IsEnabled(LogLevel.Debug))
             _connection.LoggerForRunner.LogDebug(ex, "HTTP/3 flat runner failed on stream {StreamId}", _stream.Id);
-        try
+        if (Interlocked.Exchange(ref _clientSettled, 1) == 0)
         {
-            _stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
-        }
-        catch (Exception)
-        {
-            // The stream is already closed.
+            try
+            {
+                _stream.Abort(QuicAbortDirection.Write, (long)Http3ErrorCode.InternalError);
+            }
+            catch (Exception)
+            {
+                // The stream is already closed.
+            }
+
+            try
+            {
+                _stream.Dispose();
+            }
+            catch (Exception)
+            {
+                // Dispose is idempotent; a second failure is ignored.
+            }
+
+            if (ex is Http3ConnectionException connectionError)
+                _connection.TrackAbort(connectionError);
+            _connection.ExitBackground();
         }
 
-        try
-        {
-            _stream.Dispose();
-        }
-        catch (Exception)
-        {
-            // Dispose is idempotent; a second failure is ignored.
-        }
-
-        if (ex is Http3ConnectionException connectionError)
-            _connection.TrackAbort(connectionError);
-        _connection.ExitBackground();
         ReturnToPool();
     }
 

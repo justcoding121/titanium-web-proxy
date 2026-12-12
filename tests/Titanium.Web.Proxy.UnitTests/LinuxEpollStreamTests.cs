@@ -126,25 +126,43 @@ public sealed class LinuxEpollStreamTests
     {
         RequireLinux();
         var (client, server) = Pair();
+        bool disabled = LinuxIoUringProbe.IsEnvDisabled();
+        bool probe = !disabled && LinuxIoUringProbe.TryProbeTcp();
+        bool reactor = probe && LinuxIoUringEngine.EnsureStarted();
+        var chosen = TcpTransportFactory.SelectAuto(
+            disabled, probe, reactor, LinuxEpollEngine.IsEnabled, Environment.ProcessorCount);
         using var stream = TcpTransportFactory.CreateTcpTransport(client, ownsSocket: true);
         server.Dispose();
-        if (!LinuxIoUringProbe.IsEnvDisabled() && LinuxIoUringProbe.TryProbeTcp())
+        switch (chosen)
         {
-            Assert.IsInstanceOfType<LinuxIoUringStream>(stream);
-        }
-        else if (LinuxEpollEngine.IsEnabled)
-        {
-            Assert.IsInstanceOfType<LinuxEpollStream>(stream);
-        }
-        else
-        {
-            Assert.IsInstanceOfType<NetworkStream>(stream);
+            case Titanium.Web.Proxy.LinuxTransportMode.IoUring:
+                Assert.IsInstanceOfType<LinuxIoUringStream>(stream);
+                break;
+            case Titanium.Web.Proxy.LinuxTransportMode.Epoll:
+                Assert.IsInstanceOfType<LinuxEpollStream>(stream);
+                break;
+            default:
+                Assert.IsInstanceOfType<NetworkStream>(stream);
+                break;
         }
 
         if (stream is not NetworkStream)
         {
             Assert.IsInstanceOfType<ISyscallTransport>(stream);
         }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void ExplicitEpoll_ReturnsEpollStream()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using var stream = TcpTransportFactory.CreateTcpTransport(
+            client, ownsSocket: true, Titanium.Web.Proxy.LinuxTransportMode.Epoll);
+        server.Dispose();
+        Assert.IsInstanceOfType<LinuxEpollStream>(stream);
+        Assert.IsInstanceOfType<ISyscallTransport>(stream);
     }
 
     [TestMethod]

@@ -18,7 +18,9 @@ using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Transforms;
@@ -121,7 +123,9 @@ internal static partial class H1FlatWireRelay
             return host.Length > 0 && port > 0;
         }
 
-        return endPoint is ExplicitProxyEndPoint;
+        // Absolute-form explicit HTTP must run the session auth check. A configured
+        // proxy authenticator would otherwise be skipped on this path.
+        return endPoint is ExplicitProxyEndPoint && !server.ProxyAuthenticationRequired;
     }
 
     internal static async Task<H1FlatLoopResult> RunAsync(
@@ -178,6 +182,12 @@ internal static partial class H1FlatWireRelay
                     return H1FlatLoopResult.Handoff;
                 }
 
+                if (EnforceHeaderCount(server, request.Head.HeaderCount, isRequest: true))
+                {
+                    await WriteStatusAsync(client.Transport, 431, cancellationToken).ConfigureAwait(false);
+                    return H1FlatLoopResult.Closed;
+                }
+
                 var message = client.UnreadSpan;
                 var destination = ResolveDestination(server, endPoint, mode, connectRequest, originIsHttps, message, request.Head);
                 if (destination.Handoff)
@@ -196,7 +206,10 @@ internal static partial class H1FlatWireRelay
                 var buffered = await BufferBodySlowAsync(client, request.Head.HeadLength + bodyLength, cancellationToken)
                     .ConfigureAwait(false);
                 if (!buffered.Ok)
+                {
+                    ReturnBodyTail(buffered.Tail);
                     return H1FlatLoopResult.Closed;
+                }
 
                 request.PrefixLength = buffered.PrefixLength;
                 request.Tail = buffered.Tail;
@@ -560,6 +573,12 @@ internal static partial class H1FlatWireRelay
                     return head.Kind == H1FlatHeadKind.Fallback ? H1FlatLoopResult.Handoff : H1FlatLoopResult.Closed;
                 }
 
+                if (EnforceHeaderCount(server, head.HeaderCount, isRequest: true))
+                {
+                    await WriteStatusAsync(client.Transport, 431, cancellationToken).ConfigureAwait(false);
+                    return H1FlatLoopResult.Closed;
+                }
+
                 if (head.TargetLength == 1 && client.UnreadSpan[head.TargetOffset] == (byte)'*'
                     || head.ContentLength > MaxFlatBodyBytes)
                 {
@@ -590,7 +609,10 @@ internal static partial class H1FlatWireRelay
                     {
                         var buffered = await BufferBodySlowAsync(client, total, cancellationToken).ConfigureAwait(false);
                         if (!buffered.Ok)
+                        {
+                            ReturnBodyTail(buffered.Tail);
                             return H1FlatLoopResult.Closed;
+                        }
                         prefix = buffered.PrefixLength;
                         tail = buffered.Tail;
                         tailLength = buffered.TailLength;
@@ -636,6 +658,11 @@ internal static partial class H1FlatWireRelay
                         {
                             origin = await DialOriginAsync(server, endPoint, client, hop, false, cancellationToken)
                                 .ConfigureAwait(false);
+                        }
+                        catch (ProxyTimeoutException ex)
+                        {
+                            await FailDeadlineAsync(server, client, ex, cancellationToken).ConfigureAwait(false);
+                            return H1FlatLoopResult.Closed;
                         }
                         catch (Exception ex) when (IsOriginDialFault(ex))
                         {
@@ -761,6 +788,16 @@ internal static partial class H1FlatWireRelay
                     }
 
                     var response = TryScanResponseHead(origin.Stream.UnreadSpan);
+                    if (response.Kind == H1FlatHeadKind.Ready
+                        && EnforceHeaderCount(server, response.HeaderCount, isRequest: false))
+                    {
+                        var rejected = origin;
+                        origin = null;
+                        _ = server.TcpConnectionFactory.Release(rejected, true);
+                        await WriteStatusAsync(client.Transport, 502, cancellationToken).ConfigureAwait(false);
+                        return H1FlatLoopResult.Closed;
+                    }
+
                     if (response.Kind == H1FlatHeadKind.Ready && IsFastFinalResponse(head, response, origin.Stream.UnreadCount))
                     {
                         var responseLength = FastResponseLength(head, response);
@@ -1233,6 +1270,11 @@ internal static partial class H1FlatWireRelay
                     (origin, fromPool) = await AcquireOriginAsync(
                         server, endPoint, client, destination, poolKey, attempt > 0, poolCache, cancellationToken).ConfigureAwait(false);
                 }
+                catch (ProxyTimeoutException ex)
+                {
+                    await FailDeadlineAsync(server, client, ex, cancellationToken).ConfigureAwait(false);
+                    return new ExchangeStep { Result = H1FlatLoopResult.Closed };
+                }
                 catch (Exception ex) when (IsOriginDialFault(ex))
                 {
                     // Dial throws (refused, DNS, TLS) instead of returning null. Answering here keeps
@@ -1266,7 +1308,24 @@ internal static partial class H1FlatWireRelay
                     cancellationToken,
                     requestPatch).ConfigureAwait(false);
 
-                var headRead = await ReadResponseHeadAsync(origin.Stream, cancellationToken).ConfigureAwait(false);
+                HeadRead headRead;
+                using (var headerTimeout = BeginResponseHeaderTimeout(server, cancellationToken))
+                {
+                    var readToken = headerTimeout?.Token ?? cancellationToken;
+                    try
+                    {
+                        headRead = await ReadResponseHeadAsync(origin.Stream, readToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException ex) when (HeaderTimeoutFired(headerTimeout, cancellationToken))
+                    {
+                        await server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
+                        origin = null;
+                        await FailDeadlineAsync(server, client, HeaderTimeoutException(server, ex), cancellationToken)
+                            .ConfigureAwait(false);
+                        return new ExchangeStep { Result = H1FlatLoopResult.Closed };
+                    }
+                }
+
                 if (headRead.Kind == OriginReadKind.Stale && attempt == 0 && fromPool && request.Head.IsIdempotent)
                 {
                     await server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
@@ -1275,7 +1334,8 @@ internal static partial class H1FlatWireRelay
                     continue;
                 }
 
-                if (headRead.Kind != OriginReadKind.Ready)
+                if (headRead.Kind != OriginReadKind.Ready
+                    || EnforceHeaderCount(server, headRead.Head.HeaderCount, isRequest: false))
                 {
                     await server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
                     origin = null;
@@ -1460,7 +1520,7 @@ internal static partial class H1FlatWireRelay
         {
             var stop = await ReadTransportAsync(stream, cancellationToken).ConfigureAwait(false);
             if (stop != FillStop.Data)
-                return default;
+                return new BodyBuffer { PrefixLength = stream.UnreadCount };
         }
 
         if (stream.UnreadCount >= total)
@@ -1478,8 +1538,18 @@ internal static partial class H1FlatWireRelay
                 if (read <= 0)
                 {
                     stream.MarkTransportClosed();
-                    ArrayPool<byte>.Shared.Return(tail);
-                    return default;
+                    if (got == 0)
+                    {
+                        ArrayPool<byte>.Shared.Return(tail);
+                        return new BodyBuffer { PrefixLength = stream.UnreadCount };
+                    }
+
+                    return new BodyBuffer
+                    {
+                        PrefixLength = stream.UnreadCount,
+                        Tail = tail,
+                        TailLength = got,
+                    };
                 }
 
                 got += read;
@@ -1488,8 +1558,18 @@ internal static partial class H1FlatWireRelay
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             stream.MarkTransportClosed();
-            ArrayPool<byte>.Shared.Return(tail);
-            return default;
+            if (got == 0)
+            {
+                ArrayPool<byte>.Shared.Return(tail);
+                return new BodyBuffer { PrefixLength = stream.UnreadCount };
+            }
+
+            return new BodyBuffer
+            {
+                PrefixLength = stream.UnreadCount,
+                Tail = tail,
+                TailLength = got,
+            };
         }
 
         return new BodyBuffer
@@ -1616,15 +1696,18 @@ internal static partial class H1FlatWireRelay
         }
 
         if (head.ContentLength > MaxFlatBodyBytes)
-        {
-            await StreamLargeBodyAsync(origin, client, head, cancellationToken).ConfigureAwait(false);
-            return false;
-        }
+            return await StreamLargeBodyAsync(origin, client, head, cancellationToken).ConfigureAwait(false);
 
         var total = head.HeadLength + (int)head.ContentLength;
         var buffered = await BufferBodySlowAsync(origin, total, cancellationToken).ConfigureAwait(false);
         if (!buffered.Ok)
-            throw new IOException("The origin closed before the response body finished.");
+        {
+            // Headers already arrived. Forward them and whatever body bytes did, then close.
+            // A 502 here would replace the 200 the client was given.
+            await WritePartialOriginAsync(origin, client, buffered, responsePatch, cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
 
         var tail = buffered.Tail == null ? ReadOnlyMemory<byte>.Empty : buffered.Tail.AsMemory(0, buffered.TailLength);
         try
@@ -1667,7 +1750,7 @@ internal static partial class H1FlatWireRelay
         return false;
     }
 
-    private static async Task StreamLargeBodyAsync(
+    private static async Task<bool> StreamLargeBodyAsync(
         HttpStream origin,
         Stream client,
         H1FlatResponseHead head,
@@ -1681,7 +1764,67 @@ internal static partial class H1FlatWireRelay
         origin.ConsumeUnread(writeLen);
         var rest = head.ContentLength - prefix;
         if (rest > 0 && !await CopyExactAsync(origin, client, rest, cancellationToken).ConfigureAwait(false))
-            throw new IOException("The origin closed before the response body finished.");
+            return true;
+
+        return false;
+    }
+
+    private static async Task WritePartialOriginAsync(
+        HttpStream origin,
+        Stream client,
+        BodyBuffer buffered,
+        Http.HeaderWirePatch responsePatch,
+        CancellationToken cancellationToken)
+    {
+        var prefix = buffered.PrefixLength;
+        if (prefix < 0)
+            prefix = 0;
+        if (prefix > origin.UnreadCount)
+            prefix = origin.UnreadCount;
+        var tail = buffered.Tail == null || buffered.TailLength <= 0
+            ? ReadOnlyMemory<byte>.Empty
+            : buffered.Tail.AsMemory(0, buffered.TailLength);
+        try
+        {
+            if (prefix == 0 && tail.IsEmpty)
+                return;
+
+            if (responsePatch.IsEmpty)
+            {
+                await WriteWireResponseAsync(client, origin.UnreadMemory.Slice(0, prefix), tail, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                var joinedLength = prefix + tail.Length;
+                var joined = ArrayPool<byte>.Shared.Rent(Math.Max(joinedLength, 1));
+                try
+                {
+                    if (prefix > 0)
+                        origin.UnreadSpan.Slice(0, prefix).CopyTo(joined);
+                    if (!tail.IsEmpty)
+                        tail.Span.CopyTo(joined.AsSpan(prefix));
+                    await WriteWireResponseAsync(client, joined.AsMemory(0, joinedLength), ReadOnlyMemory<byte>.Empty, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(joined);
+                }
+            }
+        }
+        finally
+        {
+            if (prefix > 0)
+                origin.ConsumeUnread(prefix);
+            ReturnBodyTail(buffered.Tail);
+        }
+    }
+
+    private static void ReturnBodyTail(byte[]? tail)
+    {
+        if (tail != null)
+            ArrayPool<byte>.Shared.Return(tail);
     }
 
     private readonly struct StreamedExchange
@@ -2329,8 +2472,14 @@ internal static partial class H1FlatWireRelay
     private static readonly byte[] Status400 =
         "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
 
+    private static readonly byte[] Status431 =
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+
     private static readonly byte[] Status503 =
         "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+
+    private static readonly byte[] Status504 =
+        "HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
 
     private static readonly byte[] Status502 = BuildPlainStatus(
         "HTTP/1.1 502 Bad Gateway",
@@ -2338,6 +2487,64 @@ internal static partial class H1FlatWireRelay
 
     internal static bool IsOriginDialFault(Exception ex) =>
         ex is IOException or SocketException or AuthenticationException or RetryableServerConnectionException;
+
+    private static bool EnforceHeaderCount(ProxyServer server, int count, bool isRequest)
+    {
+        var mode = server.PolicyModes[PolicyFamily.HeaderLimits];
+        if (mode == PolicyMode.Disabled)
+            return false;
+
+        var limit = server.ResourceLimits.MaxHeaderCount;
+        if ((uint)count <= (uint)limit)
+            return false;
+
+        ProxyLog.LimitExceeded(
+            server.Logger,
+            LimitId.HeaderCount,
+            mode,
+            count,
+            limit,
+            mode == PolicyMode.Observe ? "passed" : isRequest ? "431" : "502");
+        return mode == PolicyMode.Enforce;
+    }
+
+    private static CancellationTokenSource? BeginResponseHeaderTimeout(ProxyServer server, CancellationToken cancellationToken)
+    {
+        if (server.ResponseHeaderTimeoutSeconds <= 0)
+            return null;
+
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(server.ResponseHeaderTimeoutSeconds));
+        return timeout;
+    }
+
+    private static bool HeaderTimeoutFired(CancellationTokenSource? timeout, CancellationToken caller) =>
+        timeout != null && timeout.IsCancellationRequested && !caller.IsCancellationRequested;
+
+    private static ProxyTimeoutException HeaderTimeoutException(ProxyServer server, Exception inner)
+    {
+        var limit = TimeSpan.FromSeconds(Math.Max(1, server.ResponseHeaderTimeoutSeconds));
+        return new ProxyTimeoutException("Proxy responseheader timeout elapsed.", ProxyTimeoutKind.ResponseHeader, inner)
+        {
+            ConfiguredTimeout = limit,
+            ObservedElapsed = limit,
+        };
+    }
+
+    private static async Task FailDeadlineAsync(
+        ProxyServer server, HttpClientStream client, ProxyTimeoutException ex, CancellationToken cancellationToken)
+    {
+        var limitId = ex.Kind == ProxyTimeoutKind.Connect ? LimitId.TimeoutConnect : LimitId.TimeoutResponseHeader;
+        ProxyLog.LimitExceeded(
+            server.Logger,
+            limitId,
+            PolicyMode.Enforce,
+            (long)(ex.ObservedElapsed?.TotalMilliseconds ?? 0),
+            ProxyServer.FormatConfiguredLimit(ex),
+            "504");
+        await WriteStatusAsync(client.Transport, 504, cancellationToken).ConfigureAwait(false);
+        NoteFlatExchange(server, 504, nameof(Abstractions.Diagnostics.ForwarderError.RequestTimedOut));
+    }
 
     private static byte[] BuildPlainStatus(string statusLine, string body)
     {
@@ -2356,7 +2563,9 @@ internal static partial class H1FlatWireRelay
         ReadOnlyMemory<byte> bytes = status switch
         {
             400 => Status400,
+            431 => Status431,
             503 => Status503,
+            504 => Status504,
             _ => Status502,
         };
         try

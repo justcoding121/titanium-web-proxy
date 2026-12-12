@@ -182,6 +182,11 @@ internal static partial class Http3RequestStream
                         && server.ReverseProxy == null
                         && server.LiteAccessLogSink == null)
                     {
+                        // Same session-less exchange as the H2/H3 fast path. The flat TCP forward
+                        // returns before that path, so the counters have to move here.
+                        Interlocked.Increment(ref H3SessionlessDispatch.Exchanges);
+                        if (requestBody != null)
+                            Interlocked.Increment(ref H3SessionlessDispatch.SmallBodies);
                         await HandleH3ToH1FlatAsync(
                             stream, endPoint, authArgs, server, logger, cancellationToken,
                             onSessionCreated, qpackContext, clientConnection,
