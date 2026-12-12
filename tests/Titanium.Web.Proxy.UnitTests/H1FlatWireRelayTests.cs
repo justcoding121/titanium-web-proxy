@@ -472,6 +472,97 @@ public class H1FlatWireRelayTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task TlsClient_Early64K_Returns200BeforeTheBodyFinishesAndKeepsTheConnection()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await EarlyBodyOrigin.Start();
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, static (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+            var payload = new byte[65536];
+            payload.AsSpan().Fill((byte)'Q');
+            payload[0] = (byte)'A';
+            payload[^1] = (byte)'Z';
+            var head = $"POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: {payload.Length}\r\n\r\n";
+            await ssl.WriteAsync(Encoding.ASCII.GetBytes(head));
+            await ssl.WriteAsync(payload.AsMemory(0, 8192));
+            await ssl.FlushAsync();
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var early = await ReadHttpResponse(ssl).WaitAsync(TimeSpan.FromMilliseconds(100));
+            Assert.IsTrue(started.ElapsedMilliseconds < 100, $"early response took {started.ElapsedMilliseconds} ms");
+            Assert.AreEqual(200, early.Status);
+            Assert.AreEqual("pong", Encoding.ASCII.GetString(early.Body));
+
+            await ssl.WriteAsync(payload.AsMemory(8192));
+            await ssl.WriteAsync("GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"u8.ToArray());
+            var next = await ReadHttpResponse(ssl);
+            Assert.AreEqual(200, next.Status);
+            Assert.AreEqual("next", Encoding.ASCII.GetString(next.Body));
+            Assert.AreEqual(65536, origin.BodyLength);
+            Assert.AreEqual((byte)'A', origin.First);
+            Assert.AreEqual((byte)'Z', origin.Last);
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15_000)]
+    public async Task Transparent_StreamingPost_Returns502WhenTheClientClosesEarly()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var stream = accepted.GetStream();
+                var scratch = new byte[1024];
+                while (await stream.ReadAsync(scratch) > 0)
+                {
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+        try
+        {
+            using var proxy = StartTransparent(port);
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+            var stream = client.GetStream();
+            await stream.WriteAsync("POST /early HTTP/1.1\r\nHost: h\r\nContent-Length: 10000\r\n\r\n"u8.ToArray());
+            await stream.WriteAsync(new byte[100]);
+            client.Client.Shutdown(SocketShutdown.Send);
+            var response = await ReadHttpResponse(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(502, response.Status);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task Transparent_StreamingPost_RejectsABadChunkAndALongChunkLine()
     {
         Assert.AreEqual(502, (await StreamingRoundTrip("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")).Status);

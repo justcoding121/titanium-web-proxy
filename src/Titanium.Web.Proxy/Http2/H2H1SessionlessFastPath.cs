@@ -377,46 +377,57 @@ internal static partial class H2H1SessionlessFastPath
 
                     if (!stale)
                     {
-                        // Write queued chunks until the origin has a reply (or the body ends), read that
-                        // reply to completion, then finish the body. A concurrent read and write on the
-                        // origin socket drops the early response.
-                        var pumped = 0L;
-                        var ended = false;
+                        // One writer pumps the request body. One reader relays the origin response.
+                        // Both directions of the origin stream stay in flight together.
+                        using var linked = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
                         var body = state.SessionlessBody!;
+                        var pumpTask = body.WriteChunksAsync(origin.Stream.Transport, linked.Token);
+                        var responseTask = ReadAndEmitAsync(
+                            origin, connectionState, streamId, work.Method, work.ResponsePatch, state, linked.Token);
+                        _ = pumpTask.ContinueWith(
+                            static (task, gate) =>
+                            {
+                                if (task.IsFaulted || task.IsCanceled)
+                                    CancelQuiet((CancellationTokenSource)gate!);
+                            },
+                            linked,
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                        _ = responseTask.ContinueWith(
+                            static (task, gate) =>
+                            {
+                                if (task.IsFaulted || task.IsCanceled
+                                    || (task.IsCompletedSuccessfully && task.Result.Error != null))
+                                    CancelQuiet((CancellationTokenSource)gate!);
+                            },
+                            linked,
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+
+                        long pumped;
+                        ColdResult coldChunk;
                         try
                         {
-                            while (!ended && !OriginReadable(origin.Stream))
-                            {
-                                var step = await body.WriteQueuedAsync(origin.Stream.Transport, connectionToken)
-                                    .ConfigureAwait(false);
-                                pumped += step.Bytes;
-                                ended = step.Ended;
-                                if (!ended && step.Bytes == 0)
-                                    await Task.Delay(1, connectionToken).ConfigureAwait(false);
-                            }
+                            await Task.WhenAll(pumpTask, responseTask).ConfigureAwait(false);
+                            pumped = await pumpTask.ConfigureAwait(false);
+                            coldChunk = await responseTask.ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+                        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException
+                            or OperationCanceledException or AggregateException)
                         {
+                            CancelQuiet(linked);
                             body.Cancel();
-                            _ = ex;
+                            pumped = pumpTask.IsCompletedSuccessfully ? pumpTask.Result : 0;
+                            coldChunk = responseTask.IsCompletedSuccessfully
+                                ? responseTask.Result
+                                : new ColdResult
+                                {
+                                    Error = ex is AggregateException aggregate ? aggregate.GetBaseException() : ex,
+                                };
                         }
 
-                        var coldChunk = await ReadAndEmitAsync(
-                            origin, connectionState, streamId, work.Method, work.ResponsePatch, state, connectionToken)
-                            .ConfigureAwait(false);
-                        if (!ended)
-                        {
-                            try
-                            {
-                                pumped += await body.WriteChunksAsync(origin.Stream.Transport, connectionToken)
-                                    .ConfigureAwait(false);
-                            }
-                            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
-                            {
-                                body.Cancel();
-                                _ = ex;
-                            }
-                        }
                         bytesIn = wireLen + pumped;
                         if (coldChunk.Started)
                         {
@@ -440,7 +451,11 @@ internal static partial class H2H1SessionlessFastPath
 
                         ArrayPool<byte>.Shared.Return(wire);
                         wire = null;
-                        closeOrigin = !coldChunk.CanPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
+                        closeOrigin = !pumpTask.IsCompletedSuccessfully
+                            || !coldChunk.CanPool
+                            || origin.Stream.IsClosed
+                            || origin.Stream.IsWriteClosed
+                            || origin.Stream.UnreadCount != 0;
                         break;
                     }
                 }
@@ -680,8 +695,16 @@ internal static partial class H2H1SessionlessFastPath
         return new ValueTask(settingsTask.WaitAsync(cancellationToken));
     }
 
-    private static bool OriginReadable(HttpStream stream) =>
-        stream.UnreadCount > 0 || stream.Transport is NetworkStream network && network.DataAvailable;
+    private static void CancelQuiet(CancellationTokenSource source)
+    {
+        try
+        {
+            source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 
     private static async Task<ColdResult> ReadAndEmitAsync(
         TcpServerConnection origin,

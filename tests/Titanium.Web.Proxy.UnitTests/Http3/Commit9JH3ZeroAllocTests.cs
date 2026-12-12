@@ -211,6 +211,55 @@ public sealed class Commit9JH3ZeroAllocTests
     }
 
     [TestMethod]
+    public async Task StreamingPostReports502WhenTheClientReadFails()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var stream = accepted.GetStream();
+                var scratch = new byte[1024];
+                while (await stream.ReadAsync(scratch) > 0)
+                {
+                }
+            }
+            catch (Exception ex) when (ex is System.IO.IOException or System.Net.Sockets.SocketException or ObjectDisposedException)
+            {
+            }
+        });
+
+        using var proxy = new ProxyServer(false, false, false);
+        var connection = Connection(proxy, port, out var cts);
+        try
+        {
+            var headers = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Headers, QpackEncoder.Encode(new System.Collections.Generic.List<(string, string)>
+            {
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":authority", $"127.0.0.1:{port}"),
+                (":path", "/early"),
+            }));
+            var body = await EncodeFrame(Titanium.Web.Proxy.Http3.Http3FrameType.Data, "hello-stream"u8.ToArray());
+            var opening = new byte[headers.Length + body.Length];
+            headers.CopyTo(opening, 0);
+            body.CopyTo(opening, headers.Length);
+            var client = new ThrowingReadStream(opening);
+            connection.DispatchForTest(new Http3QuicStream(client, requiresExplicitFlush: false, atReadEnd: false), cts.Token);
+            await connection.DrainBackgroundForTest();
+            Assert.AreEqual(0, connection.ActiveStreamCountForTest);
+        }
+        finally
+        {
+            cts.Dispose();
+            listener.Stop();
+        }
+    }
+
+    [TestMethod]
     public async Task StreamingPostOmitsABodyWhenTheOriginHasNoContent()
     {
         await AssertOriginReply("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "204");
@@ -811,6 +860,38 @@ public sealed class Commit9JH3ZeroAllocTests
         int port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
         return port;
+    }
+
+    private sealed class ThrowingReadStream : System.IO.Stream
+    {
+        private readonly byte[] _opening;
+        private int _pos;
+
+        public ThrowingReadStream(byte[] opening) => _opening = opening;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_pos < _opening.Length)
+            {
+                var n = Math.Min(buffer.Length, _opening.Length - _pos);
+                _opening.AsSpan(_pos, n).CopyTo(buffer.Span);
+                _pos += n;
+                return ValueTask.FromResult(n);
+            }
+
+            return ValueTask.FromException<int>(new System.IO.IOException("client read failed"));
+        }
     }
 
     private sealed class GatedRequestStream : System.IO.Stream

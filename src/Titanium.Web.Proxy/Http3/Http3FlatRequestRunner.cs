@@ -871,89 +871,66 @@ internal sealed class H3FlatRequestRunner
         if (originStream == null || origin == null)
             return;
 
-        // Write the body the client has already sent, then read the origin reply, then finish the
-        // body. Overlapping a read and a write on the origin socket drops an early reply.
-        var ended = false;
-        Task<int>? pendingRead = null;
+        // Headers are already on the origin. One task copies the request body. The other relays
+        // the response. Each stream has one reader and one writer.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_token);
+        var pump = CopyH3BodyAsChunksAsync(linked.Token);
+        var response = RelayOriginResponseAsync(linked.Token);
+        _ = pump.ContinueWith(
+            static (task, gate) =>
+            {
+                if (task.IsFaulted || task.IsCanceled)
+                    CancelQuiet((CancellationTokenSource)gate!);
+            },
+            linked,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        _ = response.ContinueWith(
+            static (task, gate) =>
+            {
+                if (task.IsFaulted || task.IsCanceled)
+                    CancelQuiet((CancellationTokenSource)gate!);
+            },
+            linked,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         try
         {
-            while (!ended && !H1OriginReadable(originStream))
+            await Task.WhenAll(pump, response).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException
+            or OperationCanceledException or AggregateException)
+        {
+            CancelQuiet(linked);
+            _closeOrigin = true;
+            try
             {
-                if (await TryWriteBufferedChunkAsync(origin).ConfigureAwait(false) is { } consumed)
-                {
-                    ended = consumed;
-                    if (!ended)
-                        continue;
-                    break;
-                }
-
-                if (pendingRead == null)
-                {
-                    var mem = Writable();
-                    if (mem.Length == 0)
-                        break;
-                    pendingRead = _stream.ReadAsync(mem, _token).AsTask();
-                }
-
-                if (!pendingRead.IsCompleted)
-                    await Task.WhenAny(pendingRead, Task.Delay(1, _token)).ConfigureAwait(false);
-                if (!pendingRead.IsCompleted)
-                    continue;
-
-                var n = await pendingRead.ConfigureAwait(false);
-                pendingRead = null;
-                if (n == 0)
-                {
-                    ended = true;
-                    break;
-                }
-
-                _filled += n;
+                await Task.WhenAll(pump, response).ConfigureAwait(false);
+            }
+            catch (Exception stop) when (stop is IOException or SocketException or ObjectDisposedException
+                or OperationCanceledException or AggregateException)
+            {
             }
 
-            if (ended)
-                await origin.WriteAsync(ZeroChunk, _token).ConfigureAwait(false);
+            if (!_responseWritten)
+                await WriteH3StatusAsync(502).ConfigureAwait(false);
+            if (!pump.IsCompletedSuccessfully)
+                await DrainH3RequestAsync().ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-        {
-            _closeOrigin = true;
-            await DrainH3RequestAsync().ConfigureAwait(false);
-            return;
-        }
-
-        await RelayOriginResponseAsync().ConfigureAwait(false);
-        if (ended)
-            return;
-
-        if (pendingRead != null)
-        {
-            var n = await pendingRead.ConfigureAwait(false);
-            if (n > 0)
-                _filled += n;
-        }
-
-        await CopyH3BodyAsChunksAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Writes one already-buffered body frame. Null when another client read is required.</summary>
-    private async Task<bool?> TryWriteBufferedChunkAsync(Stream origin)
+    private static void CancelQuiet(CancellationTokenSource source)
     {
-        if (!TryTakeFrame(1024 * 1024))
-            return null;
-        if (_frameType != Http3FrameType.Data)
+        try
         {
-            ConsumeFrameBytes();
-            return true;
+            source.Cancel();
         }
-
-        if (_frameLength > 0)
-            await WriteH1ChunkAsync(origin, _buf.AsMemory(_frameHeader, _frameLength)).ConfigureAwait(false);
-        ConsumeFrameBytes();
-        return false;
+        catch (ObjectDisposedException)
+        {
+        }
     }
-
-    private static bool H1OriginReadable(HttpStream stream) =>
-        stream.UnreadCount > 0 || stream.Transport is NetworkStream network && network.DataAvailable;
 
     private void ConsumeFrameBytes()
     {
@@ -968,21 +945,21 @@ internal sealed class H3FlatRequestRunner
         _frameLength = -1;
     }
 
-    private async Task CopyH3BodyAsChunksAsync()
+    private async Task CopyH3BodyAsChunksAsync(CancellationToken token)
     {
         var origin = _origin?.Stream.Transport;
         if (origin == null)
             return;
         try
         {
-            while (!_token.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
                 if (!TryTakeFrame(1024 * 1024))
                 {
                     var mem = Writable();
                     if (mem.Length == 0)
                         break;
-                    var n = await _stream.ReadAsync(mem, _token).ConfigureAwait(false);
+                    var n = await _stream.ReadAsync(mem, token).ConfigureAwait(false);
                     if (n == 0)
                         break;
                     _filled += n;
@@ -1000,12 +977,13 @@ internal sealed class H3FlatRequestRunner
                 ConsumeFrameBytes();
             }
 
-            await origin.WriteAsync(ZeroChunk, _token).ConfigureAwait(false);
+            await origin.WriteAsync(ZeroChunk, token).ConfigureAwait(false);
+            await origin.FlushAsync(token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             _closeOrigin = true;
-            await DrainH3RequestAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
@@ -1031,14 +1009,14 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
-    private async Task RelayOriginResponseAsync()
+    private async Task RelayOriginResponseAsync(CancellationToken token)
     {
         var stream = _origin?.Stream;
         if (stream == null)
             return;
         try
         {
-            var status = await stream.ReadResponseStatus(_token).ConfigureAwait(false);
+            var status = await stream.ReadResponseStatus(token).ConfigureAwait(false);
             if (status == null)
             {
                 _closeOrigin = true;
@@ -1048,7 +1026,7 @@ internal sealed class H3FlatRequestRunner
 
             _haveStatus = true;
             _httpStatus = status.Value.StatusCode;
-            var parsed = await H3H1QpackResponseReader.TryReadAsync(stream, _httpStatus, qpackContext: null, _token)
+            var parsed = await H3H1QpackResponseReader.TryReadAsync(stream, _httpStatus, qpackContext: null, token)
                 .ConfigureAwait(false);
             if (parsed == null)
             {
@@ -1082,7 +1060,7 @@ internal sealed class H3FlatRequestRunner
             var body = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
             try
             {
-                var got = await ReadKnownBodyAsync(stream, body, length).ConfigureAwait(false);
+                var got = await ReadKnownBodyAsync(stream, body, length, token).ConfigureAwait(false);
                 if (got != length || _contentLength > length)
                     _closeOrigin = true;
                 await WriteH3BodyAsync(body.AsMemory(0, got)).ConfigureAwait(false);
@@ -1100,7 +1078,7 @@ internal sealed class H3FlatRequestRunner
         }
     }
 
-    private async Task<int> ReadKnownBodyAsync(HttpStream stream, byte[] dest, int length)
+    private async Task<int> ReadKnownBodyAsync(HttpStream stream, byte[] dest, int length, CancellationToken token)
     {
         var got = 0;
         while (got < length)
@@ -1115,7 +1093,7 @@ internal sealed class H3FlatRequestRunner
                 continue;
             }
 
-            var n = await stream.Transport.ReadAsync(dest.AsMemory(got, length - got), _token).ConfigureAwait(false);
+            var n = await stream.Transport.ReadAsync(dest.AsMemory(got, length - got), token).ConfigureAwait(false);
             if (n <= 0)
                 break;
             got += n;
