@@ -8,6 +8,7 @@ namespace Titanium.Tls;
 /// <summary>
 /// ML-KEM-768 from FIPS 203. Zeta powers are 17 raised to the bit-reversed exponent, which is the
 /// table in Appendix A. Arithmetic stays in the integers; there is no floating-point rounding.
+/// The large methods are optimized on first use so a quick JIT copy is not kept beside them.
 /// </summary>
 internal sealed class ManagedMlKem768 : IMlKem768
 {
@@ -33,6 +34,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
 
     private readonly ManagedKeccak _keccak = ManagedKeccak.Instance;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void GenerateKeyPair(Span<byte> encapsulationKey, Span<byte> decapsulationKey)
     {
         Span<byte> d = stackalloc byte[32];
@@ -50,6 +52,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void GenerateKeyPair(Span<byte> encapsulationKey, Span<byte> decapsulationKey, ReadOnlySpan<byte> seedD, ReadOnlySpan<byte> seedZ)
     {
         if (encapsulationKey.Length != EncapsulationKeyLength || decapsulationKey.Length != DecapsulationKeyLength || seedD.Length != 32 || seedZ.Length != 32)
@@ -63,6 +66,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         seedZ.CopyTo(decapsulationKey[^32..]);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool TryEncapsulate(ReadOnlySpan<byte> encapsulationKey, Span<byte> ciphertext, Span<byte> sharedSecret)
     {
         Span<byte> message = stackalloc byte[32];
@@ -77,6 +81,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool TryEncapsulate(ReadOnlySpan<byte> encapsulationKey, ReadOnlySpan<byte> message, Span<byte> ciphertext, Span<byte> sharedSecret)
     {
         if (encapsulationKey.Length != EncapsulationKeyLength || message.Length != 32 || ciphertext.Length != CiphertextLength || sharedSecret.Length != SharedSecretLength)
@@ -110,6 +115,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public bool TryDecapsulate(ReadOnlySpan<byte> decapsulationKey, ReadOnlySpan<byte> ciphertext, Span<byte> sharedSecret)
     {
         if (decapsulationKey.Length != DecapsulationKeyLength || ciphertext.Length != CiphertextLength || sharedSecret.Length != SharedSecretLength)
@@ -162,6 +168,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void PkeKeyGen(ReadOnlySpan<byte> seedD, Span<byte> encryptionKey, Span<byte> decryptionKey)
     {
         Span<byte> expanded = stackalloc byte[64];
@@ -215,6 +222,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void PkeEncrypt(ReadOnlySpan<byte> encryptionKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> randomness, Span<byte> ciphertext)
     {
         Span<short> target = stackalloc short[K * N];
@@ -274,6 +282,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void PkeDecrypt(ReadOnlySpan<byte> decryptionKey, ReadOnlySpan<byte> ciphertext, Span<byte> message)
     {
         Span<short> secret = stackalloc short[K * N];
@@ -308,6 +317,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ExpandMatrix(ReadOnlySpan<byte> rho, Span<short> matrix)
     {
         Span<byte> seed = stackalloc byte[34];
@@ -380,6 +390,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Ntt(Span<short> polynomial)
     {
         int k = 1;
@@ -398,6 +409,7 @@ internal sealed class ManagedMlKem768 : IMlKem768
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void InverseNtt(Span<short> polynomial)
     {
         int k = 127;

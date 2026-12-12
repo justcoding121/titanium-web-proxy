@@ -843,8 +843,14 @@ internal sealed partial class QuicConnectionCore
             // An ACK-only or probe packet never waits for the congestion window. Two peers
             // that both hold data behind a closed window open each other's window only
             // through ACKs, so an ACK queued behind that data would stall both directions.
-            // The packet number was assigned when the packet was staged, so this packet can
-            // reach the peer ahead of an older number. The peer's replay window accepts that.
+            // The packet number was assigned when the packet was sealed, which can be ahead
+            // of older staged data. Sending it is safe only while those older numbers stay
+            // inside the peer's replay window. A wider gap is left queued until the data moves.
+            if (ExemptOutrunsStagedData(staged.Number))
+            {
+                return 0;
+            }
+
             return 1;
         }
 
@@ -856,6 +862,32 @@ internal sealed partial class QuicConnectionCore
         }
 
         return 1;
+    }
+
+    /// <summary>
+    /// True when sending <paramref name="number"/> now would place it at least
+    /// <see cref="QuicPacketReplayWindow.Span"/> ahead of an older staged data packet.
+    /// The peer would then drop that data as too old.
+    /// </summary>
+    private bool ExemptOutrunsStagedData(ulong number)
+    {
+        for (int i = _stagedHead; i < _staged.Count; i++)
+        {
+            Staged staged = _staged[i];
+            if (staged.Buffer is null || !staged.Track || staged.Probe || staged.Exempt)
+            {
+                continue;
+            }
+
+            if (number < staged.Number)
+            {
+                return false;
+            }
+
+            return number - staged.Number >= (ulong)QuicPacketReplayWindow.Span;
+        }
+
+        return false;
     }
 
     /// <summary>Bytes of staged, unsent packets that count against the congestion window.</summary>

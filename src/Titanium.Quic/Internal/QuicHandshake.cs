@@ -2018,6 +2018,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ref SealBuffer buffer)
     {
         ulong number = NextPacketNumber(kind);
+        if (!extras.CountCongestion && ExemptOutrunsStagedData(number))
+        {
+            // Assigning this number and sending the exempt packet before the older staged
+            // data would push the peer's replay window past those packets. Leave the number
+            // unconsumed so a later drain can seal the acknowledgement once the data has moved.
+            RewindShared(buffer);
+            return 0;
+        }
+
         if (!TryPrepareOneRttSend(kind, ref protector, buffer, out bool keyPhase))
         {
             return 0;
@@ -3548,10 +3557,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
         int written = WriteApplicationAck(frame);
-        if (written > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, new SealExtras(countCongestion: false)) > 0)
+        if (written <= 0)
+        {
+            return;
+        }
+
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, new SealExtras(countCongestion: false)) > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
+            return;
         }
+
+        // The seal was refused so the acknowledgement stays due. A drain retries it after
+        // older staged data has been sent and the packet number is inside the replay window.
+        _applicationAckQueued = true;
     }
 
     private bool _applicationAckQueued;

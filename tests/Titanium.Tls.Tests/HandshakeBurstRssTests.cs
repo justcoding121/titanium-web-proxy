@@ -107,10 +107,10 @@ public sealed class HandshakeBurstRssTests
         byte[] record = new byte[128];
         int written = pair.Client.ProtectApplication(payload, record);
         pair.Server.Advance(record.AsSpan(0, written), out _, new TlsOutput());
-        Assert.AreEqual(InboundBufferPool.BufferLength, Field<byte[]>(pair.Server, "_stash").Length);
+        Assert.AreEqual(0, Field<byte[]>(pair.Server, "_stash").Length);
         Assert.AreEqual(0, Field<byte[]>(pair.Server, "_body").Length);
         Assert.IsNull(Field<object>(pair.Server, "_handshake"));
-        Assert.IsTrue(Field<bool>(pair.Server, "_keepRecordBuffer"));
+        Assert.IsFalse(Field<bool>(pair.Server, "_keepRecordBuffer"));
 
         byte[] plain = Field<byte[]>(pair.Server, "_plaintext");
         Assert.IsNotNull(plain);

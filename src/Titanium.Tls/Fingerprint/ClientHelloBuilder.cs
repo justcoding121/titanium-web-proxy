@@ -1,12 +1,15 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Titanium.Tls;
 
+/// <summary>Optimized on first use. A quick JIT of the hello writer stays resident beside the optimized copy.</summary>
 internal static class ClientHelloBuilder
 {
     private const string ShortBuffer = "The ClientHello buffer is short.";
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void Write(ClientHelloTemplate template, ClientHelloContext context, IEntropySource entropy, IBufferWriter<byte> destination)
     {
         ArgumentNullException.ThrowIfNull(template);
@@ -540,6 +543,7 @@ internal static class ClientHelloBuilder
         return deficit > 4 ? deficit - 4 : 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static byte[] WriteHandshake(ClientHelloTemplate template, IEntropySource entropy, GreaseDraw grease, List<RenderedExtension> rendered, RetryPins pins)
     {
         var buffer = new byte[HandshakeLength(template, rendered)];

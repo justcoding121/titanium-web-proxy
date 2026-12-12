@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace Titanium.Tls;
@@ -96,7 +97,7 @@ internal sealed class HandshakeReassembler
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxMessageBytes, HandshakeFraming.HardMaxMessageBytes);
         _maxMessage = maxMessageBytes;
         int initial = Math.Min(4096, maxMessageBytes + HandshakeFraming.HeaderLength);
-        _buffer = new byte[initial];
+        _buffer = ArrayPool<byte>.Shared.Rent(initial);
     }
 
     internal int Pending => _length;
@@ -119,6 +120,7 @@ internal sealed class HandshakeReassembler
         }
 
         CryptographicOperations.ZeroMemory(_buffer);
+        ArrayPool<byte>.Shared.Return(_buffer);
         _buffer = [];
         _length = 0;
     }
@@ -139,7 +141,7 @@ internal sealed class HandshakeReassembler
             return false;
         }
 
-        if (need > _buffer.Length)
+        if (_buffer.Length == 0 || need > _buffer.Length)
         {
             Grow(need);
         }
@@ -217,7 +219,7 @@ internal sealed class HandshakeReassembler
             size = cap;
         }
 
-        byte[] next = new byte[size];
+        byte[] next = ArrayPool<byte>.Shared.Rent(size);
         if (_length > 0)
         {
             _buffer.AsSpan(0, _length).CopyTo(next);
@@ -226,6 +228,7 @@ internal sealed class HandshakeReassembler
         if (_buffer.Length > 0)
         {
             CryptographicOperations.ZeroMemory(_buffer);
+            ArrayPool<byte>.Shared.Return(_buffer);
         }
 
         _buffer = next;

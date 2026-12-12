@@ -24,9 +24,8 @@ internal sealed class QuicFlow
     internal const int ReassemblyCap = 16384;
 
     // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
-    // 512 KiB is eight times the old 64 KiB clamp and stays under the 4 MiB socket buffers, so a burst of
-    // 64 KiB streams does not overflow the UDP receive queue.
-    internal const int ApplicationFlightCap = 512 * 1024;
+    // The local early64k sweep at 64, 256, and 512 KiB was 0% errors at every cap. 64 KiB had the highest RPS.
+    internal const int ApplicationFlightCap = 64 * 1024;
 
     /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
     internal const ulong ReceiveWindowBytes = 2UL << 20;
@@ -2200,12 +2199,25 @@ internal sealed class QuicSendBuffer
     /// <summary>
     /// Takes ownership of a buffer that was filled outside the connection gate, so the memcpy is not inside the lock.
     /// <paramref name="length"/> is the readable prefix; the rented array may be longer and is returned as a whole later.
+    /// A tail slab that still has unused capacity is filled by copying instead. A new block at
+    /// <see cref="End"/> would overlap that capacity, and the packer would send the unfilled tail as stream bytes.
     /// </summary>
     internal void Adopt(byte[] rented, int length)
     {
         Collect();
+        if (_blocks.Count > 0)
+        {
+            Block tail = _blocks[^1];
+            if (_end < tail.Start + tail.Capacity)
+            {
+                Write(rented.AsSpan(0, length));
+                ArrayPool<byte>.Shared.Return(rented);
+                return;
+            }
+        }
+
         long at = _end;
-        var block = new Block(rented, at, length);
+        var block = new Block(rented, at, rented.Length);
         block.Length = length;
         _blocks.Add(block);
         _end = at + length;
@@ -2308,7 +2320,7 @@ internal sealed class QuicSendBuffer
     internal int UntilBlockEnd(long at)
     {
         Block block = _blocks[BlockOf(at)];
-        return (int)(block.Start + block.Capacity - at);
+        return (int)(block.Start + block.Length - at);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

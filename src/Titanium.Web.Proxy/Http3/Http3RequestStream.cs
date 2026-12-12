@@ -1769,34 +1769,65 @@ internal static partial class Http3RequestStream
         // Size-gated HEADERS+DATA coalesce for already-buffered medium/large bodies only
         // (lossy / compare-bodies ≥ 16 KiB). Tiny GET keeps separate writes — full coalesce
         // there raised cool absolutes and missed Windows CI (latency bundle revert).
-        if (body is { Length: >= 16 * 1024 } && !hasTrailers)
+        // A pooled body may be longer than the bytes that were read. Send that prefix, then
+        // return the array once the write has consumed it.
+        try
         {
-            await Http3Frame.WriteHeadersAndDataAsync(stream, qpackHeaders, body, ct, completeWrites: true);
+            var payload = WirePayload(response, body);
+            if (payload.Length >= 16 * 1024 && !hasTrailers)
+            {
+                await Http3Frame.WriteHeadersAndDataAsync(stream, qpackHeaders, payload, ct, completeWrites: true);
+                await stream.FlushAsync(ct);
+                return;
+            }
+
+            if (payload.Length > 0)
+            {
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, scratch: scratch);
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Data, payload, ct, completeWrites: !hasTrailers,
+                    scratch: scratch);
+            }
+            else
+            {
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, completeWrites: !hasTrailers,
+                    scratch: scratch);
+            }
+
+            if (hasTrailers)
+            {
+                var trailerBlock = QpackEncoder.Encode(
+                    response.TrailingHeaders.Select(h => (h.Name, h.Value)), qpackContext);
+                await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, trailerBlock, ct, completeWrites: true,
+                    scratch: scratch);
+            }
+
             await stream.FlushAsync(ct);
-            return;
+        }
+        finally
+        {
+            response.ReturnPooledBody();
+        }
+    }
+
+    private static ReadOnlyMemory<byte> WirePayload(Response response, byte[]? body)
+    {
+        if (body is not { Length: > 0 })
+        {
+            return ReadOnlyMemory<byte>.Empty;
         }
 
-        if (body is { Length: > 0 })
+        if (response.ReleaseBodyToArrayPool && ReferenceEquals(body, response.Body))
         {
-            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, scratch: scratch);
-            await Http3Frame.WriteAsync(stream, Http3FrameType.Data, body, ct, completeWrites: !hasTrailers,
-                scratch: scratch);
-        }
-        else
-        {
-            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, qpackHeaders, ct, completeWrites: !hasTrailers,
-                scratch: scratch);
+            var count = response.PooledBodyCount;
+            if ((uint)count > (uint)body.Length)
+            {
+                count = body.Length;
+            }
+
+            return count <= 0 ? ReadOnlyMemory<byte>.Empty : body.AsMemory(0, count);
         }
 
-        if (hasTrailers)
-        {
-            var trailerBlock = QpackEncoder.Encode(
-                response.TrailingHeaders.Select(h => (h.Name, h.Value)), qpackContext);
-            await Http3Frame.WriteAsync(stream, Http3FrameType.Headers, trailerBlock, ct, completeWrites: true,
-                scratch: scratch);
-        }
-
-        await stream.FlushAsync(ct);
+        return body;
     }
 
     /// <summary>

@@ -185,6 +185,41 @@ public sealed class QuicConnectionCoreEdgeTests
     }
 
     [TestMethod]
+    public void AnExemptAckDoesNotOutrunStagedDataPastTheReplayWindow()
+    {
+        var core = new QuicConnectionCore();
+        var buffer = new byte[65535];
+        core.MarkAddressValidated(Path);
+
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: (ulong)i, payload: [1]));
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.IsTrue(core.PollTransmit(Now, buffer, out _) > 0);
+        }
+
+        const ulong oldest = 100;
+        for (int i = 0; i < QuicPacketReplayWindow.Span; i++)
+        {
+            Assert.IsTrue(TransmitStage.Send(core, Path, new byte[1200], track: true, number: oldest + (ulong)i, payload: [1]));
+        }
+
+        ulong tooFar = oldest + (ulong)QuicPacketReplayWindow.Span;
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: tooFar, payload: [1]));
+        long flight = core.BytesInFlight;
+        Assert.AreEqual(0, core.PollTransmit(Now, buffer, out _), "an acknowledgement a full window ahead of staged data stays queued");
+        Assert.AreEqual(flight, core.BytesInFlight);
+
+        ulong inside = oldest + (ulong)QuicPacketReplayWindow.Span - 1;
+        Assert.IsTrue(TransmitStage.Send(core, Path, new byte[40], track: true, exempt: true, number: inside, payload: [1]));
+        Assert.AreEqual(40, core.PollTransmit(Now, buffer, out _));
+        Assert.AreEqual(flight, core.BytesInFlight);
+    }
+
+    [TestMethod]
     public void AnIdleDeadlineClosesBeforeTheLossTimer()
     {
         var local = new IPEndPoint(IPAddress.Loopback, 9);

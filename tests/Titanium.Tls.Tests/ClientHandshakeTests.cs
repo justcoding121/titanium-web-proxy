@@ -352,6 +352,9 @@ public sealed class ClientHandshakeTests
     {
         AssertAlert(Feed(static (session, random) => ServerHello(session, random, 0x1302, includeVersion: true, includeShare: true)), 47);
         AssertAlert(Feed(static (session, random) => ServerHello(session, random, 0x1301, includeVersion: true, includeShare: false)), 109);
+        // A key share for a group this engine never offered. Accepting it would let the server pick
+        // the group, so the engine must refuse and drop its own share rather than agree on it.
+        AssertAlert(Feed(static (session, random) => ServerHello(session, random, 0x1301, includeVersion: true, includeShare: true, shareGroup: 0x0017)), 47);
         byte[] wrongSession = new byte[32];
         wrongSession[0] = 9;
         AssertAlert(Feed(static (_, random) => ServerHello(new byte[32], random, 0x1301, includeVersion: true, includeShare: true), wrongSession), 47);
@@ -776,7 +779,8 @@ public sealed class ClientHandshakeTests
         return body.ToArray();
     }
 
-    private static byte[] ServerHello(byte[] session, byte[] random, ushort cipher, bool includeVersion, bool includeShare)
+    private static byte[] ServerHello(byte[] session, byte[] random, ushort cipher, bool includeVersion, bool includeShare,
+        ushort shareGroup = 0x001D)
     {
         var body = new System.Collections.Generic.List<byte> { 2, 0, 0, 0, 3, 3 };
         body.AddRange(random);
@@ -794,7 +798,8 @@ public sealed class ClientHandshakeTests
         if (includeShare)
         {
             var share = new byte[36];
-            share[1] = 0x1D;
+            share[0] = (byte)(shareGroup >> 8);
+            share[1] = (byte)shareGroup;
             share[3] = 32;
             share.AsSpan(4).Fill(0x44);
             AddExtension(extensions, 0x0033, share);

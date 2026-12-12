@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Net.Security;
 using System.Threading;
 using System.Security.Cryptography;
@@ -412,7 +413,7 @@ internal sealed partial class TlsEngine
 
         if (!_resumed)
         {
-            byte[] certificate = CertificateMessage(_selection!.Certificate.RawData);
+            byte[] certificate = CertificateMessage(_selection!.Certificate);
             _transcript.Append(certificate);
             _transcript.CurrentHash(transcriptHash);
         if (!TrySign(_selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
@@ -692,9 +693,16 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        var encrypted = new byte[handshake.Length + 64];
-        int written = _write!.Protect(22, handshake, encrypted);
-        output.AddBytes(encrypted.AsSpan(0, written));
+        byte[] encrypted = ArrayPool<byte>.Shared.Rent(handshake.Length + 64);
+        try
+        {
+            int written = _write!.Protect(22, handshake, encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(encrypted);
+        }
     }
 
     private bool TrySign(X509Certificate2 leaf, HashAlgorithmName transcriptHash, ReadOnlySpan<byte> hash, out ushort scheme, out byte[] signature, out byte alert)
@@ -1637,7 +1645,12 @@ internal sealed partial class TlsEngine
         ];
     }
 
-    private static byte[] CertificateMessage(byte[] der)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> CertificateMessages = new();
+
+    private static byte[] CertificateMessage(X509Certificate2 certificate) =>
+        CertificateMessages.GetValue(certificate, static cert => EncodeCertificateMessage(cert.RawData));
+
+    private static byte[] EncodeCertificateMessage(byte[] der)
     {
         var entry = new byte[3 + der.Length + 2];
         // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width
