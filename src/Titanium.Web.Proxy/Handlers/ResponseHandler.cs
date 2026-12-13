@@ -141,6 +141,12 @@ public partial class ProxyServer
         if (response.StatusCode == (int)HttpStatusCode.ProxyAuthenticationRequired)
             await Handle407ProxyAuthorization(args);
 
+        // Pass-through NTLM/Negotiate/Kerberos (Titanium is relaying a client↔origin handshake, not
+        // terminating it - including when EnableWinAuth is off): the origin just answered with a
+        // challenge, or the client sent a token, so this socket is now part of a connection-oriented
+        // handshake. Pin it to the session before anything can return it to the shared pool.
+        PinOriginConnectionForPassThroughAuth(args, response);
+
         // Validate wire framing (Content-Length/Transfer-Encoding ambiguity) before anything -
         // SetOriginalHeaders, BeforeResponse, body reads, forwarding, pooling - can observe
         // pre-normalization values. The proxy is the recipient of this origin response, so a
@@ -216,19 +222,36 @@ public partial class ProxyServer
             //  - a 401 from the origin server handled by NTLM/Negotiate (server authentication).
             // Any other re-request (e.g. user-initiated from the response handler) may target a
             // different destination, so it gets a fresh connection.
-            var keepConnectionForAuth = args.HttpClient.HasConnection &&
+            var keepConnectionForAuth = serverConnection != null &&
+                                        !args.HttpClient.OriginSocketUnusableAfterAuthChallenge &&
                                         ShouldReuseConnectionForAuthReRequest(response.StatusCode,
                                             serverWinAuthReRequest);
 
-            // Always drain the challenge response body from the current server connection first,
-            // so the connection is clean before it is reused or released.
-            // (Never release/pool a connection while its body is still on the wire.)
-            await args.ClearResponse(cancellationToken);
-
-            if (args.HttpClient.HasConnection && !keepConnectionForAuth)
+            if (args.HttpClient.OriginSocketUnusableAfterAuthChallenge)
             {
+                // The challenge arrived with "Connection: close": the socket is already being torn
+                // down, and Handle407ProxyAuthorization has released it. Draining a closing socket
+                // here is at best a needless blocking read, so just re-request on a fresh connection.
+                args.HttpClient.ClearConnection();
                 serverConnection = null;
-                await TcpConnectionFactory.Release(args.HttpClient.Connection);
+
+                // The challenge response is still bound to the exchanged (now discarded) socket. Drop
+                // it without draining, or ReceiveResponse - which no-ops while Response.StatusCode is
+                // already set - would hand the 407 back to the caller as the retry's answer.
+                args.HttpClient.Response = new Response();
+            }
+            else if (serverConnection != null)
+            {
+                // Always drain the challenge response body from the current server connection first,
+                // so the connection is clean before it is reused or released.
+                // (Never release/pool a connection while its body is still on the wire.)
+                await args.ClearResponse(cancellationToken);
+
+                if (!keepConnectionForAuth)
+                {
+                    serverConnection = null;
+                    await TcpConnectionFactory.Release(args.HttpClient.Connection);
+                }
             }
 
             var result = await HandleHttpSessionRequest(args, serverConnection,

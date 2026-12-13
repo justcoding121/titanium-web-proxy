@@ -343,6 +343,41 @@ internal class WinAuthEndPoint
     }
 
     /// <summary>
+    ///     Validates the stored WinAuth state for a subsequent challenge leg (the <c>&gt;2</c> round
+    ///     Negotiate continuation). Unlike <see cref="ValidateWinAuthState" />'s
+    ///     <see cref="State.WinAuthState.InitialToken" /> expectation this also accepts
+    ///     <see cref="State.WinAuthState.FinalToken" />, which is exactly the state a multi-leg
+    ///     Negotiate leaves behind after its second round: the next challenge is a further
+    ///     continuation of the same context, not a fresh start.
+    /// </summary>
+    /// <param name="data">Per-session data store holding the SSPI state.</param>
+    /// <param name="expectedAuthState">State expected for this leg.</param>
+    internal static bool ValidateContinuationState(InternalDataStore data, State.WinAuthState expectedAuthState)
+    {
+        if (ValidateWinAuthState(data, expectedAuthState)) return true;
+
+        if (expectedAuthState != State.WinAuthState.InitialToken) return false;
+
+        return data.TryGetValueAs(AuthStateKey, out State? state) &&
+               state!.AuthState == State.WinAuthState.FinalToken;
+    }
+
+    /// <summary>
+    ///     Discards the stored SSPI negotiation state so the next challenge leg starts a fresh
+    ///     initial-token exchange. Used when the socket a context was negotiated on is gone (for
+    ///     example an upstream proxy answered 407 with <c>Connection: close</c>): that context can
+    ///     never complete, and reusing it on the replacement socket would fail the whole handshake.
+    /// </summary>
+    /// <param name="data">Per-session data store holding the SSPI state.</param>
+    internal static void ResetAuthState(InternalDataStore data)
+    {
+        if (!data.TryGetValueAs(AuthStateKey, out State? state)) return;
+
+        state!.Dispose();
+        data.Remove(AuthStateKey);
+    }
+
+    /// <summary>
     ///     Set the AuthState to authorized and update the connection state lifetime
     /// </summary>
     /// <param name="data"></param>

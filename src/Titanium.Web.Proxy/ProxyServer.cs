@@ -356,8 +356,12 @@ public partial class ProxyServer : IDisposable
         if (UpstreamProxyWinAuthTokenGenerator != null)
             return UpstreamProxyWinAuthTokenGenerator(proxy, scheme, challenge, data);
 
-        // Negotiate/Kerberos require the service principal name of the proxy, not the bare host.
-        var targetName = "HTTP/" + proxy.HostName;
+        // Negotiate/Kerberos require the service principal name of the proxy, not the bare host:
+        // "HTTP/proxy.example.com" is an SPN, "proxy.example.com" is not. An explicit TargetSpn
+        // wins so an operator can point at a clustered service identity.
+        var targetName = string.IsNullOrWhiteSpace(proxy.TargetSpn)
+            ? "HTTP/" + proxy.HostName
+            : proxy.TargetSpn!;
 
         return challenge == null
             ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data)

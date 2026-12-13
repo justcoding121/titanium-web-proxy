@@ -30,8 +30,8 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[32];
-            Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 4)); // 05 02 00 02
-            Assert.AreEqual(5, buf[0]);
+            // RFC 1928 §3 greeting: VER NMETHODS METHODS. Without credentials only 0x00 is offered.
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x00);
             await stream.WriteAsync(new byte[] { 0x05, 0x00 }); // no-auth
             Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 10)); // CONNECT IPv4
             Assert.AreEqual(5, buf[0]);
@@ -64,7 +64,7 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[64];
-            Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 4));
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x02);
             await stream.WriteAsync(new byte[] { 0x05, 0x02 }); // username/password
             // RFC1929: ver=1, ulen, user, plen, pass
             Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 2));
@@ -106,7 +106,7 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[8];
-            await ReadExactAsync(stream, buf, 0, 4);
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x00);
             await stream.WriteAsync(new byte[] { 0x05, 0xFF });
         });
 
@@ -141,7 +141,7 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[64];
-            Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 4));
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x02);
             await stream.WriteAsync(new byte[] { 0x05, 0x02 }); // username/password
             Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 2));
             var ulen = buf[1];
@@ -183,7 +183,7 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[64];
-            Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 4));
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x00);
             await stream.WriteAsync(new byte[] { 0x05, 0x00 });
             Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 10));
             // ATYP=3 domain reply: VER REP RSV ATYP LEN host port
@@ -290,7 +290,7 @@ public class SocksHandshakeAndHpackCoverageTests
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
             var buf = new byte[64];
-            Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 4));
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x00);
             await stream.WriteAsync(new byte[] { 0x05, 0x00 });
             // CONNECT with ATYP=4 (IPv6), 22-byte request
             Assert.IsTrue(await ReadExactAsync(stream, buf, 0, 22));
@@ -326,8 +326,8 @@ public class SocksHandshakeAndHpackCoverageTests
         {
             using var client = await listener.AcceptTcpClientAsync();
             using var stream = client.GetStream();
-            var buf = new byte[16];
-            await ReadExactAsync(stream, buf, 0, 4);
+            var buf = new byte[32];
+            await ReadGreetingAsync(stream, buf, expectedOfferedMethod: 0x00);
             await stream.WriteAsync(new byte[] { 0x05, 0x00 });
             await ReadExactAsync(stream, buf, 0, 10);
             // Success REP but unsupported ATYP in bound address
@@ -489,6 +489,25 @@ public class SocksHandshakeAndHpackCoverageTests
         }
 
         return true;
+    }
+
+    /// <summary>
+    ///     Reads an RFC 1928 §3 client greeting: <c>VER NMETHODS</c> then <c>NMETHODS</c> method
+    ///     octets - never a fixed byte count, because the greeting length is exactly
+    ///     <c>2 + NMETHODS</c> and the handler now offers a single method. Also asserts the
+    ///     handler advertised the expected method and nothing else, which is the downgrade guard
+    ///     under test (offering <c>0x00</c> beside <c>0x02</c> would let a server skip credentials).
+    /// </summary>
+    private static async Task ReadGreetingAsync(NetworkStream stream, byte[] buffer, byte expectedOfferedMethod)
+    {
+        Assert.IsTrue(await ReadExactAsync(stream, buffer, 0, 2), "greeting header");
+        Assert.AreEqual(5, buffer[0], "greeting version");
+        var methodCount = buffer[1];
+        Assert.AreEqual(1, methodCount, "handler must offer exactly one method");
+
+        Assert.IsTrue(await ReadExactAsync(stream, buffer, 2, methodCount), "greeting methods");
+        CollectionAssert.AreEqual(new[] { expectedOfferedMethod }, buffer[2..(2 + methodCount)],
+            "offered method");
     }
 
     private sealed class RecordingHeaderListener : IHeaderListener

@@ -714,3 +714,9 @@ Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.init -> void
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.get -> Titanium.Web.Proxy.Network.ILiteAccessLogSink?
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.set -> void
+Titanium.Web.Proxy.Models.ExternalProxy.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.ExternalProxy.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.set -> void

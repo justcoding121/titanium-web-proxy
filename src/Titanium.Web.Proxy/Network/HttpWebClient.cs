@@ -63,6 +63,20 @@ public class HttpWebClient
     internal bool HasConnection => connection != null;
 
     /// <summary>
+    ///     Unbinds the origin connection without touching the socket. The caller keeps ownership and
+    ///     is responsible for releasing or disposing it - used when the origin socket is known to be
+    ///     unusable (e.g. an upstream proxy answered 407 with <c>Connection: close</c>) and the retry
+    ///     must open a fresh connection instead of writing into the closed one.
+    /// </summary>
+    internal void ClearConnection()
+    {
+        connection = null;
+        upstreamConnectionId = null;
+        upstreamRemoteEndPoint = null;
+        upstreamConnectionTiming = null;
+    }
+
+    /// <summary>
     ///     Upstream connection identity when bound via <see cref="BindUpstreamConnection(TcpServerConnection)" />
     ///     or <see cref="SetConnection" />; otherwise <see langword="null" />.
     /// </summary>
@@ -86,6 +100,13 @@ public class HttpWebClient
     ///     Should we close the server connection at the end of this HTTP request/response session.
     /// </summary>
     internal bool CloseServerConnection { get; set; }
+
+    /// <summary>
+    ///     Set when an authentication challenge (407) arrived on a socket the peer declared it is
+    ///     closing (<c>Connection: close</c> / <c>Proxy-Connection: close</c>). That socket cannot
+    ///     carry the next handshake leg, so the re-request must not reuse or drain it.
+    /// </summary>
+    internal bool OriginSocketUnusableAfterAuthChallenge { get; set; }
 
     /// <summary>
     ///     Stores internal data for the session (lazy — most H2/H3 Lite streams never touch it).
@@ -584,6 +605,7 @@ public class HttpWebClient
         upstreamConnectionId = null;
         upstreamRemoteEndPoint = null;
         upstreamConnectionTiming = null;
+        OriginSocketUnusableAfterAuthChallenge = false;
 
         ConnectRequest?.FinishSession();
         Request?.FinishSession();
@@ -605,6 +627,7 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
         Request.ResetForKeepAlive();
         response?.ResetForKeepAlive();
         data?.Clear();
@@ -624,6 +647,7 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
         Request = request;
         if (response is not null)
             response.ResetForKeepAlive();

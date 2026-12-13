@@ -232,6 +232,39 @@ internal class TcpServerConnection : IDisposable
     internal bool IsWinAuthenticated { get; set; }
 
     /// <summary>
+    ///     Client connection this origin socket is pinned to because a connection-oriented
+    ///     (NTLM/Negotiate/Kerberos) authentication handshake is in progress on it, or
+    ///     <see langword="null" /> when the socket is not pinned. A pinned socket belongs to exactly
+    ///     one client session: it is never returned to the shared pool and is closed when that
+    ///     session ends (or when a handshake leg fails), because every further leg of the handshake
+    ///     is only valid on this same TCP connection.
+    /// </summary>
+    internal TcpClientConnection? PinnedClientConnection { get; private set; }
+
+    /// <summary>
+    ///     True while this connection is pinned to a connection-oriented authentication handshake.
+    /// </summary>
+    internal bool IsAuthenticationPinned => PinnedClientConnection != null;
+
+    /// <summary>
+    ///     Pins this origin connection to <paramref name="clientConnection" /> for a pass-through
+    ///     NTLM/Negotiate/Kerberos handshake. Marking the connection authenticated as well means a
+    ///     socket abandoned mid-handshake is disposed by <see cref="Tcp.TcpConnectionFactory.Release" />
+    ///     instead of being pooled for an unrelated client.
+    ///     <para>
+    ///         A socket only ever belongs to the session that started the handshake: a second call -
+    ///         whether a repeat leg from the same session or a stray call from another one - must not
+    ///         transfer ownership, because the SSPI context in flight is bound to the original peer.
+    ///     </para>
+    /// </summary>
+    internal void PinToClientConnection(TcpClientConnection clientConnection)
+    {
+        // First writer wins; only the empty case adopts the caller.
+        PinnedClientConnection ??= clientConnection;
+        IsWinAuthenticated = true;
+    }
+
+    /// <summary>
     ///     True when a per-session client certificate was presented on this TLS connection.
     ///     Such connections are identity-specific and must not be reused from the shared pool.
     /// </summary>

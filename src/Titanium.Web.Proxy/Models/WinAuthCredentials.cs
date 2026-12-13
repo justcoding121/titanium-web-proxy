@@ -21,4 +21,12 @@ public sealed class WinAuthCredentials
     ///     Password.
     /// </summary>
     public string Password { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     Optional service principal name (SPN) for the Kerberos/Negotiate target, overriding the
+    ///     default <c>HTTP/{origin host}</c>. Set this when the origin's Kerberos identity differs
+    ///     from its request host (a name-based virtual host on a shared cluster, for example);
+    ///     otherwise leave it null.
+    /// </summary>
+    public string? TargetSpn { get; set; }
 }

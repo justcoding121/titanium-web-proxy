@@ -101,6 +101,12 @@ public class ExternalProxy : IExternalProxy
     public int Port { get; set; }
 
     /// <summary>
+    ///     Optional service principal name used for Negotiate/Kerberos when authenticating to this
+    ///     upstream proxy. When unset, <c>HTTP/{HostName}</c> is used.
+    /// </summary>
+    public string? TargetSpn { get; set; }
+
+    /// <summary>
     ///     Optional next hop for an ordered two-hop HTTP upstream chain.
     ///     See <see cref="IExternalProxy.NextHop" />.
     /// </summary>

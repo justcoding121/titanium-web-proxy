@@ -62,28 +62,23 @@ public partial class ProxyServer
             var authenticationType = header.AsMemory(0, firstSpace);
             var credentials = header.AsMemory(firstSpace + 1);
 
-            // Prefer basic when configured; otherwise use scheme auth.
-            if (basicAuthenticate is not null)
+            // Basic and scheme authentication may be configured together (e.g. Basic for legacy
+            // clients, Negotiate for domain-joined ones). The incoming scheme decides the branch:
+            // Basic credentials only ever reach the Basic callback, everything else only reaches the
+            // scheme callback - a configured Basic callback must not force "Basic" on a
+            // "Negotiate <token>" request.
+            if (basicAuthenticate is not null &&
+                KnownHeaders.ProxyAuthorizationBasic.Equals(authenticationType.Span))
                 return await AuthenticateUserBasic(session, authenticationType, credentials,
                     basicAuthenticate, http3);
 
-            // Dual-null returned above and basic path returned above ⇒ schemeAuthenticate is set.
-            // Nullable flow does not carry that proof across the early return, so silence CS8602
-            // rather than using `!` (S8969) or a dead null check (S2583).
-#pragma warning disable CS8602
-            var result = await schemeAuthenticate(session, authenticationType.ToString(),
-                credentials.ToString());
-#pragma warning restore CS8602
+            if (schemeAuthenticate is not null)
+                return await AuthenticateUserScheme(session, authenticationType, credentials,
+                    schemeAuthenticate, http3);
 
-            if (result.Result == ProxyAuthenticationResult.ContinuationNeeded)
-            {
-                session.HttpClient.Response =
-                    CreateAuthentication407Response(ProxyAuthenticationInvalid, result.Continuation, http3);
-
-                return false;
-            }
-
-            return result.Result == ProxyAuthenticationResult.Success;
+            // Basic was configured but the client sent a different scheme it cannot serve.
+            session.HttpClient.Response = CreateAuthentication407Response(ProxyAuthenticationInvalid, http3: http3);
+            return false;
         }
         catch (Exception e)
         {
@@ -94,6 +89,30 @@ public partial class ProxyServer
             session.HttpClient.Response = CreateAuthentication407Response(ProxyAuthenticationInvalid, http3: http3);
             return false;
         }
+    }
+
+    private async Task<bool> AuthenticateUserScheme(SessionEventArgsBase session,
+        ReadOnlyMemory<char> authenticationType, ReadOnlyMemory<char> credentials,
+        Func<SessionEventArgsBase, string, string, Task<ProxyAuthenticationContext>> proxySchemeAuthenticateFunc,
+        bool http3)
+    {
+        var result = await proxySchemeAuthenticateFunc(session, authenticationType.ToString(),
+            credentials.ToString());
+
+        if (result.Result == ProxyAuthenticationResult.ContinuationNeeded)
+        {
+            session.HttpClient.Response =
+                CreateAuthentication407Response(ProxyAuthenticationInvalid, result.Continuation, http3);
+
+            return false;
+        }
+
+        if (result.Result == ProxyAuthenticationResult.Success) return true;
+
+        // Failure must still produce a 407: returning false without writing a response let the
+        // caller send an empty/aborted session instead of a challenge the client can answer.
+        session.HttpClient.Response = CreateAuthentication407Response(ProxyAuthenticationInvalid, http3: http3);
+        return false;
     }
 
     private async Task<bool> AuthenticateUserBasic(SessionEventArgsBase session,

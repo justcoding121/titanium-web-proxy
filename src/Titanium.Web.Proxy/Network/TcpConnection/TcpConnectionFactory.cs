@@ -2002,6 +2002,7 @@ internal partial class TcpConnectionFactory : IDisposable
             !connection.Http2SessionStarted;
         return Server.EnableConnectionPool
             && !connection.IsWinAuthenticated
+            && !connection.IsAuthenticationPinned
             && !connection.UsedClientCertificate
             && !connection.IsClosed
             && !unstartedHttp2;
