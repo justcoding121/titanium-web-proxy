@@ -8,26 +8,38 @@ using Titanium.Tls;
 
 namespace Titanium.Quic;
 
-/// <summary>AES-128-GCM packet protection for one direction. The nonce is the IV exclusive-or the packet number.</summary>
+/// <summary>
+/// Packet protection for one direction under one negotiated TLS 1.3 suite. The nonce is the IV exclusive-or the
+/// packet number. The suite picks the AEAD, the key length, the header protection cipher, and the key schedule hash.
+/// </summary>
 internal sealed class QuicPacketProtector : IDisposable
 {
     // Either the managed cipher or the platform one, never both. The default is per platform (managed on Linux and macOS, platform on Windows); TITANIUM_MANAGED_AESGCM overrides it both ways, and FIPS mode or a CPU without the instructions always gives the platform cipher. FIPS is checked first.
     private readonly QuicManagedAesGcm? _managed;
     private readonly AesGcm? _aead;
+    private readonly ChaCha20Poly1305? _chacha;
     private readonly QuicHeaderProtection _header;
     private readonly byte[] _iv = new byte[12];
     private bool _disposed;
 
-    private QuicPacketProtector(ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
+    private QuicPacketProtector(QuicProtection protection, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ReadOnlySpan<byte> headerProtection)
     {
-        _managed = QuicManagedAesGcm.TryCreate(key);
-        if (_managed is null)
+        if (protection.Cipher == QuicPacketCipher.ChaCha20Poly1305)
         {
-            _aead = new AesGcm(key, 16);
+            _chacha = new ChaCha20Poly1305(key);
+        }
+        else
+        {
+            // The managed AES-GCM is a 16-byte-key implementation, so AES-256-GCM uses the platform cipher.
+            _managed = protection.Cipher == QuicPacketCipher.Aes128Gcm ? QuicManagedAesGcm.TryCreate(key) : null;
+            if (_managed is null)
+            {
+                _aead = new AesGcm(key, 16);
+            }
         }
 
         iv.CopyTo(_iv);
-        _header = new QuicHeaderProtection(QuicHeaderCipher.Aes128, headerProtection);
+        _header = new QuicHeaderProtection(protection.HeaderCipher, headerProtection);
     }
 
     internal static QuicPacketProtector FromInitial(ReadOnlySpan<byte> destinationConnectionId, bool client)
@@ -37,33 +49,45 @@ internal sealed class QuicPacketProtector : IDisposable
         Span<byte> iv = stackalloc byte[12];
         Span<byte> header = stackalloc byte[16];
         QuicInitial.Derive(destinationConnectionId, client, secret, key, iv, header);
-        var protector = new QuicPacketProtector(key, iv, header);
+        var protector = new QuicPacketProtector(QuicProtection.Initial, key, iv, header);
         CryptographicOperations.ZeroMemory(secret);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(header);
         return protector;
     }
 
-    internal static QuicPacketProtector FromSecret(ReadOnlySpan<byte> trafficSecret)
+    /// <summary>
+    /// Installs a first protector for a traffic secret under the negotiated suite. The header protection key comes from
+    /// the same secret, so the caller does not keep it. The secret is cut to the suite's hash length first: HKDF uses
+    /// the whole span as its key, so a longer buffer with trailing zeros would derive different keys.
+    /// </summary>
+    /// <param name="trafficSecret">The traffic secret of the negotiated suite.</param>
+    /// <param name="protection">The negotiated suite.</param>
+    internal static QuicPacketProtector FromSecret(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection)
     {
-        Span<byte> key = stackalloc byte[16];
+        ReadOnlySpan<byte> secret = trafficSecret.Length > protection.HashLength ? trafficSecret[..protection.HashLength] : trafficSecret;
+        Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        Span<byte> header = stackalloc byte[16];
-        QuicInitial.DeriveTraffic(HashAlgorithmName.SHA256, trafficSecret, key, iv, header);
-        var protector = new QuicPacketProtector(key, iv, header);
+        Span<byte> header = stackalloc byte[32];
+        QuicInitial.DeriveTraffic(protection.Hash, secret, key[..protection.KeyLength], iv, header[..protection.KeyLength]);
+        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, header[..protection.KeyLength]);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(header);
         return protector;
     }
 
     /// <summary>Key and IV from a traffic secret, with the header-protection key supplied. RFC 9001 section 6.1 keeps that key across an update.</summary>
-    internal static QuicPacketProtector FromTraffic(ReadOnlySpan<byte> trafficSecret, ReadOnlySpan<byte> headerProtection)
+    /// <param name="trafficSecret">The updated traffic secret.</param>
+    /// <param name="protection">The negotiated suite.</param>
+    /// <param name="headerProtection">The header protection key installed with the first protector of this level.</param>
+    internal static QuicPacketProtector FromTraffic(ReadOnlySpan<byte> trafficSecret, in QuicProtection protection, ReadOnlySpan<byte> headerProtection)
     {
-        Span<byte> key = stackalloc byte[16];
+        ReadOnlySpan<byte> secret = trafficSecret.Length > protection.HashLength ? trafficSecret[..protection.HashLength] : trafficSecret;
+        Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, trafficSecret, "quic key"u8, ReadOnlySpan<byte>.Empty, key);
-        TlsHkdf.ExpandLabel(HashAlgorithmName.SHA256, trafficSecret, "quic iv"u8, ReadOnlySpan<byte>.Empty, iv);
-        var protector = new QuicPacketProtector(key, iv, headerProtection);
+        TlsHkdf.ExpandLabel(protection.Hash, secret, "quic key"u8, ReadOnlySpan<byte>.Empty, key[..protection.KeyLength]);
+        TlsHkdf.ExpandLabel(protection.Hash, secret, "quic iv"u8, ReadOnlySpan<byte>.Empty, iv);
+        var protector = new QuicPacketProtector(protection, key[..protection.KeyLength], iv, headerProtection);
         CryptographicOperations.ZeroMemory(key);
         return protector;
     }
@@ -90,14 +114,7 @@ internal sealed class QuicPacketProtector : IDisposable
         // PROBE-ONLY. The cipher call is the AEAD. The counter stays off unless the probe set QuicPathCounters.Enabled, and it does not ship as a metric.
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
-        if (_managed is not null)
-        {
-            _managed.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
-        }
-        else
-        {
-            _aead!.Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
-        }
+        Encrypt(nonce, plaintext, destination.Slice(headerLength, plaintext.Length), tag, destination[..headerLength]);
 
         if (probe)
         {
@@ -168,7 +185,19 @@ internal sealed class QuicPacketProtector : IDisposable
         bool probe = QuicPathCounters.Enabled;
         long started = probe ? Stopwatch.GetTimestamp() : 0;
         bool ok;
-        if (_managed is not null)
+        if (_chacha is not null)
+        {
+            try
+            {
+                _chacha.Decrypt(nonce, ciphertext, tag, plaintext, header);
+                ok = true;
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                ok = false;
+            }
+        }
+        else if (_managed is not null)
         {
             ok = _managed.Decrypt(nonce, ciphertext, tag, plaintext, header);
         }
@@ -191,6 +220,23 @@ internal sealed class QuicPacketProtector : IDisposable
         }
 
         return ok;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Encrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> header)
+    {
+        if (_chacha is not null)
+        {
+            _chacha.Encrypt(nonce, plaintext, ciphertext, tag, header);
+        }
+        else if (_managed is not null)
+        {
+            _managed.Encrypt(nonce, plaintext, ciphertext, tag, header);
+        }
+        else
+        {
+            _aead!.Encrypt(nonce, plaintext, ciphertext, tag, header);
+        }
     }
 
     /// <summary>True when this protector seals and opens with the managed AES-GCM and not the platform cipher.</summary>
@@ -329,6 +375,7 @@ internal sealed class QuicPacketProtector : IDisposable
 
         _disposed = true;
         _aead?.Dispose();
+        _chacha?.Dispose();
         _managed?.Dispose();
         _header.Dispose();
         CryptographicOperations.ZeroMemory(_iv);

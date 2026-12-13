@@ -6,7 +6,8 @@ namespace Titanium.Quic;
 
 /// <summary>
 /// RFC 9001 section 6 key update for the 1-RTT packet number space.
-/// The next secret is <see cref="QuicInitial.DeriveUpdate"/> (<c>quic ku</c>). Header protection is not updated.
+/// The next secret is <see cref="QuicInitial.DeriveUpdate"/> (<c>quic ku</c>) under the negotiated suite's hash.
+/// Header protection is not updated.
 /// </summary>
 internal sealed class QuicKeyUpdate : IDisposable
 {
@@ -18,15 +19,22 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     internal const ulong AeadLimitReached = 0x0f;
 
-    private readonly byte[] _sendSecret = new byte[32];
+    // A traffic secret is 48 bytes under SHA-384, the longest a TLS 1.3 suite gives.
+    private const int MaxSecretLength = 48;
 
-    private readonly byte[] _recvSecret = new byte[32];
+    private readonly byte[] _sendSecret = new byte[MaxSecretLength];
 
-    private readonly byte[] _nextRecvSecret = new byte[32];
+    private readonly byte[] _recvSecret = new byte[MaxSecretLength];
 
-    private readonly byte[] _headerSend = new byte[16];
+    private readonly byte[] _nextRecvSecret = new byte[MaxSecretLength];
 
-    private readonly byte[] _headerRecv = new byte[16];
+    private readonly byte[] _headerSend = new byte[32];
+
+    private readonly byte[] _headerRecv = new byte[32];
+
+    private QuicProtection _protection = QuicProtection.Initial;
+
+    private int _secretLength;
 
     private QuicPacketProtector? _send;
 
@@ -60,6 +68,8 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     private ulong _integrityLimit = AesGcmIntegrityLimit;
 
+    private bool _limitsOverridden;
+
     private int _generation;
 
     private DateTimeOffset? _nextInitiateAt;
@@ -78,37 +88,75 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     internal void SetLimits(ulong confidentiality, ulong integrity)
     {
+        _limitsOverridden = true;
         _confidentialityLimit = confidentiality;
         _integrityLimit = integrity;
     }
 
-    internal void InstallSend(ReadOnlySpan<byte> secret)
+    /// <summary>
+    /// Installs the sending keys for the negotiated suite. The suite is passed with the secret because RFC 9001
+    /// section 5.1 derives <c>quic key</c>, <c>quic iv</c>, and <c>quic hp</c> under that suite's hash.
+    /// </summary>
+    /// <param name="secret">The client or server 1-RTT traffic secret.</param>
+    /// <param name="protection">The negotiated suite.</param>
+    internal void InstallSend(ReadOnlySpan<byte> secret, in QuicProtection protection)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_sendInstalled || secret.Length < 32)
+        UseProtection(protection);
+        int length = SecretLength(secret);
+        if (_sendInstalled || length == 0)
         {
             return;
         }
 
-        secret[..32].CopyTo(_sendSecret);
-        DeriveHeader(_sendSecret, _headerSend);
-        _send = QuicPacketProtector.FromTraffic(_sendSecret, _headerSend);
+        secret[..length].CopyTo(_sendSecret);
+        DeriveHeader(_sendSecret.AsSpan(0, length), _headerSend);
+        _send = QuicPacketProtector.FromTraffic(_sendSecret.AsSpan(0, length), protection, _headerSend.AsSpan(0, protection.KeyLength));
         _sendInstalled = true;
     }
 
-    internal void InstallRecv(ReadOnlySpan<byte> secret)
+    /// <summary>
+    /// Installs the receiving keys for the negotiated suite.
+    /// </summary>
+    /// <param name="secret">The client or server 1-RTT traffic secret.</param>
+    /// <param name="protection">The negotiated suite.</param>
+    internal void InstallRecv(ReadOnlySpan<byte> secret, in QuicProtection protection)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_recvInstalled || secret.Length < 32)
+        UseProtection(protection);
+        int length = SecretLength(secret);
+        if (_recvInstalled || length == 0)
         {
             return;
         }
 
-        secret[..32].CopyTo(_recvSecret);
-        DeriveHeader(_recvSecret, _headerRecv);
-        _recv = QuicPacketProtector.FromTraffic(_recvSecret, _headerRecv);
+        secret[..length].CopyTo(_recvSecret);
+        DeriveHeader(_recvSecret.AsSpan(0, length), _headerRecv);
+        _recv = QuicPacketProtector.FromTraffic(_recvSecret.AsSpan(0, length), protection, _headerRecv.AsSpan(0, protection.KeyLength));
         _recvInstalled = true;
         PrecomputeNext();
+    }
+
+    /// <summary>
+    /// Records the negotiated suite. The protection levels are fixed for the connection, so a later call is the same
+    /// suite and changes nothing. A limit a test set explicitly wins over the suite default.
+    /// </summary>
+    private void UseProtection(in QuicProtection protection)
+    {
+        _protection = protection;
+        _secretLength = protection.HashLength;
+        if (!_limitsOverridden)
+        {
+            _confidentialityLimit = protection.ConfidentialityLimit;
+            _integrityLimit = protection.IntegrityLimit;
+        }
+    }
+
+    /// <summary>The traffic secret length the selected suite gives, or zero when the secret is too short for it.</summary>
+    private int SecretLength(ReadOnlySpan<byte> secret)
+    {
+        int length = _secretLength == 0 ? QuicProtection.Initial.HashLength : _secretLength;
+        return secret.Length < length ? 0 : length;
     }
 
     internal bool CanSealOneMore() => _sealed < _confidentialityLimit;
@@ -359,23 +407,25 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     private void RotateSend()
     {
-        Span<byte> next = stackalloc byte[32];
-        QuicInitial.DeriveUpdate(HashAlgorithmName.SHA256, _sendSecret, next);
-        next.CopyTo(_sendSecret);
+        int length = SecretLength(_sendSecret);
+        Span<byte> next = stackalloc byte[MaxSecretLength];
+        QuicInitial.DeriveUpdate(_protection.Hash, _sendSecret.AsSpan(0, length), next[..length]);
+        next[..length].CopyTo(_sendSecret);
         CryptographicOperations.ZeroMemory(next);
         QuicPacketProtector? old = _send;
-        _send = QuicPacketProtector.FromTraffic(_sendSecret, _headerSend);
+        _send = QuicPacketProtector.FromTraffic(_sendSecret.AsSpan(0, length), _protection, _headerSend.AsSpan(0, _protection.KeyLength));
         old?.Dispose();
         _sendPhase = !_sendPhase;
     }
 
     private void RotateReceive()
     {
+        int length = SecretLength(_recvSecret);
         _previousRecv?.Dispose();
         _previousRecv = _recv;
         _recv = _nextRecv;
         _nextRecv = null;
-        _nextRecvSecret.AsSpan(0, 32).CopyTo(_recvSecret);
+        _nextRecvSecret.AsSpan(0, length).CopyTo(_recvSecret);
         _recvPhase = !_recvPhase;
         _recvUsed = false;
         _previousDiscardAt = null;
@@ -384,9 +434,10 @@ internal sealed class QuicKeyUpdate : IDisposable
 
     private void PrecomputeNext()
     {
-        QuicInitial.DeriveUpdate(HashAlgorithmName.SHA256, _recvSecret, _nextRecvSecret);
+        int length = SecretLength(_recvSecret);
+        QuicInitial.DeriveUpdate(_protection.Hash, _recvSecret.AsSpan(0, length), _nextRecvSecret.AsSpan(0, length));
         _nextRecv?.Dispose();
-        _nextRecv = QuicPacketProtector.FromTraffic(_nextRecvSecret, _headerRecv);
+        _nextRecv = QuicPacketProtector.FromTraffic(_nextRecvSecret.AsSpan(0, length), _protection, _headerRecv.AsSpan(0, _protection.KeyLength));
     }
 
     private void DiscardPrevious(DateTimeOffset now)
@@ -399,11 +450,13 @@ internal sealed class QuicKeyUpdate : IDisposable
         }
     }
 
-    private static void DeriveHeader(ReadOnlySpan<byte> secret, Span<byte> header)
+    // RFC 9001 section 5.4.3: the header protection key is the same length as the packet protection key, and every
+    // expansion uses the negotiated suite's hash.
+    private void DeriveHeader(ReadOnlySpan<byte> secret, Span<byte> header)
     {
-        Span<byte> key = stackalloc byte[16];
+        Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        QuicInitial.DeriveTraffic(HashAlgorithmName.SHA256, secret, key, iv, header);
+        QuicInitial.DeriveTraffic(_protection.Hash, secret, key[.._protection.KeyLength], iv, header[.._protection.KeyLength]);
         CryptographicOperations.ZeroMemory(key);
         CryptographicOperations.ZeroMemory(iv);
     }

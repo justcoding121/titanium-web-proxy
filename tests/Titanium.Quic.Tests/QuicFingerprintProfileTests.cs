@@ -66,9 +66,11 @@ public sealed class QuicFingerprintProfileTests
         }
 
         Assert.IsTrue(sizes.Count >= ProfileMinimumInitialPackets, "a " + ProfileFidelity + " profile ClientHello needs at least " + ProfileMinimumInitialPackets + " Initial packet(s): " + sizes.Count + " of " + Join(sizes));
-        Assert.IsTrue(sizes[0] >= 1200, "the first Initial datagram is padded to at least 1200 bytes, got " + sizes[0]);
         foreach (int size in sizes)
         {
+            // RFC 9000 section 14.1: every datagram that carries an Initial packet is expanded to at least 1200
+            // bytes. A peer discards an undersized one, so the tail of a split hello would never arrive.
+            Assert.IsTrue(size >= 1200, "every Initial datagram is padded to at least 1200 bytes, got " + size + " in " + Join(sizes));
             Assert.IsTrue(size <= client.PathMtu, "a datagram of " + size + " bytes is over the path ceiling of " + client.PathMtu);
         }
     }
@@ -102,9 +104,10 @@ public sealed class QuicFingerprintProfileTests
         }
 
         Assert.IsTrue(sizes.Count >= 2, "an oversized ClientHello needs more than one Initial packet: " + sizes.Count + " of " + Join(sizes));
-        Assert.IsTrue(sizes[0] >= 1200, "the first Initial datagram is padded to at least 1200 bytes, got " + sizes[0]);
         foreach (int size in sizes)
         {
+            // RFC 9000 section 14.1 pads every Initial datagram, not only the first.
+            Assert.IsTrue(size >= 1200, "every Initial datagram is padded to at least 1200 bytes, got " + size + " in " + Join(sizes));
             Assert.IsTrue(size <= client.PathMtu, "a datagram of " + size + " bytes is over the path ceiling of " + client.PathMtu);
         }
 
@@ -253,6 +256,7 @@ public sealed class QuicFingerprintProfileTests
             }
 
             retried++;
+            Assert.IsTrue(count >= 1200, "every retried Initial datagram is padded to at least 1200 bytes, got " + count);
             Assert.IsTrue(count <= client.PathMtu, "a retried datagram of " + count + " bytes is over the path ceiling");
             var reader = new QuicDatagramReader(buffer.AsSpan(0, count), 0);
             Assert.IsTrue(reader.TryRead(out QuicPacket packet));

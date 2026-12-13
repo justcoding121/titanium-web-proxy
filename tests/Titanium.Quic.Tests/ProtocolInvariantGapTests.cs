@@ -240,8 +240,8 @@ public sealed class ProtocolInvariantGapTests
         update.SetLimits(confidentiality: 0, integrity: 1);
         Assert.IsFalse(update.PrepareSend(0, DateTimeOffset.UtcNow, 0, handshakeConfirmed: true, TimeSpan.Zero, out ulong error));
         Assert.AreEqual(QuicKeyUpdate.AeadLimitReached, error);
-        update.InstallSend(new byte[16]);
-        update.InstallRecv(new byte[8]);
+        update.InstallSend(new byte[16], QuicProtection.Initial);
+        update.InstallRecv(new byte[8], QuicProtection.Initial);
         Assert.IsFalse(update.Ready, "a traffic secret shorter than 32 bytes was installed");
         update.Dispose();
         update.Dispose();

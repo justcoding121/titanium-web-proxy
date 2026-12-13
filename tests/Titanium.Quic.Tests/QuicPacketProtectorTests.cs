@@ -105,7 +105,7 @@ public sealed class QuicPacketProtectorTests
     [TestMethod]
     public void ALongPacketPadsToTheMinimumAndCarriesAToken()
     {
-        using var protector = QuicPacketProtector.FromSecret(new byte[32]);
+        using var protector = QuicPacketProtector.FromSecret(new byte[32], QuicProtection.Initial);
         byte[] initial = new byte[256];
         int bare = QuicPackets.SealLong(initial, QuicPacketKind.Initial, new QuicPackets.LongHeaderIds(DestinationId, SourceId, default), 0x0302, Payload, protector, minimumDatagram: 0);
         Assert.AreEqual("C100000001088394C8F03E51570804515151510016D58CAA7475044467EF51033490BF0654C909E24285F4", Convert.ToHexString(initial.AsSpan(0, bare)));

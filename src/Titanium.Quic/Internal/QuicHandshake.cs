@@ -14,7 +14,8 @@ namespace Titanium.Quic;
 
 internal sealed partial class QuicConnectionCore : IDisposable
 {
-    private readonly byte[] _secretScratch = new byte[32];
+    // A TLS 1.3 traffic secret is 48 bytes under SHA-384, the longest a suite gives.
+    private readonly byte[] _secretScratch = new byte[48];
 
     private readonly QuicLossRecovery _loss;
 
@@ -1659,7 +1660,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ReadOnlySpan<byte> bytes = output.Bytes.Slice(offset, length);
             if (level == 0)
             {
-                StageCrypto(QuicPacketKind.Initial, _initialSend, ref _sentInitial, bytes, _client && _pnInitial == 0 ? 1200 : 0, corrupt: false);
+                // RFC 9000 section 14.1: every UDP datagram carrying an ack-eliciting Initial packet is expanded to at
+                // least 1200 bytes, from either endpoint, and not just the first one. A peer drops an undersized
+                // datagram, so a hello split over several Initial packets would otherwise lose the tail of its
+                // CRYPTO stream.
+                StageCrypto(QuicPacketKind.Initial, _initialSend, ref _sentInitial, bytes, 1200, corrupt: false);
             }
             else if (level == 2)
             {
@@ -1769,8 +1774,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
             }
 
             bool last = sent + chunk == handshake.Length;
-            bool first = sent == 0;
-            if (!StageCryptoChunk(kind, protector, offset, handshake.Slice(sent, chunk), first ? minimumDatagram : 0, corrupt && last))
+            // RFC 9000 section 14.1: a datagram that carries an Initial packet is expanded to at least 1200 bytes,
+            // and this endpoint seals one packet per datagram. So every Initial chunk carries the caller's floor,
+            // not only the first: a peer discards an undersized datagram, which would drop the tail of a hello
+            // split over several packets. A Handshake, 1-RTT, or 0-RTT caller passes zero and is not padded.
+            if (!StageCryptoChunk(kind, protector, offset, handshake.Slice(sent, chunk), minimumDatagram, corrupt && last))
             {
                 return;
             }
@@ -2216,21 +2224,50 @@ internal sealed partial class QuicConnectionCore : IDisposable
     private void InstallSecrets()
     {
         Span<byte> secret = _secretScratch;
-        InstallHandshakeSecret(secret, send: true);
-        InstallHandshakeSecret(secret, send: false);
-        InstallApplicationSecret(secret, send: true);
-        InstallApplicationSecret(secret, send: false);
+        if (!TryNegotiatedProtection(out QuicProtection protection))
+        {
+            // RFC 9001 section 5.1: only the three TLS 1.3 suites have QUIC key expansions. The engine refuses any
+            // other suite during the handshake, so this guard only turns a future mismatch into a clean close.
+            MarkClosed(QuicFrameReader.ProtocolViolation, send: false);
+            return;
+        }
+
+        InstallHandshakeSecret(secret, protection, send: true);
+        InstallHandshakeSecret(secret, protection, send: false);
+        InstallApplicationSecret(secret, protection, send: true);
+        InstallApplicationSecret(secret, protection, send: false);
         InstallZeroRttSecret(secret);
         CryptographicOperations.ZeroMemory(secret);
     }
 
-    private void InstallHandshakeSecret(Span<byte> secret, bool send)
+    /// <summary>
+    /// The packet protection the negotiated TLS suite needs. A handshake that has not selected a suite yet keeps the
+    /// Initial protection.
+    /// </summary>
+    /// <param name="protection">The protection of the negotiated suite.</param>
+    /// <returns>True when the selected suite is one QUIC can protect packets with.</returns>
+    private bool TryNegotiatedProtection(out QuicProtection protection)
     {
+        ushort suite = _engine?.SelectedCipher ?? 0;
+        if (suite == 0)
+        {
+            protection = QuicProtection.Initial;
+            return true;
+        }
+
+        return QuicProtection.TryFromCipherSuite(suite, out protection);
+    }
+
+    private void InstallHandshakeSecret(Span<byte> secret, in QuicProtection protection, bool send)
+    {
+        // The scratch is sized for the longest suite, so each secret is cut to the negotiated suite's hash length.
+        // HKDF treats the whole span as the key, so trailing zeros would change every derived key.
+        ReadOnlySpan<byte> exact = secret[..protection.HashLength];
         if (send)
         {
             if (_handshakeSend is null && Copy(application: false, client: _client, secret))
             {
-                _handshakeSend = QuicPacketProtector.FromSecret(secret);
+                _handshakeSend = QuicPacketProtector.FromSecret(exact, protection);
             }
 
             return;
@@ -2238,19 +2275,20 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         if (_handshakeRecv is null && Copy(application: false, client: !_client, secret))
         {
-            _handshakeRecv = QuicPacketProtector.FromSecret(secret);
+            _handshakeRecv = QuicPacketProtector.FromSecret(exact, protection);
         }
     }
 
-    private void InstallApplicationSecret(Span<byte> secret, bool send)
+    private void InstallApplicationSecret(Span<byte> secret, in QuicProtection protection, bool send)
     {
+        ReadOnlySpan<byte> exact = secret[..protection.HashLength];
         if (send)
         {
             if (_applicationSend is null && Copy(application: true, client: _client, secret))
             {
                 _keys ??= new QuicKeyUpdate();
                 ApplyTestLimits();
-                _keys.InstallSend(secret);
+                _keys.InstallSend(exact, protection);
                 _applicationSend = _keys.Send;
             }
 
@@ -2261,7 +2299,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _keys ??= new QuicKeyUpdate();
             ApplyTestLimits();
-            _keys.InstallRecv(secret);
+            _keys.InstallRecv(exact, protection);
             _applicationRecv = _keys.Recv;
         }
     }
@@ -2273,14 +2311,19 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
+        // 0-RTT keys are always the resumed PSK's suite, and the only PSK a ticket can hold is AES-128-GCM-SHA256
+        // (RFC 9001 section 4.6.1 and the ticket check in the client engine).
+        QuicProtection early = QuicProtection.Initial;
+        ReadOnlySpan<byte> exact = secret[..early.HashLength];
+
         if (_client && _zeroSend is null)
         {
-            _zeroSend = QuicPacketProtector.FromSecret(secret);
+            _zeroSend = QuicPacketProtector.FromSecret(exact, early);
         }
 
         if (!_client && _zeroRecv is null && _engine.EarlyDataAccepted)
         {
-            _zeroRecv = QuicPacketProtector.FromSecret(secret);
+            _zeroRecv = QuicPacketProtector.FromSecret(exact, early);
         }
     }
 
