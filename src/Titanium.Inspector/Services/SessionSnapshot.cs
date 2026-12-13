@@ -124,6 +124,18 @@ public sealed class SessionSnapshot : INotifyPropertyChanged
     /// <summary>Optional protobuf wire-format or descriptor decode text for inspect.</summary>
     public string? ProtobufDecodedText { get; set; }
 
+    /// <summary>
+    ///     Authentication conditions the proxy reported for this session (channel-binding mismatch,
+    ///     delegation denial or unavailability, HTTP/1.1-required downgrade).
+    /// </summary>
+    public IReadOnlyList<AuthDiagnosticEntry>? AuthDiagnostics { get; set; }
+
+    /// <summary>
+    ///     True when a relayed NTLM/Negotiate token came back with a fresh 401, which means the origin's
+    ///     challenge was bound to its own TLS endpoint (extended protection).
+    /// </summary>
+    public bool SuspectedChannelBindingMismatch { get; set; }
+
     public int? StatusCode
     {
         get => _statusCode;

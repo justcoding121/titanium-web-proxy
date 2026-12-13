@@ -1041,6 +1041,60 @@
                   <TextBox IsReadOnly="True" Text="{Binding SelectedProtobufDecoded}" AcceptsReturn="True" TextWrapping="Wrap"
                            FontFamily="Consolas,Courier New,monospace" AutomationProperties.AutomationId="ProtobufText" />
                 </TabItem>
+                <TabItem Header="{loc:Loc inspect.auth}" AutomationProperties.AutomationId="TabAuth"
+                         IsVisible="{Binding ShowAuthTab}">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Margin="8,8,8,0" Opacity="0.75" TextWrapping="Wrap"
+                               Text="{loc:Loc auth.help}" />
+                    <Border DockPanel.Dock="Top" Margin="8,8,8,0" Padding="8,6"
+                            CornerRadius="4" BorderThickness="1"
+                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                            BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}"
+                            IsVisible="{Binding ShowAuthDiagnosticBanner}"
+                            AutomationProperties.AutomationId="AuthDiagnosticBanner">
+                      <TextBlock Text="{Binding AuthDiagnosticBanner}" TextWrapping="Wrap" FontSize="12"
+                                 Foreground="{Binding AuthDiagnosticSeverity, Converter={StaticResource BodyInspectNoticeBrushConverter}}"
+                                 AutomationProperties.AutomationId="AuthDiagnosticBannerText" />
+                    </Border>
+                    <Grid DockPanel.Dock="Top" ColumnDefinitions="Auto,*,Auto,Auto" Margin="8,8,8,0">
+                      <TextBlock Grid.Column="0" Text="{loc:Loc auth.keyTab}" VerticalAlignment="Center"
+                                 Margin="0,0,8,0" />
+                      <TextBox Grid.Column="1" Text="{Binding AuthKeyTabPath, Mode=OneWay}"
+                               IsReadOnly="True" VerticalAlignment="Center"
+                               PlaceholderText="{loc:Loc auth.keyTabWatermark}"
+                               AutomationProperties.AutomationId="AuthKeyTabPath" />
+                      <Button Grid.Column="2" Content="{loc:Loc common.browse}"
+                              Command="{Binding BrowseAuthKeyTabCommand}" Margin="8,0,0,0"
+                              AutomationProperties.AutomationId="AuthKeyTabBrowse" />
+                      <Button Grid.Column="3" Content="{loc:Loc common.remove}"
+                              Command="{Binding ClearAuthKeyTabCommand}" Margin="8,0,0,0"
+                              AutomationProperties.AutomationId="AuthKeyTabClear" />
+                    </Grid>
+                    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="8" Margin="8,8,8,0">
+                      <Button Content="{loc:Loc auth.addHost}"
+                              Command="{Binding AddAuthHostToWinAuthCommand}"
+                              AutomationProperties.AutomationId="AuthAddHostToWinAuth" />
+                      <Button Content="{loc:Loc stats.copy}" Command="{Binding CopyAuthDetailCommand}"
+                              AutomationProperties.AutomationId="AuthCopyDetail" />
+                    </StackPanel>
+                    <Grid RowDefinitions="*,Auto" Margin="8,8,8,8">
+                      <TextBox Grid.Row="0" IsReadOnly="True" Text="{Binding AuthHeadersText}"
+                               AcceptsReturn="True" TextWrapping="Wrap"
+                               VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                               FontFamily="Consolas,Courier New,monospace"
+                               AutomationProperties.AutomationId="AuthHeadersText" />
+                      <Expander Grid.Row="1" Margin="0,8,0,0" HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Header="{loc:Loc auth.diagnostics}"
+                                AutomationProperties.AutomationId="AuthDiagnosticsExpander">
+                        <TextBox IsReadOnly="True" Text="{Binding AuthDiagnosticText}"
+                                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="140"
+                                 FontFamily="Consolas,Courier New,monospace"
+                                 AutomationProperties.AutomationId="AuthDiagnosticsText" />
+                      </Expander>
+                    </Grid>
+                  </DockPanel>
+                </TabItem>
                 <TabItem Header="{loc:Loc inspect.statistics}" AutomationProperties.AutomationId="TabStatistics">
                   <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12" Spacing="8">

@@ -317,6 +317,14 @@ public sealed class InterceptionService : IDisposable
     private string _winAuthHosts = string.Empty;
     private WinAuthHostMatcher? _winAuthMatcher;
 
+    private readonly AuthDiagnosticCapture _authDiagnostics = new();
+
+    /// <summary>
+    /// Authentication diagnostics seen during this capture run. Exposed so the Inspect Auth tab can explain a
+    /// channel-binding or delegation failure even before the session row is finished.
+    /// </summary>
+    public AuthDiagnosticCapture AuthDiagnostics => _authDiagnostics;
+
     /// <summary>
     /// Hosts that receive per-session Windows authentication. Empty leaves every request unchanged.
     /// The server-wide <c>EnableWinAuth</c> flag stays false.
@@ -465,6 +473,29 @@ public sealed class InterceptionService : IDisposable
         DecryptFailureBypassLearned?.Invoke(this, e);
     }
 
+    /// <summary>
+    ///     Records a structured proxy authentication diagnostic (channel-binding mismatch, delegation denial or
+    ///     unavailability, HTTP/1.1-required) against the session it belongs to, so the Inspect Auth tab can
+    ///     explain a handshake the bytes alone do not.
+    /// </summary>
+    private void OnProxyAuthDiagnostic(object? sender, AuthDiagnosticEventArgs e)
+    {
+        var session = e.Session;
+        if (session is null)
+        {
+            return;
+        }
+
+        var entry = AuthDiagnosticCapture.Describe(e.Kind, e.Host, e.Scheme, e.StatusCode, e.Detail);
+        _authDiagnostics.Add(session.HttpClient, entry);
+
+        if (_live.TryGetValue(session.HttpClient, out var snap))
+        {
+            _authDiagnostics.Apply(snap, session.HttpClient);
+            SessionUpdated?.Invoke(this, snap);
+        }
+    }
+
     private void FreezeLearnedBypassProcess(string host)
     {
         var key = NormalizeLearnedHost(host);
@@ -549,6 +580,7 @@ public sealed class InterceptionService : IDisposable
         // Faster opaque recovery for pinned / untrusted clients (Safari hang window).
         _proxy.ClientHandshakeRejectThreshold = 2;
         _proxy.DecryptFailureBypassChanged += OnDecryptFailureBypassChanged;
+        _proxy.AuthDiagnostic += OnProxyAuthDiagnostic;
         ApplyViaHeaderOption();
         // Hard abort budget for the cases that must buffer (breakpoints, body rules, throttle).
         // Passive browsing does not read the body here: 4 MiB used to RST HTTP/2, and buffering
@@ -949,7 +981,9 @@ public sealed class InterceptionService : IDisposable
         _proxy.OnResponseBodyWrite -= OnResponseBodyWriteThrottle;
         _proxy.ServerCertificateValidationCallback -= OnServerCertValidation;
         _proxy.DecryptFailureBypassChanged -= OnDecryptFailureBypassChanged;
+        _proxy.AuthDiagnostic -= OnProxyAuthDiagnostic;
         ClearLearnedBypassProcessState();
+        _authDiagnostics.Clear();
         if (_endPoint is not null)
         {
             _endPoint.BeforeTunnelConnectRequest -= OnBeforeTunnelConnect;
@@ -2296,6 +2330,8 @@ public sealed class InterceptionService : IDisposable
             Protocol = SessionDisplayFormat.FormatHttpProtocol(req.HttpVersion),
             IsTunnel = true,
             OpaqueReason = opaqueReason,
+            AuthDiagnostics = _authDiagnostics.Get(e.HttpClient) is { Count: > 0 } diagnostics ? diagnostics : null,
+            SuspectedChannelBindingMismatch = e.SuspectedChannelBindingMismatch,
         };
     }
 
@@ -2454,6 +2490,7 @@ public sealed class InterceptionService : IDisposable
             try
             {
                 FillResponse(snap, e);
+                ApplyAuthCapture(snap, e);
                 // Known-length bodies we chose not to buffer would otherwise be "not captured".
                 // Mark them streaming so the body-write tee still fills the preview. Explicit
                 // MITM forwards those frames through OnResponseBodyWrite (wire bytes, no
@@ -2584,11 +2621,13 @@ public sealed class InterceptionService : IDisposable
                 Note(e.HttpClient, "stats.event.retry", failure: false);
             }
 
+            ApplyAuthCapture(snap, e);
             PublishFinishedSession(snap, e.HttpClient, e.Timing, e.UpstreamConnectionTiming);
         }
 
         _live.TryRemove(e.HttpClient, out _);
         _exchange.TryRemove(e.HttpClient, out _);
+        _authDiagnostics.Remove(e.HttpClient);
         return Task.CompletedTask;
     }
 
@@ -2717,6 +2756,7 @@ public sealed class InterceptionService : IDisposable
 
         ApplyRequestBodyCapture(snap, req, originalBody);
         SyncHttpBodySize(snap);
+        ApplyAuthCapture(snap, e);
         ApplyTranscodeMark(snap, mark);
         if (mark?.ClientRequestBody is { Length: > 0 } clientBody)
         {
@@ -4009,6 +4049,16 @@ public sealed class InterceptionService : IDisposable
     {
         var matcher = Volatile.Read(ref _winAuthMatcher);
         return matcher is not null && matcher.Matches(host);
+    }
+
+    /// <summary>
+    ///     Stamps the session's authentication diagnostics and the proxy's channel-binding suspicion onto the row.
+    ///     The header text itself is decoded on demand by the Inspect Auth tab, so capture stays cheap.
+    /// </summary>
+    private void ApplyAuthCapture(SessionSnapshot snap, SessionEventArgsBase e)
+    {
+        snap.SuspectedChannelBindingMismatch = e.SuspectedChannelBindingMismatch;
+        _authDiagnostics.Apply(snap, e.HttpClient);
     }
 
     private void TryEnableWindowsAuthentication(SessionEventArgs e)

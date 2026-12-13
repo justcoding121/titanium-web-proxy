@@ -157,6 +157,19 @@ public class SessionStoreCloneGuardTests
             return new[] { new MultipartPartSnapshot() };
         }
 
+        if (type == typeof(IReadOnlyList<AuthDiagnosticEntry>))
+        {
+            return new[]
+            {
+                new AuthDiagnosticEntry
+                {
+                    Kind = AuthDiagnosticKinds.ChannelBindingMismatch,
+                    Host = "web.example.com",
+                    Detail = "detail",
+                },
+            };
+        }
+
         throw new InvalidOperationException("Add a sample for " + type.Name + " (" + name + ").");
     }
 

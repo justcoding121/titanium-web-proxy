@@ -206,6 +206,7 @@ public sealed partial class MainWindowViewModel
         {
             UpdateWsFramesVisibility();
             RefreshSelectedInspectorsCoalesced(snap);
+            RefreshAuthIfVisible(snap);
         }
     }
 }

@@ -2,7 +2,7 @@ namespace Titanium.Inspector.ViewModels;
 
 /// <summary>
 /// Inspect pane tabs. Values match <see cref="MainWindowViewModel.SelectedInspectTabIndex"/>.
-/// Request and Response each show headers and body. Contextual tabs (Diff, WS, SSE, Protobuf)
+/// Request and Response each show headers and body. Contextual tabs (Diff, WS, SSE, Protobuf, Auth)
 /// stay in this order and are hidden when they do not apply. Statistics is always last.
 /// </summary>
 public enum InspectTab
@@ -13,5 +13,6 @@ public enum InspectTab
     WsFrames = 3,
     Sse = 4,
     Protobuf = 5,
-    Statistics = 6,
+    Auth = 6,
+    Statistics = 7,
 }
