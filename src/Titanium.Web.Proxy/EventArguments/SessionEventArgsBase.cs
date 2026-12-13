@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Threading;
 using Microsoft.Extensions.Logging;
@@ -77,6 +78,16 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
                 : UnknownClientProcessId);
         ProxyEndPoint = endPoint;
         EnableWinAuth = server.EnableWinAuth && IsWindowsAuthenticationSupported;
+        StampLiteAccess();
+    }
+
+    /// <summary>Stopwatch tick when this exchange started, or 0 when no access-log sink is attached.</summary>
+    internal long LiteAccessStarted;
+
+    internal void StampLiteAccess()
+    {
+        if (Server.LiteAccessLogSink != null)
+            LiteAccessStarted = Stopwatch.GetTimestamp();
     }
 
     private static bool IsWindowsAuthenticationSupported => RunTime.IsWindows;
@@ -380,6 +391,10 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     ///     permessage-deflate.
     /// </summary>
     internal bool HasWebSocketDataTapHandler => DataSent != null || DataReceived != null;
+
+    internal bool HasDataSentHandler => DataSent != null;
+
+    internal bool HasDataReceivedHandler => DataReceived != null;
 
     internal void OnDataSent(byte[] buffer, int offset, int count)
     {

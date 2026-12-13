@@ -39,10 +39,17 @@ internal static unsafe class LinuxIoUringProbe // NOSONAR S6640 -- probe maps a 
         OperatingSystem.IsLinux()
         && string.Equals(Environment.GetEnvironmentVariable("TITANIUM_IO_URING"), "1", StringComparison.Ordinal);
 
-    /// <summary>Runs the TCP loopback probe. A simulated miss returns false and is not cached.</summary>
+    /// <summary><c>TITANIUM_IO_URING=0</c> opts out of the TCP reactor. Unset does not.</summary>
+    internal static bool IsEnvDisabled() =>
+        string.Equals(Environment.GetEnvironmentVariable("TITANIUM_IO_URING"), "0", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Runs the TCP loopback probe. Unset and <c>TITANIUM_IO_URING=1</c> both probe.
+    /// <c>TITANIUM_IO_URING=0</c> is a miss and does not issue setup. A simulated miss is not cached.
+    /// </summary>
     internal static bool TryProbeTcp()
     {
-        if (!OperatingSystem.IsLinux())
+        if (IsEnvDisabled() || !OperatingSystem.IsLinux())
         {
             return false;
         }

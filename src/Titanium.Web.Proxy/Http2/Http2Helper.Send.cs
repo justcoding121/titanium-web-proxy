@@ -14,6 +14,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2.Hpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Encoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
 
 namespace Titanium.Web.Proxy.Http2
@@ -55,6 +56,8 @@ namespace Titanium.Web.Proxy.Http2
                     pushPromise ? Http2FrameType.PushPromise : Http2FrameType.Headers, endStream,
                     rr.Priority.HasValue, block, settings.MaxFrameSize);
                 connectionState.EnqueueWriteRented(towardServer, writeLock, output, framed.Array!, framed.Count);
+                if (!towardServer && connectionState.Streams.TryGetValue(frameHeader.StreamId, out var responseState))
+                    responseState.NoteResponseHeadersQueued();
 
                 bool cancelBehindHeaders;
                 lock (rr)
@@ -375,7 +378,7 @@ namespace Titanium.Web.Proxy.Http2
             RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, type, endStream, hasPriority, data,
                 ReadOnlyMemory<byte>.Empty, maxFrameSize);
 
-        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
+        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader? frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
             byte[] frameHeaderBuffer, // NOSONAR S1172 -- retained for call-site IL match.
             int streamId, Http2FrameType type, bool endStream, bool hasPriority,
             ReadOnlyMemory<byte> data, ReadOnlyMemory<byte> append, int maxFrameSize)
@@ -391,15 +394,14 @@ namespace Titanium.Web.Proxy.Http2
             var pos = 0;
             var first = true;
 
-            frameHeader.StreamId = streamId;
+            if (frameHeader != null)
+                frameHeader.StreamId = streamId;
 
             do
             {
                 var chunkLength = Math.Min(maxFrameSize, dataLen - pos);
                 var isLast = pos + chunkLength >= dataLen;
-
-                frameHeader.Type = first ? type : Http2FrameType.Continuation;
-                frameHeader.Length = chunkLength;
+                var frameType = first ? type : Http2FrameType.Continuation;
 
                 var flags = (Http2FrameFlag)0;
                 if (isLast)
@@ -410,8 +412,14 @@ namespace Titanium.Web.Proxy.Http2
                     if (hasPriority) flags |= Http2FrameFlag.Priority;
                 }
 
-                frameHeader.Flags = flags;
-                frameHeader.CopyToBuffer(dest.Slice(destPos));
+                if (frameHeader != null)
+                {
+                    frameHeader.Type = frameType;
+                    frameHeader.Length = chunkLength;
+                    frameHeader.Flags = flags;
+                }
+
+                Http2FrameHeader.Write(dest.Slice(destPos), chunkLength, frameType, flags, streamId);
                 destPos += 9;
                 if (chunkLength > 0)
                 {
@@ -792,6 +800,33 @@ namespace Titanium.Web.Proxy.Http2
         ///     nested <c>settings.Sync</c>, which would otherwise nest a second lock and the encode inside
         ///     the writeLock and convoy multiplexed streams.
         /// </summary>
+        internal static void EnqueueDirectRequest(Http2Settings settings, Http2FrameHeader frameHeader,
+            byte[] frameHeaderBuffer, int streamId, bool endStream, Http2FrameWriter writer,
+            ReadOnlyMemory<byte> message, in H1FlatRequestHead head, bool https, ReadOnlyMemory<byte> authority)
+        {
+            var encoder = settings.Encoder;
+            if (encoder == null)
+            {
+                encoder = new Encoder(RfcDefaultHeaderTableSize);
+                settings.Encoder = encoder;
+            }
+
+            var ms = settings.GetEncodeStream();
+            var encodeWriter = settings.GetEncodeWriter();
+            var minSize = settings.MinHeaderTableSizeSinceLastEncode;
+            var curSize = settings.HeaderTableSize;
+            if (encoder.MaxHeaderTableSize != minSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, minSize);
+            if (encoder.MaxHeaderTableSize != curSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, curSize);
+            settings.NotifyHeaderBlockEncoded();
+            H1H2DirectWire.EncodeRequest(encoder, encodeWriter, message, head, https, authority);
+            encodeWriter.Flush();
+            var framed = RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, Http2FrameType.Headers,
+                endStream, false, GetMemoryStreamMemory(ms), settings.MaxFrameSize);
+            writer.EnqueueRented(framed.Array!, framed.Count);
+        }
+
         internal static void EnqueueHeader(Http2Settings settings, Http2FrameHeader frameHeader, // NOSONAR S107 -- Frame-writing state is kept explicit for this low-level helper.
             byte[] frameHeaderBuffer, RequestResponseBase rr, bool endStream, Http2FrameWriter writer,
             bool pushPromise = false, bool encoderAlreadyExclusive = false)
@@ -1503,6 +1538,8 @@ namespace Titanium.Web.Proxy.Http2
         private sealed class NoOpHeaderListener : IHeaderListener
         {
             public static readonly NoOpHeaderListener Instance = new(); // NOSONAR S1144 -- reserved singleton for compressed-relay decode
+
+            public bool RetainsHeaderBuffers => false;
 
             public void AddHeader(ByteString name, ByteString value, bool sensitive)
             {

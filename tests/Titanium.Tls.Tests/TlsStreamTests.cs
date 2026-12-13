@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Tls.Tests.Support;
 
 namespace Titanium.Tls.Tests;
@@ -16,6 +17,55 @@ namespace Titanium.Tls.Tests;
 [TestClass]
 public sealed class TlsStreamTests
 {
+    [TestMethod]
+    public async Task OneByteTransportReadsStillReturnThePlaintext()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using TcpListener listener = Listen();
+        byte[] payload = [4, 5, 6, 7];
+        Task server = Task.Run(async () =>
+        {
+            using TcpClient accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = new TlsStream(new OneByteTransport(accepted.GetStream()));
+            await stream.AuthenticateAsServerAsync(ServerOptions(certificate));
+            var buffer = new byte[payload.Length];
+            Assert.AreEqual(payload.Length, await stream.ReadAsync(buffer));
+            CollectionAssert.AreEqual(payload, buffer);
+        });
+
+        using TcpClient clientTcp = Connect(listener);
+        await using var client = new TlsStream(new OneByteTransport(clientTcp.GetStream()));
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await client.WriteAsync(payload);
+        await server;
+    }
+
+    [TestMethod]
+    public async Task ByteAtATimeReadReturnsTheSamePlaintext()
+    {
+        using X509Certificate2 certificate = Certificate();
+        using TcpListener listener = Listen();
+        byte[] payload = [9, 8, 7, 6, 5];
+        Task server = Task.Run(async () =>
+        {
+            using TcpClient accepted = await listener.AcceptTcpClientAsync();
+            await using var stream = new TlsStream(accepted.GetStream());
+            await stream.AuthenticateAsServerAsync(ServerOptions(certificate));
+            var buffer = new byte[1];
+            for (var i = 0; i < payload.Length; i++)
+            {
+                Assert.AreEqual(1, await stream.ReadAsync(buffer));
+                Assert.AreEqual(payload[i], buffer[0]);
+            }
+        });
+
+        using TcpClient clientTcp = Connect(listener);
+        await using var client = new TlsStream(clientTcp.GetStream());
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await client.WriteAsync(payload);
+        await server;
+    }
+
     [TestMethod]
     public void SynchronousAuthenticationMovesOneRecord()
     {
@@ -169,6 +219,39 @@ public sealed class TlsStreamTests
     }
 
     [TestMethod]
+    public async Task SlowPathWriteAndReadRoundTripThenCancelRead()
+    {
+        using X509Certificate2 certificate = Certificate();
+        (TlsStream Client, TlsStream Server) pair = await Pair(certificate, null);
+        await using TlsStream client = pair.Client;
+        await using TlsStream server = pair.Server;
+        byte[] payload = new byte[TlsRecordProtector.MaxPlaintext + 64];
+        payload[0] = 9;
+        payload[^1] = 7;
+        byte[] got = new byte[payload.Length];
+        Task reader = Task.Run(async () =>
+        {
+            int total = 0;
+            while (total < got.Length)
+            {
+                int n = await server.ReadAsync(got.AsMemory(total));
+                Assert.IsTrue(n > 0, "the slow read path returned no plaintext");
+                total += n;
+            }
+        });
+        await client.WriteAsync(payload);
+        await reader;
+        CollectionAssert.AreEqual(payload, got);
+
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            int read = await client.ReadAsync(new byte[8], cancellation.Token);
+            Assert.AreEqual(-1, read);
+        });
+    }
+
+    [TestMethod]
     public async Task KeyUpdateSurvivesConcurrentTraffic()
     {
         using X509Certificate2 certificate = Certificate();
@@ -222,6 +305,41 @@ public sealed class TlsStreamTests
                 CollectionAssert.AreEqual(SHA256.HashData(payload), SHA256.HashData(await reading));
             }
         }
+    }
+
+    [TestMethod]
+    public async Task ThreeFullRecordsAreOneTransportWrite()
+    {
+        // Three maximum records fit the 49,239-byte batch, which ArrayPool keeps in the 64 KiB bucket.
+        await AssertTransportWrites(3 * 16384, 1);
+    }
+
+    [TestMethod]
+    public async Task SixtyFourKiBPlaintextStaysOffTheLargeObjectHeap()
+    {
+        // 64 KiB is four records. A fourth record in the same batch would rent 131,072 bytes.
+        await AssertTransportWrites(65536, 2);
+    }
+
+    private static async Task AssertTransportWrites(int length, int writes)
+    {
+        using X509Certificate2 certificate = Certificate();
+        TcpListener listener = Listen();
+        Task<TlsStream> accepted = AcceptServer(listener, certificate, null, null);
+        TcpClient tcp = Connect(listener);
+        var counter = new CountingSyscall(tcp.GetStream());
+        await using var client = new TlsStream(counter);
+        await client.AuthenticateAsClientAsync(ClientOptions());
+        await using TlsStream server = await accepted;
+        listener.Stop();
+        counter.Writes = 0;
+        byte[] payload = new byte[length];
+        payload[0] = 9;
+        payload[^1] = 8;
+        Task<byte[]> reading = ReadExact(server, payload.Length);
+        await client.WriteAsync(payload);
+        CollectionAssert.AreEqual(payload, await reading);
+        Assert.AreEqual(writes, counter.Writes);
     }
 
     [TestMethod]
@@ -405,6 +523,71 @@ public sealed class TlsStreamTests
         configure?.Invoke(options);
         await stream.AuthenticateAsServerAsync(options);
         return stream;
+    }
+
+    private sealed class CountingSyscall : Stream, ISyscallTransport
+    {
+        private readonly Stream _inner;
+        public CountingSyscall(Stream inner) => _inner = inner;
+        public int Writes;
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes++;
+            _inner.Write(buffer, offset, count);
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Writes++;
+            return _inner.WriteAsync(buffer, cancellationToken);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class OneByteTransport : Stream
+    {
+        private readonly Stream inner;
+        public OneByteTransport(Stream inner) => this.inner = inner;
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0)
+                return new ValueTask<int>(0);
+            return inner.ReadAsync(buffer.Slice(0, 1), cancellationToken);
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(buffer, cancellationToken);
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static TcpListener Listen()

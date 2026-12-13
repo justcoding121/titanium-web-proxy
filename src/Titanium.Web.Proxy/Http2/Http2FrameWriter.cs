@@ -30,7 +30,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private const int WatermarkWarn = 256;
     private const int WatermarkCritical = 1024;
 
-    private readonly Channel<ArraySegment<byte>> channel;
+    private readonly Channel<FrameItem> channel;
     private readonly System.IO.Stream output;
     private readonly SemaphoreSlim? writeLock;
     private readonly CancellationTokenSource cts = new();
@@ -46,7 +46,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     {
         this.output = output;
         this.writeLock = writeLock;
-        channel = Channel.CreateUnbounded<ArraySegment<byte>>(new UnboundedChannelOptions
+        channel = Channel.CreateUnbounded<FrameItem>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = false,
@@ -54,6 +54,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             // draining synchronously under that lock measured slower.
             AllowSynchronousContinuations = false
         });
+        // A cancelable token makes SingleConsumerUnboundedChannel allocate a WaitingReadAsyncOperation
+        // on every empty wake. Complete the writer once; the drain waits with CancellationToken.None
+        // and reuses the cached waiter. Dispose still cancels in-flight writes via cts.Token.
+        cts.Token.UnsafeRegister(static state => ((ChannelWriter<FrameItem>)state!).TryComplete(), channel.Writer);
         drainTask = Task.Run(() => DrainAsync(cts.Token), cts.Token);
     }
 
@@ -67,7 +71,16 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
     ///     <see cref="ArrayPool{T}.Shared" /> after the write (or on writer fault/dispose).
     /// </summary>
-    public void EnqueueRented(byte[] rented, int length)
+    public void EnqueueRented(byte[] rented, int length) =>
+        EnqueueRented(rented, length, flushImmediately: false);
+
+    /// <summary>
+    ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
+    ///     <see cref="ArrayPool{T}.Shared" /> after the write (or on writer fault/dispose).
+    ///     <paramref name="flushImmediately"/> skips the coalesce spin for a buffer that already
+    ///     holds a complete response.
+    /// </summary>
+    public void EnqueueRented(byte[] rented, int length, bool flushImmediately)
     {
         if (disposed != 0)
         {
@@ -83,11 +96,24 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         ObserveWatermarkCrossing(depth);
 
-        if (!channel.Writer.TryWrite(new ArraySegment<byte>(rented, 0, length)))
+        if (!channel.Writer.TryWrite(new FrameItem(rented, length, flushImmediately)))
         {
             Interlocked.Decrement(ref pendingFrames);
             ArrayPool<byte>.Shared.Return(rented);
         }
+    }
+
+    /// <summary>
+    ///     Copies two already-framed spans into one rented buffer and enqueues that buffer once,
+    ///     so HEADERS and DATA cannot race each other onto the socket.
+    /// </summary>
+    public void EnqueueCopiedPair(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second, bool flushImmediately = false)
+    {
+        var length = first.Length + second.Length;
+        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+        first.CopyTo(rented);
+        second.CopyTo(rented.AsSpan(first.Length));
+        EnqueueRented(rented, length, flushImmediately);
     }
 
     private void ObserveWatermarkCrossing(int depth)
@@ -123,35 +149,30 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             {
                 // With one shared origin connection the writeLock serializes EnqueueRented then Release,
                 // so the drain often wakes after a single HEADERS. A brief spin lets the next producer
-                // enqueue so coalescing can batch the TLS write.
-                var spinner = new SpinWait();
-                while (!spinner.NextSpinWillYield)
-                {
-                    if (reader.TryPeek(out _))
-                        break;
-                    spinner.SpinOnce();
-                }
+                // enqueue so coalescing can batch the TLS write. A pre-coalesced response skips that spin.
+                if (!reader.TryPeek(out var peeked) || !peeked.FlushImmediately)
+                    SpinForQueuedFrame(reader, extraYields: 0);
 
-                while (reader.TryRead(out var first))
+                while (reader.TryRead(out var firstItem))
                 {
                     Interlocked.Decrement(ref pendingFrames);
+                    var first = firstItem.Segment;
                     try
                     {
-                        // Second grace after taking first frame — next writeLock holder may enqueue.
-                        if (!reader.TryPeek(out _))
-                        {
-                            spinner = new SpinWait();
-                            while (!spinner.NextSpinWillYield)
-                            {
-                                if (reader.TryPeek(out _))
-                                    break;
-                                spinner.SpinOnce();
-                            }
-                        }
+                        // Unary gRPC is HEADERS + a small DATA + trailer HEADERS, often already in the
+                        // intake buffer. A pre-yield spin ends before the frame loop enqueues the next
+                        // one, so Managed TLS sealed a record and a socket write per frame. One extra
+                        // yield is enough for that cohort and is not used for WINDOW_UPDATE / PING.
+                        // A buffer that already holds the whole response does not spin at all.
+                        if (!firstItem.FlushImmediately)
+                            SpinForQueuedFrame(reader, ExtraCoalesceYields(first));
 
                         if (!reader.TryPeek(out _))
                         {
                             await WriteLockedAsync(first.AsMemory(), cancellationToken).ConfigureAwait(false);
+                            if (firstItem.FlushImmediately
+                                || (first.Count > 4 && (first[3] == 1 || (first[4] & 0x1) != 0)))
+                                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                             ArrayPool<byte>.Shared.Return(first.Array!);
                             continue;
                         }
@@ -162,9 +183,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                         var count = 1;
                         while (count < CoalesceMaxFrames
                                && total < CoalesceByteBudget
-                               && reader.TryRead(out var next))
+                               && reader.TryRead(out var nextItem))
                         {
                             Interlocked.Decrement(ref pendingFrames);
+                            var next = nextItem.Segment;
                             frames[count++] = next;
                             total += next.Count;
                         }
@@ -219,10 +241,35 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             while (reader.TryRead(out var leftover))
             {
                 Interlocked.Decrement(ref pendingFrames);
-                if (leftover.Array != null)
-                    ArrayPool<byte>.Shared.Return(leftover.Array);
+                if (leftover.Buffer != null)
+                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
             }
         }
+    }
+
+    private const int SmallUnaryFrameBytes = 2048;
+
+    /// <summary>
+    ///     DATA (0) and HEADERS (1) under <see cref="SmallUnaryFrameBytes"/> take one short spin so a
+    ///     sibling frame already in the intake buffer joins this write. Control frames do not.
+    /// </summary>
+    internal static int ExtraCoalesceYields(ArraySegment<byte> frame)
+    {
+        if (frame.Count is < 9 or > SmallUnaryFrameBytes || frame.Array == null)
+            return 0;
+        var type = frame.Array[frame.Offset + 3];
+        return type <= 1 ? 1 : 0;
+    }
+
+    private static void SpinForQueuedFrame(ChannelReader<FrameItem> reader, int extraYields)
+    {
+        if (reader.TryPeek(out _))
+            return;
+
+        // An empty queue must not yield or spin for a full pass. One short spin is enough for a
+        // sibling frame that is already being enqueued.
+        if (extraYields > 0)
+            Thread.SpinWait(8);
     }
 
     private ValueTask WriteLockedAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken)
@@ -307,5 +354,23 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         catch { /* ignore */ }
 
         cts.Dispose();
+    }
+
+    private readonly struct FrameItem
+    {
+        public FrameItem(byte[] buffer, int length, bool flushImmediately)
+        {
+            Buffer = buffer;
+            Length = length;
+            FlushImmediately = flushImmediately;
+        }
+
+        public byte[] Buffer { get; }
+
+        public int Length { get; }
+
+        public bool FlushImmediately { get; }
+
+        public ArraySegment<byte> Segment => new(Buffer, 0, Length);
     }
 }

@@ -105,6 +105,28 @@ internal sealed class Http2DeferredOutboundData
     }
 
     /// <summary>
+    /// True when an <c>END_STREAM</c> DATA frame for <paramref name="streamId"/> is queued
+    /// or has already been handed to the writer.
+    /// </summary>
+    public bool HasEndStreamInFlight(int streamId)
+    {
+        lock (gate)
+        {
+            if (endStreamHandedOff.Contains(streamId))
+                return true;
+            if (!byStream.TryGetValue(streamId, out var q))
+                return false;
+            foreach (var frame in q)
+            {
+                if (frame.EndStream)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     ///     Records inbound bytes whose stream <c>WINDOW_UPDATE</c> must wait until
     ///     <see cref="TryDrain"/> forwards the matching parked payload.
     ///     Prefer <see cref="TryWithholdStreamCredit"/> on production paths so a concurrent drain
@@ -483,14 +505,8 @@ internal sealed class Http2DeferredOutboundData
     {
         var total = 9 + payload.Length;
         var rented = ArrayPool<byte>.Shared.Rent(total);
-        var header = new Http2FrameHeader
-        {
-            Length = payload.Length,
-            Type = Http2FrameType.Data,
-            Flags = endStream ? Http2FrameFlag.EndStream : 0,
-            StreamId = streamId
-        };
-        header.CopyToBuffer(rented);
+        Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
+            endStream ? Http2FrameFlag.EndStream : 0, streamId);
         payload.CopyTo(rented.AsSpan(9));
         writer.EnqueueRented(rented, total);
     }

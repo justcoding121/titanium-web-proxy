@@ -475,6 +475,18 @@ public class SonarNewCodeCoverageTests
                         continue;
                     }
 
+                    if (path.Contains("short", StringComparison.Ordinal))
+                    {
+                        // Declares 96 bytes, sends 8, then closes: a truncated origin body.
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "text/plain";
+                        ctx.Response.ContentLength64 = 96;
+                        await ctx.Response.OutputStream.WriteAsync("short!!!"u8.ToArray());
+                        await ctx.Response.OutputStream.FlushAsync();
+                        ctx.Response.Abort();
+                        continue;
+                    }
+
                     var body = Encoding.UTF8.GetBytes("hello-tcp-fast");
                     ctx.Response.StatusCode = 200;
                     ctx.Response.ContentType = "text/plain";
@@ -598,6 +610,43 @@ public class SonarNewCodeCoverageTests
                 await (Task)fwdTcp.Invoke(null, [head, proxy, cts.Token, null, true])!;
                 Assert.IsTrue(head.HttpClient.Response.StatusCode is 200 or 204);
             }
+
+            using (var upload = MakeSession(proxy, ep))
+            {
+                upload.HttpClient.Request.Method = "POST";
+                upload.HttpClient.Request.IsHttps = false;
+                upload.HttpClient.Request.HttpVersion = HttpHeader.Version30;
+                upload.HttpClient.Request.Host = $"127.0.0.1:{port}";
+                upload.HttpClient.Request.Authority = $"127.0.0.1:{port}".GetByteString();
+                upload.HttpClient.Request.RequestUriString8 = "/".GetByteString();
+                upload.HttpClient.Request.ContentLength = 4;
+                upload.HttpClient.Request.IsBodyRead = false;
+                upload.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+                upload.Http3RequestBodyPump = (write, token) => write("ping"u8.ToArray(), token).AsTask();
+                await (Task)fwdTcp.Invoke(null, [upload, proxy, cts.Token, null, true])!;
+                Assert.AreEqual(200, upload.HttpClient.Response.StatusCode);
+            }
+
+            // The origin declares 96 bytes and sends 8. The read must stop, the connection must not be
+            // reused, and the pooled buffer must not be left rented with a half-filled body.
+            using (var truncated = MakeSession(proxy, ep))
+            {
+                truncated.HttpClient.Request.Method = "GET";
+                truncated.HttpClient.Request.IsHttps = false;
+                truncated.HttpClient.Request.HttpVersion = HttpHeader.Version30;
+                truncated.HttpClient.Request.Host = $"127.0.0.1:{port}";
+                truncated.HttpClient.Request.Authority = $"127.0.0.1:{port}".GetByteString();
+                truncated.HttpClient.Request.RequestUriString8 = "/short".GetByteString();
+                truncated.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+                await (Task)fwdTcp.Invoke(null, [truncated, proxy, cts.Token, null, true])!;
+                Response? body = truncated.HttpClient.Response;
+                Assert.IsNotNull(body);
+                Assert.IsFalse(body.ReleaseBodyToArrayPool,
+                    "a truncated origin body must not keep a pooled buffer rented");
+                Assert.IsTrue(body.Body.Length >= body.ContentLength,
+                    "the response body must cover the Content-Length it reports");
+            }
+
         }
         finally
         {

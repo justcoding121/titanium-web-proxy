@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Net.Security;
 using System.Threading;
 using System.Security.Cryptography;
@@ -38,7 +39,6 @@ internal sealed partial class TlsEngine
     private bool _resumed;
 
     internal bool AcceptedResumption => _resumed;
-    private byte[]? _clientLeaf;
     private TlsCertificateCheck? _clientCheck;
 
     internal SslPolicyErrors ClientCertificateErrors => _clientCheck?.Errors ?? SslPolicyErrors.None;
@@ -413,7 +413,7 @@ internal sealed partial class TlsEngine
 
         if (!_resumed)
         {
-            byte[] certificate = CertificateMessage(_selection!.Certificate.RawData);
+            byte[] certificate = CertificateMessage(_selection!.Certificate);
             _transcript.Append(certificate);
             _transcript.CurrentHash(transcriptHash);
         if (!TrySign(_selection.Certificate, hash, transcriptHash, out ushort scheme, out byte[] signature, out byte signAlert))
@@ -494,13 +494,14 @@ internal sealed partial class TlsEngine
         }
 
         TlsCertificateCheck check = TlsChainValidator.Evaluate(certificate.CertificateList, targetHost: null, _selection?.ClientTrustAnchors, serverCertificate: false, RevocationMode);
-        if (!TryCopyClientLeaf(certificate.CertificateList))
+        if (!HasLeafCertificate(certificate.CertificateList))
         {
             check.Dispose();
             Fail(output, 42);
             return;
         }
 
+        AdoptParsedLeaf(check);
         _transcript!.Append(message);
         if (_selection?.ClientCertificateCallback is not null)
         {
@@ -551,7 +552,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (_clientLeaf is null || scheme is not (0x0403 or 0x0804))
+        if (_remoteCertificate is null || scheme is not (0x0403 or 0x0804))
         {
             Fail(output, 47);
             return;
@@ -566,8 +567,7 @@ internal sealed partial class TlsEngine
         "TLS 1.3, client CertificateVerify"u8.CopyTo(content[64..]);
         content[64 + 33] = 0;
         transcriptHash[..hashLength].CopyTo(content[(64 + 34)..]);
-        using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(_clientLeaf);
-        if (!TlsCertificateVerifier.Verify(certificate, scheme, content[..(64 + 34 + hashLength)], signature))
+        if (!TlsCertificateVerifier.Verify(_remoteCertificate, scheme, content[..(64 + 34 + hashLength)], signature))
         {
             Fail(output, AlertDecryptError);
             return;
@@ -576,18 +576,6 @@ internal sealed partial class TlsEngine
         _transcript.Append(message);
         _clientAuthenticated = true;
         State = TlsEngineState.WaitFinished;
-    }
-
-    private bool TryCopyClientLeaf(ReadOnlySpan<byte> list)
-    {
-        TlsReader reader = new(list);
-        if (!reader.TryReadVector24(out ReadOnlySpan<byte> encoded) || encoded.IsEmpty)
-        {
-            return false;
-        }
-
-        _clientLeaf = encoded.ToArray();
-        return true;
     }
 
     private void OnClientFinished(int bodyLength, TlsOutput output)
@@ -705,9 +693,16 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        var encrypted = new byte[handshake.Length + 64];
-        int written = _write!.Protect(22, handshake, encrypted);
-        output.AddBytes(encrypted.AsSpan(0, written));
+        byte[] encrypted = ArrayPool<byte>.Shared.Rent(handshake.Length + 64);
+        try
+        {
+            int written = _write!.Protect(22, handshake, encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(encrypted);
+        }
     }
 
     private bool TrySign(X509Certificate2 leaf, HashAlgorithmName transcriptHash, ReadOnlySpan<byte> hash, out ushort scheme, out byte[] signature, out byte alert)
@@ -1650,7 +1645,12 @@ internal sealed partial class TlsEngine
         ];
     }
 
-    private static byte[] CertificateMessage(byte[] der)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, byte[]> CertificateMessages = new();
+
+    private static byte[] CertificateMessage(X509Certificate2 certificate) =>
+        CertificateMessages.GetValue(certificate, static cert => EncodeCertificateMessage(cert.RawData));
+
+    private static byte[] EncodeCertificateMessage(byte[] der)
     {
         var entry = new byte[3 + der.Length + 2];
         // Stryker disable once bitwise: this byte matches for a non-negative value under the shift width

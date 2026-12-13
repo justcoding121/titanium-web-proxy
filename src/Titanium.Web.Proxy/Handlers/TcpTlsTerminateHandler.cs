@@ -61,10 +61,13 @@ public partial class ProxyServer
             return;
         }
 
+        Stream? networkStream = null;
         try
         {
-            await using var networkStream = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
+            Stream created = Network.Tcp.TcpTransportFactory.CreateTcpTransport(
                 client, ownsSocket: false, LinuxTransport, EffectiveIoUringShards(), EffectiveIoUringBuffers());
+            networkStream = created;
+            await using var ownedStream = created;
             if (UseManagedTlsStack)
             {
                 await using var managed = CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
@@ -106,7 +109,10 @@ public partial class ProxyServer
         finally
         {
             handshakeGate.Release();
-            client.Dispose();
+            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(networkStream))
+            {
+                client.Dispose();
+            }
             if (filters is not null)
             {
                 await filters.OnCloseAsync().ConfigureAwait(false);
@@ -498,7 +504,11 @@ public partial class ProxyServer
             {
                 await transport.DisposeAsync().ConfigureAwait(false);
             }
-            socket.Dispose();
+
+            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(transport))
+            {
+                socket.Dispose();
+            }
             throw;
         }
     }

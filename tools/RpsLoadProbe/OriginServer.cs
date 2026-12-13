@@ -130,7 +130,7 @@ internal sealed class OriginServer : IAsyncDisposable
                             listenOptions.UseHttps(https =>
                             {
                                 https.ServerCertificate = cert;
-                                https.SslProtocols = SslProtocols.Tls13;
+                                https.SslProtocols = TitaniumCliHost.ProbeSslProtocol;
                             });
                         });
                     }
@@ -143,7 +143,7 @@ internal sealed class OriginServer : IAsyncDisposable
                             listenOptions.UseHttps(https =>
                             {
                                 https.ServerCertificate = cert!;
-                                https.SslProtocols = SslProtocols.Tls13;
+                                https.SslProtocols = TitaniumCliHost.ProbeSslProtocol;
                             });
                         });
                     }

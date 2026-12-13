@@ -1,8 +1,10 @@
 #pragma warning disable CA1416 // Platform QUIC members are delegated only when that stream is present.
 using System;
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Quic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic;
@@ -49,22 +51,153 @@ internal static class ManagedQuicDatagram
 /// </summary>
 internal sealed class Http3QuicStream : Stream
 {
+    private const int PoolCapacity = 128;
+
+    private static readonly Http3QuicStream?[] Pool = new Http3QuicStream?[PoolCapacity];
+    private static readonly Lock PoolGate = new();
+    private static int _pooled;
+
     private readonly QuicStream? _platform;
-    private readonly ManagedQuicStream? _managed;
+    private readonly Stream? _sink;
+    private readonly bool _sinkFlush;
+    private readonly bool _sinkAtEnd;
+    private readonly bool _fromPool;
+    private ManagedQuicStream? _managed;
+    private byte[]? _unread;
+    private int _unreadOffset;
+    private int _unreadCount;
+    private int _disposed;
+
+    internal static int PooledForTest
+    {
+        get
+        {
+            lock (PoolGate)
+                return _pooled;
+        }
+    }
 
     internal Http3QuicStream(QuicStream platform) => _platform = platform;
 
     internal Http3QuicStream(ManagedQuicStream managed) => _managed = managed;
 
-    internal long Id => _platform is not null ? _platform.Id : _managed!.Id;
+    private Http3QuicStream(bool fromPool) => _fromPool = fromPool;
 
-    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed!.Type;
+    /// <summary>Rents a managed wrapper. <see cref="Dispose"/> and <see cref="DisposeAsync"/> return it at most once.</summary>
+    internal static Http3QuicStream Rent(ManagedQuicStream stream)
+    {
+        Http3QuicStream wrapper;
+        lock (PoolGate)
+        {
+            if (_pooled > 0)
+            {
+                wrapper = Pool[--_pooled]!;
+                Pool[_pooled] = null;
+            }
+            else
+            {
+                wrapper = new Http3QuicStream(fromPool: true);
+            }
+        }
+
+        wrapper.Arm(stream);
+        return wrapper;
+    }
+
+    /// <summary>Rents two generations of one wrapper and disposes it twice. The test checks the pool.</summary>
+    internal static void RecycleProbe()
+    {
+        using var transport = new UdpSocketTransport();
+        var core = new QuicConnectionCore();
+        var remote = new IPEndPoint(IPAddress.Loopback, 9);
+        using var session = new QuicConnectionSession(core, transport, transport.LocalEndpoint, remote, ownsTransport: false);
+        var first = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        var wrapped = Rent(first);
+        wrapped.Dispose();
+        wrapped.Dispose();
+        wrapped.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        var second = new ManagedQuicStream(session, 4, QuicStreamType.Bidirectional);
+        var again = Rent(second);
+        if (!ReferenceEquals(wrapped, again))
+            throw new InvalidOperationException("The managed stream wrapper was not reused.");
+        again.Dispose();
+        var third = new ManagedQuicStream(session, 8, QuicStreamType.Bidirectional);
+        var direct = new Http3QuicStream(third);
+        direct.Unread(ReadOnlySpan<byte>.Empty);
+        _ = direct.IsAtReadEnd;
+        direct.Dispose();
+    }
+
+    private void Arm(ManagedQuicStream stream)
+    {
+        ReleaseUnread();
+        _managed = stream;
+        Volatile.Write(ref _disposed, 0);
+    }
+
+    /// <summary>
+    ///     Puts bytes a framing read pulled past one frame back in front of the next read.
+    ///     The flat-path reader fills a buffer; a following DATA frame has to stay on the stream.
+    /// </summary>
+    internal void Unread(ReadOnlySpan<byte> tail)
+    {
+        if (tail.Length == 0)
+            return;
+        ReleaseUnread();
+        var buffer = ArrayPool<byte>.Shared.Rent(tail.Length);
+        tail.CopyTo(buffer);
+        _unread = buffer;
+        _unreadOffset = 0;
+        _unreadCount = tail.Length;
+    }
+
+    private void ReleaseUnread()
+    {
+        var buffer = _unread;
+        _unread = null;
+        _unreadOffset = 0;
+        _unreadCount = 0;
+        if (buffer != null)
+            ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    private void ReturnToPool()
+    {
+        ReleaseUnread();
+        _managed = null;
+        if (!_fromPool)
+            return;
+        lock (PoolGate)
+        {
+            if (_pooled < PoolCapacity)
+                Pool[_pooled++] = this;
+        }
+    }
+
+    /// <summary>Records framed writes without a QUIC connection. Used by the coalesced-response tests.</summary>
+    internal Http3QuicStream(Stream sink, bool requiresExplicitFlush, bool atReadEnd = true)
+    {
+        _sink = sink;
+        _sinkFlush = requiresExplicitFlush;
+        _sinkAtEnd = atReadEnd;
+    }
+
+    internal long Id => _platform is not null ? _platform.Id : _managed is not null ? _managed.Id : 0;
+
+    /// <summary>True when the managed stream already observed end-of-stream and has no unread bytes.</summary>
+    internal bool IsAtReadEnd =>
+        _unreadCount == 0 && (_sink is not null ? _sinkAtEnd : _managed is not null && _managed.IsAtReadEnd());
+
+    /// <summary>Platform QUIC still needs an explicit flush after a FIN write. The managed stack sends from the write.</summary>
+    internal bool RequiresExplicitFlush => _sink is not null ? _sinkFlush : _platform is not null;
+
+    internal QuicStreamType Type => _platform is not null ? _platform.Type : _managed is not null ? _managed.Type : QuicStreamType.Bidirectional;
 
     public override bool CanRead => true;
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => _platform is not null ? _platform.CanWrite : _managed!.CanWrite;
+    public override bool CanWrite => _sink is not null || (_platform is not null ? _platform.CanWrite : _managed!.CanWrite);
 
     public override long Length => throw new NotSupportedException();
 
@@ -76,6 +209,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal void Abort(QuicAbortDirection direction, long errorCode)
     {
+        if (_sink is not null)
+            return;
         if (_platform is not null)
             _platform.Abort(direction, errorCode);
         else
@@ -84,6 +219,8 @@ internal sealed class Http3QuicStream : Stream
 
     internal void CompleteWrites()
     {
+        if (_sink is not null)
+            return;
         if (_platform is not null)
             _platform.CompleteWrites();
         else
@@ -94,6 +231,8 @@ internal sealed class Http3QuicStream : Stream
     {
         if (!completeWrites)
             return WriteAsync(buffer, cancellationToken);
+        if (_sink is not null)
+            return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, completeWrites: true, cancellationToken);
 
@@ -109,6 +248,8 @@ internal sealed class Http3QuicStream : Stream
     public override Task FlushAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_sink is not null)
+            return _sinkFlush ? _sink.FlushAsync(cancellationToken) : Task.CompletedTask;
         if (_platform is not null)
             return _platform.FlushAsync(cancellationToken);
         // A managed write can sit in the connection buffer until something sends it. The platform
@@ -128,6 +269,19 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (_unreadCount > 0)
+        {
+            var take = Math.Min(buffer.Length, _unreadCount);
+            _unread.AsSpan(_unreadOffset, take).CopyTo(buffer.Span);
+            _unreadOffset += take;
+            _unreadCount -= take;
+            if (_unreadCount == 0)
+                ReleaseUnread();
+            return new ValueTask<int>(take);
+        }
+
+        if (_sink is not null)
+            return _sink.ReadAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.ReadAsync(buffer, cancellationToken);
         return _managed!.ReadAsync(buffer, cancellationToken);
@@ -135,6 +289,8 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (_sink is not null)
+            return _sink.WriteAsync(buffer, cancellationToken);
         if (_platform is not null)
             return _platform.WriteAsync(buffer, cancellationToken);
         return _managed!.WriteAsync(buffer, cancellationToken);
@@ -142,20 +298,40 @@ internal sealed class Http3QuicStream : Stream
 
     public override ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return default;
+        ReleaseUnread();
+        if (_sink is not null)
+            return default;
         if (_platform is not null)
             return _platform.DisposeAsync();
-        _managed!.Dispose();
+        var managed = _managed;
+        _managed = null;
+        managed?.Dispose();
+        ReturnToPool();
         return default;
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            ReleaseUnread();
+            if (_sink is not null)
+            {
+                base.Dispose(disposing);
+                return;
+            }
+
             if (_platform is not null)
                 _platform.Dispose();
             else
-                _managed!.Dispose();
+            {
+                var managed = _managed;
+                _managed = null;
+                managed?.Dispose();
+                ReturnToPool();
+            }
         }
 
         base.Dispose(disposing);
@@ -230,13 +406,25 @@ internal sealed class ManagedHttp3Connection : IHttp3QuicConnection
     public async ValueTask<Http3QuicStream> OpenOutboundStreamAsync(QuicStreamType type, CancellationToken cancellationToken)
     {
         ManagedQuicStream stream = await _connection.OpenOutboundStreamAsync(type, cancellationToken).ConfigureAwait(false);
-        return new Http3QuicStream(stream);
+        return Http3QuicStream.Rent(stream);
     }
 
-    public async ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
+    public ValueTask<Http3QuicStream> AcceptInboundStreamAsync(CancellationToken cancellationToken)
     {
-        ManagedQuicStream stream = await _connection.AcceptPeerInitiatedStreamAsync(cancellationToken).ConfigureAwait(false);
-        return new Http3QuicStream(stream);
+        ValueTask<ManagedQuicStream> pending = _connection.AcceptPeerInitiatedStreamAsync(cancellationToken);
+        if (pending.IsCompletedSuccessfully)
+        {
+            return new ValueTask<Http3QuicStream>(Http3QuicStream.Rent(pending.Result));
+        }
+
+        return AcceptInboundSlowAsync(pending);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<Http3QuicStream> AcceptInboundSlowAsync(ValueTask<ManagedQuicStream> pending)
+    {
+        ManagedQuicStream stream = await pending.ConfigureAwait(false);
+        return Http3QuicStream.Rent(stream);
     }
 
     public ValueTask CloseAsync(long errorCode, CancellationToken cancellationToken) =>

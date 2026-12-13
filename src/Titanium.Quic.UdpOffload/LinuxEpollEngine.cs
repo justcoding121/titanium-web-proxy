@@ -16,9 +16,10 @@ namespace Titanium.Quic.UdpOffload;
 /// A small fixed pool of edge-triggered epoll reactors for Linux TCP sockets.
 /// <c>TITANIUM_LINUX_EPOLL=0</c> selects the socket stream for the default transport.
 /// </summary>
-internal static class LinuxEpollEngine
+internal static partial class LinuxEpollEngine
 {
-    private const int ShardCount = 2;
+    // 6 reactors on a 12-core host, 2 on a 2–4 core host. A fixed pair serialized every socket.
+    private static readonly int ShardCount = Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
 
     private const string EpollStreamName = "LinuxEpollStream";
 
@@ -35,6 +36,8 @@ internal static class LinuxEpollEngine
     private static long _addCount;
 
     private static long _modifyCount;
+
+    internal static int ReactorCount => ShardCount;
 
     internal static bool IsEnvDisabled() =>
         string.Equals(Environment.GetEnvironmentVariable("TITANIUM_LINUX_EPOLL"), "0", StringComparison.Ordinal);
@@ -182,12 +185,19 @@ internal static class LinuxEpollEngine
         private int _disposed;
         private int _inFlight;
         private bool _eof;
-        private volatile bool _readable;
-        private volatile int _readEpoch;
+        private bool _readable;
+        private int _peerShutdown;
+        private int _readEpoch;
         private volatile bool _writable;
         private volatile int _writeEpoch;
         private WaitOp? _readWaiter;
         private WaitOp? _writeWaiter;
+        private readonly EpollDirectRead _reads = new();
+        private readonly Action _rearm;
+        private readonly EpollReadProbe _probe;
+        private readonly Action<object?> _cancel;
+        private readonly Func<Span<byte>, int> _receive;
+        private readonly Func<int, IOException> _ioError;
 
         /// <summary>1 while the fd is in the shard's epoll set, 0 after a hangup edge removed it.</summary>
         private int _watched = 1;
@@ -201,7 +211,34 @@ internal static class LinuxEpollEngine
             _handle = handle;
             _readable = true;
             _writable = true;
+            _rearm = EnsureWatched;
+            _probe = TryRead;
+            _receive = Receive;
+            _ioError = DescribeReadError;
+            _cancel = CancelParked;
         }
+
+        /// <summary>
+        ///     Scripted registration for the edge-trigger decision. No epoll fd and no shard:
+        ///     <see cref="OnReady"/> with data plus hangup must not touch either.
+        /// </summary>
+        internal Registration(Func<Span<byte>, int> receive)
+        {
+            _shard = null!;
+            _handle = null!;
+            _fd = -1;
+            _readable = false;
+            _writable = true;
+            _rearm = static () => { };
+            _receive = receive;
+            _probe = TryRead;
+            _ioError = DescribeReadError;
+            _cancel = CancelParked;
+        }
+
+        private static void CancelParked(object? state) => ((Registration)state!)._reads.Cancel(((Registration)state!)._gate);
+
+        private static IOException DescribeReadError(int errno) => Io("read data from", errno);
 
         internal int Generation => Volatile.Read(ref _generation);
 
@@ -234,6 +271,7 @@ internal static class LinuxEpollEngine
 
             readOp?.Fail(new ObjectDisposedException(EpollStreamName));
             writeOp?.Fail(new ObjectDisposedException(EpollStreamName));
+            _reads.FailIfPending(_gate, new ObjectDisposedException(EpollStreamName));
             WaitIdle();
             _shard.Remove(this);
             _handle.DangerousRelease();
@@ -253,6 +291,7 @@ internal static class LinuxEpollEngine
                 && (events & LinuxEpollNative.EpollIn) == 0;
             WaitOp? readOp = null;
             WaitOp? writeOp = null;
+            bool direct = false;
             lock (_gate)
             {
                 if (_disposed != 0)
@@ -262,8 +301,9 @@ internal static class LinuxEpollEngine
 
                 if (read)
                 {
-                    _readEpoch++;
-                    _readable = true;
+                    if ((events & (LinuxEpollNative.EpollRdHup | LinuxEpollNative.EpollHup | LinuxEpollNative.EpollErr)) != 0)
+                        Volatile.Write(ref _peerShutdown, 1);
+                    direct = _reads.Note(ref _readEpoch, ref _readable);
                     readOp = _readWaiter;
                     _readWaiter = null;
                 }
@@ -279,6 +319,7 @@ internal static class LinuxEpollEngine
 
             // Completing here posts the waiter continuation. RunContinuationsAsynchronously keeps TLS and HTTP off this thread.
             readOp?.Succeed();
+            _reads.FinishIf(direct, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe);
             writeOp?.Succeed();
             // EPOLLHUP and EPOLLERR stay level-triggered even with EPOLLET. Drop the fd so a closed
             // socket cannot spin the reactor; the next park re-arms it if recv shows it is still open.
@@ -288,7 +329,7 @@ internal static class LinuxEpollEngine
             }
         }
 
-        internal ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        internal ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             if (buffer.Length == 0)
             {
@@ -315,6 +356,9 @@ internal static class LinuxEpollEngine
 
             return ReadAfterPark(buffer, _readEpoch, cancellationToken);
         }
+
+        private ValueTask<int> ReadAfterPark(Memory<byte> buffer, int epoch, CancellationToken cancellationToken)
+            => _reads.Park(buffer, epoch, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe, _cancel, this, cancellationToken);
 
         internal int Read(Span<byte> buffer, int timeoutMilliseconds)
         {
@@ -415,33 +459,6 @@ internal static class LinuxEpollEngine
             op.Fail(new OperationCanceledException(token));
         }
 
-        private async ValueTask<int> ReadAfterPark(Memory<byte> buffer, int epoch, CancellationToken cancellationToken)
-        {
-            while (true)
-            {
-                await Park(read: true, epoch, cancellationToken).ConfigureAwait(false);
-                for (int spin = 0; spin < 8; spin++)
-                {
-                    switch (TryRead(buffer.Span, out int count, out Exception? error, out epoch))
-                    {
-                        case IoStep.Done:
-                            if (error != null)
-                            {
-                                throw error;
-                            }
-
-                            return count;
-                        case IoStep.Retry:
-                            continue;
-                        default:
-                            break;
-                    }
-
-                    break;
-                }
-            }
-        }
-
         private async ValueTask WriteAfterPark(ReadOnlyMemory<byte> buffer, int epoch, CancellationToken cancellationToken)
         {
             while (!buffer.IsEmpty)
@@ -461,76 +478,8 @@ internal static class LinuxEpollEngine
         }
 
         private IoStep TryRead(Span<byte> buffer, out int count, out Exception? error, out int epoch)
-        {
-            count = 0;
-            error = null;
-            epoch = _readEpoch;
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                error = new ObjectDisposedException(EpollStreamName);
-                return IoStep.Done;
-            }
-
-            if (_eof)
-            {
-                return IoStep.Done;
-            }
-
-            if (!_readable)
-            {
-                return IoStep.Park;
-            }
-
-            epoch = _readEpoch;
-            _readable = false;
-            int n;
-            try
-            {
-                n = Receive(buffer);
-            }
-            catch (ObjectDisposedException ex)
-            {
-                error = ex;
-                return IoStep.Done;
-            }
-
-            if (n >= 0)
-            {
-                if (n == 0)
-                {
-                    _eof = true;
-                    return IoStep.Done;
-                }
-
-                // Stay readable after a successful recv. The next read confirms the queue is empty
-                // with EAGAIN before parking, so bytes that shared this edge are not stranded.
-                // A hangup edge is not EOF by itself: the same socket can still return payload.
-                _readable = true;
-                count = n;
-                return IoStep.Done;
-            }
-
-            int err = -n;
-            if (err == LinuxEpollNative.EIntr)
-            {
-                _readable = true;
-                return IoStep.Retry;
-            }
-
-            if (err == LinuxEpollNative.EAgain)
-            {
-                if (_readEpoch != epoch)
-                {
-                    _readable = true;
-                    return IoStep.Retry;
-                }
-
-                return IoStep.Park;
-            }
-
-            error = Io("read data from", err);
-            return IoStep.Done;
-        }
+            => EpollDirectRead.Read(ref _readable, ref _readEpoch, ref _eof, ref _disposed, buffer, _receive, _ioError, out count, out error, out epoch,
+                Volatile.Read(ref _peerShutdown) != 0);
 
         private Exception? TryWrite(ref ReadOnlyMemory<byte> buffer, out bool park, out int epoch)
         {
@@ -706,12 +655,12 @@ internal static class LinuxEpollEngine
 
                 if (read)
                 {
-                    if (_readable || _readEpoch != epoch)
+                    if (Volatile.Read(ref _readable) || Volatile.Read(ref _readEpoch) != epoch)
                     {
                         return false;
                     }
 
-                    if (_readWaiter != null)
+                    if (_readWaiter != null || _reads.IsDirect)
                     {
                         throw new InvalidOperationException("Overlapping reads are not supported.");
                     }
@@ -847,37 +796,11 @@ internal static class LinuxEpollEngine
             }
         }
 
-        private bool EnterIo()
-        {
-            if (Interlocked.Increment(ref _inFlight) == 1)
-            {
-                _idle.Reset();
-            }
+        private bool EnterIo() => IoFlight.Enter(ref _disposed, ref _inFlight, _idle);
 
-            if (Volatile.Read(ref _disposed) == 0)
-            {
-                return true;
-            }
+        private void ExitIo() => IoFlight.Exit(ref _disposed, ref _inFlight, _idle);
 
-            ExitIo();
-            return false;
-        }
-
-        private void ExitIo()
-        {
-            if (Interlocked.Decrement(ref _inFlight) == 0)
-            {
-                _idle.Set();
-            }
-        }
-
-        private void WaitIdle()
-        {
-            while (Volatile.Read(ref _inFlight) != 0)
-            {
-                _idle.Wait(50);
-            }
-        }
+        private void WaitIdle() => IoFlight.Drain(ref _inFlight, _idle);
 
         private static int Remaining(long deadline)
         {
@@ -917,7 +840,7 @@ internal static class LinuxEpollEngine
         }
     }
 
-    private enum IoStep
+    internal enum IoStep
     {
         Done,
         Retry,
@@ -1149,6 +1072,12 @@ internal static class LinuxEpollEngine
         /// </summary>
         internal bool TryRearm(Registration registration)
         {
+            // Already watched: the steady-state read must not take the table lock.
+            if (IoFlight.IsAlreadyArmed(Volatile.Read(ref registration.WatchFlag)))
+            {
+                return false;
+            }
+
             lock (_tableGate)
             {
                 if (registration.IsDisposed
@@ -1349,6 +1278,58 @@ internal static class LinuxEpollEngine
         {
             long value = 1;
             LinuxEpollNative.Write(_wake, (byte*)&value, 8);
+        }
+    }
+
+    /// <summary>
+    /// In-flight count for dispose. The idle event is touched only while a dispose drains the count.
+    /// </summary>
+    internal static class IoFlight
+    {
+        internal static bool IsAlreadyArmed(int watchFlag) => watchFlag == 1;
+
+        internal static bool Enter(ref int disposed, ref int inFlight, ManualResetEventSlim idle)
+        {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref inFlight);
+            return Keep(ref disposed, ref inFlight, idle);
+        }
+
+        internal static bool Keep(ref int disposed, ref int inFlight, ManualResetEventSlim? idle)
+        {
+            if (Volatile.Read(ref disposed) == 0)
+            {
+                return true;
+            }
+
+            Exit(ref disposed, ref inFlight, idle);
+            return false;
+        }
+
+        internal static void Exit(ref int disposed, ref int inFlight, ManualResetEventSlim? idle)
+        {
+            if (Interlocked.Decrement(ref inFlight) == 0 && Volatile.Read(ref disposed) != 0)
+            {
+                idle?.Set();
+            }
+        }
+
+        internal static void Drain(ref int inFlight, ManualResetEventSlim idle)
+        {
+            while (true)
+            {
+                idle.Reset();
+                if (Volatile.Read(ref inFlight) == 0)
+                {
+                    break;
+                }
+
+                idle.Wait(50);
+            }
         }
     }
 }

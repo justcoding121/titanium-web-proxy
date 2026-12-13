@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,13 +14,16 @@ namespace Titanium.Web.Proxy.Http2;
 ///     <see cref="Http2OriginConnection" />.
 /// </summary>
 /// <remarks>
-///     Default capacity is 64 KiB — large enough that a typical TLS record / TCP read yields multiple
-///     frames before the next Fill, matching the inbound MITM path comment historically paired with
-///     this type. Frames larger than the capacity must use <see cref="ReadExactAsync"/> (chunked copy).
+///     Default capacity is 32 KiB — two max-size 16 KiB frame payloads, half the previous per-connection
+///     slab. A typical TLS record still yields several small frames before the next Fill. Frames larger
+///     than the capacity must use <see cref="ReadExactAsync"/> (chunked copy).
 /// </remarks>
 internal sealed class Http2FrameIntake
 {
-    private const int DefaultCapacity = 64 * 1024;
+    /// <summary>HTTP/2 frame header size reserved in front of a framed payload buffer.</summary>
+    internal const int FrameHeaderPrefix = 9;
+
+    private const int DefaultCapacity = 32 * 1024;
     private readonly Stream input;
     private readonly byte[] buf;
     private int start;
@@ -48,6 +52,7 @@ internal sealed class Http2FrameIntake
     ///     Returns <see langword="false"/> on EOF, or when <paramref name="count"/> exceeds capacity
     ///     (caller must fall back to <see cref="ReadExactAsync"/>).
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> EnsureAsync(int count, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(count);
@@ -78,6 +83,7 @@ internal sealed class Http2FrameIntake
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> ReadExactAsync(byte[] dest, int destOffset, int count,
         CancellationToken cancellationToken)
     {
@@ -105,6 +111,26 @@ internal sealed class Http2FrameIntake
         return true;
     }
 
+    /// <summary>
+    ///     Copies <paramref name="payloadLength"/> payload bytes into <paramref name="dest"/> at
+    ///     <see cref="FrameHeaderPrefix"/>, leaving the leading 9 bytes for the HTTP/2 frame header.
+    ///     One copy from the intake buffer. The caller stamps the header and can enqueue
+    ///     <paramref name="dest"/> without a second payload copy. Returns false on EOF.
+    /// </summary>
+    public ValueTask<bool> ReadFramedPayloadAsync(byte[] dest, int payloadLength, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(dest);
+        if (payloadLength < 0)
+            throw new ArgumentOutOfRangeException(nameof(payloadLength));
+        if (dest.Length < FrameHeaderPrefix + payloadLength)
+            throw new ArgumentException(
+                "Destination must reserve 9 leading bytes plus the payload.", nameof(dest));
+        if (payloadLength == 0)
+            return new ValueTask<bool>(true);
+        return ReadExactAsync(dest, FrameHeaderPrefix, payloadLength, cancellationToken);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DiscardAsync(int length, CancellationToken cancellationToken)
     {
         var remaining = length;
@@ -125,6 +151,7 @@ internal sealed class Http2FrameIntake
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
     {
         if (start == end)

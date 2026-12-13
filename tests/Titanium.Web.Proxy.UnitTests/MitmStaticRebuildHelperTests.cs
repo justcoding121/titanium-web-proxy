@@ -247,7 +247,7 @@ public class MitmStaticRebuildHelperTests
     }
 
     [TestMethod]
-    public void TryPrepareStaticHpackRelay_ModifyValue_Rejected()
+    public void TryPrepareStaticHpackRelay_ModifyValue_PatchesStaticBlock()
     {
         var original = EncodeStaticHpack(
             (StaticTable.KnownHeaderMethod, (ByteString)"GET"),
@@ -260,6 +260,67 @@ public class MitmStaticRebuildHelperTests
         var baseline = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(headers);
         headers.RemoveHeader("accept");
         headers.AddHeader("accept", "text/plain");
+
+        Assert.IsTrue(MitmStaticRebuildHelper.TryPrepareStaticHpackRelay(
+            original, baseline, headers, out var block, out var added));
+        Assert.AreEqual(0, added.Count);
+        var decoded = DecodeHpack(block);
+        Assert.IsTrue(decoded.Contains((":method", "GET")));
+        Assert.IsTrue(decoded.Contains(("accept", "text/plain")));
+        Assert.IsFalse(decoded.Contains(("accept", "*/*")));
+    }
+
+    [TestMethod]
+    public void HeaderPatchAndAppend_MatchesFullStaticReencode()
+    {
+        var original = EncodeStaticHpack(
+            (StaticTable.KnownHeaderMethod, (ByteString)"GET"),
+            ((ByteString)"accept", (ByteString)"*/*"),
+            ((ByteString)"x-request-id", (ByteString)"old"));
+
+        var headers = new HeaderCollection();
+        headers.AddHeader("accept", "*/*");
+        headers.AddHeader("x-request-id", "old");
+        var baseline = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(headers);
+        headers.RemoveHeader("x-request-id");
+        headers.AddHeader("x-request-id", "new");
+        headers.AddHeader("x-forwarded-for", "203.0.113.4");
+        headers.AddHeader("x-forwarded-proto", "https");
+
+        Assert.IsTrue(MitmStaticRebuildHelper.TryPrepareStaticHpackRelay(
+            original, baseline, headers, out var block, out var added));
+        Assert.AreEqual(2, added.Count);
+
+        var suffix = EncodeStaticHpack(
+            (added[0].NameData, added[0].ValueData),
+            (added[1].NameData, added[1].ValueData));
+        var patched = new byte[block.Length + suffix.Length];
+        Buffer.BlockCopy(block, 0, patched, 0, block.Length);
+        Buffer.BlockCopy(suffix, 0, patched, block.Length, suffix.Length);
+
+        var full = EncodeStaticHpack(
+            (StaticTable.KnownHeaderMethod, (ByteString)"GET"),
+            ((ByteString)"accept", (ByteString)"*/*"),
+            ((ByteString)"x-request-id", (ByteString)"new"),
+            ((ByteString)"x-forwarded-for", (ByteString)"203.0.113.4"),
+            ((ByteString)"x-forwarded-proto", (ByteString)"https"));
+
+        Assert.IsTrue(DecodeHpack(full).SetEquals(DecodeHpack(patched)));
+    }
+
+    [TestMethod]
+    public void HeaderPatchPastCap_FallsBackToFullReencode()
+    {
+        var original = EncodeStaticHpack(
+            (StaticTable.KnownHeaderMethod, (ByteString)"GET"),
+            ((ByteString)"accept", (ByteString)"*/*"));
+        var headers = new HeaderCollection();
+        headers.AddHeader("accept", "*/*");
+        var baseline = MitmCompressedRelayHelper.HeaderRelayBaseline.Capture(headers);
+        headers.RemoveHeader("accept");
+        headers.AddHeader("accept", "text/plain");
+        for (var i = 0; i < MitmCompressedRelayHelper.DefaultMaxAppendHeaders; i++)
+            headers.AddHeader("x-extra-" + i.ToString(), "v");
 
         Assert.IsFalse(MitmStaticRebuildHelper.TryPrepareStaticHpackRelay(
             original, baseline, headers, out _, out _));
@@ -451,6 +512,22 @@ public class MitmStaticRebuildHelperTests
         i = 0;
         Assert.IsTrue(skipIntOut([0x01], ref i, out var extra));
         Assert.AreEqual(1, extra);
+    }
+
+    [TestMethod]
+    public void TryRebuildStaticHpackValuePatches_RejectsEmpty_Undecodable_AndUnknownNames()
+    {
+        var replaced = new MitmCompressedRelayHelper.AddedHeaderBuffer();
+        replaced.Add("accept", "text/plain");
+        Assert.IsFalse(MitmStaticRebuildHelper.TryRebuildStaticHpackValuePatches(
+            ReadOnlySpan<byte>.Empty, replaced, out _));
+
+        // Indexed representation of index 0: the static-only scan accepts it, the decoder does not.
+        Assert.IsFalse(MitmStaticRebuildHelper.TryRebuildStaticHpackValuePatches(
+            new byte[] { 0x80 }, replaced, out _));
+
+        var block = EncodeStaticHpack((StaticTable.KnownHeaderMethod, (ByteString)"GET"));
+        Assert.IsFalse(MitmStaticRebuildHelper.TryRebuildStaticHpackValuePatches(block, replaced, out _));
     }
 
     private delegate bool SkipHpackSpan(ReadOnlySpan<byte> block, ref int i);

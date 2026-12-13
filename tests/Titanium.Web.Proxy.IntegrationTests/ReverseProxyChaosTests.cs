@@ -141,9 +141,9 @@ public class ReverseProxyChaosTests
         }
         catch (HttpRequestException)
         {
-            // An orderly close with no usable response is also a failure the client can see. A malformed header
-            // line from the origin currently ends the client connection without a 502 (documented in
-            // tests/fuzz/README.md); the contract asserted here is that it is never a success and never a hang.
+            // An orderly close with no usable response is also a failure the client can see. A truncated
+            // origin header is answered with 502 (see tests/fuzz/README.md). The contract asserted here
+            // is that it is never a success and never a hang.
         }
         catch (OperationCanceledException)
         {

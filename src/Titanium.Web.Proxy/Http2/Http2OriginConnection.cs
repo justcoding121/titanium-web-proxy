@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -45,10 +47,13 @@ internal sealed class Http2OriginGoAwayException : IOException
 ///         <c>MaxBufferedBodyBytes</c> and propagate RST_STREAM/GOAWAY cancellation promptly.
 ///     </para>
 /// </summary>
-internal sealed class Http2OriginConnection : IDisposable
+internal sealed partial class Http2OriginConnection : IDisposable
 {
     /// <summary>Every HTTP/2 endpoint must accept frames up to this size (RFC 7540 §4.2), so it is always safe to send.</summary>
     private const int SafeMaxFrameSize = 16384;
+
+    /// <summary>Times a buffered body was framed in the same write-lock batch as its HEADERS.</summary>
+    internal static long CoalescedBodySends;
 
     private const string DataPaddingProtocolError =
         "HTTP/2 protocol error: DATA padding length is the payload length or longer.";
@@ -74,13 +79,14 @@ internal sealed class Http2OriginConnection : IDisposable
     // Client-initiated stream ids are odd (1,3,5,…). Index = streamId >> 1.
     // Volatile slot publishes replace ConcurrentDictionary on the origin ReadLoop / SendAsync path.
     private PendingStream?[] streamTable = new PendingStream?[64];
+    private DirectH1PendingStream?[] directTable = new DirectH1PendingStream?[64];
     private readonly CancellationTokenSource connectionCts = new();
     private readonly TaskCompletionSource<bool> initialSettingsReceived =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Batched receive credit (read loop is single-threaded). Matches Http2Helper half-window batch threshold.
     private int pendingConnectionReceiveCredit;
-    private readonly Dictionary<int, int> pendingStreamReceiveCredit = new();
+    private readonly FastStreamIntTable pendingStreamReceiveCredit = new();
 
     private SemaphoreSlim? concurrencyGate;
     private int concurrencyGateCapacity;
@@ -262,6 +268,13 @@ internal sealed class Http2OriginConnection : IDisposable
         var next = new PendingStream?[newLen];
         Array.Copy(table, next, table.Length);
         Volatile.Write(ref streamTable, next);
+        var direct = directTable;
+        if ((uint)idx >= (uint)direct.Length)
+        {
+            var grown = new DirectH1PendingStream?[newLen];
+            Array.Copy(direct, grown, direct.Length);
+            Volatile.Write(ref directTable, grown);
+        }
     }
 
     private IEnumerable<PendingStream> EnumerateLiveStreams()
@@ -342,7 +355,8 @@ internal sealed class Http2OriginConnection : IDisposable
     ///     body was not buffered), request DATA is streamed; the response body is delivered via
     ///     <see cref="Response.StreamBodyWriter"/> instead of a fully materialized <c>byte[]</c>.
     /// </summary>
-    internal async Task<Http2OriginExchange> SendAsync(Request request, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<Http2OriginExchange> SendAsync(Request request, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Func<int, HeaderCollection, CancellationToken, Task>? on1xx,
         CancellationToken cancellationToken,
         Func<Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask>, CancellationToken, Task>? copyRequestBody =
@@ -376,6 +390,7 @@ internal sealed class Http2OriginConnection : IDisposable
 
             var streamRequest = copyRequestBody != null && !request.IsBodyRead && !request.BodyAvailable;
             byte[]? bufferedBody = null;
+            var coalescedBody = false;
             var enqueueBufferedTrailers = false;
             if (!streamRequest)
             {
@@ -408,13 +423,22 @@ internal sealed class Http2OriginConnection : IDisposable
                 var headersEndStream = !streamRequest && bufferedBody == null && !enqueueBufferedTrailers;
                 Http2Helper.EnqueueHeader(originSettings, frameHeader, frameHeaderBuffer, request,
                     headersEndStream, Writer, encoderAlreadyExclusive: true);
+                // Small known bodies share this critical section with HEADERS so the frame writer
+                // drains one batch instead of a later LimitedStream copy loop.
+                if (bufferedBody is { Length: > 0 } && !enqueueBufferedTrailers
+                    && sendFlow.TryReserve(streamId, bufferedBody.Length))
+                {
+                    Http2Helper.EnqueueDataFrames(Writer, streamId, bufferedBody, endStream: true, SafeMaxFrameSize);
+                    coalescedBody = true;
+                    Interlocked.Increment(ref CoalescedBodySends);
+                }
             }
             finally
             {
                 writeLock.Release();
             }
 
-            if (bufferedBody != null)
+            if (bufferedBody != null && !coalescedBody)
             {
                 await EnqueueDataWithFlowAsync(streamId, bufferedBody, endStream: !enqueueBufferedTrailers,
                     cancellationToken);
@@ -543,12 +567,11 @@ internal sealed class Http2OriginConnection : IDisposable
                                HttpVersion = HttpHeader.Version11
                            };
 
-            // A small gRPC body is complete before the status trailers behind it have arrived, and a buffered
-            // exchange unregisters the stream on return, which would drop them. Wait for END_STREAM first.
+            // A small body can fill before the trailers behind it arrive, and a buffered exchange
+            // unregisters the stream on return, which would drop them. Wait for END_STREAM first.
             // Larger and unknown-length bodies are streamed and read their trailers late instead.
             if (!pending.IsInboundComplete && !pending.IsTunnel && request.Method != "HEAD"
-                && response.ContentLength is >= 0 and <= PendingStream.InlineBodyThresholdBytes
-                && Grpc.GrpcWebAdapter.IsNativeGrpc(response.ContentType))
+                && response.ContentLength is >= 0 and <= PendingStream.InlineBodyThresholdBytes)
             {
                 await ((IOriginTrailerSource)pending).WhenInboundCompleteAsync(cancellationToken)
                     .ConfigureAwait(false);
@@ -1224,6 +1247,34 @@ internal sealed class Http2OriginConnection : IDisposable
 
                     case Http2FrameType.Data:
                         {
+                            if (TryGetDirect(streamId, out var directData))
+                            {
+                                var directBody = StripDataFramingSpan(payloadSpan, flags);
+                                intake.Advance(length);
+                                if (!directBody.IsEmpty)
+                                    directData.AppendData(directBody);
+                                if ((flags & Http2FrameFlag.EndStream) != 0)
+                                {
+                                    directData.Complete();
+                                    ReleaseDirect(streamId);
+                                    if (length > 0)
+                                        pendingConnectionReceiveCredit += length;
+                                    pendingStreamReceiveCredit.Remove(streamId);
+                                    if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
+                                    {
+                                        await GrantReceiveCreditAsync(0, 0, forceFlush: true, cancellationToken)
+                                            .ConfigureAwait(false);
+                                    }
+                                }
+                                else
+                                {
+                                    await GrantReceiveCreditAsync(streamId, length, forceFlush: false, cancellationToken)
+                                        .ConfigureAwait(false);
+                                }
+
+                                continue;
+                            }
+
                             byte[]? rented = null;
                             var withholdStreamCredit = false;
                             try
@@ -1344,7 +1395,10 @@ internal sealed class Http2OriginConnection : IDisposable
                                 if (pendingConnectionReceiveCredit >= Http2Helper.ReceiveCreditBatchThreshold)
                                     await FlushConnectionReceiveCreditAsync().ConfigureAwait(false);
                                 if ((flags & Http2FrameFlag.EndStream) != 0)
+                                {
+                                    pendingStreamReceiveCredit.Remove(streamId);
                                     CompleteStream(streamId);
+                                }
                             }
                             else if ((flags & Http2FrameFlag.EndStream) != 0)
                             {
@@ -1374,6 +1428,8 @@ internal sealed class Http2OriginConnection : IDisposable
 
                     case Http2FrameType.RstStream:
                         intake.Advance(length);
+                        // The stream is gone. Unflushed receive credit must not stay in the table.
+                        pendingStreamReceiveCredit.Remove(streamId);
                         FailStream(streamId,
                             new IOException($"HTTP/2 stream {streamId} was reset by the origin (RST_STREAM)."));
                         continue;
@@ -1405,6 +1461,8 @@ internal sealed class Http2OriginConnection : IDisposable
                                     FailPending(pendingGoAway, goAwayEx);
                                 }
                             }
+
+                            FailDirectAbove(lastId, errorCode);
                         }
                         else
                         {
@@ -1640,6 +1698,18 @@ internal sealed class Http2OriginConnection : IDisposable
 
     private void ProcessHeaderBlock(int streamId, ReadOnlySpan<byte> compressed, bool endStream) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
+        if (TryGetDirect(streamId, out var directWire))
+        {
+            DecodeDirectHeaders(streamId, directWire, compressed, endStream);
+            return;
+        }
+
+        if (TryGetStream(streamId, out var direct) && direct.QpackCapture != null)
+        {
+            ProcessDirectQpackBlock(streamId, direct, compressed, endStream);
+            return;
+        }
+
         // Decode into the Response's own HeaderCollection (or a temporary for 1xx) so we do not
         // allocate a second HeaderCollection and copy every field — H3→H2 tiny-GET pays this
         // once per request on the origin ReadLoop. Reuse the connection's HeaderCollectorListener
@@ -1732,7 +1802,13 @@ internal sealed class Http2OriginConnection : IDisposable
             }
         }
 
-        if (endStream) CompleteStream(streamId);
+        if (endStream)
+        {
+            // Trailers are HEADERS+END_STREAM with no following DATA. Drop unflushed credit or
+            // closed stream ids accumulate for the life of the connection.
+            pendingStreamReceiveCredit.Remove(streamId);
+            CompleteStream(streamId);
+        }
     }
 
     private static bool TryParseAsciiStatusCode(ReadOnlySpan<byte> digits, out int statusCode)
@@ -1771,6 +1847,9 @@ internal sealed class Http2OriginConnection : IDisposable
 
     private void FailStream(int streamId, Exception ex)
     {
+        if (TryUnregisterDirect(streamId, out var directWire) && directWire != null)
+            directWire.Fail(ex);
+
         // Use TryRemove so subsequent DATA frames for this stream are ignored in the read loop.
         if (TryUnregisterStream(streamId, out var pending) && pending != null)
             FailPending(pending, ex);
@@ -1818,6 +1897,7 @@ internal sealed class Http2OriginConnection : IDisposable
 
         foreach (var pendingFail in EnumerateLiveStreams())
             FailPending(pendingFail, ex);
+        FailAllDirect(ex);
 
         initialSettingsReceived.TrySetException(ex);
     }
@@ -1880,6 +1960,7 @@ internal sealed class Http2OriginConnection : IDisposable
         return new ValueTask(writeLock.WaitAsync(cancellationToken));
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask EnqueueDataWithFlowAsync(int streamId, ReadOnlyMemory<byte> data, bool endStream,
         CancellationToken cancellationToken)
     {
@@ -2000,6 +2081,15 @@ internal sealed class Http2OriginConnection : IDisposable
 
         internal Response? Response;
         internal HeaderCollection? TrailingHeaders;
+        internal H3H2QpackCapture? QpackCapture;
+        internal HeaderWirePatch DirectResponsePatch;
+        internal bool DirectNoBody;
+        internal bool DirectHeadersFinished;
+        internal int DirectStatus;
+        internal long DirectContentLength = -1;
+        internal byte[]? DirectQpackBlock;
+        internal byte[]? DirectTrailerQpack;
+        internal long PipedContentLength = -1;
 
         HeaderCollection? IOriginTrailerSource.CurrentTrailers => TrailingHeaders;
 
@@ -2103,12 +2193,15 @@ internal sealed class Http2OriginConnection : IDisposable
         ///     When Content-Length is known and ≤ <see cref="InlineBodyThresholdBytes"/>, allocate a
         ///     single body buffer for the ReadLoop. Returns true when inline mode is active.
         /// </summary>
-        internal bool TryPrepareInlineBody(Response response)
+        internal bool TryPrepareInlineBody(Response response) =>
+            PrepareInlineBodyForLength(response.ContentLength);
+
+        internal bool PrepareInlineBodyForLength(long contentLength)
         {
-            if (IsTunnel || response.ContentLength is < 0 or > InlineBodyThresholdBytes)
+            if (IsTunnel || contentLength is < 0 or > InlineBodyThresholdBytes)
                 return false;
 
-            var expected = (int)response.ContentLength;
+            var expected = (int)contentLength;
             inlineBody = expected == 0 ? Array.Empty<byte>() : new byte[expected];
             inlineWritten = 0;
             return true;
@@ -2147,7 +2240,7 @@ internal sealed class Http2OriginConnection : IDisposable
             var existing = bodyPipe;
             if (existing != null) return existing;
 
-            var contentLength = Response?.ContentLength ?? -1;
+            var contentLength = PipedContentLength >= 0 ? PipedContentLength : Response?.ContentLength ?? -1;
             // Known length: overrun is a protocol error. Unknown length: no cumulative cap.
             // Backpressure is off so ReadLoop never waits on the consumer.
             var created = new BoundedBodyPipe(contentLength > 0 ? contentLength : 0, applyBackpressure: false);

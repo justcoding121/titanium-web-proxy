@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Titanium.Web.Proxy\Titanium.Web.Proxy.csproj" />
+    <ProjectReference Include="..\..\src\Titanium.Net.Http\Titanium.Net.Http.csproj" />
     <ProjectReference Include="..\..\src\Titanium.Http3\Titanium.Http3.csproj" />
     <!-- Stages beside the harness so the .NET plugin edition arm can copy it into the CLI work dir. -->
     <ProjectReference Include="..\..\tests\Titanium.Web.Proxy.TestPlugins\Titanium.Web.Proxy.TestPlugins.csproj" />
@@ -42,6 +43,10 @@
 
   <ItemGroup>
     <Protobuf Include="Protos\echo.proto" GrpcServices="Both" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="validate-managed-vs-platform.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Local macOS: copy MsQuic beside the apphost so Http3NativeBootstrap can reexec with DYLD. -->

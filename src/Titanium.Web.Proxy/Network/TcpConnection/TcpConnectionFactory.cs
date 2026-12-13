@@ -49,8 +49,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
     private static readonly string[] UpstreamProxyAuthenticationSchemes = { "Negotiate", "NTLM", "Kerberos" };
 
-    // Tcp server connection pool cache
-    private readonly ConcurrentDictionary<string, ConcurrentQueue<TcpServerConnection>> cache = new();
+    // Tcp server connection pool. Hot rent and release touch only the per-key bucket.
+    private readonly ConcurrentDictionary<string, ConnectionBucket> cache = new();
 
     // Present only for pool keys whose cluster set MaxConnectionsPerServer.
     private readonly ConcurrentDictionary<string, ConnectionBudget> budgets = new();
@@ -83,25 +83,14 @@ internal partial class TcpConnectionFactory : IDisposable
     private readonly ConcurrentBag<TcpServerConnection> disposalBag = new();
 
     /// <summary>
-    ///     Guards <see cref="cache" /> against the rare, whole-pool operations (<see cref="ClearPools" />,
-    ///     <see cref="Dispose(bool)" />) that must see a consistent snapshot of every queue at once,
-    ///     without forcing every per-request <see cref="Release(TcpServerConnection?,bool)" /> - by far
-    ///     the hottest path through this type - to serialize behind a single process-wide semaphore
-    ///     regardless of destination.
-    ///     <para>
-    ///         <see cref="Release(TcpServerConnection?,bool)" /> and the periodic per-key trim in
-    ///         <see cref="ClearOutdatedConnections" /> take the <em>read</em> side: any number of them run
-    ///         concurrently, for the same or different destinations, contending only on the
-    ///         destination-scoped <c>lock (queue)</c> already used for that destination's own
-    ///         <see cref="ConcurrentQueue{T}" /> (unchanged from before this lock was introduced - that
-    ///         part was already sharded by cache key). <see cref="ClearPools" /> and
-    ///         <see cref="Dispose(bool)" /> take the <em>write</em> side, which is exclusive with every
-    ///         reader, so a connection cannot be handed back into a queue this type is simultaneously
-    ///         draining and about to make unreachable via <c>cache.Clear()</c> - the leak a naive removal
-    ///         of the shared lock would reintroduce.
-    ///     </para>
+    ///     Guards bucket creation and removal. Hot rent and release do not take it.
+    ///     <see cref="ClearPools" /> and <see cref="Dispose(bool)" /> take the write side, mark every
+    ///     bucket removed, and drain it. A release that loses that race sees
+    ///     <see cref="ConnectionBucket.IsRemoved" /> after the push and pulls the socket back out.
     /// </summary>
     private readonly ReaderWriterLockSlim poolLock = new(LockRecursionPolicy.NoRecursion);
+
+    private volatile bool _shuttingDown;
 
     private bool disposed;
 
@@ -143,22 +132,14 @@ internal partial class TcpConnectionFactory : IDisposable
         try
         {
             poolLock.EnterWriteLock();
-
-            foreach (var queue in cache.Select(x => x.Value).ToList())
-                while (!queue.IsEmpty)
-                    if (queue.TryDequeue(out var connection))
-                        disposalBag.Add(connection);
-
-            cache.Clear();
+            DrainAndClearBuckets();
         }
         finally
         {
             poolLock.ExitWriteLock();
         }
 
-        while (!disposalBag.IsEmpty)
-            if (disposalBag.TryTake(out var connection))
-                connection?.Dispose();
+        DrainDisposalBag();
     }
 
     internal static string GetConnectionCacheKey(string remoteHostName, int remotePort, // NOSONAR S107 -- Parameters define the connection identity and are kept explicit to avoid risky call-site churn.
@@ -791,38 +772,18 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     private bool TryEvictOneIdle(string cacheKey)
     {
-        if (!cache.TryGetValue(cacheKey, out var queue))
+        if (!cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
             return false;
         }
 
-        poolLock.EnterReadLock();
-        try
+        if (!bucket.TryPop(out var idle) || idle == null)
         {
-            lock (queue)
-            {
-                if (!cache.TryGetValue(cacheKey, out var current) || current != queue)
-                {
-                    return false;
-                }
-
-                if (!queue.TryDequeue(out var idle))
-                {
-                    return false;
-                }
-
-                if (idle.TryScheduleDisposal())
-                {
-                    disposalBag.Add(idle);
-                }
-
-                return true;
-            }
+            return false;
         }
-        finally
-        {
-            poolLock.ExitReadLock();
-        }
+
+        ScheduleDisposal(idle);
+        return true;
     }
 
     /// <summary>
@@ -832,48 +793,123 @@ internal partial class TcpConnectionFactory : IDisposable
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
         => TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out connection);
 
-    private bool TryRentFromPool(ProxyServer proxyServer, string cacheKey, bool noCache, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private bool TryRentFromPool(ProxyServer proxyServer, string cacheKey, bool noCache,
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
     {
         connection = null;
         if (!proxyServer.EnableConnectionPool || noCache ||
-            !cache.TryGetValue(cacheKey, out var existingConnections))
-            return false;
-
-        // Keep lock(queue) aligned with Release: lock-free TryDequeue raced ClearOutdated /
-        // Release trimming and produced noisy MITM dips (cool 3-rep median fell to ~0.85).
-        lock (existingConnections)
+            !cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
-            var now = DateTime.UtcNow;
-            var cutOff = now.AddSeconds(-proxyServer.ConnectionTimeOutSeconds + 3);
-            // Hot reverse keep-alive: sockets returned within the last 2s almost never die
-            // between Release and the next rent. Skip the non-blocking Send(0) poll — a
-            // per-request syscall on every H3→H1 / h2c→H1 pool hit at CI c=32/64.
-            var skipPollAfter = now.AddSeconds(-2);
-            while (!existingConnections.IsEmpty)
+            return false;
+        }
+
+        return TryRentFromBucket(proxyServer, bucket, applicationProtocols, out connection);
+    }
+
+    /// <summary>Pops one usable socket from a bucket the caller already resolved.</summary>
+    internal bool TryRentFromBucket(ProxyServer proxyServer, ConnectionBucket bucket,
+        List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
+    {
+        connection = null;
+        if (!proxyServer.EnableConnectionPool || bucket.IsRemoved)
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        while (bucket.TryPop(out var recentConnection) && recentConnection != null)
+        {
+            if (!AcceptPooled(proxyServer, recentConnection, applicationProtocols, now))
             {
-                if (existingConnections.TryDequeue(out var recentConnection))
-                {
-                    var recentlyUsed = recentConnection.LastAccess > skipPollAfter;
-                    if (recentConnection.LastAccess > cutOff
-                        && (recentlyUsed || recentConnection.TcpSocket.IsGoodConnection())
-                        && IsNegotiatedProtocolCompatible(recentConnection, applicationProtocols))
-                    {
-                        if (!recentConnection.TryEnterLease())
-                            continue;
-
-                        ProxyMetrics.PoolReused();
-                        connection = recentConnection;
-                        return true;
-                    }
-
-                    if (recentConnection.TryScheduleDisposal())
-                        disposalBag.Add(recentConnection);
-                }
+                continue;
             }
+
+            RememberBucket(recentConnection, bucket);
+            ProxyMetrics.PoolReused();
+            connection = recentConnection;
+            return true;
         }
 
         return false;
+    }
+
+    private static ConnectionBucket RememberBucket(TcpServerConnection connection, ConnectionBucket bucket)
+    {
+        var current = connection.PoolBucket;
+        if (current == null || current.IsRemoved)
+        {
+            connection.PoolBucket = bucket;
+        }
+
+        return bucket;
+    }
+
+    /// <summary>
+    ///     Opens an origin socket without a <see cref="SessionEventArgs" />.
+    ///     A cached key skips the cache-key builder. Pool hits return before any connect.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnection(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        bool isHttps,
+        List<SslApplicationProtocol>? applicationProtocols,
+        IPEndPoint? upStreamEndPoint,
+        IExternalProxy? externalProxy,
+        CancellationToken cancellationToken,
+        string? connectHost,
+        int? connectPort,
+        string? precomputedCacheKey)
+    {
+        string cacheKey;
+        IExternalProxy? effective = externalProxy;
+        if (precomputedCacheKey != null)
+        {
+            cacheKey = precomputedCacheKey;
+        }
+        else
+        {
+            effective = GetEffectiveUpstreamProxy(externalProxy, remoteHostName, remotePort);
+            cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, isHttps, applicationProtocols,
+                upStreamEndPoint, effective, connectHost, connectPort,
+                proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+        }
+
+        if (TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out var pooled))
+        {
+            return pooled;
+        }
+
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, isHttps, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, upStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, connectHost, connectPort,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+    }
+
+    /// <summary>
+    /// Hot keep-alive sockets returned within 2s skip the non-blocking poll.
+    /// A failed lease means another renter already owns the socket; do not dispose it.
+    /// </summary>
+    private bool AcceptPooled(ProxyServer proxyServer, TcpServerConnection recentConnection,
+        List<SslApplicationProtocol>? applicationProtocols, long now)
+    {
+        if (recentConnection.IsDisposalScheduled)
+        {
+            return false;
+        }
+
+        long freshAfter = now - ((proxyServer.ConnectionTimeOutSeconds - 3L) * 1000L);
+        bool recentlyUsed = recentConnection.LastAccessTick64 > now - 2000L;
+        bool usable = recentConnection.LastAccessTick64 > freshAfter
+            && (recentlyUsed || recentConnection.TcpSocket.IsGoodConnection())
+            && IsNegotiatedProtocolCompatible(recentConnection, applicationProtocols);
+        if (!usable)
+        {
+            ScheduleDisposal(recentConnection);
+            return false;
+        }
+
+        return recentConnection.TryEnterLease();
     }
 
     /// <summary>
@@ -897,7 +933,7 @@ internal partial class TcpConnectionFactory : IDisposable
     private async Task<TcpServerConnection?> CreateServerConnection(string remoteHostName, int remotePort, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Version httpVersion, bool isHttps, SslProtocols sslProtocol, List<SslApplicationProtocol>? applicationProtocols,
         bool isConnect,
-        ProxyServer proxyServer, SessionEventArgsBase sessionArgs, IPEndPoint? upStreamEndPoint,
+        ProxyServer proxyServer, SessionEventArgsBase? sessionArgs, IPEndPoint? upStreamEndPoint,
         IExternalProxy? externalProxy, string cacheKey,
         bool prefetch, CancellationToken cancellationToken,
         string? connectHost = null, int? connectPort = null,
@@ -932,7 +968,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
         // Fail closed: a configured client certificate or CA file that cannot be used must never fall back to the machine
         // store or an anonymous handshake. The reverse-proxy path answers this as 502 (AuthenticationException).
-        if (isHttps && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
+        if (isHttps && sessionArgs != null && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
         {
             if (faultedTls.TryClaimErrorLog())
                 ProxyLog.UpstreamTlsMaterialFaulted(proxyServer.Logger, faultedTls.Error);
@@ -973,7 +1009,7 @@ internal partial class TcpConnectionFactory : IDisposable
 
         // Captured before the retry loop: nullable flow analysis treats sessionArgs as maybe-null
         // across a restarted attempt combined with later sessionArgs?. / sessionArgs != null checks.
-        var sessionHttpClient = sessionArgs.HttpClient;
+        var sessionHttpClient = sessionArgs?.HttpClient;
 
         while (true)
         {
@@ -1094,8 +1130,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
                 // Select local bind after destination resolution so IPv4/IPv6 adapters can coexist (#951).
                 var resolvedBind = UpStreamEndPointSelector.Resolve(ipAddress.AddressFamily,
-                    sessionHttpClient.UpStreamEndPoint, sessionHttpClient.UpStreamEndPointIPv4,
-                    sessionHttpClient.UpStreamEndPointIPv6,
+                    sessionHttpClient?.UpStreamEndPoint, sessionHttpClient?.UpStreamEndPointIPv4,
+                    sessionHttpClient?.UpStreamEndPointIPv6,
                     proxyServer.UpStreamEndPoint, proxyServer.UpStreamEndPointIPv4,
                     proxyServer.UpStreamEndPointIPv6);
                 // Prefer selector result; fall back to the legacy single endpoint only when families match.
@@ -1935,7 +1971,7 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     /// <param name="connection">The Tcp server connection to return.</param>
     /// <param name="close">Should we just close the connection instead of reusing?</param>
-    internal Task Release(TcpServerConnection? connection, bool close = false) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    internal Task Release(TcpServerConnection? connection, bool close = false)
     {
         if (connection == null) return Task.CompletedTask;
 
@@ -1945,62 +1981,30 @@ internal partial class TcpConnectionFactory : IDisposable
         // Drop exclusive lease before pooling or disposing so the next Get can TryEnterLease.
         connection.ExitLease();
 
-        // An ALPN=h2 or h2c-intent socket whose HTTP/2 connection preface was never written (a capability
-        // probe or an unadopted prefetch) is not a usable h2 session: the origin applies a preface timeout
-        // and tears it down - unobservably, since the pool's health check only tests writability and its TTL
-        // is refreshed on every release. Pooling one lets it be adopted many seconds later, at which point
-        // the origin answers the belated preface with GOAWAY/INTERNAL_ERROR.
-        var unstartedHttp2Connection =
-            (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
-            !connection.Http2SessionStarted;
-
-        if (close || connection.IsWinAuthenticated || connection.UsedClientCertificate
-            || !Server.EnableConnectionPool || connection.IsClosed || unstartedHttp2Connection)
+        if (close || _shuttingDown || !CanReturnToPool(connection))
         {
-            if (connection.TryScheduleDisposal()) disposalBag.Add(connection);
+            ScheduleDisposal(connection);
             return Task.CompletedTask;
         }
 
-        connection.LastAccess = DateTime.UtcNow;
+        connection.MarkPoolAccess();
+        PoolReleased(connection);
+        return Task.CompletedTask;
+    }
 
-        // Read side of poolLock: any number of releases (same or different destination) run this
-        // concurrently, contending with each other only on the destination-scoped lock (queue) below,
-        // never on a single process-wide handle. Only ClearPools/Dispose take the write side.
-        poolLock.EnterReadLock();
-        try
-        {
-            while (true)
-            {
-                var queue = cache.GetOrAdd(connection.CacheKey, static _ => new ConcurrentQueue<TcpServerConnection>());
-
-                lock (queue)
-                {
-                    // ClearOutdatedConnections removes a queue from the dictionary, under this same
-                    // per-queue lock, the moment it observes it empty. If that happened between our
-                    // GetOrAdd read above and taking this lock, `queue` is now an orphan nothing will
-                    // ever drain again - enqueueing into it would leak the connection. Re-resolve
-                    // against the dictionary instead of trusting the reference we already hold.
-                    if (!cache.TryGetValue(connection.CacheKey, out var current) || current != queue) continue;
-
-                    while (queue.Count >= (connection.PoolSizeLimit ?? Server.MaxCachedConnections) &&
-                           queue.TryDequeue(out var staleConnection))
-                        if (staleConnection.TryScheduleDisposal())
-                            disposalBag.Add(staleConnection);
-
-                    // Lease exclusivity (TryEnterLease / ExitLease) already prevents concurrent use.
-                    // Skipping ConcurrentQueue.Contains avoids an O(n) scan under high pool depth.
-                    queue.Enqueue(connection);
-                    // Pulse after the socket is visible in the pool. An earlier pulse woke the
-                    // waiter while the queue was still empty, so it slept until the connect timeout.
-                    connection.Budget?.Pulse();
-                    return Task.CompletedTask;
-                }
-            }
-        }
-        finally
-        {
-            poolLock.ExitReadLock();
-        }
+    private bool CanReturnToPool(TcpServerConnection connection)
+    {
+        // An ALPN=h2 or h2c-intent socket whose HTTP/2 connection preface was never written (a capability
+        // probe or an unadopted prefetch) is not a usable h2 session: the origin applies a preface timeout
+        // and tears it down. Pooling one lets it be adopted many seconds later.
+        bool unstartedHttp2 =
+            (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
+            !connection.Http2SessionStarted;
+        return Server.EnableConnectionPool
+            && !connection.IsWinAuthenticated
+            && !connection.UsedClientCertificate
+            && !connection.IsClosed
+            && !unstartedHttp2;
     }
 
     internal async Task Release(Task<TcpServerConnection?>? connectionCreateTask, bool closeServerConnection)
@@ -2022,63 +2026,13 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
-    private async Task ClearOutdatedConnections() // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private async Task ClearOutdatedConnections()
     {
         while (runCleanUpTask)
         {
             try
             {
-                var cutOff = DateTime.UtcNow.AddSeconds(-Server.ConnectionTimeOutSeconds);
-
-                // Read side of poolLock: excludes this pass from running concurrently with a full
-                // ClearPools/Dispose drain, without contending with concurrent Release calls (which
-                // also take the read side and only ever contend on the per-queue lock below).
-                poolLock.EnterReadLock();
-                try
-                {
-                    foreach (var item in cache)
-                    {
-                        var queue = item.Value;
-
-                        // take the same lock used by the pool-get and release paths so that
-                        // dequeue/enqueue/removal here does not race with either.
-                        lock (queue)
-                        {
-                            while (!queue.IsEmpty)
-                                if (queue.TryDequeue(out var connection))
-                                {
-                                    if (!Server.EnableConnectionPool || connection.LastAccess < cutOff)
-                                    {
-                                        if (connection.TryScheduleDisposal())
-                                            disposalBag.Add(connection);
-                                    }
-                                    else
-                                    {
-                                        queue.Enqueue(connection);
-                                        break;
-                                    }
-                                }
-
-                            // Removing the now-empty queue under the same lock a concurrent Release
-                            // re-checks against is what makes that re-check meaningful: a queue can
-                            // only ever be removed while empty, and only while nobody else holds (or
-                            // is about to be handed) this exact lock object.
-                            if (queue.IsEmpty)
-                                ((ICollection<KeyValuePair<string, ConcurrentQueue<TcpServerConnection>>>)cache)
-                                    .Remove(new KeyValuePair<string, ConcurrentQueue<TcpServerConnection>>(item.Key,
-                                        queue));
-                        }
-                    }
-                }
-                finally
-                {
-                    poolLock.ExitReadLock();
-                }
-
-                while (!disposalBag.IsEmpty)
-                    if (disposalBag.TryTake(out var connection))
-                        connection?.Dispose();
-
+                EvictStalePooledConnections();
                 Server.TrimOriginCapabilityCaches();
             }
             catch (Exception e)
@@ -2099,10 +2053,24 @@ internal partial class TcpConnectionFactory : IDisposable
         }
     }
 
-    protected virtual void Dispose(bool disposing) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    /// <summary>One pass of the 3-second pool sweep. Safe to call beside rent and release.</summary>
+    internal void EvictStalePooledConnections()
+    {
+        long now = Environment.TickCount64;
+        long staleBefore = now - (Server.ConnectionTimeOutSeconds * 1000L);
+        foreach (var item in cache)
+        {
+            SweepBucket(item.Key, item.Value, staleBefore);
+        }
+
+        DrainDisposalBag();
+    }
+
+    protected virtual void Dispose(bool disposing)
     {
         if (disposed) return;
 
+        _shuttingDown = true;
         runCleanUpTask = false;
         _cleanupCts.Cancel();
 
@@ -2111,22 +2079,14 @@ internal partial class TcpConnectionFactory : IDisposable
             try
             {
                 poolLock.EnterWriteLock();
-
-                foreach (var queue in cache.Select(x => x.Value).ToList())
-                    while (!queue.IsEmpty)
-                        if (queue.TryDequeue(out var connection))
-                            disposalBag.Add(connection);
-
-                cache.Clear();
+                DrainAndClearBuckets();
             }
             finally
             {
                 poolLock.ExitWriteLock();
             }
 
-            while (!disposalBag.IsEmpty)
-                if (disposalBag.TryTake(out var connection))
-                    connection?.Dispose();
+            DrainDisposalBag();
 
             // Join the cleanup loop before disposing its CTS so Token access cannot race Dispose.
             try { _cleanupTask.Wait(TimeSpan.FromSeconds(5), _cleanupCts.Token); }
@@ -2136,6 +2096,321 @@ internal partial class TcpConnectionFactory : IDisposable
         }
 
         disposed = true;
+    }
+
+    private void PoolReleased(TcpServerConnection connection)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            if (connection.IsDisposalScheduled)
+            {
+                ScheduleDisposal(connection);
+                return;
+            }
+
+            var cached = connection.PoolBucket;
+            var result = cached != null && !cached.IsRemoved
+                ? PushAndConfirm(cached, connection)
+                : cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved
+                    ? PushAndConfirm(RememberBucket(connection, hot), connection)
+                    : PushCold(connection);
+            if (result == PoolPut.Retry)
+            {
+                continue;
+            }
+
+            if (result == PoolPut.Stored)
+            {
+                connection.Budget?.Pulse(); return;
+            }
+
+            if (result == PoolPut.Drop)
+            {
+                ScheduleDisposal(connection);
+            }
+
+            return;
+        }
+
+        ScheduleDisposal(connection);
+    }
+
+    private PoolPut PushCold(TcpServerConnection connection)
+    {
+        poolLock.EnterReadLock();
+        try
+        {
+            if (_shuttingDown)
+            {
+                return PoolPut.Drop;
+            }
+
+            var bucket = cache.GetOrAdd(connection.CacheKey, static _ => new ConnectionBucket());
+            if (bucket.IsRemoved)
+            {
+                return PoolPut.Retry;
+            }
+
+            RememberBucket(connection, bucket);
+            return PushAndConfirm(bucket, connection);
+        }
+        finally
+        {
+            poolLock.ExitReadLock();
+        }
+    }
+
+    private PoolPut PushAndConfirm(ConnectionBucket bucket, TcpServerConnection connection)
+    {
+        var limit = connection.PoolSizeLimit ?? Server.MaxCachedConnections;
+        bucket.PushBounded(connection, limit, disposalBag);
+        if (!bucket.IsRemoved && !_shuttingDown)
+        {
+            return PoolPut.Stored;
+        }
+
+        if (!TryDetach(bucket, connection))
+        {
+            return PoolPut.Done;
+        }
+
+        return _shuttingDown ? PoolPut.Drop : PoolPut.Retry;
+    }
+
+    private bool TryDetach(ConnectionBucket bucket, TcpServerConnection target)
+    {
+        var held = new List<TcpServerConnection>();
+        var found = false;
+        while (bucket.TryPop(out var item) && item != null)
+        {
+            if (ReferenceEquals(item, target))
+            {
+                found = true;
+                break;
+            }
+
+            held.Add(item);
+        }
+
+        RestoreHeld(bucket, held);
+        return found;
+    }
+
+    private void RestoreHeld(ConnectionBucket bucket, List<TcpServerConnection> held)
+    {
+        foreach (var item in held)
+        {
+            if (bucket.IsRemoved || item.IsDisposalScheduled || _shuttingDown)
+            {
+                if (item.TryEnterLease())
+                {
+                    ScheduleDisposal(item);
+                }
+
+                continue;
+            }
+
+            bucket.Push(item);
+        }
+    }
+
+    private void SweepBucket(string key, ConnectionBucket bucket, long staleBefore)
+    {
+        var keep = new List<TcpServerConnection>();
+        while (bucket.TryPop(out var connection) && connection != null)
+        {
+            if (!Server.EnableConnectionPool || connection.LastAccessTick64 < staleBefore)
+            {
+                // Lease exclusivity: a renter that already owns the socket must not be disposed.
+                if (connection.TryEnterLease())
+                {
+                    ScheduleDisposal(connection);
+                }
+            }
+            else
+            {
+                keep.Add(connection);
+            }
+        }
+
+        foreach (var connection in keep)
+        {
+            if (bucket.IsRemoved || connection.IsDisposalScheduled)
+            {
+                if (connection.TryEnterLease())
+                {
+                    ScheduleDisposal(connection);
+                }
+
+                continue;
+            }
+
+            bucket.Push(connection);
+            if (bucket.IsRemoved || _shuttingDown)
+            {
+                DrainRemoved(bucket);
+            }
+        }
+
+        if (!bucket.IsEmpty)
+        {
+            return;
+        }
+
+        RemoveBucketIfEmpty(key, bucket);
+    }
+
+    private void DrainRemoved(ConnectionBucket bucket)
+    {
+        while (bucket.TryPop(out var item) && item != null)
+        {
+            if (item.TryEnterLease())
+            {
+                ScheduleDisposal(item);
+            }
+        }
+    }
+
+    private void RemoveBucketIfEmpty(string key, ConnectionBucket bucket)
+    {
+        poolLock.EnterWriteLock();
+        try
+        {
+            if (bucket.IsRemoved || !bucket.IsEmpty)
+            {
+                return;
+            }
+
+            bucket.MarkRemoved();
+            DrainRemoved(bucket);
+            cache.TryRemove(new KeyValuePair<string, ConnectionBucket>(key, bucket));
+        }
+        finally
+        {
+            poolLock.ExitWriteLock();
+        }
+    }
+
+    private void DrainAndClearBuckets()
+    {
+        foreach (var bucket in cache.Values)
+        {
+            bucket.MarkRemoved();
+            while (bucket.TryPop(out var connection) && connection != null)
+            {
+                ScheduleDisposal(connection);
+            }
+        }
+
+        cache.Clear();
+    }
+
+    private void ScheduleDisposal(TcpServerConnection connection)
+    {
+        if (connection.TryScheduleDisposal())
+        {
+            disposalBag.Add(connection);
+        }
+    }
+
+    private void DrainDisposalBag()
+    {
+        while (disposalBag.TryTake(out var connection))
+        {
+            connection?.Dispose();
+        }
+    }
+
+    private enum PoolPut
+    {
+        Stored,
+        Retry,
+        Done,
+        Drop,
+    }
+
+    /// <summary>
+    /// Array-backed LIFO of idle sockets for one cache key. <see cref="_removed" /> is set before the
+    /// bucket leaves <see cref="cache" />. A push that observes it afterwards drains the socket back out.
+    /// The stack grows under <see cref="_gate" /> and nulls a slot when it is popped.
+    /// </summary>
+    internal sealed class ConnectionBucket
+    {
+        private readonly Lock _gate = new();
+
+        private TcpServerConnection?[] _slots = new TcpServerConnection?[8];
+
+        private int _count;
+
+        private volatile bool _removed;
+
+        internal bool IsRemoved => _removed;
+
+        internal bool IsEmpty
+        {
+            get
+            {
+                lock (_gate)
+                    return _count == 0;
+            }
+        }
+
+        internal void MarkRemoved() => _removed = true;
+
+        internal void Push(TcpServerConnection connection)
+        {
+            lock (_gate)
+                PushLocked(connection);
+        }
+
+        internal bool TryPop(out TcpServerConnection? connection)
+        {
+            lock (_gate)
+            {
+                if (_count == 0)
+                {
+                    connection = null;
+                    return false;
+                }
+
+                var index = --_count;
+                connection = _slots[index];
+                _slots[index] = null;
+                return connection != null;
+            }
+        }
+
+        internal void PushBounded(TcpServerConnection connection, int limit, ConcurrentBag<TcpServerConnection> disposal)
+        {
+            lock (_gate)
+            {
+                while (_count >= limit)
+                {
+                    if (_count == 0)
+                        break;
+
+                    var index = --_count;
+                    var stale = _slots[index];
+                    _slots[index] = null;
+                    if (stale != null && stale.TryScheduleDisposal())
+                        disposal.Add(stale);
+                }
+
+                PushLocked(connection);
+            }
+        }
+
+        private void PushLocked(TcpServerConnection connection)
+        {
+            if (_count == _slots.Length)
+            {
+                var grown = new TcpServerConnection[_slots.Length * 2];
+                Array.Copy(_slots, grown, _count);
+                _slots = grown;
+            }
+
+            _slots[_count++] = connection;
+        }
     }
 
     /// <summary>TLS SNI and the name checked against the origin certificate. A cluster's serverName replaces the origin host.</summary>

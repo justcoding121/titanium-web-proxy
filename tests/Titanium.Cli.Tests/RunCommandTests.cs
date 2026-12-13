@@ -293,7 +293,22 @@ public class RunCommandTests
                 },
             ],
         };
-        Assert.IsTrue(RunCommand.ConfigNeedsSessionPath(cfg));
+        Assert.IsFalse(RunCommand.ConfigNeedsSessionPath(cfg));
+
+        var blocked = new TwpConfig
+        {
+            Routes =
+            [
+                new RouteConfig
+                {
+                    Id = "r",
+                    ClusterId = "c",
+                    Match = new RouteMatch { Path = "/", PathKind = PathMatchKind.Prefix },
+                    Transforms = [new TransformConfig { Kind = "RequestHeadersAllowed" }],
+                },
+            ],
+        };
+        Assert.IsTrue(RunCommand.ConfigNeedsSessionPath(blocked));
     }
 
     [TestMethod]
@@ -519,12 +534,12 @@ public class RunCommandTests
                 AccessLog = new AccessLogConfig { Path = "/tmp/access.ndjson" },
             },
         };
-        Assert.IsTrue(RunCommand.ConfigNeedsSessionPath(cfg));
+        Assert.IsFalse(RunCommand.ConfigNeedsSessionPath(cfg));
     }
 
     /// <summary>
     /// Pins the CLI hot path: request timing stays off unless LeastTime load balancing asks for it.
-    /// Access-log timing is applied later by TryStartAccessLog, not here.
+    /// An access log uses the flat-path timestamp and does not enable full timing capture.
     /// </summary>
     [TestMethod]
     public void ConfigureProxyFlags_LeavesTimingCaptureOff_UnlessLeastTime()

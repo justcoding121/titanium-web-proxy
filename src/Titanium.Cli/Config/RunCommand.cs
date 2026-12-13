@@ -468,8 +468,8 @@ internal static class RunCommand
                 readiness,
                 metricsExposition,
                 () => AdminHost.BuildVersionInfo(configHash, plusActive));
-            // Subscribe before accept. A request that lands in the gap after Start() is served on the
-            // fast path, which never raises AfterResponse, so the access file stays empty.
+            // Attach the sink before accept. Flat relays and session completion both write it, and
+            // neither path subscribes AfterResponse (that would disable the flat relay).
             accessLog = TryStartAccessLog(proxy, loaded.Config.Server);
             try
             {
@@ -703,22 +703,10 @@ internal static class RunCommand
             return null;
         }
 
-        proxy.EnableHttpInterception = true;
-        proxy.EnableRequestTimingCapture = true;
+        // Flat relays time the exchange with a timestamp. Full request-timing capture stays off
+        // unless LeastTime load balancing asks for it.
         var writer = new JsonAccessLogWriter(cfg.Path, sample);
-        proxy.AfterResponse += (_, e) =>
-        {
-            try
-            {
-                writer.TryWrite(e);
-            }
-            catch
-            {
-                // Access log is best-effort.
-            }
-
-            return Task.CompletedTask;
-        };
+        proxy.LiteAccessLogSink = writer.Sink;
         AsyncConsole.WriteLine($"Access log: {cfg.Path} (sample={sample:0.###})");
         return writer;
     }
@@ -2382,8 +2370,37 @@ internal static class RunCommand
         }
     }
 
+    private static bool TransformsNeedSession(IReadOnlyList<TransformConfig>? transforms)
+    {
+        if (transforms is not { Count: > 0 })
+            return false;
+
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            if (!IsFlatTransform(transforms[i].Kind))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFlatTransform(string? kind) => kind switch
+    {
+        TransformKinds.PathRemovePrefix or TransformKinds.PathPrefix or TransformKinds.PathSet
+            or TransformKinds.PathPattern or TransformKinds.PathRegexReplace
+            or TransformKinds.RequestHeaderSet or TransformKinds.RequestHeaderRemove
+            or TransformKinds.RequestHeaderAppend
+            or TransformKinds.ResponseHeaderSet or TransformKinds.ResponseHeaderRemove
+            or TransformKinds.ResponseHeaderAppend
+            or TransformKinds.QueryValueSet or TransformKinds.QueryValueAppend or TransformKinds.QueryRemove
+            or TransformKinds.HttpMethodChange or TransformKinds.RequestHostUseDestination
+            or TransformKinds.RequestHeaderOriginalHost or TransformKinds.ResponseCors => true,
+        _ => false,
+    };
+
     internal static bool ConfigNeedsSessionPath(TwpConfig config) // NOSONAR S3776 -- Session-path triggers are independent feature gates.
     {
+        // Intentionally ignores server.accessLog: that sink stays on the flat path.
         if (config.StaticFiles is not null && !string.IsNullOrEmpty(config.StaticFiles.Root))
         {
             return true;
@@ -2404,12 +2421,7 @@ internal static class RunCommand
             return true;
         }
 
-        if (config.Server?.AccessLog is { Path: not null and not "" })
-        {
-            return true;
-        }
-
-        if (config.Routes.Any(r => r.Transforms is { Count: > 0 } || r.Limits is not null))
+        if (config.Routes.Any(r => r.Limits is not null || TransformsNeedSession(r.Transforms)))
         {
             return true;
         }

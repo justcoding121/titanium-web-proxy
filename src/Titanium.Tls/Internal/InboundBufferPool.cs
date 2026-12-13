@@ -1,26 +1,29 @@
 using System;
-using System.Collections.Generic;
+using System.Threading;
 
 namespace Titanium.Tls;
 
 /// <summary>
-///     Receive buffers for <see cref="TlsStream"/>. A socket keeps a reference to the last buffer a read
-///     used, so a buffer allocated per connection stays reachable for as long as the socket lives even after
-///     the stream lets go of it. Sharing a few exact-size buffers keeps that reference from costing
-///     one record per idle connection. The buffers hold ciphertext. Application plaintext is wiped before
-///     a buffer is returned.
+///     Receive and encrypt buffers for <see cref="TlsStream"/>. One exact-size slab
+///     (<see cref="BufferLength"/> bytes) is shared by ciphertext reads and record encryption so a
+///     stream does not keep a rounded 32 KiB array for its whole life. The free list is a
+///     thread-local slot plus a fixed array stack, so a return does not allocate a node.
+///     Callers only consume the prefix they read or wrote.
 /// </summary>
 internal static class InboundBufferPool
 {
     internal const int BufferLength = TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext;
 
-    private const int MaxPooled = 64;
+    internal const int MaxPooled = 64;
 
     [ThreadStatic]
     private static byte[]? ThreadBuffer;
 
-    private static readonly Stack<byte[]> Free = new();
-    private static readonly System.Threading.Lock Gate = new();
+    private static readonly byte[]?[] Free = new byte[]?[MaxPooled];
+
+    private static readonly Lock Gate = new();
+
+    private static int count;
 
     internal static byte[] Rent()
     {
@@ -33,9 +36,12 @@ internal static class InboundBufferPool
 
         lock (Gate)
         {
-            if (Free.Count > 0)
+            if (count > 0)
             {
-                return Free.Pop();
+                int index = --count;
+                byte[] rented = Free[index]!;
+                Free[index] = null;
+                return rented;
             }
         }
 
@@ -57,10 +63,12 @@ internal static class InboundBufferPool
 
         lock (Gate)
         {
-            if (Free.Count < MaxPooled)
+            if (count >= MaxPooled)
             {
-                Free.Push(buffer);
+                return;
             }
+
+            Free[count++] = buffer;
         }
     }
 }

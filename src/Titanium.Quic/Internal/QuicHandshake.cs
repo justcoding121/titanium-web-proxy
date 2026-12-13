@@ -79,6 +79,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private readonly QuicPathMtu _mtu = new();
 
+    // One frame scratch per connection. StageReady used to rent and wipe a buffer on every packet.
+    private byte[]? _stageScratch;
+
+    private int _stageScratchBusy;
+
     private ulong? _probeNumber;
 
     private readonly List<(PathInfo Path, byte[] Data)> _challenges = [];
@@ -188,6 +193,9 @@ internal sealed partial class QuicConnectionCore : IDisposable
     // Application-space acknowledgements are held back: the first packets wait for the threshold above, for
     // the next 1-RTT packet this endpoint sends, or for the delay below, whichever comes first.
     private int _applicationUnacked;
+
+    // Set when MAX_DATA / MAX_STREAM_DATA was just queued. The listener flush must not wait out max_ack_delay.
+    private bool _flowCreditPending;
 
     // In-order ack-eliciting 1-RTT packets since the last gap. A new connection starts at the restore count, so it starts at the full threshold.
     private int _applicationInOrderRun = AckRunToRestore;
@@ -364,6 +372,35 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         // StageReady packs every stream that is ready into each packet, so bytes another stream queued before this call share the
         // packet this call stages instead of sealing one of their own.
+        StageReady();
+        return queued;
+    }
+
+    /// <summary>
+    /// Same as <see cref="SendStream(ulong, ReadOnlySpan{byte}, bool)"/> for a buffer copied outside the connection gate.
+    /// Takes ownership of <paramref name="rented"/> on every path.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int SendStreamOwned(ulong streamId, byte[] rented, int length, bool completeWrites = false)
+    {
+        if (!HandshakeComplete || IsClosed || !_hasPath || _applicationSend is null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            return 0;
+        }
+
+        if (length <= 0)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            if (completeWrites)
+            {
+                FinishStream(streamId);
+            }
+
+            return 0;
+        }
+
+        int queued = _flow.QueueOwned(streamId, rented, length, out _, finish: completeWrites);
         StageReady();
         return queued;
     }
@@ -603,9 +640,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         _flow.Grant(streamId, streamLimit, connectionLimit);
 
-        // Both updates are queued, not sealed, so they ride the next data packet the drain fills. Only the connection window is
-        // sent as MAX_DATA: the same call raises the stream window as MAX_STREAM_DATA, and the connection window by itself is
-        // enough when the stream is retiring.
+        // Both windows are encoded, then sealed below so the credit is not held for max_ack_delay.
+        // Only the connection window is sent as MAX_DATA: the same call raises the stream window as MAX_STREAM_DATA.
         Span<byte> frame = stackalloc byte[32];
         var maxData = new QuicFrame { Kind = QuicFrameKind.MaxData, Limit = connectionLimit };
         int count = QuicFrameWriter.Write(in maxData, default, frame);
@@ -624,6 +660,53 @@ internal sealed partial class QuicConnectionCore : IDisposable
         // Stream-count credit uses the same queue as the byte windows. A retirement raises the
         // cumulative limit; this queues that MAX_STREAMS behind the windows already queued.
         EmitPendingMaxStreams();
+        // Seal the credit into a packet now. Leaving it queued behind a deferred acknowledgement
+        // holds the peer for max_ack_delay while 64 streams wait on MAX_DATA.
+        FlushControlFrames();
+        _flowCreditPending = true;
+    }
+
+    /// <summary>True once, after flow-control credit was sealed, so the caller flushes it immediately.</summary>
+    internal bool TakeFlowCreditPending()
+    {
+        if (!_flowCreditPending)
+        {
+            return false;
+        }
+
+        _flowCreditPending = false;
+        return true;
+    }
+
+    private bool TryAppendPendingMaxStreams(ref StageCursor cursor)
+    {
+        Span<byte> frame = stackalloc byte[16];
+        while (_flow.TryPeekMaxStreams(out bool unidirectional, out ulong limit))
+        {
+            var maxStreams = new QuicFrame
+            {
+                Kind = QuicFrameKind.MaxStreams,
+                Unidirectional = unidirectional,
+                Limit = limit,
+            };
+            int count = QuicFrameWriter.Write(in maxStreams, default, frame);
+            int room = cursor.FrameRoom - cursor.PacketAt;
+            if (count <= 0 || count > room)
+            {
+                return false;
+            }
+
+            frame[..count].CopyTo(cursor.Frame.AsSpan(cursor.PacketAt));
+            cursor.PacketAt += count;
+            if (cursor.PacketAt > cursor.Dirty)
+            {
+                cursor.Dirty = cursor.PacketAt;
+            }
+
+            CommitMaxStreams(unidirectional, limit);
+        }
+
+        return true;
     }
 
     private void EmitPendingMaxStreams()
@@ -722,6 +805,13 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             ArrayPool<byte>.Shared.Return(_flight);
             _flight = null;
+        }
+
+        if (_stageScratch is not null)
+        {
+            CryptographicOperations.ZeroMemory(_stageScratch);
+            ArrayPool<byte>.Shared.Return(_stageScratch);
+            _stageScratch = null;
         }
         for (int i = 0; i < _heldApplication.Count; i++)
         {
@@ -1859,6 +1949,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
     }
 
+    [SkipLocalsInit]
     private bool TryRideApplicationAck(
         QuicPacketKind kind,
         QuicPacketProtector protector,
@@ -1939,6 +2030,15 @@ internal sealed partial class QuicConnectionCore : IDisposable
         ref SealBuffer buffer)
     {
         ulong number = NextPacketNumber(kind);
+        if (!extras.CountCongestion && ExemptOutrunsStagedData(number))
+        {
+            // Assigning this number and sending the exempt packet before the older staged
+            // data would push the peer's replay window past those packets. Leave the number
+            // unconsumed so a later drain can seal the acknowledgement once the data has moved.
+            RewindShared(buffer);
+            return 0;
+        }
+
         if (!TryPrepareOneRttSend(kind, ref protector, buffer, out bool keyPhase))
         {
             return 0;
@@ -1970,6 +2070,8 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
 
         AdvancePacketNumber(kind, number);
+        if (kind == QuicPacketKind.OneRtt)
+            _stageSeals++;
         return written;
     }
 
@@ -2948,7 +3050,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return false;
         }
 
-        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        byte[] frame = RentStageScratch(frameRoom, out bool sharedScratch);
         int dirty = 0;
         try
         {
@@ -3006,14 +3108,21 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(frame.AsSpan(0, dirty));
-            ArrayPool<byte>.Shared.Return(frame);
+            ReturnStageScratch(frame, sharedScratch, dirty);
         }
     }
 
+    // How many 1-RTT packets one StageReady seals before it hands the lock back. The rest of the
+    // stream bytes stay in the send buffer for the next pass, so ACK processing can run between batches.
+    private const int MaxSealsPerStage = 16;
+
+    private int _stageSeals;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void StageReady()
     {
+        _stageSeals = 0;
         if (_applicationSend is null || IsClosed)
         {
             return;
@@ -3051,7 +3160,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
             ackLength = 0;
         }
 
-        byte[] frame = ArrayPool<byte>.Shared.Rent(frameRoom);
+        byte[] frame = RentStageScratch(frameRoom, out bool sharedScratch);
         StageCursor cursor = new(frame, frameRoom, pendingAck, ackLength, held);
         try
         {
@@ -3065,9 +3174,45 @@ internal sealed partial class QuicConnectionCore : IDisposable
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(frame.AsSpan(0, cursor.Dirty));
-            ArrayPool<byte>.Shared.Return(frame);
+            ReturnStageScratch(frame, sharedScratch, cursor.Dirty);
         }
+    }
+
+    private byte[] RentStageScratch(int frameRoom, out bool shared)
+    {
+        if (Interlocked.CompareExchange(ref _stageScratchBusy, 1, 0) == 0)
+        {
+            byte[] buf = _stageScratch ?? ArrayPool<byte>.Shared.Rent(Math.Max(frameRoom, 2048));
+            if (buf.Length < frameRoom)
+            {
+                CryptographicOperations.ZeroMemory(buf);
+                ArrayPool<byte>.Shared.Return(buf);
+                buf = ArrayPool<byte>.Shared.Rent(frameRoom);
+            }
+
+            _stageScratch = buf;
+            shared = true;
+            return buf;
+        }
+
+        shared = false;
+        return ArrayPool<byte>.Shared.Rent(frameRoom);
+    }
+
+    private void ReturnStageScratch(byte[] frame, bool shared, int dirty)
+    {
+        if (shared)
+        {
+            Volatile.Write(ref _stageScratchBusy, 0);
+            return;
+        }
+
+        if (dirty > 0)
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, Math.Min(dirty, frame.Length)));
+        }
+
+        ArrayPool<byte>.Shared.Return(frame);
     }
 
     private ref struct StageCursor
@@ -3118,6 +3263,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private bool PackChunk(IReadOnlyList<Outgoing> ready, int index, Outgoing outgoing, ref long at, long end, ref StageCursor cursor)
     {
+        if (cursor.PacketAt == 0 && _stageSeals >= MaxSealsPerStage)
+        {
+            ReturnUnsent(ready, index, at);
+            return false;
+        }
+
         if (cursor.PacketAt == 0 && !BeginFreshPacket(ready, index, at, ref cursor))
         {
             return false;
@@ -3147,9 +3298,12 @@ internal sealed partial class QuicConnectionCore : IDisposable
         {
             _flow.ClearFinish(outgoing.StreamId);
             _flow.NoteLocalSendClosed(outgoing.StreamId);
-            // Queued, not sealed: the byte-window updates and the stream-count update ride the packets this call
-            // is still filling, or the one it stages for them at the end.
-            EmitPendingMaxStreams();
+            // A MAX_STREAMS that this close released rides the packet already holding STREAM(FIN) when it fits.
+            // Otherwise it stays queued for the next packet instead of forcing a second datagram every time.
+            if (!TryAppendPendingMaxStreams(ref cursor))
+            {
+                EmitPendingMaxStreams();
+            }
         }
 
         at += chunk;
@@ -3533,6 +3687,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
     /// inside the receive path: two peers that both hold data behind a closed window open each other's window only through
     /// acknowledgements.
     /// </summary>
+    [SkipLocalsInit]
     private void StageApplicationAckOnly()
     {
         if (_applicationSend is null)
@@ -3542,15 +3697,26 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         Span<byte> frame = stackalloc byte[16 + (QuicFrameReader.MaxAckRanges * 16)];
         int written = WriteApplicationAck(frame);
-        if (written > 0 && SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, new SealExtras(countCongestion: false)) > 0)
+        if (written <= 0)
+        {
+            return;
+        }
+
+        if (SealAndStage(QuicPacketKind.OneRtt, _applicationSend, frame[..written], 0, new SealExtras(countCongestion: false)) > 0)
         {
             AcknowledgementSent(QuicPacketKind.OneRtt);
+            return;
         }
+
+        // The seal was refused so the acknowledgement stays due. A drain retries it after
+        // older staged data has been sent and the packet number is inside the replay window.
+        _applicationAckQueued = true;
     }
 
     private bool _applicationAckQueued;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private void StageAck(QuicPacketKind kind)
     {
         QuicPacketProtector? protector = Protector(kind, send: true);

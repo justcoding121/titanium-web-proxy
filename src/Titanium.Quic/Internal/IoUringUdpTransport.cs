@@ -58,6 +58,8 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
 
     public int ReceiveBufferBytes => _socket.ReceiveBufferSize;
 
+    public int SendBufferBytes => _socket.SendBufferSize;
+
     public bool DatagramPending => _port.HasBuffered;
 
     public bool HasBufferedDatagrams => _port.HasBuffered;
@@ -97,10 +99,11 @@ internal sealed class IoUringUdpTransport : IUdpPacketTransport, IBatchReceiveUd
                 try
                 {
                     socket.ReceiveBufferSize = receiveBufferBytes;
+                    socket.SendBufferSize = receiveBufferBytes;
                 }
                 catch (SocketException)
                 {
-                    // The requested receive buffer is optional. The socket default remains.
+                    // The requested buffer is optional. The socket default remains.
                 }
             }
 

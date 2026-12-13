@@ -66,6 +66,18 @@ namespace Titanium.Web.Proxy.Http2
         int hbStreamId, SessionEventArgs sessionArgs,
         RequestResponseBase headerRr, byte[] compressed, bool endStreamFlag, bool isPromise)
         {
+            var responseCompressedRelay = !isClient
+                && connectionState.Streams.TryGetValue(hbStreamId, out var verbatimTrailerState)
+                && verbatimTrailerState.ResponseDataCompressedRelay;
+            // Unchanged grpc-status / grpc-message: keep the HPACK table in sync with a no-op
+            // listener and forward the original block. A handler that already edited trailers
+            // falls through to decode + re-encode.
+            // HasTrailingHeaders avoids allocating the trailer collection on ordinary header blocks.
+            var trailingMutationCount = headerRr.HasTrailingHeaders ? headerRr.TrailingHeaders.MutationCount : 0;
+            var verbatimCompressedTrailers = Http2TrailerRelay.ShouldRelayVerbatim(
+                isClient, endStreamFlag, forceStaticHpackTable, trailingMutationCount,
+                responseCompressedRelay);
+
             headerDecodeScratch.ResetForDecodeScratch();
             var collected = headerDecodeScratch;
             headerDecodeListener.ResetForDecode(collected);
@@ -106,7 +118,10 @@ namespace Titanium.Web.Proxy.Http2
                     hpack.Decoder.SetMaxHeaderTableSize(hpack.HeaderTableSize);
                 }
 
-                hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), headerListener);
+                if (verbatimCompressedTrailers)
+                    hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), NoOpHeaderListener.Instance);
+                else
+                    hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), headerListener);
                 var truncated = hpack.Decoder.EndHeaderBlock();
                 if (truncated)
                 {
@@ -144,6 +159,19 @@ namespace Titanium.Web.Proxy.Http2
                 await LockedWriteAsync(ownLegWriteLock, cancellationToken, () => SendGoAwayAsync(new Http2FrameHeader(), new byte[9],
                     connectionState.LastClientStreamId, Http2ErrorCode.CompressionError, input));
                 throw;
+            }
+
+            if (verbatimCompressedTrailers)
+            {
+                var relayTask = RelayCompressedHeaderBlockAsync(
+                    connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
+                    compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
+                    maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
+                    hbStreamId, compressed, endStreamFlag);
+                if (!relayTask.IsCompletedSuccessfully)
+                    await relayTask;
+                headerRr.Http2HeadersQueued = true;
+                return false;
             }
 
             if (headerListener.HasMalformedHeader)
@@ -510,7 +538,7 @@ namespace Titanium.Web.Proxy.Http2
                 // here serializes unrelated streams on the same connection. Dispatch it independently;
                 // DATA/body completion awaits this task before SendBody, preserving HEADERS-before-DATA
                 // ordering for the stream without delaying subsequent HEADERS decode.
-                var dispatchFrameHeader = new Http2FrameHeader { StreamId = hbStreamId };
+                Http2FrameHeader? dispatchFrameHeader = null;
                 byte[]? dispatchFrameHeaderBuffer = null;
                 var previousDispatch = hpack.RequestDispatchChain;
                 // Static-HPACK MITM unchanged-lite: handlers are usually sync CompletedTask and the
@@ -815,7 +843,7 @@ namespace Titanium.Web.Proxy.Http2
                                 // Encode HPACK under the ordered dispatch chain and queue copied wire
                                 // bytes without awaiting origin socket I/O.
                                 QueueSendHeaderTowardServer(connectionState, outputWriteLock,
-                                    remoteSettings, dispatchFrameHeader,
+                                    remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                     dispatchFrameHeaderBuffer ??= new byte[9], request,
                                     endStreamFlag, output, isPromise);
                             }
@@ -936,7 +964,7 @@ namespace Titanium.Web.Proxy.Http2
                                     if (connectionState.Streams.TryGetValue(hbStreamId, out var clearCapture))
                                         clearCapture.CapturedCompressedHeaders = null;
                                     QueueSendHeaderTowardServer(connectionState, outputWriteLock,
-                                        remoteSettings, dispatchFrameHeader,
+                                        remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                         dispatchFrameHeaderBuffer ??= new byte[9], request,
                                         endStreamFlag, output, isPromise);
                                 }
@@ -1056,7 +1084,7 @@ namespace Titanium.Web.Proxy.Http2
                     // (mirrors request DispatchRequestAfterHeadersAsync). Awaiting on the loop serialized
                     // every stream's BeforeResponse under c=64 and was a large Lite÷Reverse tax.
                     // Dynamic HPACK / bridges keep the inline await so encode stays ordered with decode.
-                    var dispatchFrameHeader = new Http2FrameHeader { StreamId = hbStreamId };
+                    Http2FrameHeader? dispatchFrameHeader = null;
                     byte[]? dispatchFrameHeaderBuffer = null;
 
                     // Prefer Task.CompletedTask when BeforeResponse + compressed relay finish inline
@@ -1132,7 +1160,7 @@ namespace Titanium.Web.Proxy.Http2
                             if (connectionState.Streams.TryGetValue(hbStreamId, out var clearResp))
                                 clearResp.CapturedCompressedHeaders = null;
                             QueueSendHeader(connectionState, towardServer: false, outputWriteLock,
-                                remoteSettings, dispatchFrameHeader,
+                                remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                 dispatchFrameHeaderBuffer ??= new byte[9], finalResponse,
                                 endStreamFlag, output, isPromise);
                             FinishMitmStaticResponseLocked(finalResponse);
@@ -1299,7 +1327,7 @@ namespace Titanium.Web.Proxy.Http2
                                 if (connectionState.Streams.TryGetValue(hbStreamId, out var clearResp))
                                     clearResp.CapturedCompressedHeaders = null;
                                 QueueSendHeader(connectionState, towardServer: false, outputWriteLock,
-                                    remoteSettings, dispatchFrameHeader,
+                                    remoteSettings, dispatchFrameHeader ??= new Http2FrameHeader { StreamId = hbStreamId },
                                     dispatchFrameHeaderBuffer ??= new byte[9], finalResponse,
                                     endStreamFlag, output, isPromise);
                             }
@@ -1558,17 +1586,44 @@ namespace Titanium.Web.Proxy.Http2
                     }
                 }
 
+                // Baseline is the handler's edits. Zero means the trailers still match the wire block.
+                var trailersWereUntouched = headerRr.TrailingHeaders.MutationCount == 0;
                 foreach (var header in collected)
                 {
                     headerRr.TrailingHeaders.AddHeader(header);
                 }
 
+                var headersForwarded = headerRr.Http2HeadersQueued;
+                if (!headersForwarded
+                    && connectionState.Streams.TryGetValue(hbStreamId, out var relayedResponse)
+                    && relayedResponse.ResponseDataCompressedRelay)
+                {
+                    // Compressed response HEADERS never passed through QueueSendHeader.
+                    headersForwarded = true;
+                    headerRr.Http2HeadersQueued = true;
+                }
+
                 // Same contract as request trailers: only enqueue when HEADERS are already on the FIFO.
                 // GetResponseBody defers HEADERS to SendBody; enqueueing trailers here would put them first.
-                if (headerRr.Http2HeadersQueued)
+                // Unchanged blocks (including after a compressed response) are forwarded as the original
+                // bytes. A handler edit, or any case that cannot keep the static block, re-encodes.
+                if (headersForwarded && trailersWereUntouched && forceStaticHpackTable && endStreamFlag)
+                {
+                    var relayTask = RelayCompressedHeaderBlockAsync(
+                        connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
+                        compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
+                        maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
+                        hbStreamId, compressed, endStreamFlag);
+                    if (!relayTask.IsCompletedSuccessfully)
+                        await relayTask;
+                    headerRr.Http2HeadersQueued = true;
+                }
+                else if (headersForwarded)
                 {
                     if (headerRr.Http2BeforeHandlerTask is { IsCompleted: false } ownDispatch)
                         await ownDispatch;
+                    if (!headerRr.Http2HeadersQueued)
+                        headerRr.Http2HeadersQueued = true;
                     QueueSendTrailer(connectionState, towardServer: false, outputWriteLock, remoteSettings,
                         frameHeader, frameHeaderBuffer, hbStreamId, headerRr.TrailingHeaders, endStreamFlag, output);
                 }
@@ -1607,6 +1662,43 @@ namespace Titanium.Web.Proxy.Http2
             if (methodSpan.SequenceEqual("DELETE"u8)) return "DELETE";
             if (methodSpan.SequenceEqual("OPTIONS"u8)) return "OPTIONS";
             return method.GetString();
+        }
+
+        private static bool TryStartSessionlessH2H1(
+            Http2ConnectionState connectionState,
+            Stream input,
+            Stream output,
+            bool isClient,
+            CancellationToken cancellationToken,
+            CopyDirectionHpack hpack,
+            Http2Settings remoteSettings,
+            int maxDecodedHeaderListBytes,
+            Microsoft.Extensions.Logging.ILogger logger,
+            ConcurrentDictionary<int, byte> syntheticStreams,
+            Func<SessionEventArgs> sessionFactory,
+            Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequest,
+            bool enableRfc8441,
+            int streamId,
+            ReadOnlySpan<byte> block,
+            bool endStream,
+            Http2StreamState? existing,
+            out Task task)
+        {
+            if (hpack.Decoder == null)
+            {
+                hpack.HeaderTableSize = remoteSettings.HeaderTableSize;
+                hpack.Decoder = new Decoder(maxDecodedHeaderListBytes, hpack.HeaderTableSize);
+            }
+            else if (hpack.HeaderTableSize != remoteSettings.HeaderTableSize)
+            {
+                hpack.HeaderTableSize = remoteSettings.HeaderTableSize;
+                hpack.Decoder.SetMaxHeaderTableSize(hpack.HeaderTableSize);
+            }
+
+            return H2H1SessionlessFastPath.TryStart(
+                connectionState, input, output, isClient, cancellationToken, hpack.Decoder, logger,
+                syntheticStreams, sessionFactory, onBeforeRequest, enableRfc8441, streamId, block, endStream,
+                existing, out task);
         }
     }
 }

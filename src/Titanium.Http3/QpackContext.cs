@@ -78,6 +78,9 @@ internal sealed class QpackContext : IAsyncDisposable
     /// <summary>SETTINGS_QPACK_BLOCKED_STREAMS from the peer. Zero until a SETTINGS frame arrives.</summary>
     internal uint BlockedStreamsFromPeer { get; set; }
 
+    /// <summary>Per-connection <c>:authority</c> literal cache. Null when the connection does not share one.</summary>
+    internal Http3AuthorityCache? AuthorityCache { get; set; }
+
     /// <summary>True after a Set Dynamic Table Capacity instruction has been written.</summary>
     internal bool OutboundCapacitySent { get; set; }
 

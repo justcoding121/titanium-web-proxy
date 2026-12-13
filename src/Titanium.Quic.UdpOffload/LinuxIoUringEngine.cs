@@ -56,7 +56,7 @@ internal static class LinuxIoUringEngine
 
     internal static Shard? StartPrivate(int buffers, int bufferBytes)
     {
-        if (!LinuxIoUringProbe.IsEnvRequested() || !LinuxIoUringProbe.TryProbeTcp())
+        if (LinuxIoUringProbe.IsEnvDisabled() || !LinuxIoUringProbe.TryProbeTcp())
         {
             return null;
         }
@@ -85,7 +85,7 @@ internal static class LinuxIoUringEngine
                 return _startOk;
             }
 
-            shards = ResolveCount(shards, 1, 16, "TITANIUM_IO_URING_SHARDS", 4);
+            shards = ResolveCount(shards, 1, 16, "TITANIUM_IO_URING_SHARDS", DefaultShardCount(Environment.ProcessorCount));
             buffers = ResolveCount(buffers, 8, 4096, "TITANIUM_IO_URING_BUFFERS", 256);
 
             var created = new Shard[shards];
@@ -118,6 +118,13 @@ internal static class LinuxIoUringEngine
             return _startOk;
         }
     }
+
+    /// <summary>
+    ///     Default shard count. Ceiling of (2*n+2)/3, clamped to 2..8:
+    ///     4 processors → 4, 8 → 6, 12 or more → 8.
+    /// </summary>
+    internal static int DefaultShardCount(int processorCount) =>
+        Math.Clamp((processorCount * 2 + 4) / 3, 2, 8);
 
     private static int ResolveCount(int configured, int minimum, int maximum, string variable, int fallback)
     {
@@ -191,6 +198,9 @@ internal static class LinuxIoUringEngine
 
         private const int SendSlots = 128;
 
+        /// <summary><c>user_data</c> keeps 24 bits of generation. Values outside 1..that range alias on the wire.</summary>
+        private const int PackedGenerationMax = 0xFFFFFF;
+
         private readonly int _index;
 
         private readonly int _buffers;
@@ -200,6 +210,8 @@ internal static class LinuxIoUringEngine
         private readonly bool _private;
 
         private readonly Registration?[] _slots = new Registration?[4096];
+
+        private readonly int[] _generations = new int[4096];
 
         private readonly int[] _free = new int[4096];
 
@@ -239,7 +251,13 @@ internal static class LinuxIoUringEngine
 
         private int _stop;
 
+        private int _closed;
+
         private int _needRearm;
+
+        private int _recycledForTests;
+
+        private int _lastRecycledForTests = -1;
 
         internal Shard(int index, int buffers, int bufferBytes, bool privateRing)
         {
@@ -250,6 +268,7 @@ internal static class LinuxIoUringEngine
             for (int i = 0; i < _free.Length; i++)
             {
                 _free[i] = i;
+                _generations[i] = 1;
             }
 
             _freeCount = _free.Length;
@@ -279,7 +298,9 @@ internal static class LinuxIoUringEngine
                 }
 
                 int slot = _free[--_freeCount];
-                registration = new Registration(this, slot, descriptor, handle, BufferCount);
+                int generation = UsableGeneration(_generations[slot]);
+                _generations[slot] = generation;
+                registration = new Registration(this, slot, generation, descriptor, handle, BufferCount);
                 _slots[slot] = registration;
                 return true;
             }
@@ -411,24 +432,91 @@ internal static class LinuxIoUringEngine
         {
             lock (_table)
             {
-                if ((uint)registration.Slot < (uint)_slots.Length && ReferenceEquals(_slots[registration.Slot], registration))
+                int slot = registration.Slot;
+                if ((uint)slot < (uint)_slots.Length && ReferenceEquals(_slots[slot], registration))
                 {
-                    _slots[registration.Slot] = null;
-                    _free[_freeCount++] = registration.Slot;
+                    _slots[slot] = null;
+                    _generations[slot] = NextGeneration(_generations[slot]);
+                    _free[_freeCount++] = slot;
                 }
             }
         }
 
+        internal bool IsStopped => Volatile.Read(ref _stop) != 0;
+
+        internal bool IsReactorThread => _thread == Thread.CurrentThread;
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+            {
+                return;
+            }
+
             Volatile.Write(ref _stop, 1);
             WakeForStop();
+            NotifyWaiters();
             if (_thread is not null && _thread != Thread.CurrentThread)
             {
                 _thread.Join();
             }
 
+            FinalizeDisposing();
             _loopReady.Dispose();
+        }
+
+        private void FinalizeDisposing()
+        {
+            var pending = new Registration[_slots.Length];
+            int count = 0;
+            lock (_table)
+            {
+                for (int i = 0; i < _slots.Length; i++)
+                {
+                    Registration? registration = _slots[i];
+                    if (registration != null)
+                    {
+                        pending[count++] = registration;
+                    }
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                pending[i].FinishIfDisposing();
+            }
+        }
+
+        private void NotifyWaiters()
+        {
+            lock (_table)
+            {
+                for (int i = 0; i < _slots.Length; i++)
+                {
+                    _slots[i]?.NotifyShardStopped();
+                }
+            }
+        }
+
+        private static int UsableGeneration(int generation)
+        {
+            if (generation <= 0 || generation > PackedGenerationMax)
+            {
+                return 1;
+            }
+
+            return generation;
+        }
+
+        private static int NextGeneration(int generation)
+        {
+            int next = unchecked(generation + 1);
+            if (next <= 0 || next > PackedGenerationMax)
+            {
+                return 1;
+            }
+
+            return next;
         }
 
         private void Run()
@@ -520,8 +608,8 @@ internal static class LinuxIoUringEngine
             }
 
             int entered = _ring.Submit(1, true);
-            // -ETIME means the one-second wait expired. The multishot level poll is still in the kernel;
-            // clearing the flag here submits a fresh wake poll every second until the queue overflows.
+            // -ETIME means the idle wait expired. The multishot level poll is still in the kernel;
+            // clearing the flag here submits a fresh wake poll on every idle wait until the queue overflows.
             if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
             {
                 _ring.DisarmWake();
@@ -567,29 +655,41 @@ internal static class LinuxIoUringEngine
             while (guard++ < 256 && _arms.TryDequeue(out Registration? registration))
             {
                 any = true;
-                if (!registration.BeginArm())
+                if (!PostArm(ring, registration))
                 {
-                    continue;
-                }
-
-                byte* sqe = ring.Prepare();
-                if (sqe == null)
-                {
-                    registration.EndArm();
-                    _arms.Enqueue(registration);
                     break;
                 }
-
-                LinuxIoUringNative.PrepareRecv(
-                    sqe,
-                    registration.Descriptor,
-                    ring.BufferLength,
-                    ring.Group,
-                    LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, registration.Generation, registration.Slot),
-                    true);
             }
 
             return any;
+        }
+
+        private bool PostArm(IoUringRing ring, Registration registration)
+        {
+            if (!registration.TryCommitArm(out ulong userData))
+            {
+                return true;
+            }
+
+            byte* sqe = ring.Prepare();
+            if (sqe == null)
+            {
+                if (registration.RollbackArm())
+                {
+                    _arms.Enqueue(registration);
+                }
+
+                return false;
+            }
+
+            LinuxIoUringNative.PrepareRecv(
+                sqe,
+                registration.Descriptor,
+                ring.BufferLength,
+                ring.Group,
+                userData,
+                true);
+            return true;
         }
 
         private bool DrainSends(IoUringRing ring)
@@ -599,28 +699,48 @@ internal static class LinuxIoUringEngine
             while (guard++ < 256 && (_sends.TryDequeue(out Ticket? ticket) || _again.TryDequeue(out ticket)))
             {
                 any = true;
-                if (!ticket.TrySubmit())
+                if (!PostSend(ring, ticket))
                 {
-                    continue;
-                }
-
-                byte* sqe = ring.Prepare();
-                if (sqe == null)
-                {
-                    ticket.Unsubmit();
-                    _again.Enqueue(ticket);
                     break;
                 }
-
-                LinuxIoUringNative.PrepareSend(
-                    sqe,
-                    ticket.Descriptor,
-                    ticket.Data + ticket.Offset,
-                    ticket.Length - ticket.Offset,
-                    LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, ticket.Generation, ticket.Id));
             }
 
             return any;
+        }
+
+        private bool PostSend(IoUringRing ring, Ticket ticket)
+        {
+            if (!ticket.TrySubmit())
+            {
+                return true;
+            }
+
+            ulong userData = LinuxIoUringNative.Pack(LinuxIoUringNative.KindSend, ticket.Generation, ticket.Id);
+            if (!ticket.TryCommitSend(userData))
+            {
+                ticket.FailUntracked();
+                return true;
+            }
+
+            byte* sqe = ring.Prepare();
+            if (sqe == null)
+            {
+                ticket.Unsubmit();
+                if (ticket.RollbackSend())
+                {
+                    _again.Enqueue(ticket);
+                }
+
+                return false;
+            }
+
+            LinuxIoUringNative.PrepareSend(
+                sqe,
+                ticket.Descriptor,
+                ticket.Data + ticket.Offset,
+                ticket.Length - ticket.Offset,
+                userData);
+            return true;
         }
 
         private bool DrainCancels(IoUringRing ring)
@@ -637,7 +757,11 @@ internal static class LinuxIoUringEngine
                     break;
                 }
 
-                LinuxIoUringNative.PrepareCancel(sqe, target, LinuxIoUringNative.Pack(LinuxIoUringNative.KindCancel, 0, 0));
+                LinuxIoUringNative.Unpack(target, out int targetKind, out int generation, out int id);
+                int cancelKind = targetKind == LinuxIoUringNative.KindSend
+                    ? LinuxIoUringNative.KindCancelSend
+                    : LinuxIoUringNative.KindCancelRecv;
+                LinuxIoUringNative.PrepareCancel(sqe, target, LinuxIoUringNative.Pack(cancelKind, generation, id));
             }
 
             return any;
@@ -650,7 +774,7 @@ internal static class LinuxIoUringEngine
             while (ring.TryRead(out ulong userData, out int result, out uint flags))
             {
                 any = true;
-                LinuxIoUringNative.Unpack(userData, out int kind, out int generation, out int id);
+                LinuxIoUringNative.Unpack(userData, out int kind, out _, out _);
                 if (kind == LinuxIoUringNative.KindEvent)
                 {
                     ring.NoteEvent((flags & LinuxIoUringNative.CqeMore) != 0, result);
@@ -664,24 +788,85 @@ internal static class LinuxIoUringEngine
                     continue;
                 }
 
-                if (kind == LinuxIoUringNative.KindSend)
+                if (kind == LinuxIoUringNative.KindSend || kind == LinuxIoUringNative.KindRecv
+                    || kind == LinuxIoUringNative.KindCancelRecv || kind == LinuxIoUringNative.KindCancelSend)
                 {
-                    OnSend(id, generation, result);
-                    continue;
+                    Dispatch(userData, result, flags);
                 }
-
-                if (kind != LinuxIoUringNative.KindRecv)
-                {
-                    continue;
-                }
-
-                AcceptRecv(ring, id, generation, result, flags);
             }
 
             return any;
         }
 
-        private void AcceptRecv(IoUringRing ring, int id, int generation, int result, uint flags)
+        internal void DeliverForTests(ulong userData, int result, uint flags) => Dispatch(userData, result, flags);
+
+        private void Dispatch(ulong userData, int result, uint flags)
+        {
+            LinuxIoUringNative.Unpack(userData, out int kind, out int generation, out int id);
+            if (kind == LinuxIoUringNative.KindSend)
+            {
+                OnSend(id, generation, result, flags);
+                return;
+            }
+
+            if (kind == LinuxIoUringNative.KindRecv)
+            {
+                AcceptRecv(id, generation, result, flags);
+                return;
+            }
+
+            if (kind == LinuxIoUringNative.KindCancelRecv)
+            {
+                ReleaseRecvCancel(id, generation, result);
+                return;
+            }
+
+            if (kind == LinuxIoUringNative.KindCancelSend)
+            {
+                ReleaseSendCancel(id, generation, result);
+            }
+        }
+
+        /// <summary>
+        /// <c>IORING_ASYNC_CANCEL_ALL</c> completes with the match count (Linux 6.6 <c>__io_async_cancel</c>).
+        /// Zero means the target is not in the kernel, so no <c>-ECANCELED</c> completion will follow and the
+        /// descriptor is not in a kernel request. <c>-ENOENT</c> is that same fact on the single-cancel path.
+        /// A result of zero on the single-cancel path means the op was cancelled and its <c>-ECANCELED</c>
+        /// completion is already queued; releasing here is idempotent with that completion.
+        /// A positive count leaves the hold for those <c>-ECANCELED</c> completions. <c>-EALREADY</c> means the request is still running.
+        /// </summary>
+        private static bool CancelDropsHold(int result)
+        {
+            return result == 0 || result == -LinuxIoUringNative.Enoent || result == -LinuxIoUringNative.Ecanceled;
+        }
+
+        private void ReleaseRecvCancel(int id, int generation, int result)
+        {
+            if (!CancelDropsHold(result) || (uint)id >= (uint)_slots.Length)
+            {
+                return;
+            }
+
+            Registration? registration = _slots[id];
+            if (registration == null || registration.Generation != generation)
+            {
+                return;
+            }
+
+            registration.ReleaseCancelledRecv();
+        }
+
+        private void ReleaseSendCancel(int id, int generation, int result)
+        {
+            if (!CancelDropsHold(result) || !_live.TryGetValue(id, out Ticket? ticket) || ticket.Generation != generation)
+            {
+                return;
+            }
+
+            ticket.Complete(result == 0 ? -LinuxIoUringNative.Ecanceled : result);
+        }
+
+        private void AcceptRecv(int id, int generation, int result, uint flags)
         {
             Registration? registration = null;
             if ((uint)id < (uint)_slots.Length)
@@ -689,37 +874,48 @@ internal static class LinuxIoUringEngine
                 registration = _slots[id];
             }
 
-            bool buffered = (flags & LinuxIoUringNative.CqeBuffer) != 0 && result > 0;
-            ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
             if (registration == null || registration.Generation != generation)
             {
-                if (buffered)
-                {
-                    ring.Recycle(bid);
-                }
-
+                RecycleIfProvided(flags);
                 return;
             }
 
+            bool buffered = (flags & LinuxIoUringNative.CqeBuffer) != 0 && result > 0;
+            ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
             registration.OnRecv(result, flags, buffered ? bid : (ushort)0, buffered);
         }
 
-        private void OnSend(int id, int generation, int result)
+        private void OnSend(int id, int generation, int result, uint flags)
         {
             if (!_live.TryGetValue(id, out Ticket? ticket) || ticket.Generation != generation)
             {
+                RecycleIfProvided(flags);
                 return;
             }
 
             if (result > 0 && result < ticket.Length - ticket.Offset && !ticket.Abandoned)
             {
                 ticket.Advance(result);
+                ticket.LeaveKernel();
                 ticket.Unsubmit();
                 _again.Enqueue(ticket);
                 return;
             }
 
             ticket.Complete(result);
+        }
+
+        private void RecycleIfProvided(uint flags)
+        {
+            if ((flags & LinuxIoUringNative.CqeBuffer) == 0)
+            {
+                return;
+            }
+
+            ushort bid = (ushort)(flags >> LinuxIoUringNative.CqeBufferShift);
+            Volatile.Write(ref _lastRecycledForTests, bid);
+            Interlocked.Increment(ref _recycledForTests);
+            Recycle(bid);
         }
 
         private void FailAll()
@@ -732,10 +928,10 @@ internal static class LinuxIoUringEngine
 
         private void Wake()
         {
-            if (Interlocked.Exchange(ref _asleep, 0) == 1)
-            {
-                _ring?.Poke();
-            }
+            // A cancel queued while the reactor is between its idle check and io_uring_enter never sees _asleep == 1.
+            // Always write the eventfd, matching WakeForStop, or that cancel waits out the idle enter timeout.
+            Volatile.Write(ref _asleep, 0);
+            _ring?.Poke();
         }
 
         private void WakeForStop()
@@ -750,6 +946,47 @@ internal static class LinuxIoUringEngine
             _starved.Enqueue(registration);
             Wake();
         }
+
+        internal void AttachRingForTests(IoUringRing ring) => _ring = ring;
+
+        internal bool DrainForTests() => Drain();
+
+        internal bool ReapForTests() => Reap();
+
+        internal int AsleepForTests => Volatile.Read(ref _asleep);
+
+        internal void SetAsleepForTests(int asleep) => Volatile.Write(ref _asleep, asleep);
+
+        internal int FillRingForTests()
+        {
+            int count = 0;
+            while (_ring!.Prepare() != null)
+            {
+                count++;
+            }
+
+            return count;
+        }
+
+        internal void MarkReactorForTests() => _thread = Thread.CurrentThread;
+
+        internal void ClearReactorForTests() => _thread = null;
+
+        internal int GenerationForTests(int slot) => _generations[slot];
+
+        internal void SetGenerationForTests(int slot, int generation) => _generations[slot] = generation;
+
+        internal int FreeCountForTests => _freeCount;
+
+        internal int NextFreeSlotForTests => _freeCount > 0 ? _free[_freeCount - 1] : -1;
+
+        internal bool SlotOccupiedForTests(int slot) => (uint)slot < (uint)_slots.Length && _slots[slot] != null;
+
+        internal int PendingArmsForTests => _arms.Count;
+
+        internal int RecycledForTests => Volatile.Read(ref _recycledForTests);
+
+        internal int LastRecycledForTests => Volatile.Read(ref _lastRecycledForTests);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Vulnerability", "S6640:Unsafe code blocks should not be used", Justification = "Completion records are read from the kernel-shared ring. The index is masked to the queue length.")]
@@ -767,19 +1004,45 @@ internal static class LinuxIoUringEngine
 
         private readonly List<Ticket> _writes = new();
 
+        private int _sendQueued;
+
+        private bool _readerStaged;
+
+        private int _readerStagedResult;
+
+        internal delegate int SendProbeDelegate(ReadOnlySpan<byte> buffer);
+
+        internal SendProbeDelegate? SendProbeForTests;
+
         private readonly int _slot;
 
         private readonly int _descriptor;
 
-        private int _generation = 1;
+        private readonly int _generation;
+
+        private readonly ManualResetEventSlim _idle = new(true);
+
+        private Socket? _ownedSocket;
 
         private int _disposed;
+
+        private int _disposeArmed;
+
+        private int _finalized;
+
+        private int _inFlight;
+
+        private int _recvHeld;
+
+        private int _recvInKernel;
+
+        private int _hopped;
+
+        private ulong _recvUserData;
 
         private int _head;
 
         private int _count;
-
-        private int _recvArmed;
 
         private bool _eof;
 
@@ -787,7 +1050,7 @@ internal static class LinuxIoUringEngine
 
         private Exception? _error;
 
-        private IoSignal? _reader;
+        private readonly ParkedRead _reads = new();
 
         private Memory<byte> _readerBuffer;
 
@@ -795,10 +1058,19 @@ internal static class LinuxIoUringEngine
 
         private CancellationTokenRegistration _detachedReaderCancel;
 
-        internal Registration(Shard shard, int slot, int descriptor, SafeSocketHandle handle, int buffers)
+        private CancellationTokenRegistration _stickyReg;
+
+        private CancellationToken _stickyToken;
+
+        private int _readerRegistrations;
+
+        internal int ReaderRegistrations => _readerRegistrations;
+
+        internal Registration(Shard shard, int slot, int generation, int descriptor, SafeSocketHandle handle, int buffers)
         {
             _shard = shard;
             _slot = slot;
+            _generation = generation;
             _descriptor = descriptor;
             _handle = handle;
             _held = new Held[Math.Max(buffers, 1)];
@@ -808,41 +1080,158 @@ internal static class LinuxIoUringEngine
 
         internal int Descriptor => _descriptor;
 
-        internal int Generation => Volatile.Read(ref _generation);
+        internal int Generation => _generation;
 
-        internal bool BeginArm()
+        internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        internal int InFlightForTests => Volatile.Read(ref _inFlight);
+
+        internal int FinalizedForTests => Volatile.Read(ref _finalized);
+
+        internal ulong ArmedRecvUserDataForTests => _recvUserData;
+
+        internal bool TryCommitArm(out ulong userData)
         {
             lock (_gate)
             {
-                if (_disposed != 0 || _eof || _recvArmed != 0)
+                if (_disposed != 0 || _eof || _recvInKernel != 0)
                 {
+                    userData = 0;
                     return false;
                 }
 
-                _recvArmed = 1;
+                userData = LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, _generation, _slot);
+                _recvUserData = userData;
+                _recvInKernel = 1;
+                if (_recvHeld == 0)
+                {
+                    _recvHeld = 1;
+                    EnterFlight();
+                }
+
                 return true;
             }
         }
 
-        internal void EndArm()
+        internal bool RollbackArm()
         {
             lock (_gate)
             {
-                _recvArmed = 0;
+                _recvInKernel = 0;
+                bool requeue = _disposed == 0 && !_eof;
+                if (!requeue)
+                {
+                    ReleaseRecvHold();
+                }
+
+                return requeue;
+            }
+        }
+
+        internal void NotifyShardStopped() => _idle.Set();
+
+        internal void FinishIfDisposing()
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                return;
+            }
+
+            FinishDispose(closeInline: !_shard.IsReactorThread);
+        }
+
+        internal bool TryTrackSend(Ticket ticket, ulong userData)
+        {
+            lock (_gate)
+            {
+                if (_disposed != 0 || ticket.Abandoned)
+                {
+                    return false;
+                }
+
+                ticket.MarkInKernel(userData);
+                if (!ticket.Counted)
+                {
+                    ticket.MarkCounted();
+                    EnterFlight();
+                }
+
+                return true;
+            }
+        }
+
+        internal bool RollbackTrackedSend(Ticket ticket)
+        {
+            bool drop;
+            lock (_gate)
+            {
+                ticket.LeaveKernel();
+                drop = _disposed != 0 || ticket.Abandoned;
+            }
+
+            if (drop)
+            {
+                ticket.FinishCounted();
+            }
+
+            return !drop;
+        }
+
+        internal void EnterFlight() => Interlocked.Increment(ref _inFlight);
+
+        internal void ExitFlight()
+        {
+            if (Interlocked.Decrement(ref _inFlight) != 0)
+            {
+                return;
+            }
+
+            _idle.Set();
+            if (Volatile.Read(ref _disposeArmed) != 0)
+            {
+                FinishDispose(closeInline: false);
+            }
+        }
+
+        internal Ticket? QueuedSendForTests()
+        {
+            lock (_gate)
+            {
+                return _writes.Count == 0 ? null : _writes[0];
+            }
+        }
+
+        internal ulong PostedSendUserDataForTests
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    for (int i = 0; i < _writes.Count; i++)
+                    {
+                        if (_writes[i].InKernel)
+                        {
+                            return _writes[i].UserData;
+                        }
+                    }
+
+                    return 0;
+                }
             }
         }
 
         internal void OnRecv(int result, uint flags, ushort bid, bool buffered)
         {
             bool more = (flags & LinuxIoUringNative.CqeMore) != 0;
+            bool terminal = !more || result < 0;
             CancellationTokenRegistration detached = default;
             lock (_gate)
             {
                 try
                 {
-                    if (!more)
+                    if (terminal)
                     {
-                        _recvArmed = 0;
+                        _recvInKernel = 0;
                     }
 
                     if (_disposed != 0)
@@ -880,6 +1269,11 @@ internal static class LinuxIoUringEngine
                     {
                         _shard.RequestArm(this);
                     }
+
+                    if (terminal && !KeepRecvFlight(result, more))
+                    {
+                        ReleaseRecvHold();
+                    }
                 }
                 finally
                 {
@@ -889,6 +1283,7 @@ internal static class LinuxIoUringEngine
 
             // Dispose waits for an in-flight callback. CancelRead takes _gate, so disposing here deadlocks the reactor.
             detached.Dispose();
+            PublishStagedReader();
         }
 
         public int Read(Memory<byte> buffer, CancellationToken cancellationToken)
@@ -910,7 +1305,7 @@ internal static class LinuxIoUringEngine
             }
 
             EnsureArmed();
-            IoSignal? signal = null;
+            short version;
             lock (_gate)
             {
                 if (_disposed != 0)
@@ -939,13 +1334,62 @@ internal static class LinuxIoUringEngine
                     return ValueTask.FromException<int>(_error);
                 }
 
-                signal = new IoSignal();
-                _reader = signal;
+                if (!_reads.TryBegin(out version))
+                {
+                    return ValueTask.FromException<int>(new InvalidOperationException("Overlapping reads are not supported."));
+                }
+
                 _readerBuffer = buffer;
-                _readerCancel = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
             }
 
-            return new ValueTask<int>(signal, signal.Version);
+            if (cancellationToken.CanBeCanceled)
+            {
+                bool reuse;
+                lock (_gate)
+                {
+                    reuse = _stickyToken.CanBeCanceled && _stickyToken.Equals(cancellationToken);
+                }
+
+                if (!reuse)
+                {
+                    CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static state => ((Registration)state!).CancelRead(), this);
+                    Interlocked.Increment(ref _readerRegistrations);
+                    CancellationTokenRegistration stale = default;
+                    CancellationTokenRegistration replaced = default;
+                    lock (_gate)
+                    {
+                        if (_reads.IsCurrent(version))
+                        {
+                            replaced = _stickyReg;
+                            _readerCancel = registration;
+                            _stickyReg = registration;
+                            _stickyToken = cancellationToken;
+                        }
+                        else
+                        {
+                            stale = registration;
+                        }
+                    }
+
+                    stale.Dispose();
+                    if (!stale.Equals(replaced))
+                    {
+                        replaced.Dispose();
+                    }
+                }
+                else
+                {
+                    lock (_gate)
+                    {
+                        if (_reads.IsCurrent(version))
+                        {
+                            _readerCancel = _stickyReg;
+                        }
+                    }
+                }
+            }
+
+            return new ValueTask<int>(_reads, version);
         }
 
         public void Write(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
@@ -978,16 +1422,16 @@ internal static class LinuxIoUringEngine
                 return ValueTask.FromCanceled(cancellationToken);
             }
 
-            // One writer. An accepted send stays off the ring. EAGAIN is posted as a send.
+            // One writer. A full send with nothing queued skips the registration lock.
             lock (_sendGate)
             {
-                if (SendBusy(out bool closed))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
-                    if (closed)
-                    {
-                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
-                    }
+                    return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
+                }
 
+                if (Volatile.Read(ref _sendQueued) != 0)
+                {
                     return QueueWrite(buffer, cancellationToken);
                 }
 
@@ -1025,13 +1469,13 @@ internal static class LinuxIoUringEngine
 
             lock (_sendGate)
             {
-                if (SendBusy(out bool closed))
+                if (Volatile.Read(ref _disposed) != 0)
                 {
-                    if (closed)
-                    {
-                        return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
-                    }
+                    return ValueTask.FromException(new ObjectDisposedException(IoUringStreamName));
+                }
 
+                if (Volatile.Read(ref _sendQueued) != 0)
+                {
                     return QueueWrite(buffer.ToArray(), cancellationToken);
                 }
 
@@ -1055,18 +1499,22 @@ internal static class LinuxIoUringEngine
             }
         }
 
-        private bool SendBusy(out bool closed)
-        {
-            lock (_gate)
-            {
-                closed = _disposed != 0;
-                return closed || _writes.Count != 0;
-            }
-        }
-
         private int DirectSend(ReadOnlySpan<byte> buffer, out Exception? error)
         {
             error = null;
+            if (SendProbeForTests != null)
+            {
+                try
+                {
+                    return SendProbeForTests(buffer);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                    return 0;
+                }
+            }
+
             int sent = 0;
             fixed (byte* pointer = &MemoryMarshal.GetReference(buffer))
             {
@@ -1136,6 +1584,7 @@ internal static class LinuxIoUringEngine
                 }
 
                 _writes.Add(ticket);
+                Volatile.Write(ref _sendQueued, _sendQueued + 1);
             }
 
             if (cancellationToken.CanBeCanceled)
@@ -1151,94 +1600,298 @@ internal static class LinuxIoUringEngine
         {
             Ticket[] pending;
             CancellationTokenRegistration detached = default;
+            CancellationTokenRegistration sticky = default;
             lock (_gate)
             {
                 try
                 {
                     _disposed = 1;
                     _error = error;
-                    CompleteReader(-1);
+                    StageReader(-1);
                     pending = _writes.ToArray();
                     _writes.Clear();
+                    Volatile.Write(ref _sendQueued, 0);
                     ReleaseHeld();
                 }
                 finally
                 {
                     detached = TakeDetachedReaderCancel();
+                    sticky = TakeSticky();
                 }
             }
 
             detached.Dispose();
+            sticky.Dispose();
+            PublishStagedReader();
             foreach (Ticket ticket in pending)
             {
                 ticket.Abandon(error);
             }
         }
 
-        public void Dispose()
+        public void Dispose() => Dispose(null);
+
+        internal void Dispose(Socket? ownedSocketToClose)
         {
-            ulong cancel = 0;
-            bool armed = false;
-            bool already = false;
-            Ticket[] pending = [];
+            if (ownedSocketToClose != null)
+            {
+                Interlocked.CompareExchange(ref _ownedSocket, ownedSocketToClose, null);
+            }
+
+            if (_shard.IsReactorThread)
+            {
+                if (Interlocked.Exchange(ref _hopped, 1) == 0)
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => ((Registration)state!).Dispose(null), this);
+                }
+
+                return;
+            }
+
+            if (!TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending))
+            {
+                CloseLateSocket();
+                return;
+            }
+
+            Socket? shutdown = Volatile.Read(ref _ownedSocket);
+            if (shutdown != null)
+            {
+                try
+                {
+                    // FIN only. The descriptor stays open until the kernel drops the multishot recv.
+                    shutdown.Shutdown(SocketShutdown.Send);
+                }
+                catch (SocketException)
+                {
+                    // A reset peer still leaves the descriptor until the kernel drops the recv.
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            PublishStagedReader();
+            AbandonWrites(pending);
+            CancelInFlight(recvCancel, sendCancels);
+            Volatile.Write(ref _disposeArmed, 1);
+            if (Volatile.Read(ref _inFlight) == 0 || _shard.IsStopped)
+            {
+                FinishDispose(closeInline: true);
+            }
+        }
+
+        private void FinishDispose(bool closeInline)
+        {
+            if (Volatile.Read(ref _inFlight) != 0 && !_shard.IsStopped)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _finalized, 1) != 0)
+            {
+                return;
+            }
+
+            _shard.Release(this);
+            Socket? socket = Interlocked.Exchange(ref _ownedSocket, null);
+            _idle.Dispose();
+            Action<int>? step = _closeStep;
+            if (closeInline && !_shard.IsReactorThread)
+            {
+                CloseHandle(_handle, socket, step);
+                return;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state =>
+                {
+                    var work = (CloseWork)state!;
+                    CloseHandle(work.Handle, work.Socket, work.Step);
+                },
+                new CloseWork(_handle, socket, step));
+        }
+
+        private void CloseLateSocket()
+        {
+            // The registration already dropped DangerousAddRef. Dispose now sees one ref and does not spin.
+            if (Volatile.Read(ref _finalized) == 0)
+            {
+                return;
+            }
+
+            Socket? late = Interlocked.Exchange(ref _ownedSocket, null);
+            late?.Dispose();
+        }
+
+        private static void CloseHandle(SafeSocketHandle handle, Socket? socket, Action<int>? step)
+        {
+            // DangerousRelease first. CloseAsIs spins while any extra ref is held.
+            handle.DangerousRelease();
+            step?.Invoke(1);
+            socket?.Dispose();
+            step?.Invoke(2);
+        }
+
+        internal void ObserveCloseForTests(Action<int>? step) => _closeStep = step;
+
+        private Action<int>? _closeStep;
+
+        private sealed class CloseWork
+        {
+            internal CloseWork(SafeSocketHandle handle, Socket? socket, Action<int>? step)
+            {
+                Handle = handle;
+                Socket = socket;
+                Step = step;
+            }
+
+            internal SafeSocketHandle Handle { get; }
+
+            internal Socket? Socket { get; }
+
+            internal Action<int>? Step { get; }
+        }
+
+        private bool TryBeginDispose(out ulong recvCancel, out ulong[] sendCancels, out Ticket[] pending)
+        {
+            recvCancel = 0;
+            sendCancels = [];
+            pending = [];
             CancellationTokenRegistration detached = default;
+            CancellationTokenRegistration sticky = default;
+            bool started = false;
             lock (_gate)
             {
                 try
                 {
-                    if (_disposed != 0)
-                    {
-                        already = true;
-                    }
-                    else
+                    if (_disposed == 0)
                     {
                         _disposed = 1;
-                        _generation++;
-                        if (_recvArmed != 0)
+                        if (_recvInKernel != 0)
                         {
-                            armed = true;
-                            cancel = LinuxIoUringNative.Pack(LinuxIoUringNative.KindRecv, _generation - 1, _slot);
-                            _recvArmed = 0;
+                            recvCancel = _recvUserData;
+                        }
+                        else
+                        {
+                            ReleaseRecvHold();
                         }
 
-                        CompleteReader(-1);
+                        StageReader(-1);
                         pending = _writes.ToArray();
                         _writes.Clear();
+                        Volatile.Write(ref _sendQueued, 0);
                         ReleaseHeld();
+                        sendCancels = SendCancels(pending);
+                        started = true;
                     }
                 }
                 finally
                 {
                     detached = TakeDetachedReaderCancel();
+                    sticky = TakeSticky();
                 }
             }
 
             detached.Dispose();
-            if (already)
+            sticky.Dispose();
+            return started;
+        }
+
+        private static ulong[] SendCancels(Ticket[] pending)
+        {
+            int count = 0;
+            for (int i = 0; i < pending.Length; i++)
+            {
+                if (pending[i].InKernel)
+                {
+                    count++;
+                }
+            }
+
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var found = new ulong[count];
+            int index = 0;
+            for (int i = 0; i < pending.Length; i++)
+            {
+                if (pending[i].InKernel)
+                {
+                    found[index++] = pending[i].UserData;
+                }
+            }
+
+            return found;
+        }
+
+        private static void AbandonWrites(Ticket[] pending)
+        {
+            var disposed = new ObjectDisposedException(IoUringStreamName);
+            for (int i = 0; i < pending.Length; i++)
+            {
+                pending[i].Abandon(disposed);
+            }
+        }
+
+        private void CancelInFlight(ulong recvCancel, ulong[] sendCancels)
+        {
+            if (recvCancel != 0)
+            {
+                _shard.RequestCancel(recvCancel);
+            }
+
+            for (int i = 0; i < sendCancels.Length; i++)
+            {
+                _shard.RequestCancel(sendCancels[i]);
+            }
+        }
+
+        private bool KeepRecvFlight(int result, bool more)
+        {
+            if (_disposed != 0 || _eof)
+            {
+                return false;
+            }
+
+            if (result == -LinuxIoUringNative.Enobufs)
+            {
+                return true;
+            }
+
+            return !more && result != 0;
+        }
+
+        internal void ReleaseCancelledRecv()
+        {
+            lock (_gate)
+            {
+                _recvInKernel = 0;
+                ReleaseRecvHold();
+            }
+        }
+
+        private void ReleaseRecvHold()
+        {
+            if (_recvHeld == 0)
             {
                 return;
             }
 
-            var disposed = new ObjectDisposedException(IoUringStreamName);
-            foreach (Ticket ticket in pending)
-            {
-                ticket.Abandon(disposed);
-            }
-
-            if (armed)
-            {
-                _shard.RequestCancel(cancel);
-            }
-
-            _shard.Release(this);
-            _handle.DangerousRelease();
+            _recvHeld = 0;
+            ExitFlight();
         }
 
         internal void Forget(Ticket ticket)
         {
             lock (_gate)
             {
-                _writes.Remove(ticket);
+                if (_writes.Remove(ticket))
+                {
+                    Volatile.Write(ref _sendQueued, Math.Max(0, _sendQueued - 1));
+                }
             }
         }
 
@@ -1259,7 +1912,7 @@ internal static class LinuxIoUringEngine
 
         private void Accept(ushort bid, int length)
         {
-            if (_reader != null && _count == 0)
+            if (_reads.IsPending && _count == 0)
             {
                 Span<byte> dest = _readerBuffer.Span;
                 int n = Math.Min(dest.Length, length);
@@ -1278,7 +1931,7 @@ internal static class LinuxIoUringEngine
             }
 
             Enqueue(bid, 0, length);
-            if (_reader != null)
+            if (_reads.IsPending)
             {
                 int filled = Fill(_readerBuffer.Span);
                 if (filled > 0 || _eof)
@@ -1354,32 +2007,54 @@ internal static class LinuxIoUringEngine
             }
         }
 
-        private void CompleteReader(int result)
+        internal void FinishPendingRead(int count)
         {
-            IoSignal? signal = _reader;
-            _reader = null;
-            _readerBuffer = default;
-            CancellationTokenRegistration cancel = _readerCancel;
-            _readerCancel = default;
-            if (cancel.Token.CanBeCanceled)
+            lock (_gate)
             {
-                _detachedReaderCancel = cancel;
+                StageReader(count);
             }
 
-            if (signal == null)
+            PublishStagedReader();
+        }
+
+        private void StageReader(int result)
+        {
+            if (!_reads.IsPending)
             {
                 return;
             }
 
+            _readerBuffer = default;
+            _readerCancel = default;
+            _readerStagedResult = result;
+            _readerStaged = true;
+        }
+
+        private void PublishStagedReader()
+        {
+            if (!_readerStaged)
+            {
+                return;
+            }
+
+            int result = _readerStagedResult;
+            _readerStaged = false;
+            // Off the reactor the continuation may run inline (it is a pool thread either way). On the
+            // reactor it must be posted: that thread is the single issuer and the only one that reaps the
+            // cancels releasing socket descriptors, so a consumer continuation that blocks there would
+            // stall the shard and leave the cancelled socket inode open past the close.
+            bool allowInline = !_shard.IsReactorThread;
             if (result < 0)
             {
-                signal.Fail(_error ?? new IOException("The receive failed."));
+                _reads.TryFail(_error ?? new IOException("The receive failed."), allowInline);
             }
             else
             {
-                signal.Succeed(result);
+                _reads.TrySucceed(result, allowInline);
             }
         }
+
+        private void CompleteReader(int result) => StageReader(result);
 
         private CancellationTokenRegistration TakeDetachedReaderCancel()
         {
@@ -1396,19 +2071,35 @@ internal static class LinuxIoUringEngine
 
         private void CancelRead()
         {
-            IoSignal? signal;
             CancellationTokenRegistration cancel;
+            bool fail;
             lock (_gate)
             {
-                signal = _reader;
-                _reader = null;
-                _readerBuffer = default;
-                cancel = _readerCancel;
+                cancel = _stickyReg;
+                fail = _reads.IsPending && _readerCancel.Token.CanBeCanceled;
                 _readerCancel = default;
+                _stickyReg = default;
+                _stickyToken = default;
+                if (fail)
+                {
+                    _readerBuffer = default;
+                }
             }
 
-            signal?.Fail(new OperationCanceledException());
             cancel.Dispose();
+            if (fail)
+            {
+                _reads.TryFail(new OperationCanceledException());
+            }
+        }
+
+        private CancellationTokenRegistration TakeSticky()
+        {
+            CancellationTokenRegistration sticky = _stickyReg;
+            _stickyReg = default;
+            _stickyToken = default;
+            _readerCancel = default;
+            return sticky;
         }
 
         private static IOException Io(int errno)
@@ -1445,6 +2136,12 @@ internal static class LinuxIoUringEngine
 
         private int _abandoned;
 
+        private int _inKernel;
+
+        private int _counted;
+
+        private ulong _userData;
+
         internal Ticket(int id, Shard shard)
         {
             Id = id;
@@ -1469,6 +2166,57 @@ internal static class LinuxIoUringEngine
         internal bool Separate { get; private set; }
 
         internal bool Abandoned => Volatile.Read(ref _abandoned) != 0;
+
+        internal bool InKernel => Volatile.Read(ref _inKernel) != 0;
+
+        internal bool Counted => Volatile.Read(ref _counted) != 0;
+
+        internal ulong UserData => _userData;
+
+        internal void MarkInKernel(ulong userData)
+        {
+            _userData = userData;
+            Volatile.Write(ref _inKernel, 1);
+        }
+
+        internal void MarkCounted() => Volatile.Write(ref _counted, 1);
+
+        internal void LeaveKernel() => Volatile.Write(ref _inKernel, 0);
+
+        internal bool TryCommitSend(ulong userData)
+        {
+            Registration? owner = Owner;
+            if (owner == null)
+            {
+                return false;
+            }
+
+            return owner.TryTrackSend(this, userData);
+        }
+
+        internal bool RollbackSend()
+        {
+            Registration? owner = Owner;
+            if (owner == null)
+            {
+                LeaveKernel();
+                return false;
+            }
+
+            return owner.RollbackTrackedSend(this);
+        }
+
+        internal void FailUntracked()
+        {
+            if (Volatile.Read(ref _finished) != 0 || InKernel)
+            {
+                return;
+            }
+
+            Abandon(new ObjectDisposedException(IoUringStreamName));
+        }
+
+        internal void FinishCounted() => Finish();
 
         internal CancellationTokenRegistration Registration { get; set; }
 
@@ -1518,7 +2266,12 @@ internal static class LinuxIoUringEngine
         {
             Volatile.Write(ref _abandoned, 1);
             Signal?.Fail(error);
-            if (Interlocked.CompareExchange(ref _state, 2, 0) == 0)
+            if (InKernel)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _state, 2, 0) == 0 || Interlocked.CompareExchange(ref _state, 2, 1) == 1)
             {
                 Finish();
             }
@@ -1555,6 +2308,12 @@ internal static class LinuxIoUringEngine
                 return;
             }
 
+            if (Interlocked.Exchange(ref _counted, 0) == 1)
+            {
+                Volatile.Write(ref _inKernel, 0);
+                Owner?.ExitFlight();
+            }
+
             Owner?.Forget(this);
             byte* data = Data;
             Data = null;
@@ -1566,6 +2325,108 @@ internal static class LinuxIoUringEngine
             Registration.Dispose();
             Registration = default;
             _shard.ReleaseTicket(this);
+        }
+    }
+
+    /// <summary>
+    /// One parked read for a registration. The core is reset and reused, so a steady-state read does not allocate.
+    /// A second waiter is rejected. Completion is single-shot.
+    /// </summary>
+    internal sealed class ParkedRead : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core;
+        private int _state;
+        private int _gate;
+
+        internal bool IsPending => Volatile.Read(ref _state) == 1 && Volatile.Read(ref _gate) == 0;
+
+        internal bool IsCurrent(short version) => IsPending && version == _core.Version;
+
+        internal bool TryBegin(out short version)
+        {
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            {
+                version = 0;
+                return false;
+            }
+
+            _core.Reset();
+            _core.RunContinuationsAsynchronously = InlineDepth >= 2;
+            Volatile.Write(ref _gate, 0);
+            version = _core.Version;
+            return true;
+        }
+
+        internal bool TrySucceed(int value) => Finish(value, null, allowInline: true);
+
+        internal bool TryFail(Exception error) => Finish(0, error, allowInline: true);
+
+        /// <summary>
+        ///     Completes the read, posting the consumer continuation unless <paramref name="allowInline" />
+        ///     permits it to run here and the inline depth allows it. The reactor passes
+        ///     <see langword="false" />: it is the single issuer and the only thread that reaps the cancels
+        ///     releasing socket descriptors, so a continuation that blocks there (a lock, a synchronous
+        ///     wait, <c>Dispose</c>) would stall the shard and leave the cancelled socket inode open.
+        /// </summary>
+        internal bool TrySucceed(int value, bool allowInline) => Finish(value, null, allowInline);
+
+        internal bool TryFail(Exception error, bool allowInline) => Finish(0, error, allowInline);
+
+        public int GetResult(short token)
+        {
+            try
+            {
+                return _core.GetResult(token);
+            }
+            finally
+            {
+                if (token == _core.Version)
+                {
+                    Interlocked.Exchange(ref _state, 0);
+                }
+            }
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+
+        [ThreadStatic]
+        private static int InlineDepth;
+
+        private bool Finish(int value, Exception? error, bool allowInline)
+        {
+            if (Volatile.Read(ref _state) != 1 || Interlocked.Exchange(ref _gate, 1) != 0)
+            {
+                return false;
+            }
+
+            bool inline = allowInline && InlineDepth < 2;
+            _core.RunContinuationsAsynchronously = !inline;
+            int previous = InlineDepth;
+            if (inline)
+            {
+                InlineDepth = previous + 1;
+            }
+
+            try
+            {
+                if (error != null)
+                {
+                    _core.SetException(error);
+                }
+                else
+                {
+                    _core.SetResult(value);
+                }
+            }
+            finally
+            {
+                InlineDepth = previous;
+            }
+
+            return true;
         }
     }
 

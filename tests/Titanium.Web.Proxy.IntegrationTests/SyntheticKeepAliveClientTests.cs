@@ -286,6 +286,86 @@ public class SyntheticKeepAliveClientTests
         listener.Stop();
     }
 
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task ShortReadThatFillsTheStreamBuffer_ForwardsThePartialBody()
+    {
+        await AssertBufferedShortReadAsync(8192);
+        await AssertBufferedShortReadAsync(8192 + 64);
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DeclaredRequestBodyThatNeverArrives_ClosesTheClient()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var originPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var testSuite = new TestSuite();
+        var proxy = testSuite.GetProxy();
+        proxy.EnableHttp2 = false;
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.ProxyEndPoints[0].Port);
+        using var stream = client.GetStream();
+        var request = Encoding.ASCII.GetBytes(
+            $"POST http://127.0.0.1:{originPort}/body HTTP/1.1\r\nHost: 127.0.0.1:{originPort}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(request);
+        client.Client.Shutdown(SocketShutdown.Send);
+        using var readLimit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var received = await ReadUntilClosedAsync(stream, readLimit.Token);
+        Assert.AreEqual(0, received.Length, Encoding.ASCII.GetString(received));
+        listener.Stop();
+    }
+
+    private static async Task AssertBufferedShortReadAsync(int wireBytes)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var originPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var served = ServeCountedBodyAsync(listener, wireBytes);
+        using var testSuite = new TestSuite();
+        var proxy = testSuite.GetProxy();
+        proxy.EnableHttp2 = false;
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.ProxyEndPoints[0].Port);
+        using var stream = client.GetStream();
+        var request = Encoding.ASCII.GetBytes(
+            $"GET http://127.0.0.1:{originPort}/wide HTTP/1.1\r\nHost: 127.0.0.1:{originPort}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(request);
+        using var readLimit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var received = await ReadUntilClosedAsync(stream, readLimit.Token);
+        var text = Encoding.ASCII.GetString(received);
+        StringAssert.Contains(text, "200 OK", text);
+        StringAssert.Contains(text, "Q");
+        await served;
+        listener.Stop();
+    }
+
+    private static async Task ServeCountedBodyAsync(TcpListener listener, int wireBytes)
+    {
+        using var tcp = await listener.AcceptTcpClientAsync();
+        await using var stream = tcp.GetStream();
+        var request = new byte[1024];
+        var got = 0;
+        while (got < 4
+               || request[got - 4] != '\r'
+               || request[got - 3] != '\n'
+               || request[got - 2] != '\r'
+               || request[got - 1] != '\n')
+        {
+            var n = await stream.ReadAsync(request.AsMemory(got));
+            if (n == 0)
+                return;
+            got += n;
+        }
+
+        var head = "HTTP/1.1 200 OK\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n"u8.ToArray();
+        var payload = new byte[wireBytes];
+        head.AsSpan().CopyTo(payload);
+        payload.AsSpan(head.Length).Fill((byte)'Q');
+        await stream.WriteAsync(payload);
+    }
+
     private static string Request(Uri origin, string path) =>
         $"GET http://{origin.Host}:{origin.Port}{path} HTTP/1.1\r\nHost: {origin.Host}:{origin.Port}\r\nConnection: keep-alive\r\n\r\n";
 

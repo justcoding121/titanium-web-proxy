@@ -526,7 +526,7 @@ internal sealed unsafe class LinuxIoUringUdpPort : IDisposable // NOSONAR S6640 
         }
 
         int entered = _ring.Submit(1, true);
-        // -ETIME leaves the multishot level poll armed. Disarming it queues a duplicate wake every second.
+        // -ETIME leaves the multishot level poll armed. Disarming it queues a duplicate wake on every idle wait.
         // -EINVAL means this enter was rejected, so a poll it was supposed to publish is not in the kernel.
         if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
         {

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -20,7 +19,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
 {
     private readonly List<OriginLeg> legs = new();
     private readonly object gate = new();
-    private readonly ConcurrentDictionary<int, StreamAssignment> clientToOrigin = new();
+    private readonly FastStreamTable<StreamAssignment> clientToOrigin = new();
     private readonly Func<CancellationToken, Task<TcpServerConnection>> openOriginAsync;
     private readonly ProxyResourceLimits resourceLimits;
     private readonly int maxDecodedHeaderListBytes;
@@ -28,6 +27,37 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
     private readonly CancellationTokenSource poolCts = new();
     private int rrCursor;
     private int disposed;
+    private TaskCompletionSource<bool> legAddedSignal =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public bool IsDisposed => Volatile.Read(ref disposed) != 0;
+
+    /// <summary>
+    ///     Completes when <see cref="AssignStreamAsync"/> opens another origin leg, or when the pool
+    ///     is disposed. The returned task also cancels with <paramref name="cancellationToken"/>.
+    ///     A waiter that subscribes after the add observes the new leg via <see cref="LegCount"/>;
+    ///     the signal itself is edge-triggered and swapped on every add.
+    /// </summary>
+    public Task WaitForLegAddedAsync(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled(cancellationToken);
+
+        if (IsDisposed)
+            return Task.CompletedTask;
+
+        var task = Volatile.Read(ref legAddedSignal).Task;
+        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
+    }
+
+    private void SignalLegAdded()
+    {
+        var next = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previous = Interlocked.Exchange(ref legAddedSignal, next);
+        previous.TrySetResult(true);
+    }
+
+    private void CompleteLegWaiters() => Volatile.Read(ref legAddedSignal).TrySetResult(true);
 
     public Http2OriginRelayPool(
         TcpServerConnection primary,
@@ -254,8 +284,11 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
                 }
 
                 legs.Add(leg);
-                return leg;
             }
+
+            // Outside the gate so a waiter that takes the same lock cannot run inline under it.
+            SignalLegAdded();
+            return leg;
         }
         catch (Exception ex)
         {
@@ -293,6 +326,8 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
             return;
+
+        CompleteLegWaiters();
 
         try { await poolCts.CancelAsync(); }
         catch { /* ignore */ }
@@ -332,7 +367,7 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         public object IdLock { get; } = new();
         public int NextStreamId;
         public int ActiveStreams;
-        public ConcurrentDictionary<int, int> OriginToClient { get; } = new();
+        public FastStreamTable<int> OriginToClient { get; } = new();
         public Http2FlowController SendFlow { get; }
         /// <summary>DATA waiting on <see cref="SendFlow" /> so the client frame loop never parks.</summary>
         public Http2DeferredOutboundData OutboundDeferred { get; }

@@ -80,8 +80,8 @@ public class Http2OriginConnectionCreditWave42FatGapTests
         fail.Invoke(connection, [new ProxyHttpException("wrapped", new IOException("x"), null), false]);
         Assert.IsFalse(connection.IsUsable);
 
-        await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(() =>
-            connection.SendAsync(new Request { Method = "GET" }, null, CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<Http2OriginGoAwayException>(async () =>
+            await connection.SendAsync(new Request { Method = "GET" }, null, CancellationToken.None));
 
         var violation = typeof(Http2OriginConnection).GetMethod("IsHttp2ProtocolViolation", Wave42FatGapTestSupport.PrivateStatic)!;
         Assert.IsTrue((bool)violation.Invoke(null, [new IOException("HTTP/2 protocol error: x")])!);

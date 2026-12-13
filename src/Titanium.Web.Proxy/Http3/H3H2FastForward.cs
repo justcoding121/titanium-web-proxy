@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Threading;
@@ -26,6 +27,12 @@ internal sealed class H3H2FastForward
     /// </summary>
     public byte[]? PreencodedQpackHeaders { get; set; }
 
+    /// <summary>Valid prefix of <see cref="PreencodedQpackHeaders"/> when the block was rented.</summary>
+    public int PreencodedQpackLength { get; set; }
+
+    /// <summary>Return <see cref="PreencodedQpackHeaders"/> to <c>ArrayPool&lt;byte&gt;.Shared</c> after the client write.</summary>
+    public bool PreencodedQpackRented { get; set; }
+
     /// <summary>Already-buffered tiny/medium body paired with <see cref="PreencodedQpackHeaders"/>.</summary>
     public byte[]? PreencodedBody { get; set; }
 
@@ -50,4 +57,33 @@ internal sealed class H3H2FastForward
 
     /// <summary>Origin SNI / :authority host when ForwardHost rewrites the connect target.</summary>
     public string? OriginAuthorityHost { get; init; }
+
+    /// <summary>Exact small POST/PUT body. Null when the request is bodiless.</summary>
+    public byte[]? SmallBody { get; set; }
+
+    /// <summary>Flat multi-backend connect target. Null keeps the listener forward host.</summary>
+    public string? FlatConnectHost { get; set; }
+
+    public int FlatConnectPort { get; set; }
+
+    public string? RouteId { get; set; }
+
+    public string? ClusterId { get; set; }
+
+    public string? DestinationId { get; set; }
+
+    public HeaderWirePatch ResponsePatch { get; set; }
+
+    public int OriginStatus { get; set; }
+
+    /// <summary>Decode :status for the access log. Stays false when the sink is null.</summary>
+    public bool CaptureOriginStatus { get; set; }
+
+    public List<byte[]>? InterimQpack { get; set; }
+
+    public byte[]? TrailerQpack { get; set; }
+
+    public Func<CancellationToken, Task<byte[]?>>? TrailersAfterBody { get; set; }
+
+    public IDisposable? ActiveRequest { get; set; }
 }

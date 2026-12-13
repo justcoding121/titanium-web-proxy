@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -34,6 +33,7 @@ internal class TcpServerConnection : IDisposable
     {
         TcpSocket = tcpSocket;
         LastAccess = DateTime.UtcNow;
+        LastAccessTick64 = Environment.TickCount64;
         ProxyServer = proxyServer;
         ProxyServer.UpdateServerConnectionCount(true);
         Stream = stream;
@@ -133,9 +133,21 @@ internal class TcpServerConnection : IDisposable
     internal HttpServerStream Stream { get; }
 
     /// <summary>
-    ///     Last time this connection was used
+    ///     Last time this connection was used. Pool admission uses <see cref="LastAccessTick64" />
+    ///     so the rent and release path does not call <see cref="DateTime.UtcNow" />.
     /// </summary>
     internal DateTime LastAccess { get; set; }
+
+    /// <summary>
+    ///     <see cref="Environment.TickCount64" /> at the last pool touch. Monotonic for the process lifetime.
+    /// </summary>
+    internal long LastAccessTick64 { get; set; }
+
+    /// <summary>Stamps the pool clock without a wall-clock read.</summary>
+    internal void MarkPoolAccess()
+    {
+        LastAccessTick64 = Environment.TickCount64;
+    }
 
     private int exchangesStarted;
 
@@ -149,15 +161,33 @@ internal class TcpServerConnection : IDisposable
     /// <summary>Records that a request is about to be written; returns whether the connection was already used.</summary>
     internal bool MarkExchangeStarted()
     {
-        Volatile.Write(ref lastExchangeStartTimestamp, Stopwatch.GetTimestamp());
+        // TickCount64 is the pool clock. The idle windows are whole seconds, so a performance counter is wasted here.
+        Volatile.Write(ref lastExchangeStartTick64, Environment.TickCount64);
         return Interlocked.Increment(ref exchangesStarted) > 1;
     }
 
-    private long lastExchangeStartTimestamp;
+    private long lastExchangeStartTick64;
 
     /// <summary>Time since the most recent request was written on this connection.</summary>
-    internal TimeSpan SinceLastExchangeStarted =>
-        Stopwatch.GetElapsedTime(Volatile.Read(ref lastExchangeStartTimestamp));
+    internal TimeSpan SinceLastExchangeStarted
+    {
+        get
+        {
+            long started = Volatile.Read(ref lastExchangeStartTick64);
+            if (started == 0)
+            {
+                return TimeSpan.MaxValue;
+            }
+
+            long elapsed = Environment.TickCount64 - started;
+            if (elapsed < 0)
+            {
+                elapsed = 0;
+            }
+
+            return TimeSpan.FromMilliseconds(elapsed);
+        }
+    }
 
     /// <summary>
     ///     True when the connection already served a request and has been quiet for at least
@@ -189,6 +219,12 @@ internal class TcpServerConnection : IDisposable
     ///     The cache key used to uniquely identify this connection properties
     /// </summary>
     internal string CacheKey { get; set; }
+
+    /// <summary>
+    ///     Pool bucket this connection was last stored in. Set once it is associated, so a later release
+    ///     does not look the key up again. Cleared when that bucket has been removed.
+    /// </summary>
+    internal TcpConnectionFactory.ConnectionBucket? PoolBucket { get; set; }
 
     /// <summary>
     ///     Is this connection authenticated via WinAuth
@@ -275,21 +311,32 @@ internal class TcpServerConnection : IDisposable
                 await Task.Delay(1000);
 
                 ProxyServer.UpdateServerConnectionCount(false);
-
-                Stream.Dispose();
-
-                try
-                {
-                    TcpSocket.Close();
-                }
-                catch (Exception ex)
-                {
-                    Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
-                        "Failed to close a server socket during disposal.", ex);
-                }
+                CloseTransport();
             });
         }
 
         disposed = true;
+    }
+
+    internal void CloseTransport()
+    {
+        // Claim the io_uring socket before the HTTP stream dispose, so Close does not run
+        // while the registration still holds DangerousAddRef.
+        bool uringOwnsSocket = Stream.TryTakeIoUringSocketClose();
+        Stream.Dispose();
+        if (uringOwnsSocket)
+        {
+            return;
+        }
+
+        try
+        {
+            TcpSocket.Close();
+        }
+        catch (Exception ex)
+        {
+            Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
+                "Failed to close a server socket during disposal.", ex);
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -76,6 +77,7 @@ internal sealed class SingleFlightGate
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask EnterSlowAsync(CancellationToken cancellationToken)
     {
         SemaphoreSlim slow = Slow();

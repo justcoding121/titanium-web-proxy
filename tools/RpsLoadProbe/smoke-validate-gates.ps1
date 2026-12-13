@@ -14,6 +14,11 @@ function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsS
     return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
 }
 
+function New-RatioRow([string] $arm, [int] $concurrency, [double] $rps, [int] $responseBytes, [double] $p99, [long] $rss) {
+    $ts = [DateTime]::UtcNow.ToString('o')
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,$p99,$p99,1,,,,,2.0,,GET,$responseBytes,0,0,0.00,1,$rss,,"
+}
+
 function Write-Fixture([string] $path, [string[]] $rows) {
     @(,$header) + $rows | Set-Content -Path $path -Encoding utf8
 }
@@ -63,6 +68,75 @@ try {
     Write-Fixture $grpcCsv @((New-Row 'twp-grpc-placeholder' 64 1))
     & pwsh -NoProfile -File (Join-Path $root 'validate-grpc-yarp-gates.ps1') -CsvPath $grpcCsv
     if ($LASTEXITCODE -ne 0) { throw "grpc gate smoke failed (exit $LASTEXITCODE)" }
+
+    Write-Host '=== smoke: validate-managed-vs-platform ===' -ForegroundColor Cyan
+    $ratioScript = Join-Path $root 'validate-managed-vs-platform.ps1'
+    $managedLinux = Join-Path $tmp 'managed-linux.csv'
+    $platformLinux = Join-Path $tmp 'platform-linux.csv'
+    Write-Fixture $managedLinux @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1050 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http2' 64 1030 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext' 64 1100 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext-body256k' 64 950 262144 2.0 1000),
+        (New-RatioRow 'twp-reverse-http1' 64 500 64 2.0 1000)
+    )
+    Write-Fixture $platformLinux @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http2' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext-body256k' 64 1000 262144 2.0 1000),
+        (New-RatioRow 'twp-reverse-http1' 64 1000 64 2.0 1000)
+    )
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $managedLinux -PlatformCsv $platformLinux -Os linux -LinuxTransport Epoll
+    if ($LASTEXITCODE -ne 0) { throw "linux epoll managed-vs-platform smoke failed (exit $LASTEXITCODE)" }
+
+    $managedWin = Join-Path $tmp 'managed-win.csv'
+    $platformWin = Join-Path $tmp 'platform-win.csv'
+    Write-Fixture $managedWin @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 980 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http2' 64 980 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext' 64 1050 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext-body64k' 64 1000 65536 2.0 1000)
+    )
+    Write-Fixture $platformWin @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http2' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext' 64 1000 64 2.0 1000),
+        (New-RatioRow 'twp-reverse-http3-cleartext-body64k' 64 1000 65536 2.0 1000)
+    )
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $managedWin -PlatformCsv $platformWin -Os windows
+    if ($LASTEXITCODE -ne 0) { throw "windows managed-vs-platform smoke failed (exit $LASTEXITCODE)" }
+
+    $managedMac = Join-Path $tmp 'managed-mac.csv'
+    $platformMac = Join-Path $tmp 'platform-mac.csv'
+    $nativeMac = Join-Path $tmp 'native-mac.csv'
+    Write-Fixture $managedMac @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.06 105)
+    )
+    Write-Fixture $platformMac @(
+        (New-RatioRow 'twp-reverse-http1-tls' 64 900 64 2.00 100)
+    )
+    Write-Fixture $nativeMac @(
+        (New-RatioRow 'nginx-reverse-http1-tls' 64 1000 64 2.00 100)
+    )
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $managedMac -PlatformCsv $platformMac -NativeCsv $nativeMac -Os macos
+    if ($LASTEXITCODE -ne 0) { throw "macos managed-vs-platform smoke failed (exit $LASTEXITCODE)" }
+
+    $h1Managed = Join-Path $tmp 'h1-managed.csv'
+    $h1Platform = Join-Path $tmp 'h1-platform.csv'
+    Write-Fixture $h1Managed @((New-RatioRow 'twp-reverse-http1-tls' 64 1070 64 2.0 1000))
+    Write-Fixture $h1Platform @((New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.0 1000))
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $h1Managed -PlatformCsv $h1Platform -Os linux -LinuxTransport Epoll
+    if ($LASTEXITCODE -ne 0) { throw "linux epoll 1.07x H1 should pass (exit $LASTEXITCODE)" }
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $h1Managed -PlatformCsv $h1Platform -Os linux -LinuxTransport IoUring
+    if ($LASTEXITCODE -eq 0) { throw 'linux iouring 1.07x H1 should fail the 1.10 floor' }
+
+    $p99Managed = Join-Path $tmp 'p99-managed.csv'
+    $p99Platform = Join-Path $tmp 'p99-platform.csv'
+    Write-Fixture $p99Managed @((New-RatioRow 'twp-reverse-http1-tls' 64 1100 64 2.10 1000))
+    Write-Fixture $p99Platform @((New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000))
+    & pwsh -NoProfile -File $ratioScript -ManagedCsv $p99Managed -PlatformCsv $p99Platform -Os linux -LinuxTransport Epoll
+    if ($LASTEXITCODE -eq 0) { throw 'p99 +5% should fail the +3% gate' }
 
     Write-Host 'All post-ramp gate smokes passed.' -ForegroundColor Green
 }

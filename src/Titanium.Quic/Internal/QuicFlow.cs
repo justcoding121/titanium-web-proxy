@@ -23,14 +23,21 @@ internal sealed class QuicFlow
 
     internal const int ReassemblyCap = 16384;
 
-    // Most application bytes in flight at once. The peer's advertised windows bound it as well. 64 KiB keeps one burst of datagrams inside a default UDP receive buffer.
-    internal const int ApplicationFlightCap = 65536;
+    // Application bytes in flight above the congestion window. The peer's advertised windows still bound it.
+    // The local early64k sweep at 64, 256, and 512 KiB was 0% errors at every cap. 64 KiB had the highest RPS.
+    internal const int ApplicationFlightCap = 64 * 1024;
 
-    /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>.</summary>
-    internal const ulong ReceiveWindowBytes = 1UL << 20;
+    /// <summary>Local receive window advertised in transport parameters and again by each <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c>. Kept inside the 4 MiB socket receive buffer.</summary>
+    internal const ulong ReceiveWindowBytes = 2UL << 20;
 
-    /// <summary>Credit is replenished once the unread window drops below half, so a small response never sends <c>MAX_STREAM_DATA</c>.</summary>
+    /// <summary>Half of <see cref="ReceiveWindowBytes"/>. Kept for callers that still name the midpoint.</summary>
     internal const long ReceiveWindowHalfBytes = (long)(ReceiveWindowBytes / 2);
+
+    /// <summary>
+    /// Credit is staged once the unread remainder drops below three quarters of the window, so
+    /// <c>MAX_DATA</c> / <c>MAX_STREAM_DATA</c> leave before the peer has drained half of what was advertised.
+    /// </summary>
+    internal const long ReceiveCreditRefreshAt = (long)(ReceiveWindowBytes / 4 * 3);
 
     private readonly CryptoLevel _initialCrypto = new();
 
@@ -70,8 +77,19 @@ internal sealed class QuicFlow
     private readonly List<ulong> _wake = [];
 
     // Peer-initiated streams, in the order a STREAM, RESET_STREAM, or STOP_SENDING frame first opened them.
-    // Eager AcceptInboundStreamAsync does not use this queue.
+    // Eager AcceptInboundStreamAsync does not use this queue. The queue itself is created on the first peer open.
     private Queue<ulong>? _peerOpened;
+
+    // Completed client-initiated bidirectional streams, scrubbed and ready to rebind. Capped so a long
+    // connection does not keep every shell it has ever retired.
+    private const int ShellCap = 64;
+
+    private StreamFlow?[] _shells = new StreamFlow?[8];
+
+    private int _shellCount;
+
+    /// <summary>Scrubbed client-initiated bidirectional shells waiting for the next stream id.</summary>
+    internal int PooledClientBidiShells => _shellCount;
 
     private ulong _nextLocalBidi;
 
@@ -112,6 +130,20 @@ internal sealed class QuicFlow
     private ulong _sentLocalBidi;
 
     private ulong _sentLocalUni;
+
+    private ulong _initialLocalBidi;
+
+    private ulong _initialLocalUni;
+
+    // Retired peer streams not yet folded into the advertised MAX_STREAMS limit. A busy connection
+    // advertises a batch instead of one frame (and one datagram) per finished stream.
+    private ulong _pendingRetiredBidi;
+
+    private ulong _pendingRetiredUni;
+
+    private ulong _peerOpenedBidi;
+
+    private ulong _peerOpenedUni;
 
     private ulong _dataSent;
 
@@ -171,6 +203,8 @@ internal sealed class QuicFlow
         _localUni = parameters.InitialMaxStreamDataUni;
         _localMaxBidi = parameters.InitialMaxStreamsBidi;
         _localMaxUni = parameters.InitialMaxStreamsUni;
+        _initialLocalBidi = _localMaxBidi;
+        _initialLocalUni = _localMaxUni;
         _sentLocalBidi = _localMaxBidi;
         _sentLocalUni = _localMaxUni;
     }
@@ -209,6 +243,13 @@ internal sealed class QuicFlow
         _retiredOrder.Clear();
         _initialCrypto.Discard();
         _handshakeCrypto.Discard();
+        for (int i = 0; i < _shellCount; i++)
+        {
+            _shells[i]?.Retire();
+            _shells[i] = null;
+        }
+
+        _shellCount = 0;
     }
 
     /// <param name="streamId">The stream the bytes belong to.</param>
@@ -258,6 +299,53 @@ internal sealed class QuicFlow
         return pendingBefore + data.Length - stream.Send.Pending;
     }
 
+    /// <summary>
+    /// Queues bytes that were copied outside the connection gate. The send buffer adopts <paramref name="rented"/>
+    /// and returns it to the pool when the bytes have been framed. Every path, including a rejected write, returns the array.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int QueueOwned(ulong streamId, byte[] rented, int length, out bool blocked, bool finish = false)
+    {
+        blocked = false;
+        if (rented is null)
+        {
+            blocked = true;
+            SendBlocked = true;
+            return 0;
+        }
+
+        if (length <= 0 || length > rented.Length || !CanSend(streamId))
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            blocked = true;
+            SendBlocked = true;
+            return 0;
+        }
+
+        StreamFlow stream = Open(streamId);
+        if (stream.LocalSendClosed)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            blocked = false;
+            SendBlocked = false;
+            return 0;
+        }
+
+        int pendingBefore = stream.Send.Pending;
+        stream.Send.Adopt(rented, length);
+        if (finish)
+        {
+            stream.FinishRequested = true;
+        }
+
+        AddSending(stream);
+        Flush();
+        blocked = stream.Send.Pending > 0;
+        SendBlocked = blocked;
+        ConsiderRetirement(streamId, stream);
+        return pendingBefore + length - stream.Send.Pending;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool TryExtendReadWindow(ulong streamId, long consumed, out ulong streamLimit, out ulong connectionLimit)
     {
@@ -282,11 +370,11 @@ internal sealed class QuicFlow
         stream.Receive.Release((long)end);
 
         const ulong window = ReceiveWindowBytes;
-        ulong half = (ulong)ReceiveWindowHalfBytes;
-        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < half;
+        ulong refresh = (ulong)ReceiveCreditRefreshAt;
+        bool streamTight = stream.ReceiveLimit <= end || stream.ReceiveLimit - end < refresh;
         ulong consumedAll = _consumedAll;
 
-        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < half;
+        bool connectionTight = _localMaxData <= consumedAll || _localMaxData - consumedAll < refresh;
         if (!streamTight && !connectionTight)
         {
             // The window is not tight, so no credit is staged. A stream that is finished still retires here.
@@ -429,13 +517,55 @@ internal sealed class QuicFlow
             || stream.Retired
             || stream.LocalSendClosed
             || (!stream.PeerFinished && !stream.Reset)
-            || _localMaxBidi >= QuicFrameReader.MaxStreamsLimit)
+            || _localMaxBidi >= QuicFrameReader.MaxStreamsLimit
+            || _localMaxBidi + _pendingRetiredBidi >= QuicFrameReader.MaxStreamsLimit)
         {
             return false;
         }
 
-        limit = _localMaxBidi + 1;
+        ulong pending = _pendingRetiredBidi + 1;
+        if (!ShouldAdvertiseStreams(_initialLocalBidi, pending, _sentLocalBidi, _peerOpenedBidi))
+        {
+            return false;
+        }
+
+        limit = _localMaxBidi + pending;
+        if (limit > QuicFrameReader.MaxStreamsLimit)
+        {
+            limit = QuicFrameReader.MaxStreamsLimit;
+        }
+
         return true;
+    }
+
+    /// <summary>
+    /// A small initial limit (1–7) advertises on every retirement. A larger limit waits until a quarter of
+    /// that limit has retired (capped at 32) or the peer has at most half of its original credit left.
+    /// </summary>
+    internal static bool ShouldAdvertiseStreams(ulong initial, ulong pending, ulong sent, ulong opened)
+    {
+        if (pending == 0)
+        {
+            return false;
+        }
+
+        ulong quarter = initial / 4;
+        if (quarter < 1)
+        {
+            quarter = 1;
+        }
+        else if (quarter > 32)
+        {
+            quarter = 32;
+        }
+
+        if (pending >= quarter)
+        {
+            return true;
+        }
+
+        ulong remaining = sent > opened ? sent - opened : 0;
+        return remaining <= initial / 2;
     }
 
     internal void NoteLocalSendClosed(ulong streamId)
@@ -582,7 +712,7 @@ internal sealed class QuicFlow
         }
 
         long deliveredBefore = stream.Receive.End;
-        if (!stream.Incoming.Push(offset, data, FlowControlError, stream.Receive, out error))
+        if (!stream.AcceptBytes(offset, data, FlowControlError, out error))
         {
             return false;
         }
@@ -656,6 +786,10 @@ internal sealed class QuicFlow
                 fin = gone.Finished || gone.Reset;
                 reset = gone.Reset;
             }
+            else if (IsRetired(streamId))
+            {
+                fin = true;
+            }
 
             return;
         }
@@ -690,6 +824,10 @@ internal sealed class QuicFlow
             {
                 fin = gone.Finished || gone.Reset;
                 reset = gone.Reset;
+            }
+            else if (IsRetired(streamId))
+            {
+                fin = true;
             }
 
             return 0;
@@ -736,7 +874,8 @@ internal sealed class QuicFlow
     internal void FastForwardReceiveForTest(ulong streamId, long offset, ulong ahead)
     {
         StreamFlow stream = Open(streamId);
-        stream.Incoming.FastForward((ulong)offset);
+        stream.InOrder = (ulong)offset;
+        stream.Incoming?.FastForward((ulong)offset);
         stream.Receive.FastForward(offset);
         _dataReceived = _dataReceived - stream.ReceivedEnd + (ulong)offset;
         _consumedAll = _consumedAll - stream.AppConsumed + (ulong)offset;
@@ -796,11 +935,16 @@ internal sealed class QuicFlow
     {
         if (!_streams.TryGetValue(streamId, out StreamFlow? stream) || offset < stream.Receive.End)
         {
-            if (!_streams.ContainsKey(streamId) && _retired.TryGetValue(streamId, out FinalSize gone))
+            if (!_streams.ContainsKey(streamId) && IsRetired(streamId))
             {
                 // The stream retired after the application read it to the end. A later read is at EOF, which is what the
-                // caller would have seen from the live stream.
-                return gone.Reset || (gone.Finished && (ulong)offset >= gone.Size);
+                // caller would have seen from the live stream. Below the contiguous watermark the record itself is gone.
+                if (_retired.TryGetValue(streamId, out FinalSize gone))
+                {
+                    return gone.Reset || (gone.Finished && (ulong)offset >= gone.Size);
+                }
+
+                return true;
             }
 
             return false;
@@ -1010,7 +1154,10 @@ internal sealed class QuicFlow
         _streams.Remove(streamId);
         RemoveSending(stream);
         Record(streamId, stream);
-        stream.Retire();
+        if (!TryRecycle(stream))
+        {
+            stream.Retire();
+        }
     }
 
     // Both directions are terminal, so the stream credit goes back now, as RFC 9000 section 4.6 describes: the peer may
@@ -1030,18 +1177,11 @@ internal sealed class QuicFlow
 
         if ((streamId & 2) != 0)
         {
-            if (_localMaxUni < QuicFrameReader.MaxStreamsLimit)
-            {
-                _localMaxUni++;
-            }
-
+            HoldPeerStreamCredit(unidirectional: true);
             return;
         }
 
-        if (_localMaxBidi < QuicFrameReader.MaxStreamsLimit)
-        {
-            _localMaxBidi++;
-        }
+        HoldPeerStreamCredit(unidirectional: false);
     }
 
     // The application still owns the bytes that arrived. A stream whose receive side was ended but not read stays in the
@@ -1068,18 +1208,90 @@ internal sealed class QuicFlow
     // lower sequence must not be treated as closed.
     private void Record(ulong streamId, StreamFlow stream)
     {
-        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
-        _retiredOrder.Enqueue(streamId);
+        // Contiguous client bidi ids (0, 4, 8, …) are the steady state of one HTTP/3 connection.
+        // The floor is the contiguous retired watermark. Only the newest tail, plus gaps and resets,
+        // stay in the dictionary, so a long connection does not resize it once per request.
+        // A frame for an id below the floor is still "retired" (it must not reopen). Its exact final
+        // size is no longer stored: the peer was already told those streams are done. Active streams
+        // and anything still above the floor keep the RFC 9000 final-size check.
         ulong sequence = (streamId >> 2) + 1;
         int kind = (int)(streamId & 3);
-        if (sequence == _retiredFloor[kind] + 1)
+        if (sequence <= _retiredFloor[kind])
         {
-            _retiredFloor[kind] = sequence;
+            return;
         }
 
+        _retired[streamId] = new FinalSize(stream.FinalSize, stream.Reset, stream.PeerFinished, stream.ReceiveLimit, stream.ApplicationError);
+        if (sequence != _retiredFloor[kind] + 1)
+        {
+            _retiredOrder.Enqueue(streamId);
+            TrimRetired();
+            return;
+        }
+
+        ulong previous = _retiredFloor[kind];
+        _retiredFloor[kind] = sequence;
+        if (previous > 0)
+        {
+            ForgetContiguousTail(kind, previous);
+        }
+
+        AbsorbRetired(kind);
+    }
+
+    private void ForgetContiguousTail(int kind, ulong previousSequence)
+    {
+        ulong previousId = ((previousSequence - 1) << 2) | (uint)kind;
+        if (!_retired.TryGetValue(previousId, out FinalSize previous))
+        {
+            return;
+        }
+
+        // A reset can still be read after the stream leaves the live map. Keep it until the cap.
+        if (previous.Reset)
+        {
+            _retiredOrder.Enqueue(previousId);
+            TrimRetired();
+            return;
+        }
+
+        _retired.Remove(previousId);
+    }
+
+    private void AbsorbRetired(int kind)
+    {
+        while (true)
+        {
+            ulong nextSequence = _retiredFloor[kind] + 1;
+            ulong nextId = ((nextSequence - 1) << 2) | (uint)kind;
+            if (!_retired.ContainsKey(nextId))
+            {
+                return;
+            }
+
+            ulong previous = _retiredFloor[kind];
+            _retiredFloor[kind] = nextSequence;
+            if (previous > 0)
+            {
+                ForgetContiguousTail(kind, previous);
+            }
+        }
+    }
+
+    private void TrimRetired()
+    {
         while (_retiredOrder.Count > RetiredLimit)
         {
-            _retired.Remove(_retiredOrder.Dequeue());
+            ulong old = _retiredOrder.Dequeue();
+            int kind = (int)(old & 3);
+            ulong floor = _retiredFloor[kind];
+            ulong tailId = floor == 0 ? ulong.MaxValue : ((floor - 1) << 2) | (uint)kind;
+            if (old == tailId)
+            {
+                continue;
+            }
+
+            _retired.Remove(old);
         }
     }
 
@@ -1520,9 +1732,96 @@ internal sealed class QuicFlow
             return stream;
         }
 
-        stream = new StreamFlow(LocalStreamLimit(streamId)) { Id = streamId, SendLimit = PeerStreamLimit(streamId) };
+        stream = RentFlow(streamId);
         _streams.Add(streamId, stream);
+        if (!LocallyInitiated(streamId))
+        {
+            if ((streamId & 2) != 0)
+            {
+                _peerOpenedUni++;
+            }
+            else
+            {
+                _peerOpenedBidi++;
+            }
+        }
+
         return stream;
+    }
+
+    private void HoldPeerStreamCredit(bool unidirectional)
+    {
+        if (unidirectional)
+        {
+            if (_localMaxUni >= QuicFrameReader.MaxStreamsLimit
+                || _localMaxUni + _pendingRetiredUni >= QuicFrameReader.MaxStreamsLimit)
+            {
+                return;
+            }
+
+            _pendingRetiredUni++;
+            if (ShouldAdvertiseStreams(_initialLocalUni, _pendingRetiredUni, _sentLocalUni, _peerOpenedUni))
+            {
+                ApplyPendingStreamCredit(ref _localMaxUni, ref _pendingRetiredUni);
+            }
+
+            return;
+        }
+
+        if (_localMaxBidi >= QuicFrameReader.MaxStreamsLimit
+            || _localMaxBidi + _pendingRetiredBidi >= QuicFrameReader.MaxStreamsLimit)
+        {
+            return;
+        }
+
+        _pendingRetiredBidi++;
+        if (ShouldAdvertiseStreams(_initialLocalBidi, _pendingRetiredBidi, _sentLocalBidi, _peerOpenedBidi))
+        {
+            ApplyPendingStreamCredit(ref _localMaxBidi, ref _pendingRetiredBidi);
+        }
+    }
+
+    private static void ApplyPendingStreamCredit(ref ulong limit, ref ulong pending)
+    {
+        ulong room = QuicFrameReader.MaxStreamsLimit - limit;
+        ulong grant = pending < room ? pending : room;
+        limit += grant;
+        pending -= grant;
+    }
+
+    private StreamFlow RentFlow(ulong streamId)
+    {
+        ulong receive = LocalStreamLimit(streamId);
+        ulong send = PeerStreamLimit(streamId);
+        if ((streamId & 3) == 0 && _shellCount > 0)
+        {
+            StreamFlow shell = _shells[--_shellCount]!;
+            _shells[_shellCount] = null;
+            shell.Rebind(streamId, receive, send);
+            return shell;
+        }
+
+        return new StreamFlow(receive) { Id = streamId, SendLimit = send };
+    }
+
+    private bool TryRecycle(StreamFlow stream)
+    {
+        // Client-initiated bidirectional ids are 0, 4, 8, … A server request stream and a client
+        // request stream are both that shape. Other kinds stay unpooled.
+        if ((stream.Id & 3) != 0 || _shellCount >= ShellCap)
+        {
+            return false;
+        }
+
+        stream.Scrub();
+        if (_shellCount == _shells.Length)
+        {
+            int next = Math.Min(ShellCap, _shells.Length * 2);
+            Array.Resize(ref _shells, next);
+        }
+
+        _shells[_shellCount++] = stream;
+        return true;
     }
 
     // A remote stream is queued once, when the first frame opens it. Local allocation does not.
@@ -1586,7 +1885,6 @@ internal sealed class QuicFlow
         internal StreamFlow(ulong receiveLimit)
         {
             ReceiveLimit = receiveLimit;
-            Incoming = new QuicReassembly(CapFor(receiveLimit));
         }
 
         internal ulong Id;
@@ -1594,6 +1892,9 @@ internal sealed class QuicFlow
         internal ulong SendLimit;
 
         internal ulong ReceiveLimit;
+
+        /// <summary>Next in-order receive offset. The reassembly object exists only after a gap.</summary>
+        internal ulong InOrder;
 
         internal void RaiseReceiveLimit(ulong limit)
         {
@@ -1603,7 +1904,101 @@ internal sealed class QuicFlow
             }
 
             ReceiveLimit = limit;
-            Incoming.RaiseCap(CapFor(limit));
+            Incoming?.RaiseCap(CapFor(limit));
+        }
+
+        /// <summary>Drops buffers and flags so the shell can be pooled. The id is left for the caller to overwrite.</summary>
+        internal void Scrub()
+        {
+            Send.ResetState();
+            Receive.ResetState();
+            Incoming?.Discard();
+            Incoming = null;
+            InOrder = 0;
+            ReceivedEnd = 0;
+            FinalSize = 0;
+            AppConsumed = 0;
+            HandedOff = 0;
+            Reset = false;
+            ApplicationError = 0;
+            StopSending = false;
+            StopError = 0;
+            FinishRequested = false;
+            LocalSendClosed = false;
+            Retired = false;
+            CreditReturned = false;
+            PeerFinished = false;
+            InSending = false;
+            WakeQueued = false;
+        }
+
+        internal void Rebind(ulong id, ulong receiveLimit, ulong sendLimit)
+        {
+            Scrub();
+            Id = id;
+            ReceiveLimit = receiveLimit;
+            SendLimit = sendLimit;
+        }
+
+        internal bool AcceptBytes(ulong offset, ReadOnlySpan<byte> data, ulong overflowError, out ulong error)
+        {
+            error = 0;
+            if (Incoming is not null)
+            {
+                bool through = Incoming.Push(offset, data, overflowError, Receive, out error);
+                if (through)
+                {
+                    InOrder = Incoming.Cursor;
+                }
+
+                return through;
+            }
+
+            if (data.IsEmpty)
+            {
+                return true;
+            }
+
+            ulong end = offset + (ulong)data.Length;
+            if (end < offset)
+            {
+                error = QuicFrameReader.ProtocolViolation;
+                return false;
+            }
+
+            if (end <= InOrder)
+            {
+                return true;
+            }
+
+            if (offset > InOrder)
+            {
+                int cap = CapFor(ReceiveLimit);
+                if (offset - InOrder > (ulong)cap || data.Length > cap)
+                {
+                    error = overflowError;
+                    return false;
+                }
+
+                Incoming = new QuicReassembly(cap);
+                if (InOrder != 0)
+                {
+                    Incoming.FastForward(InOrder);
+                }
+
+                bool queued = Incoming.Push(offset, data, overflowError, Receive, out error);
+                if (queued)
+                {
+                    InOrder = Incoming.Cursor;
+                }
+
+                return queued;
+            }
+
+            int skip = (int)(InOrder - offset);
+            Receive.Write((long)InOrder, data[skip..]);
+            InOrder = end;
+            return true;
         }
 
         internal ulong ReceivedEnd;
@@ -1646,14 +2041,15 @@ internal sealed class QuicFlow
 
         internal QuicReceiveRing Receive { get; } = new();
 
-        internal QuicReassembly Incoming { get; }
+        internal QuicReassembly? Incoming;
 
         /// <summary>Returns every pooled block this stream holds. Called once, as the stream leaves the map.</summary>
         internal void Retire()
         {
             Send.Discard();
             Receive.Discard();
-            Incoming.Discard();
+            Incoming?.Discard();
+            Incoming = null;
         }
 
         // A sender that fills the window we advertised can leave every byte of it out of
@@ -1724,7 +2120,12 @@ internal readonly struct Outgoing
 /// </summary>
 internal sealed class QuicSendBuffer
 {
+    /// <summary>Largest stream slab. Bulk transfers grow to this. Tiny writes do not start here.</summary>
     internal const int BlockSize = 16 * 1024;
+
+    internal const int SmallSlab = 1024;
+
+    internal const int MidSlab = 4096;
 
     private readonly List<Block> _blocks = [];
 
@@ -1763,16 +2164,28 @@ internal sealed class QuicSendBuffer
         long at = _end;
         while (!data.IsEmpty)
         {
-            int index = _blocks.Count == 0 || at >= _blocks[^1].Start + BlockSize ? -1 : _blocks.Count - 1;
+            int index = -1;
+            if (_blocks.Count > 0)
+            {
+                Block tail = _blocks[^1];
+                if (at < tail.Start + tail.Capacity)
+                {
+                    index = _blocks.Count - 1;
+                }
+            }
+
             if (index < 0)
             {
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(BlockSize), at));
+                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+                long buffered = _blocks.Count == 0 ? 0 : at - _blocks[0].Start;
+                int slab = SlabSize(data.Length, previous, buffered);
+                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), at, slab));
                 index = _blocks.Count - 1;
             }
 
             Block block = _blocks[index];
             int used = (int)(at - block.Start);
-            int take = Math.Min(BlockSize - used, data.Length);
+            int take = Math.Min(block.Capacity - used, data.Length);
             data[..take].CopyTo(block.Data.AsSpan(used, take));
             block.Length = used + take;
             _blocks[index] = block;
@@ -1781,6 +2194,74 @@ internal sealed class QuicSendBuffer
         }
 
         _end = at;
+    }
+
+    /// <summary>
+    /// Takes ownership of a buffer that was filled outside the connection gate, so the memcpy is not inside the lock.
+    /// <paramref name="length"/> is the readable prefix; the rented array may be longer and is returned as a whole later.
+    /// A tail slab that still has unused capacity is filled by copying instead. A new block at
+    /// <see cref="End"/> would overlap that capacity, and the packer would send the unfilled tail as stream bytes.
+    /// </summary>
+    internal void Adopt(byte[] rented, int length)
+    {
+        Collect();
+        if (_blocks.Count > 0)
+        {
+            Block tail = _blocks[^1];
+            if (_end < tail.Start + tail.Capacity)
+            {
+                Write(rented.AsSpan(0, length));
+                ArrayPool<byte>.Shared.Return(rented);
+                return;
+            }
+        }
+
+        long at = _end;
+        var block = new Block(rented, at, rented.Length);
+        block.Length = length;
+        _blocks.Add(block);
+        _end = at + length;
+    }
+
+    /// <summary>
+    /// First slab is a power of two in [1 KiB, 16 KiB]. Later slabs grow 4 KiB then 16 KiB only once
+    /// the stream is actually holding more than 1 KiB, so a 100-byte H3 frame does not memset 16 KiB.
+    /// </summary>
+    internal static int SlabSize(int needed, int previousCapacity, long buffered)
+    {
+        if (needed < 1)
+        {
+            needed = 1;
+        }
+
+        if (previousCapacity <= 0)
+        {
+            int clamped = needed < SmallSlab ? SmallSlab : (needed > BlockSize ? BlockSize : needed);
+            return RoundUpPowerOfTwo(clamped);
+        }
+
+        if (buffered <= SmallSlab && needed <= previousCapacity)
+        {
+            return previousCapacity;
+        }
+
+        if (previousCapacity < MidSlab)
+        {
+            return MidSlab;
+        }
+
+        return BlockSize;
+    }
+
+    private static int RoundUpPowerOfTwo(int value)
+    {
+        int size = SmallSlab;
+        while (size < value && size < BlockSize)
+        {
+            size <<= 1;
+        }
+
+        return size;
     }
 
     /// <summary>Test hook. Drops every held block and restarts the offsets at <paramref name="offset"/>.</summary>
@@ -1815,7 +2296,7 @@ internal sealed class QuicSendBuffer
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Collect()
     {
-        while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + BlockSize <= _framed))
+        while (_blocks.Count > 0 && (_framed >= _end || _blocks[0].Start + _blocks[0].Capacity <= _framed))
         {
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
             _blocks.RemoveAt(0);
@@ -1824,10 +2305,22 @@ internal sealed class QuicSendBuffer
 
     internal int PooledBlockCount => _blocks.Count;
 
+    internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+
+    internal int FirstCapacity => _blocks.Count == 0 ? 0 : _blocks[0].Capacity;
+
+    internal void ResetState()
+    {
+        Discard();
+        _framed = 0;
+        _credited = 0;
+        _end = 0;
+    }
+
     internal int UntilBlockEnd(long at)
     {
         Block block = _blocks[BlockOf(at)];
-        return (int)(block.Start + BlockSize - at);
+        return (int)(block.Start + block.Length - at);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1868,20 +2361,41 @@ internal sealed class QuicSendBuffer
         }
     }
 
-    private int BlockOf(long at) => (int)((at - _blocks[0].Start) / BlockSize);
+    private int BlockOf(long at)
+    {
+        int lo = 0;
+        int hi = _blocks.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (at >= _blocks[mid].Start + _blocks[mid].Capacity)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
 
     private struct Block
     {
-        internal Block(byte[] data, long start)
+        internal Block(byte[] data, long start, int capacity)
         {
             Data = data;
             Start = start;
+            Capacity = capacity;
             Length = 0;
         }
 
         internal byte[] Data;
 
         internal long Start;
+
+        internal int Capacity;
 
         internal int Length;
     }
@@ -1918,16 +2432,28 @@ internal sealed class QuicReceiveRing : IReceiveSink
 
         while (!data.IsEmpty)
         {
-            int index = _blocks.Count == 0 || offset >= _blocks[^1].Start + QuicSendBuffer.BlockSize ? -1 : _blocks.Count - 1;
+            int index = -1;
+            if (_blocks.Count > 0)
+            {
+                Block tail = _blocks[^1];
+                if (offset < tail.Start + tail.Capacity)
+                {
+                    index = _blocks.Count - 1;
+                }
+            }
+
             if (index < 0)
             {
-                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(QuicSendBuffer.BlockSize), offset));
+                int previous = _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+                long buffered = _blocks.Count == 0 ? 0 : offset - _blocks[0].Start;
+                int slab = QuicSendBuffer.SlabSize(data.Length, previous, buffered);
+                _blocks.Add(new Block(ArrayPool<byte>.Shared.Rent(slab), offset, slab));
                 index = _blocks.Count - 1;
             }
 
             Block block = _blocks[index];
             int used = (int)(offset - block.Start);
-            int take = Math.Min(QuicSendBuffer.BlockSize - used, data.Length);
+            int take = Math.Min(block.Capacity - used, data.Length);
             data[..take].CopyTo(block.Data.AsSpan(used, take));
             block.Length = used + take;
             _blocks[index] = block;
@@ -1986,7 +2512,7 @@ internal sealed class QuicReceiveRing : IReceiveSink
         }
 
         _base = below;
-        while (_blocks.Count > 0 && (_base >= _end || _blocks[0].Start + QuicSendBuffer.BlockSize <= _base))
+        while (_blocks.Count > 0 && (_base >= _end || _blocks[0].Start + _blocks[0].Capacity <= _base))
         {
             ArrayPool<byte>.Shared.Return(_blocks[0].Data);
             _blocks.RemoveAt(0);
@@ -1994,6 +2520,18 @@ internal sealed class QuicReceiveRing : IReceiveSink
     }
 
     internal int PooledBlockCount => _blocks.Count;
+
+    internal int TailCapacity => _blocks.Count == 0 ? 0 : _blocks[^1].Capacity;
+
+    internal int FirstCapacity => _blocks.Count == 0 ? 0 : _blocks[0].Capacity;
+
+    internal void ResetState()
+    {
+        Discard();
+        _base = 0;
+        _end = 0;
+        _first = 0;
+    }
 
     internal void Discard()
     {
@@ -2005,20 +2543,41 @@ internal sealed class QuicReceiveRing : IReceiveSink
         _blocks.Clear();
     }
 
-    private int BlockOf(long at) => (int)((at - _blocks[0].Start) / QuicSendBuffer.BlockSize);
+    private int BlockOf(long at)
+    {
+        int lo = 0;
+        int hi = _blocks.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (at >= _blocks[mid].Start + _blocks[mid].Capacity)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
 
     private struct Block
     {
-        internal Block(byte[] data, long start)
+        internal Block(byte[] data, long start, int capacity)
         {
             Data = data;
             Start = start;
+            Capacity = capacity;
             Length = 0;
         }
 
         internal byte[] Data;
 
         internal long Start;
+
+        internal int Capacity;
 
         internal int Length;
     }
@@ -2105,6 +2664,8 @@ internal sealed class QuicReassembly
     private int _held;
 
     internal QuicReassembly(int cap) => _cap = cap;
+
+    internal ulong Cursor => _cursor;
 
     /// <summary>Grows the cap after the receive window grew, so held bytes stay bounded by what was advertised.</summary>
     internal void RaiseCap(int cap)

@@ -70,6 +70,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
     /// <summary>The receive buffer of the listening socket in bytes, or zero for a listener that reads no socket.</summary>
     internal int ReceiveBufferBytes => _transport.ReceiveBufferBytes;
 
+    internal int SendBufferBytes => _transport.SendBufferBytes;
+
     /// <summary>Binds a UDP socket and starts accepting.</summary>
     /// <param name="options">The endpoint, the certificate callback, and the FIPS switch.</param>
     /// <param name="cancellationToken">A token that cancels binding.</param>
@@ -327,7 +329,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         }
     }
 
-    private async Task<ListenerStep> WaitListenerAsync(
+    internal const int ListenerFairnessPackets = 8;
+
+    internal static bool YieldListenerBurst(bool pollThread, int packetsTaken) =>
+        pollThread && packetsTaken >= ListenerFairnessPackets;
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> WaitListenerAsync(
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> carried,
         int immediate,
@@ -386,7 +394,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(false, immediate, carried, true);
     }
 
-    private async Task<ListenerStep> ReceiveListenerPassAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> ReceiveListenerPassAsync(
         byte[] buffer,
         QuicReceiveRace receiveRace,
         ValueTask<UdpReceived> pending,
@@ -458,7 +467,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return new ListenerStep(false, 0, carried, hasCarried);
     }
 
-    private async Task<ListenerStep> PumpListenerBatchAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ListenerStep> PumpListenerBatchAsync(
         byte[] buffer,
         List<Tracked> touched,
         bool backlog,
@@ -481,11 +491,10 @@ public sealed class ManagedQuicListener : IAsyncDisposable
             return new ListenerStep(false, taken, more, true);
         }
 
-        if (OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread)
+        if (YieldListenerBurst(OperatingSystem.IsLinux() && !Thread.CurrentThread.IsThreadPoolThread, taken))
         {
-            // Another datagram is already queued. Draining it on the shared poll thread holds every
-            // client socket behind this burst. One hop moves the rest of the burst onto the pool.
-            // An idle wake, with nothing else queued, does not take the hop.
+            // A short burst stays on this thread. Only a run that has already taken the fairness cap
+            // hops to the pool, so one packet does not pay for a yield.
             await Task.Yield();
         }
 
@@ -827,6 +836,13 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         return false;
     }
 
+    /// <summary>
+    /// A stream delivery below the burst cap keeps the acknowledgement on the response packet.
+    /// A PING, or eight ack-eliciting packets with no reply, still flushes a standalone acknowledgement.
+    /// </summary>
+    internal static bool DeferStandaloneAckFlush(bool streamsWaiting, int awaitingAck, bool flowCreditPending = false)
+        => streamsWaiting && awaitingAck < 8 && !flowCreditPending;
+
     private static void DeliverDrainBatch(ShortHeaderQueue queue, byte[][] batch, int[] lengths, int taken, ref bool held, out bool leave)
     {
         leave = false;
@@ -854,6 +870,18 @@ public sealed class ManagedQuicListener : IAsyncDisposable
         held = false;
         queue.Session.CollectInbound(queue.DeferredBulk, queue.PendingNotify, queue.PendingDirect);
         NoteBulkProgress(queue, taken);
+        // A packet that opened a stream leaves the acknowledgement queued. The response STREAM frame is
+        // packed into the same datagram. A standalone acknowledgement is forced when eight ack-eliciting
+        // packets have arrived with no reply, or when this batch did not deliver a stream (a PING). The
+        // max_ack_delay timer still fires when neither a reply nor that burst arrives.
+        bool streamsWaiting = queue.PendingNotify.Count > 0 || queue.PendingDirect.Count > 0;
+        bool flowCreditPending = queue.Session.TakeFlowCreditPending();
+        if (DeferStandaloneAckFlush(streamsWaiting, queue.Session.ApplicationUnacked, flowCreditPending))
+        {
+            DeliverPending(queue);
+            return;
+        }
+
         if (FlushDrain(queue, batch, taken))
         {
             leave = true;
@@ -1013,6 +1041,8 @@ public sealed class ManagedQuicListener : IAsyncDisposable
 
         core.StartServer(localId, null, QuicConnectionSession.Parameters(client: false, localId, maxStreamsBidi: AdvertisedBidirectionalStreams));
         var session = new QuicConnectionSession(core, _transport, LocalEndPoint, remote, ownsTransport: false);
+        // A server response sends on the writer that produced it. Packing several responses into one actor
+        // turn made each of them wait out the others, which cut the flat H3→H1 rate on Linux.
         return new Tracked(session, new ManagedQuicConnection(session), localId, TimeProvider.System.GetUtcNow() + _handshakeTimeout, this);
     }
 

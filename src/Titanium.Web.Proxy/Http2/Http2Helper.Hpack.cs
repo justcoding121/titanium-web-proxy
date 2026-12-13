@@ -304,9 +304,10 @@ namespace Titanium.Web.Proxy.Http2
         ///     when the block already carries the origin-transport scheme as a static index.
         /// </summary>
         internal static StaticSchemeOverrideResult TryApplyStaticIndexedSchemeOverride(byte[] block, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
-            ByteString toScheme, out byte[] patched)
+            ByteString toScheme, out byte[] patched, int length = -1)
         {
             patched = null!;
+            var end = BlockEnd(block, length);
             var to = StaticIndexedSchemeByte(toScheme);
             if (to == 0)
                 return StaticSchemeOverrideResult.NeedFallback;
@@ -315,7 +316,7 @@ namespace Titanium.Web.Proxy.Http2
             var i = 0;
             var fromAt = -1;
             var toCount = 0;
-            while (i < block.Length)
+            while (i < end)
             {
                 var b = block[i];
                 if ((b & 0x80) != 0)
@@ -345,7 +346,7 @@ namespace Titanium.Web.Proxy.Http2
                     continue;
                 }
 
-                if (!TrySkipHpackLiteral(block, ref i))
+                if (!TrySkipHpackLiteral(block, ref i, end))
                     return StaticSchemeOverrideResult.NeedFallback;
             }
 
@@ -370,9 +371,10 @@ namespace Titanium.Web.Proxy.Http2
         ///     (literal encoding, absent, or ambiguous) so the caller can fall back to full re-encode.
         /// </summary>
         internal static bool TryPatchStaticIndexedScheme(byte[] block, ByteString fromScheme, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
-            ByteString toScheme, out byte[] patched)
+            ByteString toScheme, out byte[] patched, int length = -1)
         {
             patched = null!;
+            var end = BlockEnd(block, length);
             var from = StaticIndexedSchemeByte(fromScheme);
             var to = StaticIndexedSchemeByte(toScheme);
             if (from == 0 || to == 0 || from == to)
@@ -380,7 +382,7 @@ namespace Titanium.Web.Proxy.Http2
 
             var i = 0;
             var foundAt = -1;
-            while (i < block.Length)
+            while (i < end)
             {
                 var b = block[i];
                 if ((b & 0x80) != 0)
@@ -409,22 +411,28 @@ namespace Titanium.Web.Proxy.Http2
                 }
 
                 // Literal Header Field (with/without indexing / never indexed): skip name + value.
-                if (!TrySkipHpackLiteral(block, ref i))
+                if (!TrySkipHpackLiteral(block, ref i, end))
                     return false;
             }
 
             if (foundAt < 0)
                 return false;
 
-            patched = new byte[block.Length];
-            Buffer.BlockCopy(block, 0, patched, 0, block.Length);
+            patched = new byte[end];
+            Buffer.BlockCopy(block, 0, patched, 0, end);
             patched[foundAt] = to;
             return true;
         }
 
+        private static int BlockEnd(byte[] block, int length) =>
+            (uint)length > (uint)block.Length ? block.Length : length;
+
         private static bool TrySkipHpackLiteral(byte[] block, ref int i)
+            => TrySkipHpackLiteral(block, ref i, block.Length);
+
+        private static bool TrySkipHpackLiteral(byte[] block, ref int i, int end)
         {
-            if (i >= block.Length)
+            if (i >= end)
                 return false;
             var b = block[i];
             int nameIndex;
@@ -433,7 +441,7 @@ namespace Titanium.Web.Proxy.Http2
                 // Literal with incremental indexing — 6-bit name index
                 nameIndex = b & 0x3f;
                 i++;
-                if (nameIndex == 0x3f && !TrySkipHpackIntegerContinuation(block, ref i))
+                if (nameIndex == 0x3f && !TrySkipHpackIntegerContinuation(block, ref i, end))
                     return false;
             }
             else if ((b & 0xf0) == 0x00 || (b & 0xf0) == 0x10)
@@ -441,7 +449,7 @@ namespace Titanium.Web.Proxy.Http2
                 // Literal without indexing / never indexed — 4-bit name index
                 nameIndex = b & 0x0f;
                 i++;
-                if (nameIndex == 0x0f && !TrySkipHpackIntegerContinuation(block, ref i))
+                if (nameIndex == 0x0f && !TrySkipHpackIntegerContinuation(block, ref i, end))
                     return false;
             }
             else
@@ -449,40 +457,49 @@ namespace Titanium.Web.Proxy.Http2
                 return false;
             }
 
-            if (nameIndex == 0 && !TrySkipHpackString(block, ref i))
+            if (nameIndex == 0 && !TrySkipHpackString(block, ref i, end))
                 return false;
 
-            return TrySkipHpackString(block, ref i);
+            return TrySkipHpackString(block, ref i, end);
         }
 
         private static bool TrySkipHpackString(byte[] block, ref int i)
+            => TrySkipHpackString(block, ref i, block.Length);
+
+        private static bool TrySkipHpackString(byte[] block, ref int i, int end)
         {
-            if (i >= block.Length)
+            if (i >= end)
                 return false;
             var len = block[i] & 0x7f;
             i++;
             if (len == 0x7f)
             {
                 // RFC 7541 §5.1: value = (2^N - 1) + continuation
-                if (!TrySkipHpackIntegerContinuation(block, ref i, out var extra))
+                if (!TrySkipHpackIntegerContinuation(block, ref i, end, out var extra))
                     return false;
                 len = 127 + extra;
             }
 
-            if (i + len > block.Length)
+            if (i + len > end)
                 return false;
             i += len;
             return true;
         }
 
         private static bool TrySkipHpackIntegerContinuation(byte[] block, ref int i)
-            => TrySkipHpackIntegerContinuation(block, ref i, out _);
+            => TrySkipHpackIntegerContinuation(block, ref i, block.Length);
 
         private static bool TrySkipHpackIntegerContinuation(byte[] block, ref int i, out int value)
+            => TrySkipHpackIntegerContinuation(block, ref i, block.Length, out value);
+
+        private static bool TrySkipHpackIntegerContinuation(byte[] block, ref int i, int end)
+            => TrySkipHpackIntegerContinuation(block, ref i, end, out _);
+
+        private static bool TrySkipHpackIntegerContinuation(byte[] block, ref int i, int end, out int value)
         {
             value = 0;
             var m = 0;
-            while (i < block.Length)
+            while (i < end)
             {
                 var b = block[i++];
                 value += (b & 0x7f) << m;

@@ -41,7 +41,6 @@ internal sealed partial class TlsEngine
     private SecretBuffer? _clientHandshakeSecret;
     private SecretBuffer? _serverHandshakeSecret;
     private SecretBuffer? _resumptionMaster;
-    private byte[]? _leaf;
     private PooledBufferWriter? _flightWriter;
     private PooledBufferWriter? _joinWriter;
 
@@ -594,7 +593,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!TryCopyLeaf(certificate.CertificateList))
+        if (!HasLeafCertificate(certificate.CertificateList))
         {
             Fail(output, (byte)HandshakeAlert.DecodeError);
             return;
@@ -603,6 +602,7 @@ internal sealed partial class TlsEngine
         _transcript!.Append(message);
         _serverCheck?.Dispose();
         _serverCheck = TlsChainValidator.Evaluate(certificate.CertificateList, _serverName, TrustAnchors, serverCertificate: true, RevocationMode);
+        AdoptParsedLeaf(_serverCheck);
         ServerCertificateErrors = _serverCheck.Errors;
         StapledOcspResponse = _serverCheck.StapledStatus;
         SignedCertificateTimestamps = _serverCheck.SignedCertificateTimestamps;
@@ -621,7 +621,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (_leaf is null || !ClientAcceptsScheme(scheme))
+        if (_remoteCertificate is null || !ClientAcceptsScheme(scheme))
         {
             Fail(output, AlertIllegalParameter);
             return;
@@ -698,7 +698,7 @@ internal sealed partial class TlsEngine
 
             if (LocalCertificate is not null && ClientCertificateCanBeSigned())
             {
-                certificateMessage = CertificateMessage(LocalCertificate.RawData);
+                certificateMessage = CertificateMessage(LocalCertificate);
                 _transcript.Append(certificateMessage);
                 _transcript.CurrentHash(hash);
                 verifyMessage = SignClientCertificate(hash[..hashLength]);
@@ -998,18 +998,33 @@ internal sealed partial class TlsEngine
         while (!plaintext.IsEmpty)
         {
             int count = Math.Min(plaintext.Length, TlsRecordProtector.MaxPlaintext);
-            var encrypted = new byte[count + 64];
-            int written = protector!.Protect(contentType, plaintext[..count], encrypted);
-            output.AddBytes(encrypted.AsSpan(0, written));
+            byte[] encrypted = ArrayPool<byte>.Shared.Rent(count + 64);
+            try
+            {
+                int written = protector!.Protect(contentType, plaintext[..count], encrypted);
+                output.AddBytes(encrypted.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(encrypted);
+            }
+
             plaintext = plaintext[count..];
         }
     }
 
     private void ProtectHandshakeRecord(TlsOutput output, ReadOnlySpan<byte> plaintext)
     {
-        var encrypted = new byte[plaintext.Length + 64];
-        int written = _write!.Protect(22, plaintext, encrypted);
-        output.AddBytes(encrypted.AsSpan(0, written));
+        byte[] encrypted = ArrayPool<byte>.Shared.Rent(plaintext.Length + 64);
+        try
+        {
+            int written = _write!.Protect(22, plaintext, encrypted);
+            output.AddBytes(encrypted.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(encrypted);
+        }
     }
 
     private void WriteProfileHello(TlsOutput output)
@@ -1512,12 +1527,23 @@ internal sealed partial class TlsEngine
 
         if (group != _shareGroup)
         {
+            _share?.Dispose();
+            _share = null;
+            _extraShare?.Dispose();
+            _extraShare = null;
             secret = [];
             return false;
         }
 
         secret = new byte[KeyExchangeGroups.Create((NamedGroup)_shareGroup).SharedSecretLength];
-        if (!_share!.TryComputeSharedSecret(key, secret, out int written) || written != secret.Length)
+        bool agreed = _share!.TryComputeSharedSecret(key, secret, out int written) && written == secret.Length;
+        // The shared secret is the only value the key schedule needs. The ephemeral share, including
+        // the ML-KEM decapsulation key, is dead as soon as that secret exists.
+        _share.Dispose();
+        _share = null;
+        _extraShare?.Dispose();
+        _extraShare = null;
+        if (!agreed)
         {
             CryptographicOperations.ZeroMemory(secret);
             secret = [];
@@ -1529,7 +1555,12 @@ internal sealed partial class TlsEngine
 
     private bool VerifyServerSignature(ushort scheme, ReadOnlySpan<byte> signature)
     {
-        using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(_leaf!);
+        X509Certificate2? certificate = _remoteCertificate;
+        if (certificate is null)
+        {
+            return false;
+        }
+
         int hashLength = HashLength;
         Span<byte> hash = stackalloc byte[48];
         _transcript!.CurrentHash(hash);
@@ -1538,6 +1569,12 @@ internal sealed partial class TlsEngine
         "TLS 1.3, server CertificateVerify"u8.CopyTo(content[64..]);
         hash[..hashLength].CopyTo(content[(64 + 33 + 1)..]);
         return TlsCertificateVerifier.Verify(certificate, scheme, content[..(64 + 33 + 1 + hashLength)], signature);
+    }
+
+    private static bool HasLeafCertificate(ReadOnlySpan<byte> list)
+    {
+        TlsReader reader = new(list);
+        return reader.TryReadVector24(out ReadOnlySpan<byte> certificate) && !certificate.IsEmpty;
     }
 
     private bool ClientOfferedGroup(ushort group)
@@ -1578,18 +1615,6 @@ internal sealed partial class TlsEngine
         }
 
         return scheme is 0x0403 or 0x0503 or 0x0804 or 0x0805;
-    }
-
-    private bool TryCopyLeaf(ReadOnlySpan<byte> list)
-    {
-        TlsReader reader = new(list);
-        if (!reader.TryReadVector24(out ReadOnlySpan<byte> certificate) || certificate.IsEmpty)
-        {
-            return false;
-        }
-
-        _leaf = certificate.ToArray();
-        return true;
     }
 
     private static bool TryServerVersion(ServerHelloView hello, out byte alert, out bool legacyServer)
