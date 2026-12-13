@@ -3,6 +3,7 @@ using System.Net.NetworkInformation;
 using System.Net.Quic;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Inspector.Services;
+using Titanium.TestKit.Shared;
 
 namespace Titanium.Inspector.Tests;
 
@@ -203,8 +204,36 @@ public class SessionStoreStressTests
 
             // Pools are still open: client→proxy plus proxy→origin. A fresh socket per
             // request would still be in TIME_WAIT here (hundreds, not a handful).
-            var liveSockets = CountTcpSocketsOnPort(interception.BoundPort) + CountTcpSocketsOnPort(originPort);
-            const int socketBudget = maxConnectionsPerServer * 4;
+            // Loopback lists each connection twice and there are two hops, so a full
+            // pool is maxConnectionsPerServer * 4 rows. Replacing one keep-alive socket
+            // leaves the old row in FIN_WAIT or TIME_WAIT beside the new established
+            // row. One such overlap on each hop is eight rows. This assert predates the
+            // flat relay; interception subscribes BeforeRequest, which keeps that relay
+            // off, and a real pool miss is still hundreds of rows.
+            const int pooledRows = maxConnectionsPerServer * 4;
+            const int recycleOverlapRows = 8;
+            const int socketBudget = pooledRows + recycleOverlapRows;
+            var liveSockets = int.MaxValue;
+            try
+            {
+                await Wait.UntilAsync(
+                    () =>
+                    {
+                        var sample = CountTcpSocketsOnPort(interception.BoundPort) + CountTcpSocketsOnPort(originPort);
+                        if (sample < liveSockets)
+                            liveSockets = sample;
+                        return liveSockets <= pooledRows;
+                    },
+                    "keep-alive sockets settle at the pool cap",
+                    () => "sockets=" + liveSockets,
+                    TimeSpan.FromMilliseconds(500));
+            }
+            catch (TimeoutException)
+            {
+                // A FIN_WAIT or TIME_WAIT row can outlive the 500 ms settle. The budget
+                // below still rejects a per-request leak.
+            }
+
             Assert.IsTrue(liveSockets > 0, "Pooled client and origin sockets should still be open");
             Assert.IsTrue(liveSockets <= socketBudget,
                 $"Keep-alive should bound sockets to {socketBudget}, saw {liveSockets}");

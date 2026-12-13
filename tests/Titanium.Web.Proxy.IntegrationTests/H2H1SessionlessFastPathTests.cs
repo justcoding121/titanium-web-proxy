@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Routing;
@@ -193,10 +194,24 @@ public class H2H1SessionlessFastPathTests
         Assert.IsTrue(left.Requests[0].Contains("X-Mark: flat", StringComparison.Ordinal));
         Assert.IsTrue(left.Requests[0].Contains("X-Forwarded-For:", StringComparison.Ordinal));
         Assert.IsTrue(right.Requests[0].Contains("X-Mark: flat", StringComparison.Ordinal));
-        Assert.AreEqual(2, sink.Records.Count);
-        Assert.AreEqual(200, sink.Records[0].StatusCode);
-        Assert.AreEqual("c1", sink.Records[0].ClusterId);
-        Assert.IsTrue(sink.Records[0].DestinationId is "d0" or "d1");
+
+        // The response frames are queued before FinishExchange records the access
+        // log, so the client can observe both bodies while the second record is
+        // still on its way. Round-robin selection happens before those frames.
+        LiteAccessLogRecord[] records = [];
+        await Wait.UntilAsync(
+            () =>
+            {
+                records = sink.Snapshot();
+                return records.Length >= 2;
+            },
+            "both load-balanced requests are in the access log",
+            () => "records=" + sink.Snapshot().Length,
+            TimeSpan.FromSeconds(2));
+        Assert.AreEqual(2, records.Length);
+        Assert.AreEqual(200, records[0].StatusCode);
+        Assert.AreEqual("c1", records[0].ClusterId);
+        Assert.IsTrue(records[0].DestinationId is "d0" or "d1");
     }
 
     [TestMethod]
@@ -630,8 +645,20 @@ public class H2H1SessionlessFastPathTests
 
     private sealed class ListSink : ILiteAccessLogSink
     {
-        public List<LiteAccessLogRecord> Records { get; } = new();
-        public void Record(in LiteAccessLogRecord record) => Records.Add(record);
+        private readonly object _gate = new();
+        private readonly List<LiteAccessLogRecord> _records = new();
+
+        public void Record(in LiteAccessLogRecord record)
+        {
+            lock (_gate)
+                _records.Add(record);
+        }
+
+        public LiteAccessLogRecord[] Snapshot()
+        {
+            lock (_gate)
+                return _records.ToArray();
+        }
     }
 
     private sealed class EarlyH1Origin : IDisposable

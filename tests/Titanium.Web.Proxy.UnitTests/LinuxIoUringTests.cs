@@ -13,6 +13,7 @@ using Titanium.Web.Proxy.Helpers;
 using ProxyServer = Titanium.Web.Proxy.ProxyServer;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.UnitTests;
@@ -375,7 +376,22 @@ public sealed class LinuxIoUringTests
             _ = await ReadExactAsync(peer, 1);
         }
 
-        int before = LinuxIoUringProbe.CountDescriptors();
+        // Dispose returns before the reactor reaps the cancel completion, so a
+        // warm-up socket can still be in /proc/self/fd for a few microseconds.
+        // The first sample always fails; the next one, after a short sleep, is the baseline.
+        int? observed = null;
+        Wait.Until(
+            () =>
+            {
+                int current = LinuxIoUringProbe.CountDescriptors();
+                bool stable = observed == current;
+                observed = current;
+                return stable;
+            },
+            "warm-up socket descriptors have finished closing",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors(),
+            TimeSpan.FromMilliseconds(500));
+        int before = observed ?? LinuxIoUringProbe.CountDescriptors();
         (Socket clientSocket, Socket serverSocket) = Pair();
         var client = new LinuxIoUringStream(clientSocket, ownsSocket: true);
         var server = new LinuxIoUringStream(serverSocket, ownsSocket: true);
@@ -383,6 +399,11 @@ public sealed class LinuxIoUringTests
         _ = await ReadExactAsync(server, 2);
         await client.DisposeAsync();
         server.Dispose();
+        Wait.Until(
+            () => LinuxIoUringProbe.CountDescriptors() == before,
+            "dispose released both socket descriptors",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
+            TimeSpan.FromMilliseconds(500));
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors());
     }
 
