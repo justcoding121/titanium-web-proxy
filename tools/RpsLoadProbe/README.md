@@ -26,7 +26,7 @@ Manual CI: [RPS saturation](../../.github/workflows/rps-saturation.yml) (`workfl
 | WebSocket RFC 8441 | `compare-ws-h2` | H2 TLS extended CONNECT → H1 plain (`*-duplex-ws-h2`) |
 | Heavier tables | `compare-bodies` / `post` / `lossy` / `arch` / `tls-cost` | one suite run each, one job per row |
 
-Harness defaults: warmup **2s** / measure **8s** / concurrency **8,16,32,64** / median of **3** for publishable GHA numbers. `--arm-shard` takes a comparison-group key (`h1c-h1c`, listed by `--print-groups`) to run exactly one wiki row, so TWP÷YARP and Lite÷Reverse stay same-job ratios; `i/n` still partitions rows for the smoke modes. A single-row leg allows 60 minutes of ramp and 75 minutes overall, so a wedged VM loses one row rather than the run. `--stop-on-slo-fail` (default **on**) stops an arm after the first SLO fail plus one peak confirmation step. See [PERF-GATES.md](PERF-GATES.md).
+Harness defaults: warmup **2s** / measure **8s** / concurrency **8,16,32,64** / median of **3** for publishable GHA numbers. `--arm-shard` takes a comparison-group key (`h1c-h1c`, listed by `--print-groups`) to run exactly one wiki row, so TWP÷YARP and Lite÷Reverse stay same-job ratios; `i/n` still partitions rows for the smoke modes and for exotic tier batching. `--tier core|exotic|all` (default `all`) restricts the run to the headline wiki rows or to their exact complement; it is applied before `--arm-shard`, so `i/n` batching and `--print-groups` always describe the same rows. A single-row leg allows 60 minutes of ramp and 75 minutes overall, so a wedged VM loses one row rather than the run. `--stop-on-slo-fail` (default **on**) stops an arm after the first SLO fail plus one peak confirmation step. See [PERF-GATES.md](PERF-GATES.md).
 
 ## Full 5×5 reverse matrix
 

@@ -23,7 +23,6 @@ RUNS = {
     "arch": [34557786074, 34557788179, 34557790004, 34441578556, 34441580725, 34441583238, 34441585221, 34441587413, 34441589415],
 }
 MEDAL = "\U0001F947"
-STEPS = 4
 # Optional spotcheck map. None keeps every table on the managed columns only.
 PLATFORM_RATIOS: Optional[dict] = None
 _OS_ALIASES = {
@@ -68,6 +67,32 @@ def median(vals: List[float]) -> Optional[float]:
     return s[(len(s) - 1) // 2]
 
 
+def _repeat_chunks(rows: List[dict]) -> List[List[dict]]:
+    """Split one arm's rows into repeats without assuming the step count.
+
+    The probe writes each repeat's concurrency steps in ascending order, so a step that is not
+    higher than the previous one starts a new repeat. A fixed chunk size (the old 4-step
+    assumption) mis-grouped runs at 2 steps (tier core: 16,64) or 1 step (tier exotic: 64),
+    which turned one repeat into several partial chunks and zeroed the sustain column.
+    """
+    chunks: List[List[dict]] = []
+    current: List[dict] = []
+    previous: Optional[int] = None
+    for row in rows:
+        try:
+            step = int(row.get("concurrency") or 0)
+        except ValueError:
+            step = 0
+        if previous is not None and step <= previous and current:
+            chunks.append(current)
+            current = []
+        current.append(row)
+        previous = step
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
     """Median sustain/peak/RSS/CPU for one arm.
 
@@ -90,9 +115,7 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
         if n is not None:
             cpu_n.append(n)
 
-    i = 0
-    while i + STEPS <= len(rows):
-        chunk = rows[i : i + STEPS]
+    for chunk in _repeat_chunks(rows):
         c64_ok = [r for r in chunk if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
         if c64_ok:
             r = c64_ok[-1]
@@ -122,7 +145,6 @@ def arm_metrics(csv_path: Path, arm: str) -> Optional[dict]:
                 cpu.append(float(peak_row.get("proxy_cpu_avg_pct") or 0))
                 payload.append(_payload_bytes(peak_row))
                 note_cpus(peak_row)
-        i += STEPS
     if not peaks:
         slo = [r for r in rows if r.get("meets_slo") == "1"]
         if slo:

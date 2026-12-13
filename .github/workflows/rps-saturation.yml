@@ -35,6 +35,16 @@ on:
         description: 'Ramp mode'
         required: true
         type: string
+      tier:
+        description: 'Comparison-group tier: core (headline rows), exotic (exact complement), or all'
+        required: false
+        type: string
+        default: 'all'
+      client_tls:
+        description: 'Load-generator TLS stack: empty/dotnet = dotnet-httpclient, or managed (.NET path)'
+        required: false
+        type: string
+        default: ''
       concurrency:
         description: 'Comma-separated concurrency steps'
         required: false
@@ -232,6 +242,20 @@ on:
         description: 'Comma-separated concurrency steps'
         required: true
         default: '8,16,32,64'
+      tier:
+        description: 'Comparison-group tier: core (headline rows), exotic (exact complement), or all'
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - core
+          - exotic
+      client_tls:
+        description: 'Load-generator TLS stack: empty/dotnet = dotnet-httpclient, or managed (.NET path)'
+        required: false
+        default: ''
+        type: string
       warmup_sec:
         description: 'Warmup seconds per step'
         required: true
@@ -289,6 +313,12 @@ jobs:
       RPS_ARM_SHARD: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.arm_shard || 'all' }}
       RPS_ARM_CONTAINS: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.arm_contains || '' }}
       RPS_ARM_EXCLUDES: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.arm_excludes || '' }}
+      # Comparison-group tier: core (headline rows), exotic (exact complement), all.
+      # run-rps.ps1 passes it through as --tier; the probe owns the (mode, key) → tier mapping.
+      RPS_TIER: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.tier || 'all' }}
+      # Load-generator TLS stack. 'managed' keeps the macOS TCP TLS rows running (no platform
+      # Network.framework handshake) and labels the CSV titanium-httpclient.
+      RPS_CLIENT_TLS: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.client_tls || '' }}
       # 1 on macos-15, 0 elsewhere. .NET reads this only on Apple. 1 selects Network.framework
       # so SslStream can negotiate TLS 1.3. 0 keeps Secure Transport. Windows and Linux ignore it.
       # Network.framework TCP TLS 1.3 is blocked upstream (dotnet/runtime#138774), so macOS legs
@@ -308,7 +338,9 @@ jobs:
     # compare-editions workflow_dispatch defaults to 3 repeats (~35 min each).
     # A 60m ramp step killed a healthy run at repeat 2 (45846912698). Job 165m
     # leaves room after a 140m ramp step. Other long modes stay at 120m.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || (github.event_name == 'push' && 90 || (inputs.mode == 'compare-editions' && 165 || ((inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 120 || ((inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/')) && 75 || 360)))) }}
+    # Exotic batches are one repeat at one concurrency step over several long-tail rows,
+    # so 60m is generous headroom and keeps a stuck batch from holding a VM for hours.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || github.event_name == 'push' && 90 || inputs.tier == 'exotic' && 60 || inputs.mode == 'compare-editions' && 165 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 120 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 75 || 360 }}
     steps:
       - uses: actions/checkout@v7
 
@@ -865,7 +897,7 @@ jobs:
         # Same cap on every OS (macOS included): the 180m macOS-only cap was hit by the full
         # saturation ramp (run 37110567901). Leave headroom under the 360m job timeout so a true
         # hang still uploads a partial CSV.
-        timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || (github.event_name == 'push' && 60 || (inputs.mode == 'compare-editions' && 140 || ((inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 110 || ((inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/')) && 60 || 345)))) }}
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || github.event_name == 'push' && 60 || inputs.tier == 'exotic' && 45 || inputs.mode == 'compare-editions' && 140 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 110 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 60 || 345 }}
         shell: pwsh
         env:
           RPS_MODE: ${{ env.RPS_MODE }}
@@ -876,6 +908,7 @@ jobs:
           RPS_ARM_SHARD: ${{ env.RPS_ARM_SHARD }}
           RPS_ARM_CONTAINS: ${{ env.RPS_ARM_CONTAINS }}
           RPS_ARM_EXCLUDES: ${{ env.RPS_ARM_EXCLUDES }}
+          RPS_TIER: ${{ env.RPS_TIER }}
         run: |
           $hap = Join-Path $env:RUNNER_TEMP 'haproxy-quic/sbin/haproxy'
           $hapArgs = @()
@@ -894,6 +927,7 @@ jobs:
           }
           pwsh tools/RpsLoadProbe/run-rps.ps1 `
             -Mode $env:RPS_MODE `
+            -Tier $env:RPS_TIER `
             -Concurrency $env:RPS_CONCURRENCY `
             -WarmupSec ([int]$env:RPS_WARMUP_SEC) `
             -DurationSec ([int]$env:RPS_DURATION_SEC) `
@@ -923,10 +957,19 @@ jobs:
       - name: Sanitize artifact shard label
         if: always()
         shell: bash
+        env:
+          RAW_SHARD: ${{ env.RPS_ARM_SHARD }}
         run: |
-          # macOS runners ship Bash 3.2; ${var//'/'/-} treats quotes as literal and leaves '/'.
-          raw="${RPS_ARM_SHARD:-all}"
-          echo "RPS_ARTIFACT_SHARD=$(printf '%s' "$raw" | tr '/' '-')" >> "$GITHUB_ENV"
+          # Group keys keep their dashes; an i/n shard batch becomes i-of-n so the label cannot
+          # be confused with a group key that happens to contain digits.
+          raw="${RAW_SHARD:-all}"
+          label="$(printf '%s' "$raw" | tr '/' '-')"
+          if printf '%s' "$raw" | grep -Eq '^[0-9]+/[0-9]+$'; then
+            idx="${raw%%/*}"
+            cnt="${raw##*/}"
+            label="${idx}-of-${cnt}"
+          fi
+          echo "RPS_ARTIFACT_SHARD=$label" >> "$GITHUB_ENV"
 
       # Every arm this host resolved must have rows in every repeat. Gate scripts skip
       # pairs whose arms are absent, so a wedged arm would otherwise leave the leg green.
@@ -938,16 +981,17 @@ jobs:
           pwsh tools/RpsLoadProbe/assert-ramp-complete.ps1 `
             -ResultsDir tools/RpsLoadProbe/results `
             -Mode $env:RPS_MODE `
+            -Tier $env:RPS_TIER `
             -ArmShard $env:RPS_ARM_SHARD `
             -Repeats ([int]$env:RPS_REPEATS) `
             -ArmExcludes $env:RPS_ARM_EXCLUDES
 
       # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774): the probe drops
-      # them before the ramp, and a mode that is entirely TLS resolves to zero arms and exits 0.
+      # them before the ramp, and a leg whose shard is entirely TLS resolves to zero arms and exits 0.
       # There is then no CSV, so the gate steps skip instead of throwing 'No CSV found'.
       - name: Detect macOS TLS 1.3 skip
         id: tls13skip
-        if: always() && env.RPS_MODE != 'compare-editions'
+        if: always()
         shell: pwsh
         env:
           RAMP_OUTCOME: ${{ steps.ramp.outcome }}
@@ -971,10 +1015,16 @@ jobs:
         id: gate-editions
         if: env.RPS_MODE == 'compare-editions'
         shell: pwsh
+        env:
+          TLS13_SKIP: ${{ steps.tls13skip.outputs.skip }}
         run: |
           $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $csv) { throw 'No CSV found for edition gate validation' }
+          if (-not $csv) {
+            # A macOS leg whose cross-OS CLI rows are all TCP TLS resolves to zero arms and exits 0.
+            if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
+            throw 'No CSV found for edition gate validation'
+          }
           pwsh tools/RpsLoadProbe/validate-edition-gates.ps1 -CsvPath $csv.FullName -AllowPartial
 
       - name: Validate compare-product gates

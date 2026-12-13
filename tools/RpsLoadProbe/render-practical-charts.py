@@ -796,18 +796,40 @@ def lower_top_tick_one_step(fig, ax) -> bool:
     return True
 
 
+def _repeat_chunks(rows: List[dict]) -> List[List[dict]]:
+    """Split one arm's rows into repeats without assuming a 4-step concurrency ladder.
+
+    The probe writes each repeat's steps in ascending order, so a step that is not higher than
+    the previous one starts a new repeat. A fixed 4-step chunk mis-grouped a 2-step run
+    (rps-suite tier core default 16,64) and a 1-step run (tier exotic 64), which made c=64 look
+    absent and dropped those arms from the charts.
+    """
+    chunks: List[List[dict]] = []
+    current: List[dict] = []
+    previous: Optional[int] = None
+    for row in rows:
+        try:
+            step = int(row.get("concurrency") or 0)
+        except ValueError:
+            step = 0
+        if previous is not None and step <= previous and current:
+            chunks.append(current)
+            current = []
+        current.append(row)
+        previous = step
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def arm_sustain_c64(csv_path: Path, arm: str) -> Optional[float]:
     """Sustain RPS @ c=64. Median of SLO-passing repeats; 0 if all c=64 steps miss SLO."""
     rows = [r for r in csv.DictReader(csv_path.open(newline="")) if r.get("arm") == arm]
     if not rows:
         return None
-    # Group into ramp chunks of 4 concurrency steps when present; else last c=64 per pass.
-    steps = 4
     sustains: List[float] = []
     saw_c64 = False
-    i = 0
-    while i + steps <= len(rows):
-        chunk = rows[i : i + steps]
+    for chunk in _repeat_chunks(rows):
         c64_ok = [r for r in chunk if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
         if c64_ok:
             sustains.append(float(c64_ok[-1]["rps"]))
@@ -816,7 +838,6 @@ def arm_sustain_c64(csv_path: Path, arm: str) -> Optional[float]:
             c64_any = [r for r in chunk if r.get("concurrency") == "64"]
             if c64_any:
                 saw_c64 = True
-        i += steps
     if sustains:
         return median(sustains)
     # Misaligned repeats (e.g. a pass missing c=64) — still use any SLO-pass c=64 rows.
@@ -1101,19 +1122,15 @@ def _c64_samples(csv_path: Path, arm: str) -> List[dict]:
     rows = [r for r in csv.DictReader(csv_path.open(newline="")) if r.get("arm") == arm]
     if not rows:
         return []
-    steps = 4
     chosen: List[dict] = []
     saw_c64 = False
-    index = 0
-    while index + steps <= len(rows):
-        chunk = rows[index : index + steps]
+    for chunk in _repeat_chunks(rows):
         passed = [r for r in chunk if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]
         if passed:
             chosen.append(passed[-1])
             saw_c64 = True
         elif any(r.get("concurrency") == "64" for r in chunk):
             saw_c64 = True
-        index += steps
     if chosen:
         return chosen
     passed_any = [r for r in rows if r.get("concurrency") == "64" and r.get("meets_slo") == "1"]

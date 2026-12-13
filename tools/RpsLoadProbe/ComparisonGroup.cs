@@ -322,6 +322,231 @@ internal static class ComparisonGroup
     public static IReadOnlyList<(string Key, int ArmCount)> ListEditionGroups() =>
         EditionGroups.Select(g => (g.Key, g.ArmNames.Length)).ToList();
 
+    /// <summary>
+    /// Edition rows that make sense on Windows and macOS, not only on the Linux runner that owns
+    /// the Plus / Intercept / scripting matrix. Each of these is a shipped CLI (or library) arm
+    /// with a plain-HTTP origin, so the row needs no Linux-only native and no peer binary.
+    /// </summary>
+    public static readonly IReadOnlySet<string> CrossOsEditionKeys =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "edition-cli-h1",
+            "edition-cli-tls",
+            "edition-route"
+        };
+
+    /// <summary>True when <paramref name="armName"/> belongs to the edition row <paramref name="groupKey"/>.</summary>
+    public static bool EditionGroupContainsArm(string groupKey, string armName) =>
+        TryEditionArms(groupKey, out var armNames)
+        && armNames.Contains(armName, StringComparer.Ordinal);
+
+    /// <summary>Headline (Tier 1) group token for <c>--tier</c>.</summary>
+    public const string TierCore = "core";
+
+    /// <summary>Long-tail group token for <c>--tier</c>: the exact complement of <see cref="TierCore"/>.</summary>
+    public const string TierExotic = "exotic";
+
+    /// <summary>Every group token for <c>--tier</c> (the default).</summary>
+    public const string TierAll = "all";
+
+    /// <summary>Validate a tier token (case-insensitive). Empty means <see cref="TierAll"/>.</summary>
+    public static bool TryNormalizeTier(string? text, out string tier)
+    {
+        var value = (text ?? string.Empty).Trim();
+        if (value.Length == 0 || value.Equals(TierAll, StringComparison.OrdinalIgnoreCase))
+        {
+            tier = TierAll;
+            return true;
+        }
+
+        if (value.Equals(TierCore, StringComparison.OrdinalIgnoreCase))
+        {
+            tier = TierCore;
+            return true;
+        }
+
+        if (value.Equals(TierExotic, StringComparison.OrdinalIgnoreCase))
+        {
+            tier = TierExotic;
+            return true;
+        }
+
+        tier = TierAll;
+        return false;
+    }
+
+    public static string NormalizeTier(string? text) =>
+        TryNormalizeTier(text, out var tier) ? tier : TierAll;
+
+    public static bool IsAllTier(string? tier) =>
+        string.IsNullOrWhiteSpace(tier) || NormalizeTier(tier).Equals(TierAll, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Does comparison group <paramref name="key"/> of <paramref name="mode"/> run in
+    /// <paramref name="tier"/>? <c>all</c> always matches; <c>exotic</c> is the exact complement of
+    /// <c>core</c>, so every mode partitions into the two with no overlap.
+    /// <paramref name="mode"/> is the CLI mode name (for example <c>compare-product</c>).
+    /// </summary>
+    public static bool MatchesTier(string mode, string key, string tier)
+    {
+        var normalized = NormalizeTier(tier);
+        if (normalized.Equals(TierAll, StringComparison.Ordinal))
+            return true;
+
+        var core = IsCoreGroup(mode, key);
+        return normalized.Equals(TierCore, StringComparison.Ordinal) ? core : !core;
+    }
+
+    /// <summary>
+    /// Arm-level tier test for <c>--ramp --tier</c>. Edition rows deliberately share their
+    /// baseline arm (every row lists the arm it divides by), so an edition arm is kept when any
+    /// row that contains it is in the requested tier: an exotic row still needs the baseline it
+    /// ratios against, and dropping it would leave a one-arm row. An edition arm in no row at all
+    /// also matches every tier so it is never silently dropped. Every other mode has exactly one
+    /// row per arm, where core and exotic are disjoint.
+    /// <para><paramref name="modeName"/> is the CLI mode name, not the arm's own
+    /// <see cref="ProbeMode"/>: every edition arm carries a different ProbeMode while the mode
+    /// being ramped is still <c>compare-editions</c>.</para>
+    /// </summary>
+    public static bool ArmMatchesTier(ProbeMode mode, string modeName, string armName, string tier)
+    {
+        var normalized = NormalizeTier(tier);
+        if (normalized.Equals(TierAll, StringComparison.Ordinal))
+            return true;
+
+        var wantCore = normalized.Equals(TierCore, StringComparison.Ordinal);
+        if (modeName.Equals("compare-editions", StringComparison.OrdinalIgnoreCase))
+        {
+            var inAnyRow = false;
+            foreach (var group in EditionGroups)
+            {
+                if (!group.ArmNames.Contains(armName, StringComparer.Ordinal))
+                    continue;
+                inAnyRow = true;
+                if (CoreEditionKeys.Contains(group.Key) == wantCore)
+                    return true;
+            }
+
+            return !inAnyRow;
+        }
+
+        return MatchesTier(modeName, Key(mode, armName), normalized);
+    }
+
+    /// <summary>
+    /// Wire prefix shared by the four "core" client×origin rows of the heavier suites, i.e. the
+    /// H1·TLS→H1, H2·TLS→H1, H2·TLS→H2·TLS, and H3→H1 rows that the headline tables read.
+    /// </summary>
+    private static readonly string[] CoreHeavyWires = ["h1tls-h1c", "h2tls-h1c", "h2tls-h2tls", "h3-h1c"];
+
+    private static readonly HashSet<string> CoreProductKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "h1c-h1c",
+            "h1tls-h1c",
+            "h1tls-h1tls",
+            "h1tls-h2tls",
+            "h2tls-h1c",
+            "h2tls-h1tls",
+            "h2tls-h2c",
+            "h2tls-h2tls",
+            "h2c-h1c",
+            "h3-h1c",
+            "h3-h1tls",
+            "h3-h2tls",
+            "h3-h3",
+            "https-connect",
+            "http-mitm"
+        };
+
+    private static readonly HashSet<string> CoreBodiesKeys =
+        new(CoreHeavyWires.Select(w => w + "-body256k"), StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> CorePostKeys =
+        new(CoreHeavyWires.Select(w => w + "-post64k"), StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> CoreArchKeys = BuildCoreArchKeys();
+
+    private static readonly HashSet<string> CoreLossyKeys =
+        new(new[] { "h1tls-h1c", "h2tls-h1c", "h2tls-h2tls" }.Select(w => w + "-lossy"),
+            StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> CoreTlsCostKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "h1tls-h1c-nc-tiny",
+            "h1tls-h1c-ka-tiny"
+        };
+
+    private static readonly HashSet<string> CoreEditionKeys =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "edition-cli-h1",
+            "edition-cli-tls",
+            "edition-route",
+            "edition-intercept",
+            "edition-static",
+            "edition-logging",
+            "edition-leasttime",
+            "edition-extauth",
+            "edition-plus-base",
+            "edition-plus-cache",
+            "edition-plus-waf",
+            "edition-plus-cidr",
+            "edition-plus-jwt",
+            "edition-plus-ratelimit",
+            "edition-plus-resilience",
+            "edition-plus-metrics",
+            "edition-script-lua-header",
+            "edition-script-wasm-noop",
+            "edition-plugin-dotnet-noop"
+        };
+
+    private static HashSet<string> BuildCoreArchKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var wire in CoreHeavyWires)
+        {
+            keys.Add(wire + "-slow256k");
+            keys.Add(wire + "-early64k");
+        }
+
+        keys.Add("h2tls-h2tls-duplex-h2");
+        keys.Add("h1tls-h1c-duplex-ws");
+        return keys;
+    }
+
+    /// <summary>
+    /// True when <paramref name="key"/> is a headline (Tier 1) group of <paramref name="mode"/>.
+    /// A mode with no core set (compare-product-smoke, compare-spot, compare-ceiling, ...) is
+    /// wholly core, so it is reachable under every tier and never silently dropped.
+    /// </summary>
+    public static bool IsCoreGroup(string mode, string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            return false;
+        var name = mode.Trim();
+        var groupKey = key.Trim();
+
+        if (name.Equals("compare-product", StringComparison.OrdinalIgnoreCase))
+            return CoreProductKeys.Contains(groupKey);
+        if (name.Equals("compare-bodies", StringComparison.OrdinalIgnoreCase))
+            return CoreBodiesKeys.Contains(groupKey);
+        if (name.Equals("compare-post", StringComparison.OrdinalIgnoreCase))
+            return CorePostKeys.Contains(groupKey);
+        if (name.Equals("compare-arch", StringComparison.OrdinalIgnoreCase))
+            return CoreArchKeys.Contains(groupKey);
+        if (name.Equals("compare-lossy", StringComparison.OrdinalIgnoreCase))
+            return CoreLossyKeys.Contains(groupKey);
+        if (name.Equals("compare-tls-cost", StringComparison.OrdinalIgnoreCase))
+            return CoreTlsCostKeys.Contains(groupKey);
+        if (name.Equals("compare-editions", StringComparison.OrdinalIgnoreCase))
+            return CoreEditionKeys.Contains(groupKey);
+
+        // A mode with no exotic tail (and any mode not listed above) is wholly core.
+        return true;
+    }
+
     public static bool TryEditionArms(string groupKey, out string[] armNames)
     {
         foreach (var group in EditionGroups)
@@ -335,5 +560,57 @@ internal static class ComparisonGroup
 
         armNames = [];
         return false;
+    }
+
+    /// <summary>
+    /// Arm names for edition shard <paramref name="shardIndex"/> of <paramref name="shardCount"/>,
+    /// where <paramref name="orderedRowKeys"/> is the row list in <c>--print-groups</c> order for
+    /// the same tier. Edition rows are sharded as whole rows (row k → shard (k % n) + 1) and the
+    /// result is the union of those rows' arms, so a feature arm can never land on a shard without
+    /// the baseline it is divided by. Sharding edition arms individually would do exactly that,
+    /// because every edition arm is its own <see cref="Key"/> group.
+    /// </summary>
+    public static List<string> EditionArmsForShard(IReadOnlyList<string> orderedRowKeys,
+        int shardIndex, int shardCount)
+    {
+        if (shardCount < 1)
+            throw new ArgumentOutOfRangeException(nameof(shardCount), "Shard count must be >= 1.");
+        if (shardIndex < 1 || shardIndex > shardCount)
+            throw new ArgumentOutOfRangeException(nameof(shardIndex), $"Shard index must be 1..{shardCount}.");
+
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < orderedRowKeys.Count; i++)
+        {
+            if ((i % shardCount) + 1 != shardIndex)
+                continue;
+            if (TryEditionArms(orderedRowKeys[i], out var armNames))
+            {
+                foreach (var name in armNames)
+                    names.Add(name);
+            }
+        }
+
+        return names.ToList();
+    }
+
+    /// <summary>True when <paramref name="armName"/> appears in at least one edition row.</summary>
+    public static bool ArmIsEditionGroupMember(string armName) =>
+        EditionGroups.Any(g => g.ArmNames.Contains(armName, StringComparer.Ordinal));
+
+    /// <summary>
+    /// Edition row keys in <see cref="EditionGroups"/> order that still own an arm in
+    /// <paramref name="arms"/>. Used to shard rows instead of arms without knowing the tier.
+    /// </summary>
+    public static List<string> EditionRowKeysForArms(IReadOnlyList<string> arms)
+    {
+        var present = new HashSet<string>(arms, StringComparer.Ordinal);
+        var keys = new List<string>();
+        foreach (var group in EditionGroups)
+        {
+            if (group.ArmNames.Any(present.Contains))
+                keys.Add(group.Key);
+        }
+
+        return keys;
     }
 }

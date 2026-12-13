@@ -1,4 +1,4 @@
-# Fail the leg unless every arm this host resolved for the mode and shard produced at least
+﻿# Fail the leg unless every arm this host resolved for the mode and shard produced at least
 # one CSV row in every repeat. Gate scripts skip pairs whose arms are absent, so without this
 # a wedged arm would leave a one-row-per-job leg green.
 param(
@@ -6,7 +6,9 @@ param(
     [Parameter(Mandatory)][string] $Mode,
     [string] $ArmShard = 'all',
     [int] $Repeats = 1,
-    [string] $ArmExcludes = ''
+    [string] $ArmExcludes = '',
+    # core | exotic | all — must match the tier the ramp ran with, or the expected arm set drifts.
+    [string] $Tier = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +47,14 @@ function Test-ShardKeyUsesTcpTls([string] $Shard) {
 $probeArgs = @('run', '--no-build', '-c', 'Release', '--', '--ramp', '--mode', $Mode, '--print-arms')
 if ($ArmShard -and $ArmShard -ne 'all') {
     $probeArgs += @('--arm-shard', $ArmShard)
+}
+if ($Tier -and $Tier -ne 'all') {
+    $probeArgs += @('--tier', $Tier)
+}
+# The managed client TLS stack does not use the blocked macOS platform backend, so the TCP TLS
+# arms stay in the expected set for that run (see Cli.cs / EmbeddedLoadGenerator).
+if ($env:RPS_CLIENT_TLS -and $env:RPS_CLIENT_TLS.Trim().ToLowerInvariant() -eq 'managed') {
+    $probeArgs += @('--client-tls', 'managed')
 }
 if ($ArmExcludes) {
     $probeArgs += @('--arm-excludes', $ArmExcludes)

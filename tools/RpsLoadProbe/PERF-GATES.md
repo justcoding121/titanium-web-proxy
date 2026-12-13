@@ -85,7 +85,31 @@ Do **not** run full `compare-product` on every develop PR. Thresholds change onl
 
 ### One job per wiki row
 
-Dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) once per mode. Its prep job lists the comparison groups (`--print-groups`) and each group becomes one job per OS, so a wiki row's peers stay on the same VM while no single job can run for hours. On Linux, that product job also runs MITM Lite and Full, so Lite÷Reverse stays same-VM. Windows and macOS product jobs drop `twp-mitm-*`. `compare-saturation` stays one job per OS, because saturation compares proxy arms against `origin-direct` from the same run. `compare-editions` is one Linux job per wiki row (feature arm plus its baseline). Address a row by its group key (`--arm-shard h1c-h1c`), not by an `i/n` index, so a re-run measures the same row even if a peer install fails. `i/n` remains for the smoke modes.
+Dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) once per mode. Its prep job lists the comparison groups (`--print-groups`) and each group becomes one job per OS, so a wiki row's peers stay on the same VM while no single job can run for hours. On Linux, that product job also runs MITM Lite and Full, so Lite÷Reverse stays same-VM. Windows and macOS product jobs drop `twp-mitm-*`. `compare-saturation` stays one job per OS, because saturation compares proxy arms against `origin-direct` from the same run. `compare-editions` is one Linux job per wiki row (feature arm plus its baseline); its Windows and macOS legs run only the cross-OS CLI rows (`edition-cli-h1`, `edition-cli-tls`, `edition-route`), because every other edition row needs a Linux-only native or a Plus/Intercept feature arm. Address a row by its group key (`--arm-shard h1c-h1c`), not by an `i/n` index, so a re-run measures the same row even if a peer install fails. `i/n` remains for the smoke modes and for exotic tier batching.
+
+### Tiers (`--tier core|exotic|all`)
+
+A tier is a **partition** of a mode's wiki rows, not a ranking. For every mode, `core ∪ exotic` is every group key the probe can emit and `core ∩ exotic` is empty, so a `core` run and a `core ∪ exotic` pair of runs cover the same rows. `--tier` is applied in `RampOrchestrator.ListArms` **before** `--arm-shard`, and in `ListArmGroups`, so `i/n` batching and `--print-groups` always describe the same rows; `validate-arm-shards.ps1` asserts the partition, the disjointness, and the batching coverage locally.
+
+| Mode | `core` groups | `exotic` groups |
+|---|---:|---:|
+| `compare-product` | 14 | 12 |
+| `compare-saturation` | 4 | 0 |
+| `compare-bodies` | 4 | 12 |
+| `compare-post` | 4 | 4 |
+| `compare-arch` | 10 | 8 |
+| `compare-lossy` | 3 | 5 |
+| `compare-tls-cost` | 2 | 1 |
+| `compare-grpc` | 2 | 0 |
+| `compare-ws-h1tls` | 1 | 0 |
+| `compare-ws-h2` | 1 | 0 |
+| `compare-editions` | 19 | 21 |
+
+`core` is the headline set the published tables read: the H1/H2/H3 protocol matrix in `compare-product`, the 256 KiB GET and 64 KiB POST rows for H1·TLS→H1, H2·TLS→H1, H2·TLS→H2·TLS and H3→H1, the slow-consumer/early-response/duplex rows for those wires, the three TCP lossy rows, the tiny keep-alive and new-connection TLS-cost rows, and the nineteen active edition rows. Everything else is `exotic`. A mode with no core list (`compare-product-smoke`, `compare-spot`, `compare-ceiling`, …) is wholly core, so it is reachable under every tier and never silently dropped.
+
+The suite picks concurrency and repeats from the tier when the dispatch leaves them empty: `8,16,32,64` for `compare-saturation`, `64` once for `exotic`, and `16,64` at three repeats for `core`/`all`. Exotic keys are additionally **shard-batched** into `1/N..N/N` (`N = min(6, key count)`) so one OS leg covers several long-tail rows on a 60-minute VM instead of one VM per row. Those batch legs name their artifacts `shard-<i>-of-<n>`, which is what the aggregate job checks and what `rps-saturation.yml` writes.
+
+`compare-editions` row sharding also keeps each wiki row atomic: `i/n` assigns whole rows and unions their arms, so a feature arm never lands on a shard without the baseline it is divided by.
 
 A single-row leg times out after 60 minutes of ramp and 75 minutes overall, so a wedged macOS VM costs one of the five slots for about an hour instead of six. Each leg uploads a `leg-status.json` (overwritten on re-run) and the suite's aggregate job fails unless every row reports success on every OS that mode runs. `compare-editions` is Linux only, so a skipped Windows or macOS job does not fail that suite.
 

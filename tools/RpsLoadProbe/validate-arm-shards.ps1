@@ -1,4 +1,7 @@
-# Local asserts: comparison-group shards are exclusive, complete, and keep gate pairs atomic.
+﻿# Local asserts: comparison-group shards are exclusive, complete, and keep gate pairs atomic.
+# Also asserts the --tier partition: core ∪ exotic == all with no overlap across every mode,
+# exotic i/n batching covers every exotic row exactly once, and the cross-OS compare-editions
+# lists match the shipped-CLI rows the Windows and macOS legs run.
 param(
     [string] $Configuration = 'Release'
 )
@@ -11,12 +14,34 @@ try {
     $dll = Join-Path $probeDir "bin\$Configuration\net10.0\RpsLoadProbe.dll"
     if (-not (Test-Path $dll)) { throw "Build output missing: $dll" }
 
-    function Get-Arms([string] $Mode, [string] $Shard = 'all') {
+    function Get-Arms([string] $Mode, [string] $Shard = 'all', [string] $Tier = '', [string] $ForOs = '') {
         $args = @('run', '--no-build', '-c', $Configuration, '--', '--ramp', '--mode', $Mode, '--print-arms')
         if ($Shard -ne 'all') {
             $args += @('--arm-shard', $Shard)
         }
+        if ($Tier -and $Tier -ne 'all') {
+            $args += @('--tier', $Tier)
+        }
+        if ($ForOs) {
+            $args += @('--for-os', $ForOs)
+        }
         & dotnet @args 2>$null | Where-Object { $_ -and $_ -notmatch '^\[' }
+    }
+
+    function Get-Groups([string] $Mode, [string] $Tier = '', [string] $ForOs = '') {
+        $args = @('run', '--no-build', '-c', $Configuration, '--', '--ramp', '--mode', $Mode, '--print-groups')
+        if ($Tier -and $Tier -ne 'all') {
+            $args += @('--tier', $Tier)
+        }
+        if ($ForOs) {
+            $args += @('--for-os', $ForOs)
+        }
+        & dotnet @args 2>$null |
+            Where-Object { $_ -and $_ -notmatch '^\[' } |
+            ForEach-Object {
+                $p = $_ -split "`t"
+                [pscustomobject]@{ Key = $p[0]; Arms = [int]$p[1] }
+            }
     }
 
     Write-Host 'Validating compare-product 3-way comparison-group shards...' -ForegroundColor Cyan
@@ -96,7 +121,7 @@ try {
         if ($w1.Count -ne $ws.Count -or $w2.Count -ne 0) {
             throw "$mode should be one group (shard1=$($w1.Count) shard2=$($w2.Count) all=$($ws.Count))"
         }
-    Write-Host "OK: $mode $($ws.Count) arms stay on one shard" -ForegroundColor Green
+        Write-Host "OK: $mode $($ws.Count) arms stay on one shard" -ForegroundColor Green
     }
 
     function Assert-ShardUnion([string] $Mode, [int] $N, [string] $Label) {
@@ -133,25 +158,16 @@ try {
     Assert-ShardUnion 'compare-tls-cost' 2 'Mac tls-cost'
 
     # Row-level suite (rps-suite.yml): one job per comparison-group key.
-    function Get-Groups([string] $Mode) {
-        & dotnet run --no-build -c $Configuration -- --ramp --mode $Mode --print-groups 2>$null |
-            Where-Object { $_ -and $_ -notmatch '^\[' } |
-            ForEach-Object {
-                $p = $_ -split "`t"
-                [pscustomobject]@{ Key = $p[0]; Arms = [int]$p[1] }
-            }
-    }
-
-    function Assert-GroupKeys([string] $Mode) {
-        Write-Host "Validating $Mode row-level group keys..." -ForegroundColor Cyan
-        $all = @(Get-Arms $Mode)
-        $groups = @(Get-Groups $Mode)
+    function Assert-GroupKeys([string] $Mode, [string] $ForOs = '') {
+        Write-Host "Validating $Mode row-level group keys$(if ($ForOs) { " (for-os $ForOs)" })..." -ForegroundColor Cyan
+        $all = @(Get-Arms $Mode 'all' '' $ForOs)
+        $groups = @(Get-Groups $Mode '' $ForOs)
         if ($groups.Count -lt 1) { throw "$Mode printed no groups" }
         if (@($groups.Key | Select-Object -Unique).Count -ne $groups.Count) { throw "$Mode duplicate group keys" }
         $seen = @()
         $armHome = @{}
         foreach ($g in $groups) {
-            $armsForKey = @(Get-Arms $Mode $g.Key)
+            $armsForKey = @(Get-Arms $Mode $g.Key '' $ForOs)
             if ($armsForKey.Count -ne $g.Arms) {
                 throw "$Mode group $($g.Key): --print-groups says $($g.Arms) arms, --arm-shard says $($armsForKey.Count)"
             }
@@ -176,14 +192,247 @@ try {
         Write-Host "OK: $Mode $($all.Count) arms -> $($groups.Count) groups" -ForegroundColor Green
     }
 
-    foreach ($mode in @('compare-product', 'compare-bodies', 'compare-post', 'compare-lossy', 'compare-tls-cost',
-            'compare-arch', 'compare-saturation', 'compare-grpc', 'compare-ws-h1tls', 'compare-ws-h2')) {
+    # Edition rows deliberately share their baseline arm (every row lists the CLI/library arm it
+    # is divided by), so the exclusive-coverage asserts above do not apply. Assert instead that
+    # every row resolves to the arm count --print-groups reports, that every row carries the
+    # baseline it divides by, and that no row lists an arm the mode does not run. Arms in no row
+    # at all are reported: a few CLI arms exist only as feature baselines.
+    function Assert-EditionGroupKeys([string] $ForOs = '') {
+        Write-Host "Validating compare-editions row-level group keys$(if ($ForOs) { " (for-os $ForOs)" })..." -ForegroundColor Cyan
+        $all = @(Get-Arms 'compare-editions' 'all' '' $ForOs)
+        $groups = @(Get-Groups 'compare-editions' '' $ForOs)
+        if ($groups.Count -lt 1) { throw 'compare-editions printed no groups' }
+        if (@($groups.Key | Select-Object -Unique).Count -ne $groups.Count) { throw 'compare-editions duplicate group keys' }
+        if ($groups.Count -gt 256) { throw "compare-editions has $($groups.Count) groups (> 256 matrix cap)" }
+
+        $seen = @()
+        foreach ($g in $groups) {
+            $armsForKey = @(Get-Arms 'compare-editions' $g.Key '' $ForOs)
+            if ($armsForKey.Count -ne $g.Arms) {
+                throw ("compare-editions group {0}: --print-groups says {1} arms, --arm-shard says {2}" -f `
+                    $g.Key, $g.Arms, $armsForKey.Count)
+            }
+            if ($armsForKey.Count -lt 2) {
+                throw "compare-editions group $($g.Key) has no baseline arm to divide by"
+            }
+            foreach ($arm in $armsForKey) {
+                if ($all -notcontains $arm -and -not $ForOs) {
+                    throw "compare-editions group $($g.Key) names arm '$arm' that --print-arms does not list"
+                }
+            }
+            $seen += $armsForKey
+        }
+        $unique = @($seen | Select-Object -Unique)
+        $ungrouped = @($all | Where-Object { $unique -notcontains $_ })
+        if ($ungrouped) {
+            Write-Host ("  note: {0} edition arm(s) belong to no wiki row: {1}" -f `
+                $ungrouped.Count, ($ungrouped -join ', ')) -ForegroundColor DarkYellow
+        }
+        Write-Host "OK: compare-editions $($all.Count) arms -> $($groups.Count) groups (shared baselines, $($ungrouped.Count) ungrouped)" -ForegroundColor Green
+    }
+
+    $suiteModes = @('compare-product', 'compare-bodies', 'compare-post', 'compare-lossy', 'compare-tls-cost',
+        'compare-arch', 'compare-saturation', 'compare-grpc', 'compare-ws-h1tls', 'compare-ws-h2')
+    foreach ($mode in $suiteModes) {
         Assert-GroupKeys $mode
+    }
+    Assert-EditionGroupKeys
+
+    Write-Host 'Validating --tier core|exotic|all partitions (core ∪ exotic == all, disjoint)...' -ForegroundColor Cyan
+    $tierTable = @{}
+    foreach ($mode in $suiteModes) {
+        $allKeys = @(Get-Groups $mode | Select-Object -ExpandProperty Key)
+        $coreKeys = @(Get-Groups $mode 'core' | Select-Object -ExpandProperty Key)
+        $exoticKeys = @(Get-Groups $mode 'exotic' | Select-Object -ExpandProperty Key)
+        if ($allKeys.Count -lt 1) { throw "$mode printed no groups" }
+
+        $both = @($coreKeys | Where-Object { $exoticKeys -contains $_ })
+        if ($both) { throw "$mode core/exotic overlap: $($both -join ', ')" }
+        $union = @(($coreKeys + $exoticKeys) | Select-Object -Unique)
+        if ($union.Count -ne $allKeys.Count) {
+            throw "$mode core+exotic covers $($union.Count) of $($allKeys.Count) group(s)"
+        }
+        $notInUnion = @($allKeys | Where-Object { $union -notcontains $_ })
+        if ($notInUnion) { throw "$mode group(s) in neither tier nor all: $($notInUnion -join ', ')" }
+        $notInAll = @($union | Where-Object { $allKeys -notcontains $_ })
+        if ($notInAll) { throw "$mode tier emitted unknown group(s): $($notInAll -join ', ')" }
+
+        # Arm-level: --print-arms must agree with --print-groups for each tier.
+        $coreArms = @(Get-Arms $mode 'all' 'core')
+        $exoticArms = @(Get-Arms $mode 'all' 'exotic')
+        $allArms = @(Get-Arms $mode)
+        $armOverlap = @($coreArms | Where-Object { $exoticArms -contains $_ })
+        if ($armOverlap) { throw "$mode core/exotic arm overlap: $($armOverlap -join ', ')" }
+        if ((@($coreArms + $exoticArms | Select-Object -Unique)).Count -ne $allArms.Count) {
+            throw "$mode tier arms do not cover every arm"
+        }
+        if ($exoticArms.Count -eq 0 -and $exoticKeys.Count -gt 0) {
+            throw "$mode lists $($exoticKeys.Count) exotic group(s) but resolves zero exotic arms"
+        }
+
+        # Exotic rows are batched by the suite; i/n sharding must cover them exactly once.
+        if ($exoticArms.Count -gt 0) {
+            $n = [Math]::Min(6, $exoticKeys.Count)
+            $parts = @()
+            for ($i = 1; $i -le $n; $i++) {
+                $parts += ,@(Get-Arms $mode "$i/$n" 'exotic')
+            }
+            $batched = @($parts | ForEach-Object { $_ } | Select-Object -Unique)
+            if ($batched.Count -ne $exoticArms.Count) {
+                throw ("{0} exotic {1}-way batch covers {2} of {3} arm(s)" -f $mode, $n, $batched.Count, $exoticArms.Count)
+            }
+            for ($a = 0; $a -lt $n; $a++) {
+                for ($b = $a + 1; $b -lt $n; $b++) {
+                    $inter = $parts[$a] | Where-Object { $parts[$b] -contains $_ }
+                    if ($inter) { throw ("{0} exotic batch {1}/{2} intersects {3}/{2}" -f $mode, ($a + 1), $n, ($b + 1)) }
+                }
+            }
+            $empty = @(1..$n | Where-Object { $parts[$_ - 1].Count -eq 0 })
+            if ($empty) { throw "$mode exotic batch(es) empty: $($empty -join ', ')" }
+        }
+
+        $tierTable[$mode] = [pscustomobject]@{
+            AllKeys = $allKeys.Count; CoreKeys = $coreKeys.Count; ExoticKeys = $exoticKeys.Count
+            AllArms = $allArms.Count; CoreArms = $coreArms.Count; ExoticArms = $exoticArms.Count
+        }
+        Write-Host ("OK: {0} groups all={1} core={2} exotic={3}; arms all={4} core={5} exotic={6}" -f `
+            $mode, $allKeys.Count, $coreKeys.Count, $exoticKeys.Count, $allArms.Count, $coreArms.Count, $exoticArms.Count) -ForegroundColor Green
+    }
+
+    # Edition rows share their baseline arms, so the tier partition is asserted per row, and a
+    # shared baseline legitimately appears in both tiers.
+    foreach ($tierName in @('core', 'exotic')) {
+        $groupTier = @(Get-Groups 'compare-editions' $tierName)
+        if ($tierName -eq 'core' -and $groupTier.Count -ne 19) {
+            throw "compare-editions core must list the 19 headline edition rows; got $($groupTier.Count)"
+        }
+        foreach ($g in $groupTier) {
+            $armsForKey = @(Get-Arms 'compare-editions' $g.Key '' '')
+            if ($armsForKey.Count -ne $g.Arms) {
+                throw ("compare-editions {0} group {1}: --print-groups says {2} arms, --arm-shard says {3}" -f `
+                    $tierName, $g.Key, $g.Arms, $armsForKey.Count)
+            }
+        }
+        Write-Host "OK: compare-editions tier $tierName -> $($groupTier.Count) group(s)" -ForegroundColor Green
+    }
+    $editionAll = @(Get-Groups 'compare-editions' | Select-Object -ExpandProperty Key)
+    $editionCore = @(Get-Groups 'compare-editions' 'core' | Select-Object -ExpandProperty Key)
+    $editionExotic = @(Get-Groups 'compare-editions' 'exotic' | Select-Object -ExpandProperty Key)
+    if ((@($editionCore | Where-Object { $editionExotic -contains $_ })).Count -ne 0) {
+        throw 'compare-editions core/exotic rows overlap'
+    }
+    if ((@($editionCore + $editionExotic | Select-Object -Unique)).Count -ne $editionAll.Count) {
+        throw "compare-editions core+exotic covers $(@($editionCore + $editionExotic | Select-Object -Unique).Count) of $($editionAll.Count) row(s)"
+    }
+    $editionCoreArms = @(Get-Arms 'compare-editions' 'all' 'core')
+    $editionExoticArms = @(Get-Arms 'compare-editions' 'all' 'exotic')
+    $editionAllArms = @(Get-Arms 'compare-editions')
+    if ((@($editionCoreArms + $editionExoticArms | Select-Object -Unique)).Count -ne $editionAllArms.Count) {
+        throw 'compare-editions tier arms do not cover every arm'
+    }
+    if ($editionExoticArms.Count -eq 0) { throw 'compare-editions exotic tier resolves no arms' }
+    $tierTable['compare-editions'] = [pscustomobject]@{
+        AllKeys = $editionAll.Count; CoreKeys = $editionCore.Count; ExoticKeys = $editionExotic.Count
+        AllArms = $editionAllArms.Count; CoreArms = $editionCoreArms.Count; ExoticArms = $editionExoticArms.Count
+    }
+    Write-Host ("OK: compare-editions groups all={0} core={1} exotic={2}; arms all={3} core={4} exotic={5}" -f `
+        $editionAll.Count, $editionCore.Count, $editionExotic.Count, $editionAllArms.Count, $editionCoreArms.Count, $editionExoticArms.Count) -ForegroundColor Green
+
+    Write-Host 'Validating cross-OS compare-editions lists...' -ForegroundColor Cyan
+    $crossOs = @('edition-cli-h1', 'edition-cli-tls', 'edition-route')
+    foreach ($tierName in @('core', 'all')) {
+        foreach ($os in @('windows', 'macos')) {
+            $keys = @(Get-Groups 'compare-editions' $tierName $os | Select-Object -ExpandProperty Key)
+            $unexpected = @($keys | Where-Object { $crossOs -notcontains $_ })
+            if ($unexpected) {
+                throw "compare-editions --for-os $os --tier $tierName emitted non-CLI row(s): $($unexpected -join ', ')"
+            }
+            if ($keys.Count -eq 0) {
+                throw "compare-editions --for-os $os --tier $tierName emitted no rows; the cross-OS CLI rows must be in core"
+            }
+            if ($os -eq 'windows' -and $keys.Count -ne $crossOs.Count) {
+                throw "compare-editions --for-os windows --tier $tierName must emit $($crossOs.Count) CLI rows; got $($keys.Count)"
+            }
+            # macOS skips the TCP TLS 1.3 row (edition-cli-tls) unless managed client TLS is selected.
+            $expectedMac = @($crossOs | Where-Object { $_ -ne 'edition-cli-tls' })
+            if ($os -eq 'macos' -and @($keys | Sort-Object) -join ',' -ne (@($expectedMac | Sort-Object) -join ',')) {
+                throw "compare-editions --for-os macos --tier $tierName expected $($expectedMac -join ', '); got $($keys -join ', ')"
+            }
+            Write-Host "OK: editions --for-os $os --tier $tierName -> $($keys -join ', ')" -ForegroundColor Green
+        }
+        $linux = @(Get-Groups 'compare-editions' $tierName | Select-Object -ExpandProperty Key)
+        if ($linux.Count -le $crossOs.Count) {
+            throw "compare-editions --tier $tierName on Linux must keep every edition row; got $($linux.Count)"
+        }
+    }
+
+    # The managed client TLS stack does not use the blocked macOS platform backend, so it keeps
+    # the TLS row. Same rule the workflow uses when it dispatches the macOS matrix.
+    $macManaged = @(& dotnet run --no-build -c $Configuration -- --ramp --mode compare-editions `
+            --print-groups --for-os macos --tier core --client-tls managed 2>$null |
+        Where-Object { $_ -and $_ -notmatch '^\[' } | ForEach-Object { ($_ -split "`t")[0] })
+    if ($macManaged.Count -ne $crossOs.Count) {
+        throw "compare-editions --for-os macos --client-tls managed must emit $($crossOs.Count) rows; got $($macManaged.Count)"
+    }
+    Write-Host "OK: editions --for-os macos --client-tls managed -> $($macManaged -join ', ')" -ForegroundColor Green
+
+    # The exotic tail is Linux-only for editions (no cross-OS row), so the suite must not dispatch
+    # a Windows or macOS leg for it. An empty key list is what gates those jobs off.
+    foreach ($os in @('windows', 'macos')) {
+        $exoticCrossOs = @(Get-Groups 'compare-editions' 'exotic' $os)
+        if ($exoticCrossOs.Count -ne 0) {
+            throw "compare-editions --for-os $os --tier exotic must emit no rows; got $($exoticCrossOs.Key -join ', ')"
+        }
+    }
+    Write-Host 'OK: editions exotic tier emits no Windows/macOS rows (Linux-only tail)' -ForegroundColor Green
+
+    # Edition i/n batching must keep each row atomic: a feature arm can never land on a shard
+    # without the baseline it is divided by, and the shards must cover every edition arm once.
+    foreach ($tierName in @('all', 'core', 'exotic')) {
+        $tierGroups = @(Get-Groups 'compare-editions' $tierName)
+        if ($tierGroups.Count -le 1) { continue }
+        $n = [Math]::Min(6, $tierGroups.Count)
+        $tierArms = @(Get-Arms 'compare-editions' 'all' $tierName)
+        $parts = @()
+        for ($i = 1; $i -le $n; $i++) {
+            $parts += ,@(Get-Arms 'compare-editions' "$i/$n" $tierName)
+        }
+        $empty = @(1..$n | Where-Object { $parts[$_ - 1].Count -eq 0 })
+        if ($empty) { throw "compare-editions $tierName batch(es) empty: $($empty -join ', ')" }
+        $union = @($parts | ForEach-Object { $_ } | Select-Object -Unique)
+        if ($union.Count -ne $tierArms.Count) {
+            throw ("compare-editions {0} shards cover {1} of {2} arm(s)" -f $tierName, $union.Count, $tierArms.Count)
+        }
+        # Each row must be fully contained in at least one shard, so a feature arm always travels
+        # with the baseline it is divided by. A shared baseline arm legitimately appears in several
+        # shards (one per row that divides by it); the assert is row containment, not exclusivity.
+        foreach ($g in $tierGroups) {
+            $rowArms = @(Get-Arms 'compare-editions' $g.Key $tierName)
+            $complete = @(1..$n | Where-Object {
+                    $shardArms = $parts[$_ - 1]
+                    @($rowArms | Where-Object { $shardArms -notcontains $_ }).Count -eq 0
+                })
+            if ($complete.Count -lt 1) {
+                throw "compare-editions $tierName row $($g.Key) is split across every shard (no single shard holds the row)"
+            }
+        }
+        Write-Host "OK: compare-editions $tierName $($tierArms.Count) arms -> $($n) atomic row shard(s)" -ForegroundColor Green
+    }
+
+    Write-Host 'Validating tier summary table (per-mode core vs exotic counts)...' -ForegroundColor Cyan
+    $tierTable.GetEnumerator() | Sort-Object Name | ForEach-Object {
+        Write-Host ("  {0,-20} keys core={1,2} exotic={2,2} | arms core={3,2} exotic={4,2}" -f `
+            $_.Key, $_.Value.CoreKeys, $_.Value.ExoticKeys, $_.Value.CoreArms, $_.Value.ExoticArms)
     }
 
     $bad = & dotnet run --no-build -c $Configuration -- --ramp --mode compare-product --print-arms --arm-shard no-such-group 2>$null |
         Where-Object { $_ -and $_ -notmatch '^\[' }
     if ($bad) { throw 'Unknown group key must resolve to zero arms' }
+
+    $badTier = & dotnet run --no-build -c $Configuration -- --ramp --mode compare-product --print-groups --tier bogus 2>&1
+    if ($LASTEXITCODE -eq 0) { throw 'Unknown --tier value must fail' }
+
+    Write-Host 'All comparison-group, shard, and tier asserts passed.' -ForegroundColor Green
 }
 finally {
     Pop-Location
