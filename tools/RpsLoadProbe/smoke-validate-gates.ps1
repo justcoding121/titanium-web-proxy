@@ -9,9 +9,9 @@ New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
 $header = 'timestamp_utc,arm,generator,concurrency,duration_s,ok,errors,rps,error_rate_pct,p50_ms,p99_ms,max_ms,meets_slo,nginx_version,haproxy_version,envoy_version,yarp_version,http_versions,max_cached_connections,method,response_bytes,request_bytes,delay_ms,loss_percent,keepalive,proxy_rss_peak_bytes,proxy_cpu_avg_pct,sample_cpu_count'
 
-function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsSlo = 1) {
+function New-Row([string] $arm, [int] $concurrency, [double] $rps, [int] $meetsSlo = 1, [int] $errors = 0) {
     $ts = [DateTime]::UtcNow.ToString('o')
-    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,$errors,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,,2.0,,GET,65536,0,0,0.00,1,,,"
 }
 
 function New-RatioRow([string] $arm, [int] $concurrency, [double] $rps, [int] $responseBytes, [double] $p99, [long] $rss) {
@@ -198,6 +198,47 @@ try {
     Write-Fixture $p99Platform @((New-RatioRow 'twp-reverse-http1-tls' 64 1000 64 2.00 1000))
     & pwsh -NoProfile -File $ratioScript -ManagedCsv $p99Managed -PlatformCsv $p99Platform -Os linux -LinuxTransport Epoll
     if ($LASTEXITCODE -eq 0) { throw 'p99 +5% should fail the +3% gate' }
+
+    Write-Host '=== smoke: validate-cli-parity ===' -ForegroundColor Cyan
+    $cliScript = Join-Path $root 'validate-cli-parity.ps1'
+    $cliCsv = Join-Path $tmp 'cli.csv'
+    Write-Fixture $cliCsv @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 8800),
+        (New-Row 'twp-reverse-http1-tls' 64 7000),
+        (New-Row 'twp-cli-reverse-http1-tls' 64 6900),
+        (New-Row 'twp-reverse-http2' 64 5000),
+        (New-Row 'twp-cli-reverse-http2' 64 4800),
+        (New-Row 'twp-reverse-http3-cleartext' 64 3000),
+        (New-Row 'twp-cli-reverse-http3-cleartext' 64 2900)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliCsv -Concurrency 64
+    if ($LASTEXITCODE -ne 0) { throw "CLI parity smoke failed (exit $LASTEXITCODE)" }
+
+    # A CLI arm that measured 0 RPS with errors is exactly what a broken CLI wiring looks like.
+    $cliBroken = Join-Path $tmp 'cli-broken.csv'
+    Write-Fixture $cliBroken @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 0 1 1000),
+        (New-Row 'twp-reverse-http1-tls' 64 7000),
+        (New-Row 'twp-cli-reverse-http1-tls' 64 6900),
+        (New-Row 'twp-reverse-http2' 64 5000),
+        (New-Row 'twp-cli-reverse-http2' 64 4800),
+        (New-Row 'twp-reverse-http3-cleartext' 64 3000),
+        (New-Row 'twp-cli-reverse-http3-cleartext' 64 2900)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliBroken -Concurrency 64
+    if ($LASTEXITCODE -eq 0) { throw 'CLI parity must fail a CLI arm that measured 0 RPS with errors' }
+
+    # A partial pair (library row, CLI arm absent) must fail rather than being skipped.
+    $cliPartial = Join-Path $tmp 'cli-partial.csv'
+    Write-Fixture $cliPartial @(
+        (New-Row 'twp-reverse-http1' 64 9000),
+        (New-Row 'twp-cli-reverse-http1' 64 8800),
+        (New-Row 'twp-reverse-http2' 64 5000)
+    )
+    & pwsh -NoProfile -File $cliScript -CsvPath $cliPartial -Concurrency 64
+    if ($LASTEXITCODE -eq 0) { throw 'CLI parity must fail a partial pair (H2 library row with no CLI twin)' }
 
     Write-Host 'All post-ramp gate smokes passed.' -ForegroundColor Green
 }

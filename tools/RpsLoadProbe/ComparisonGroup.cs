@@ -336,6 +336,8 @@ internal static class ComparisonGroup
         Wire("h1tls-h1c", ProbeMode.TwpCliReverseHttp1Tls);
         Wire("h2tls-h2tls", ProbeMode.TwpCliReverseHttp2);
         Wire("h3-h1c", ProbeMode.TwpCliReverseHttp3Cleartext);
+        // The plain-H1 CLI daemon is the same wire as the library `reverse-http1`.
+        Wire("h1c-h1c", ProbeMode.TwpCliReverseHttp1);
 
         return map;
     }

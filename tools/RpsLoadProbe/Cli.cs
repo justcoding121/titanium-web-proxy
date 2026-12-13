@@ -457,6 +457,8 @@ internal static class Cli
         or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
         or ProbeMode.CompareSaturation
         or ProbeMode.CompareEditions
+        or ProbeMode.CompareManagedVsPlatform
+        or ProbeMode.CompareCli
         or ProbeMode.ExplicitPoolSweep;
 
     private static int RunRamp(string? modeText, string? nginxPath, string? haproxyPath, string? envoyPath,
@@ -899,6 +901,12 @@ internal static class Cli
             case "compare-scale":
                 mode = ProbeMode.CompareScale;
                 return true;
+            case "compare-managed-vs-platform":
+                mode = ProbeMode.CompareManagedVsPlatform;
+                return true;
+            case "compare-cli":
+                mode = ProbeMode.CompareCli;
+                return true;
             case "twp-cli-reverse-http1":
                 mode = ProbeMode.TwpCliReverseHttp1;
                 return true;
@@ -1212,6 +1220,12 @@ internal static class Cli
               compare-tunnels         Opaque tunnels: HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP
               compare-scale           Tier-3 nightly scale/chaos: 2,048-connection mass, abort storm,
                                       Expect: 100-continue
+              compare-managed-vs-platform
+                                      The three headline reverse wires (H1 TLS, H2 TLS, H3) with no
+                                      peers: run twice, once per stack, and score the pair with
+                                      validate-managed-vs-platform.ps1
+              compare-cli             Standalone reverse wires, library arm beside its `titanium run`
+                                      twin (h1c-h1c, h1tls-h1c, h2tls-h2tls, h3-h1c)
               compare-post            POST 64 KiB request+response reverse vs control arms
               compare-lossy           64 KiB GET under userspace delay/loss vs control arms
               compare-tls-cost        H1 TLS terminate: keep-alive tiny / new-conn tiny / keep-alive 256 KiB

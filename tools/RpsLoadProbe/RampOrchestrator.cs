@@ -258,6 +258,18 @@ internal enum ProbeMode
     CompareTunnels,
     /// <summary>Nightly scale and chaos: held-open connection mass, abort storms, Expect: 100-continue.</summary>
     CompareScale,
+    /// <summary>
+    /// Managed-versus-platform proxy stack no-regression gate: the three headline reverse wires
+    /// (H1 TLS, H2 TLS, H3) run twice, once on the shipping managed stack and once with
+    /// <c>--platform-stack</c>, and <c>validate-managed-vs-platform.ps1</c> scores the pair.
+    /// </summary>
+    CompareManagedVsPlatform,
+    /// <summary>
+    /// Shipped-CLI versus library parity: each of the four standalone reverse wires runs the library
+    /// arm beside its <c>titanium run</c> twin in one comparison group, so a wiki row can hold the
+    /// library, the shipped binary, and any native peer measured in the same job.
+    /// </summary>
+    CompareCli,
     /// <summary>Shipped CLI daemon: H1 plain forwardHost (product defaults).</summary>
     TwpCliReverseHttp1,
     /// <summary>Shipped CLI daemon: H1 TLS terminate → cleartext origin.</summary>
@@ -1807,6 +1819,8 @@ internal static class RampOrchestrator
             ProbeMode.CompareHeaders => BuildHeaderArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareTunnels => BuildTunnelArms(),
             ProbeMode.CompareScale => BuildScaleArms(),
+            ProbeMode.CompareManagedVsPlatform => BuildManagedVsPlatformArms(),
+            ProbeMode.CompareCli => BuildCliParityArms(),
             ProbeMode.CompareWsH1Tls => BuildCompareWsH1TlsArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareWsH2 => BuildCompareWsH2Arms(haproxyAvailable, envoyAvailable),
             ProbeMode.YarpReverseHttp2ToHttps =>
@@ -2975,6 +2989,36 @@ internal static class RampOrchestrator
             new("twp-cli-reverse-http1-tls-expect-continue", ProbeMode.TwpCliReverseHttp1Tls, null, expect)
         ];
     }
+
+    /// <summary>
+    /// <c>compare-managed-vs-platform</c>: the three rows <c>validate-managed-vs-platform.ps1</c>
+    /// scores, with no peers. Run the same mode twice — once on the shipping managed stack and once
+    /// with <c>--platform-stack</c> — and the script pairs the two CSVs.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildManagedVsPlatformArms() =>
+    [
+        new("twp-reverse-http1-tls", ProbeMode.ReverseHttp1Tls, null),
+        new("twp-reverse-http2", ProbeMode.ReverseHttp2, null),
+        new("twp-reverse-http3-cleartext", ProbeMode.ReverseHttp3Cleartext, null)
+    ];
+
+    /// <summary>
+    /// <c>compare-cli</c>: the four standalone reverse wires, library arm beside its shipped-CLI
+    /// twin. Each pair lands in one comparison group (<c>h1c-h1c</c>, <c>h1tls-h1c</c>,
+    /// <c>h2tls-h2tls</c>, <c>h3-h1c</c>), so <c>validate-arm-shards.ps1</c> can assert the CLI
+    /// twins are wired and sharded with the library arm they are divided by.
+    /// </summary>
+    private static IReadOnlyList<ArmSpec> BuildCliParityArms() =>
+    [
+        new("twp-reverse-http1", ProbeMode.ReverseHttp1, null),
+        new("twp-cli-reverse-http1", ProbeMode.TwpCliReverseHttp1, null),
+        new("twp-reverse-http1-tls", ProbeMode.ReverseHttp1Tls, null),
+        new("twp-cli-reverse-http1-tls", ProbeMode.TwpCliReverseHttp1Tls, null),
+        new("twp-reverse-http2", ProbeMode.ReverseHttp2, null),
+        new("twp-cli-reverse-http2", ProbeMode.TwpCliReverseHttp2, null),
+        new("twp-reverse-http3-cleartext", ProbeMode.ReverseHttp3Cleartext, null),
+        new("twp-cli-reverse-http3-cleartext", ProbeMode.TwpCliReverseHttp3Cleartext, null)
+    ];
 
     private sealed record ArmPeakResult(double PeakRps, long? RssPeakBytes, double? CpuAvgPct);
 

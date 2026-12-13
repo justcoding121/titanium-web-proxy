@@ -124,6 +124,45 @@ try {
         Write-Host "OK: $mode $($ws.Count) arms stay on one shard" -ForegroundColor Green
     }
 
+    # The managed-vs-platform no-regression gate runs one row per stack and pairs the two CSVs, so
+    # the mode must resolve exactly the three wires validate-managed-vs-platform.ps1 scores.
+    Write-Host 'Validating compare-managed-vs-platform rows...' -ForegroundColor Cyan
+    $mvpExpected = @('twp-reverse-http1-tls', 'twp-reverse-http2', 'twp-reverse-http3-cleartext')
+    $mvpArms = @(Get-Arms 'compare-managed-vs-platform')
+    $mvpMissing = @($mvpExpected | Where-Object { $mvpArms -notcontains $_ })
+    if ($mvpMissing) { throw "compare-managed-vs-platform is missing arm(s): $($mvpMissing -join ', ')" }
+    $mvpExtra = @($mvpArms | Where-Object { $mvpExpected -notcontains $_ })
+    if ($mvpExtra) { throw "compare-managed-vs-platform runs unexpected arm(s): $($mvpExtra -join ', ')" }
+    $mvpGroups = @(Get-Groups 'compare-managed-vs-platform')
+    if ($mvpGroups.Count -ne $mvpExpected.Count) {
+        throw "compare-managed-vs-platform must be one row per wire ($($mvpExpected.Count)); got $($mvpGroups.Count)"
+    }
+    Write-Host "OK: compare-managed-vs-platform $($mvpArms.Count) arms -> $($mvpGroups.Count) rows" -ForegroundColor Green
+
+    # CLI-versus-library parity: each standalone reverse wire carries the library arm and its
+    # `titanium run` twin in one comparison group, so a ratio is read on one host.
+    Write-Host 'Validating compare-cli library/shipped-CLI pairs...' -ForegroundColor Cyan
+    $cliPairs = @(
+        @{ Key = 'h1c-h1c'; Library = 'twp-reverse-http1'; Cli = 'twp-cli-reverse-http1' },
+        @{ Key = 'h1tls-h1c'; Library = 'twp-reverse-http1-tls'; Cli = 'twp-cli-reverse-http1-tls' },
+        @{ Key = 'h2tls-h2tls'; Library = 'twp-reverse-http2'; Cli = 'twp-cli-reverse-http2' },
+        @{ Key = 'h3-h1c'; Library = 'twp-reverse-http3-cleartext'; Cli = 'twp-cli-reverse-http3-cleartext' }
+    )
+    $cliArms = @(Get-Arms 'compare-cli')
+    foreach ($pair in $cliPairs) {
+        $rowArms = @(Get-Arms 'compare-cli' $pair.Key)
+        if ($rowArms -notcontains $pair.Library) { throw "compare-cli $($pair.Key) is missing library arm $($pair.Library)" }
+        if ($rowArms -notcontains $pair.Cli) { throw "compare-cli $($pair.Key) is missing shipped-CLI arm $($pair.Cli)" }
+        # One row holds exactly the library arm and its twin, so a shard can never split the pair.
+        if ($rowArms.Count -ne 2) {
+            throw "compare-cli $($pair.Key) must hold the library arm and its CLI twin only; got $($rowArms -join ', ')"
+        }
+    }
+    if ($cliArms.Count -ne ($cliPairs.Count * 2)) {
+        throw "compare-cli must resolve $($cliPairs.Count * 2) arms; got $($cliArms.Count)"
+    }
+    Write-Host "OK: compare-cli $($cliArms.Count) arms -> $($cliPairs.Count) library/CLI rows" -ForegroundColor Green
+
     function Assert-ShardUnion([string] $Mode, [int] $N, [string] $Label) {
         Write-Host "Validating $Mode $N-way shards ($Label)..." -ForegroundColor Cyan
         $all = @(Get-Arms $Mode)
@@ -381,6 +420,33 @@ try {
         throw "compare-editions --for-os macos --client-tls managed must emit $($crossOs.Count) rows; got $($macManaged.Count)"
     }
     Write-Host "OK: editions --for-os macos --client-tls managed -> $($macManaged -join ', ')" -ForegroundColor Green
+
+    # Every suite mode with a TCP TLS row: --client-tls managed must keep it on macOS, because the
+    # managed client stack never touches the blocked Network.framework backend. This is the contract
+    # rps-suite.yml relies on when a dispatch passes client_tls=managed and the macOS leg must run
+    # the h1tls-*/h2tls-* rows instead of resolving to zero arms.
+    Write-Host 'Validating --client-tls managed keeps macOS TCP TLS rows...' -ForegroundColor Cyan
+    foreach ($mode in @('compare-product', 'compare-bodies', 'compare-post', 'compare-arch',
+            'compare-bulk', 'compare-sse', 'compare-headers', 'compare-lossy', 'compare-tls-cost')) {
+        $defaultKeys = @(Get-Groups $mode 'core' 'macos' | Select-Object -ExpandProperty Key)
+        $managedKeys = @(& dotnet run --no-build -c $Configuration -- --ramp --mode $mode `
+                --print-groups --tier core --for-os macos --client-tls managed 2>$null |
+            Where-Object { $_ -and $_ -notmatch '^\[' } | ForEach-Object { ($_ -split "`t")[0] })
+        $defaultTls = @($defaultKeys | Where-Object { $_ -match '^(h1tls|h2tls)' })
+        $managedTls = @($managedKeys | Where-Object { $_ -match '^(h1tls|h2tls)' })
+        if ($defaultTls.Count -ne 0) {
+            throw "$mode --for-os macos without --client-tls managed still lists TCP TLS row(s): $($defaultTls -join ', ')"
+        }
+        if ($managedTls.Count -eq 0) {
+            throw "$mode --for-os macos --client-tls managed dropped every TCP TLS row; the macOS leg would resolve to zero arms"
+        }
+        if ($managedKeys.Count -le $defaultKeys.Count) {
+            throw ("{0} --client-tls managed kept {1} row(s), no more than the {2} default row(s)" -f `
+                $mode, $managedKeys.Count, $defaultKeys.Count)
+        }
+        Write-Host ("OK: {0} macos rows default={1} managed={2} (tls {3})" -f `
+            $mode, $defaultKeys.Count, $managedKeys.Count, $managedTls.Count) -ForegroundColor Green
+    }
 
     # The exotic tail is Linux-only for editions (no cross-OS row), so the suite must not dispatch
     # a Windows or macOS leg for it. An empty key list is what gates those jobs off.

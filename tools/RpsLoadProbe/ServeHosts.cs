@@ -110,7 +110,8 @@ internal static class ServeProxyHost
             or ProbeMode.CompareSpot or ProbeMode.ExplicitPoolSweep
             or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
             or ProbeMode.CompareBulk or ProbeMode.CompareSse or ProbeMode.CompareHeaders
-            or ProbeMode.CompareTunnels or ProbeMode.CompareScale)
+            or ProbeMode.CompareTunnels or ProbeMode.CompareScale
+            or ProbeMode.CompareManagedVsPlatform or ProbeMode.CompareCli)
         {
             ProbeLog.Error("--serve-proxy requires a single arm mode");
             return 2;
@@ -1414,6 +1415,8 @@ internal static class ServeProxyHost
         ProbeMode.CompareHeaders => "compare-headers",
         ProbeMode.CompareTunnels => "compare-tunnels",
         ProbeMode.CompareScale => "compare-scale",
+        ProbeMode.CompareManagedVsPlatform => "compare-managed-vs-platform",
+        ProbeMode.CompareCli => "compare-cli",
         ProbeMode.OriginDirect => "origin-direct",
         ProbeMode.ExplicitPoolSweep => "explicit-pool-sweep",
         _ => mode.ToString()

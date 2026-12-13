@@ -151,6 +151,46 @@ non-HTTP so the sample is the relay itself. `compare-scale` reads the proxy chil
 and RSS before and after the abort storm and records a `LEAK` verdict in the CSV's
 `http_versions` column, which `validate-realworld-gates.ps1 -Suite scale` fails on.
 
+## Stack no-regression and shipped-CLI parity
+
+Two gate modes exist to prove the shipping configuration, not to publish a new table:
+
+```powershell
+# Run the same three headline rows twice, once per TLS/QUIC stack, then score the pair.
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-managed-vs-platform -ResultsDir tools/RpsLoadProbe/results
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-managed-vs-platform -PlatformStack -ResultsDir tools/RpsLoadProbe/results/platform
+pwsh tools/RpsLoadProbe/validate-managed-vs-platform.ps1 `
+  -ManagedCsv tools/RpsLoadProbe/results/rps-ramp-<stamp>.csv `
+  -PlatformCsv tools/RpsLoadProbe/results/platform/rps-ramp-<stamp>.csv -Os linux
+
+# Library arm beside its `titanium run` twin on the four standalone reverse wires.
+pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-cli
+pwsh tools/RpsLoadProbe/validate-cli-parity.ps1 -CsvPath tools/RpsLoadProbe/results/rps-ramp-<stamp>.csv
+```
+
+`compare-managed-vs-platform` is `twp-reverse-http1-tls`, `twp-reverse-http2`, and
+`twp-reverse-http3-cleartext` with no peers, one row per wire. The managed leg is the shipping
+default; `--platform-stack` swaps the proxy to the platform stacks (`SslStream` and `MsQuic`) at
+the same pool caps. `validate-managed-vs-platform.ps1` owns the floors and the quality bounds:
+
+| OS | Floor (managed ÷ platform, peak shared concurrency) | Quality (every paired row) |
+|---|---|---|
+| Linux | H1 TLS ≥ 1.05 (`IoUring` ≥ 1.10), H2 TLS ≥ 1.03, H3 ≥ 1.10, H3 bulk ≥ 0.95 | 0 errors, p99 ≤ +3%, proxy RSS peak ≤ +5% |
+| Windows | TLS (H1 or H2) ≥ 0.98, H3 ≥ 1.05, H3 bulk ≥ 1.00 | same |
+| macOS | none — scored against native peers (`-NativeCsv`) | same |
+
+`compare-cli` is `h1c-h1c`, `h1tls-h1c`, `h2tls-h2tls`, and `h3-h1c`, each holding the library arm
+and its shipped-CLI twin, so the row reads the standalone reverse binary against the library.
+`validate-cli-parity.ps1` fails on a missing arm or a non-zero error count (a broken CLI wiring
+measures 0 RPS at 100% errors) and prints the CLI ÷ library ratio. Its `-MinRatio` floor defaults
+to 0 (report only): a parity floor is a maintainer decision, not a guess baked into the harness.
+
+In CI, `rps-suite.yml` dispatches `mode=compare-managed-vs-platform` and each Linux and Windows leg
+ramps both stacks and runs the ratio gate itself; `mode=compare-cli` runs the same four rows and
+runs the parity gate. `compare-managed-vs-platform` dispatches no macOS leg (there is no
+managed ÷ platform floor for it); `compare-cli` runs the cleartext macOS rows, and
+`client_tls=managed` keeps the TCP TLS ones.
+
 Lossy link is a userspace shim (not kernel netem): TCP gets per-buffer delay + occasional whole-connection stalls (HOL for multiplexed H2); UDP gets delay + datagram drops (QUIC). PUT with the same body is the same proxy work as POST; DELETE with no body matches GET.
 
 CLI knobs (also usable on single arms): `--method`, `--response-bytes`, `--request-bytes`, `--no-keepalive`, `--delay-ms`, `--loss-percent`.
