@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.Versioning;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Upstream;
 
@@ -583,6 +584,9 @@ public class EnvironmentProxyParserTests
     }
 }
 
+// The reader is [SupportedOSPlatform("windows")]; every case below drives its pure text parsers, so the
+// class is annotated for the analyzer while the tests themselves run on any host.
+[SupportedOSPlatform("windows")]
 [TestClass]
 public class WinInetProxyConfigurationReaderTests
 {

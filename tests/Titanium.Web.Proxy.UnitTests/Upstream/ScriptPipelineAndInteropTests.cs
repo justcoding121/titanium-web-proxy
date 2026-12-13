@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -243,6 +244,9 @@ public class SystemUpstreamProxyScriptPipelineTests
     }
 }
 
+// The reader is [SupportedOSPlatform("windows")]; these cases drive the two real WinINet entry points,
+// which degrade to an empty snapshot (caught DllNotFound/EntryPointNotFound) on a non-Windows host.
+[SupportedOSPlatform("windows")]
 [TestClass]
 public class WinInetReaderHostInteropTests
 {
