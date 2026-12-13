@@ -144,6 +144,90 @@ public class Http2DeferredOutboundDataTests
     }
 
     [TestMethod]
+    public async Task DeferredQueue_WholePayloadDrain_StampsHeaderIntoTheReservedHeadroom()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        // Exhaust the connection window so the frame has to park first.
+        flow.RegisterStream(3);
+        flow.OnWindowUpdate(3, 1_000_000);
+        Assert.AreEqual(Http2FlowController.InitialConnectionWindow,
+            flow.TryReservePartial(3, Http2FlowController.InitialConnectionWindow));
+
+        await using var ms = new MemoryStream();
+        await using var writer = new Http2FrameWriter(ms);
+        var deferred = new Http2DeferredOutboundData();
+
+        // The intake buffer reserves Http2FrameIntake.FrameHeaderPrefix bytes in front of the payload,
+        // which is exactly what the in-place drain path stamps over instead of copying.
+        const int prefix = Http2FrameIntake.FrameHeaderPrefix;
+        var rented = ArrayPool<byte>.Shared.Rent(prefix + 64);
+        rented.AsSpan(prefix, 64).Fill(0x5A);
+        Assert.IsTrue(deferred.TryEnqueue(1, rented, prefix, 64, endStream: true));
+
+        Assert.IsFalse(deferred.TryDrain(flow, writer));
+
+        flow.OnWindowUpdate(0, 64);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+
+        await writer.DisposeAsync();
+        var bytes = ms.ToArray();
+        Assert.AreEqual(9 + 64, bytes.Length);
+        Assert.AreEqual(64, (bytes[0] << 16) | (bytes[1] << 8) | bytes[2]);
+        Assert.AreEqual((byte)Http2FrameType.Data, bytes[3]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, bytes[4] & (byte)Http2FrameFlag.EndStream);
+        Assert.AreEqual(1, ReadStreamId(bytes, 5));
+        for (var i = 0; i < 64; i++)
+            Assert.AreEqual(0x5A, bytes[9 + i]);
+    }
+
+    [TestMethod]
+    public async Task DeferredQueue_PartialThenRemainder_DrainsTheRemainderWithItsOwnHeader()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        flow.RegisterStream(3);
+        flow.OnWindowUpdate(3, 1_000_000);
+        Assert.AreEqual(Http2FlowController.InitialConnectionWindow,
+            flow.TryReservePartial(3, Http2FlowController.InitialConnectionWindow));
+
+        await using var ms = new MemoryStream();
+        await using var writer = new Http2FrameWriter(ms);
+        var deferred = new Http2DeferredOutboundData();
+
+        const int prefix = Http2FrameIntake.FrameHeaderPrefix;
+        var rented = ArrayPool<byte>.Shared.Rent(prefix + 16384);
+        rented.AsSpan(prefix, 16384).Fill(0x77);
+        Assert.IsTrue(deferred.TryEnqueue(1, rented, prefix, 16384, endStream: true));
+
+        // Half the frame fits, so the drain splits it and parks the remainder at the queue front.
+        flow.OnWindowUpdate(0, 8192);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(1, deferred.PendingCount(1));
+
+        flow.OnWindowUpdate(0, 16384);
+        Assert.IsTrue(deferred.TryDrain(flow, writer));
+        Assert.AreEqual(0, deferred.PendingCount(1));
+
+        await writer.DisposeAsync();
+        var bytes = ms.ToArray();
+        var totalPayload = 0;
+        var sawEndStream = false;
+        for (var i = 0; i + 9 <= bytes.Length;)
+        {
+            var len = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+            totalPayload += len;
+            if ((bytes[i + 4] & (byte)Http2FrameFlag.EndStream) != 0)
+                sawEndStream = true;
+            i += 9 + len;
+        }
+
+        // 8192 forwarded before the remainder parked, then the remaining 8192 with END_STREAM.
+        Assert.AreEqual(16384, totalPayload);
+        Assert.IsTrue(sawEndStream);
+    }
+
+    [TestMethod]
     public void TryEnqueue_HardCap_Rejects()
     {
         var deferred = new Http2DeferredOutboundData();

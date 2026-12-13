@@ -112,22 +112,95 @@ public class Commit9KParityTests
     [TestMethod]
     public void SessionlessDataFrameHeaderIsWrittenInPlace()
     {
+        // HEADERS and DATA now share one rented buffer: the DATA header is stamped immediately in front of
+        // the body bytes instead of the body being copied behind a separately framed header.
         Type type = typeof(Http2FrameHeader).Assembly.GetType("Titanium.Web.Proxy.Http2.H2H1SessionlessFastPath")!;
-        MethodInfo method = type.GetMethod("FrameData", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var frame = method.CreateDelegate<FrameData>();
+        MethodInfo method = type.GetMethod("FrameHeadersAndBody", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var frame = method.CreateDelegate<FrameHeadersAndBody>();
+        byte[] hpack = [0x88];
         byte[] body = [1, 2, 3, 4];
-        byte[] framed = frame(7, body, true, 16384, out int length);
-        Assert.AreEqual(13, length);
-        Assert.AreEqual(0, framed[0]);
-        Assert.AreEqual(0, framed[1]);
-        Assert.AreEqual(4, framed[2]);
-        Assert.AreEqual((byte)Http2FrameType.Data, framed[3]);
-        Assert.AreEqual((byte)Http2FrameFlag.EndStream, framed[4]);
-        Assert.AreEqual(1, framed[9]);
+        byte[] framed = frame(7, hpack, 1, body, 4, 16384, out int length)!;
+
+        // HEADERS (9 + 1) then DATA (9 + 4).
+        Assert.AreEqual(23, length);
+        Assert.AreEqual((byte)Http2FrameType.Headers, framed[3]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndHeaders, framed[4]);
+        Assert.AreEqual(0x88, framed[9]);
+
+        // DATA header stamped in place right in front of the body.
+        Assert.AreEqual(0, framed[10]);
+        Assert.AreEqual(0, framed[11]);
         Assert.AreEqual(4, framed[12]);
+        Assert.AreEqual((byte)Http2FrameType.Data, framed[13]);
+        Assert.AreEqual((byte)Http2FrameFlag.EndStream, framed[14]);
+        Assert.AreEqual(7, (framed[16] << 16) | (framed[17] << 8) | framed[18]);
+        Assert.AreEqual(1, framed[19]);
+        Assert.AreEqual(4, framed[22]);
     }
 
-    private delegate byte[] FrameData(int streamId, ReadOnlySpan<byte> body, bool endStream, int maxFrame, out int length);
+    [TestMethod]
+    public void SessionlessFramedResponse_SplitsTheBodyAcrossFramesInOneBuffer()
+    {
+        Type type = typeof(Http2FrameHeader).Assembly.GetType("Titanium.Web.Proxy.Http2.H2H1SessionlessFastPath")!;
+        MethodInfo method = type.GetMethod("FrameHeadersAndBody", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var frame = method.CreateDelegate<FrameHeadersAndBody>();
+
+        byte[] hpack = [0x88];
+        // Above the RFC 16 KiB frame ceiling, so the body must split across three DATA frames.
+        var body = new byte[(3 * 16384) - 100];
+        for (var i = 0; i < body.Length; i++) body[i] = (byte)(i + 1);
+
+        byte[] framed = frame(3, hpack, 1, body, body.Length, 16384, out int length)!;
+        Assert.AreEqual(9 + 1 + (3 * 9) + body.Length, length);
+
+        var offset = 9 + 1;
+        var expected = new[] { 16384, 16384, body.Length - (2 * 16384) };
+        for (var i = 0; i < expected.Length; i++)
+        {
+            var len = (framed[offset] << 16) | (framed[offset + 1] << 8) | framed[offset + 2];
+            Assert.AreEqual(expected[i], len);
+            Assert.AreEqual((byte)Http2FrameType.Data, framed[offset + 3]);
+            var endStream = (framed[offset + 4] & (byte)Http2FrameFlag.EndStream) != 0;
+            Assert.AreEqual(i == expected.Length - 1, endStream);
+            offset += 9 + len;
+        }
+    }
+
+    [TestMethod]
+    public void SessionlessFramedResponse_RefusesAFramedBodyPastOnePooledBucket()
+    {
+        // A body + header block that would push the framed response past 64 KiB must decline, so the caller
+        // streams the body instead of renting from the large-object heap.
+        Type type = typeof(Http2FrameHeader).Assembly.GetType("Titanium.Web.Proxy.Http2.H2H1SessionlessFastPath")!;
+        MethodInfo method = type.GetMethod("FrameHeadersAndBody", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var frame = method.CreateDelegate<FrameHeadersAndBody>();
+
+        var hpack = new byte[H2H1SessionlessFastPath.MaxHpackBytes];
+        var body = new byte[64 * 1024];
+        Assert.IsNull(frame(3, hpack, hpack.Length, body, body.Length, 16384, out var length));
+        Assert.AreEqual(0, length);
+    }
+
+    [TestMethod]
+    public void SessionlessFramedResponse_StaysInsideOnePooledBucketAtTheLimits()
+    {
+        Type type = typeof(Http2FrameHeader).Assembly.GetType("Titanium.Web.Proxy.Http2.H2H1SessionlessFastPath")!;
+        MethodInfo method = type.GetMethod("FrameHeadersAndBody", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var frame = method.CreateDelegate<FrameHeadersAndBody>();
+
+        // The largest coalesced body with the largest header block the inline parser is given room for.
+        var hpack = new byte[H2H1SessionlessFastPath.MaxHpackBytes];
+        var body = new byte[H2H1SessionlessFastPath.CoalescedResponseBytes];
+        var total = hpack.Length + 9 + body.Length + (9 * ((body.Length + 16383) / 16384));
+        Assert.IsTrue(total <= 64 * 1024, $"framed response {total} must fit one 64 KiB pooled bucket");
+
+        byte[]? framed = frame(3, hpack, hpack.Length, body, body.Length, 16384, out var length);
+        Assert.IsNotNull(framed);
+        Assert.AreEqual(total, length, "the largest allowed framed response still fits the pooled bucket");
+    }
+
+    private delegate byte[]? FrameHeadersAndBody(int streamId, byte[] hpack, int hpackLength, byte[] body,
+        int bodyLength, int maxFrame, out int length);
 
     [TestMethod]
     public void FastStreamIntTable_OverflowsOnlyPastInlineCapacity()

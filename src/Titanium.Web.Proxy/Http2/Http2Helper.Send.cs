@@ -889,10 +889,18 @@ namespace Titanium.Web.Proxy.Http2
         }
 
         /// <summary>
-        ///     Frames <paramref name="data"/> as one or more DATA frames and enqueues them. Caller must
-        ///     already have reserved flow-control credit for the payload. Does not take a lock — the
-        ///     dedicated writer serializes bytes.
+        ///     Frames <paramref name="data"/> as one or more DATA frames and enqueues them. Caller must already
+        ///     have reserved flow-control credit for the payload. Does not take a lock — the dedicated writer
+        ///     serializes bytes.
         /// </summary>
+        /// <remarks>
+        ///     Each frame header shares one rented buffer with its payload, and consecutive frames are grouped
+        ///     into runs that still fit the shared pool's 64 KiB small-object bucket. One 64 KiB rent per frame
+        ///     was the shape this replaced; one rent per run removes the extra allocations and copies while
+        ///     keeping every buffer inside the small-object heap, which a single buffer for a multi-frame body
+        ///     would not (a 64 KiB payload plus its frame headers crosses 65,536 bytes and lands on the
+        ///     large-object heap on every response).
+        /// </remarks>
         internal static void EnqueueDataFrames(Http2FrameWriter writer, int streamId, ReadOnlyMemory<byte> data,
             bool endStream, int maxFrameSize)
         {
@@ -905,17 +913,40 @@ namespace Titanium.Web.Proxy.Http2
                 return;
             }
 
+            // Frames per run such that payload + headers stay within one 64 KiB pooled bucket.
+            var perRun = Math.Max(1, (SmallObjectBucketBytes - 1) / (maxFrameSize + 9));
             var pos = 0;
             while (pos < data.Length)
             {
-                var frameLength = Math.Min(maxFrameSize, data.Length - pos);
-                var isLast = pos + frameLength >= data.Length;
-                var flags = isLast && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
-                EnqueueControlFrame(writer, Http2FrameType.Data, flags, streamId,
-                    data.Span.Slice(pos, frameLength));
-                pos += frameLength;
+                var runLength = (int)Math.Min((long)perRun * maxFrameSize, data.Length - pos);
+                var runFrames = (runLength + maxFrameSize - 1) / maxFrameSize;
+                var rented = ArrayPool<byte>.Shared.Rent(runLength + (9 * runFrames));
+
+                var offset = 0;
+                var cursor = 0;
+                while (cursor < runLength)
+                {
+                    var frameLength = Math.Min(maxFrameSize, runLength - cursor);
+                    var isLast = pos + cursor + frameLength >= data.Length;
+                    var flags = isLast && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
+                    Http2FrameHeader.Write(rented.AsSpan(offset), frameLength, Http2FrameType.Data, flags, streamId);
+                    offset += 9;
+                    data.Span.Slice(pos + cursor, frameLength).CopyTo(rented.AsSpan(offset));
+                    offset += frameLength;
+                    cursor += frameLength;
+                }
+
+                writer.EnqueueRented(rented, offset);
+                pos += runLength;
             }
         }
+
+        /// <summary>
+        ///     Largest rent that <see cref="ArrayPool{T}.Shared" /> serves from the small-object heap. A larger
+        ///     rent is answered with a 128 KiB (or bigger) buffer from the large-object heap, which costs real
+        ///     RSS on a per-response path.
+        /// </summary>
+        private const int SmallObjectBucketBytes = 64 * 1024;
 
         internal static void EnqueueRstStream(Http2FrameWriter writer, int streamId, Http2ErrorCode errorCode)
         {

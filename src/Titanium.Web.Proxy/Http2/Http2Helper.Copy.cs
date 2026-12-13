@@ -826,13 +826,19 @@ namespace Titanium.Web.Proxy.Http2
                         }
                         else if (reserved > 0)
                         {
-                            EnqueueCompressedDataWireFrame(payloadRented.AsSpan(framePrefix, reserved), false, wireStreamId,
-                                dedicatedWriter, isClient, connectionState, outputWriteLock, output);
+                            // Short send window: the head leaves now and the remainder parks. Park a copy of
+                            // the remainder - it would be copied again when it drains anyway - instead of
+                            // copying the head, so the head is framed in place in the buffer that already holds
+                            // it and the parked remainder drains with its own header stamped in place too.
                             var rem = forwardLength - reserved;
+                            var remainder = ArrayPool<byte>.Shared.Rent(framePrefix + rem);
+                            payloadRented.AsSpan(framePrefix + reserved, rem).CopyTo(remainder.AsSpan(framePrefix));
                             var parked = false;
-                            if (!sendDeferred.TryEnqueue(wireStreamId, payloadRented, framePrefix + reserved, rem, dataEndStream))
+                            if (!sendDeferred.TryEnqueue(wireStreamId, remainder, framePrefix, rem, dataEndStream))
                             {
+                                ArrayPool<byte>.Shared.Return(remainder);
                                 ArrayPool<byte>.Shared.Return(payloadRented);
+                                payloadRented = Array.Empty<byte>();
                                 ReportException(logger, new ProxyHttpException(
                                     DeferredDataQueueCapExceededMessage, null, null));
                                 await LockedRstAsync(ownLegWriteLock, cancellationToken, peerStreamId != 0 ? peerStreamId : dataStreamId, Http2ErrorCode.EnhanceYourCalm, input);
@@ -841,6 +847,14 @@ namespace Titanium.Web.Proxy.Http2
                             else
                             {
                                 parked = true;
+                                Http2DataFrame.WriteHeader(payloadRented, reserved, false, wireStreamId);
+                                var wireLen = framePrefix + reserved;
+                                if (dedicatedWriter != null)
+                                    dedicatedWriter.EnqueueRented(payloadRented, wireLen);
+                                else
+                                    connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
+                                        payloadRented, wireLen);
+                                payloadRented = Array.Empty<byte>();
                             }
 
                             var partialImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, reserved);
