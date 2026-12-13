@@ -79,6 +79,33 @@ internal sealed class ManagedAesGcm : IDisposable
         (X86Aes.IsSupported && X86Pclmulqdq.IsSupported && X86Sse2.IsSupported)
         || (ArmAes.IsSupported && ArmAdvSimd.IsSupported);
 
+    /// <summary>The AES key length this instance was built from, 16 or 32 bytes, as the round count implies.</summary>
+    internal int KeyLength => _rounds == 10 ? KeyLength128 : KeyLength256;
+
+    /// <summary>
+    /// Copies the AES key this instance was built from into <paramref name="destination"/> and returns the number of bytes
+    /// written. The first round keys are the key itself: AES-128 round key 0 is the key, and AES-256 round keys 0 and 1 are its
+    /// two halves. A caller that needs the key again, such as the platform cipher taken over for a full-size record, reads it
+    /// here rather than keeping a second copy of it alive for the life of the connection. The caller owns the buffer and is
+    /// expected to clear it.
+    /// </summary>
+    internal int CopyKey(Span<byte> destination)
+    {
+        int length = KeyLength;
+        if (destination.Length < length)
+        {
+            throw new ArgumentException("The destination is shorter than the key.", nameof(destination));
+        }
+
+        _round[0].CopyTo(destination);
+        if (length == KeyLength256)
+        {
+            _round[1].CopyTo(destination[KeyLength128..]);
+        }
+
+        return length;
+    }
+
     /// <summary>
     /// True when this cipher runs the eight-block group rather than only the four-block one. The widening is measured on AES-NI, so it
     /// is taken there; the Arm path keeps four blocks.

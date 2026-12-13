@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Threading;
 
 namespace Titanium.Tls;
 
@@ -59,6 +61,15 @@ internal sealed class TlsRecordProtector : IDisposable
     private readonly bool _isTls12;
     private bool _disposed;
 
+    // True when a full-size record here is worth a platform call: the managed cipher is in use, and the CPU has the 512-bit
+    // AES and carry-less-multiply instructions the platform library selects for a wide record. Read once at construction so a
+    // record pays no CPUID.
+    private readonly bool _bulkEligible;
+
+    // The platform cipher for a full-size record, and null until one arrives. A connection that only ever carries small records
+    // never builds it, so it pays neither the instance nor the key schedule behind it; a bulk connection pays both once.
+    private AesGcm? _bulk;
+
     internal TlsRecordProtector(TlsAeadSuite suite, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, ulong keyUpdateAfter = 1UL << 23)
     {
         if (iv.Length != 12)
@@ -84,6 +95,7 @@ internal sealed class TlsRecordProtector : IDisposable
             (_managed, _aes) = OpenAes(key);
             if (_managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
                 _trailer = ManagedAesGcm.Create(key);
+            _bulkEligible = _managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
         }
     }
 
@@ -100,6 +112,7 @@ internal sealed class TlsRecordProtector : IDisposable
         else
         {
             (_managed, _aes) = OpenAes(key);
+            _bulkEligible = _managed is not null && BulkAesGcmPolicy.PlatformIsFaster;
         }
     }
 
@@ -171,7 +184,7 @@ internal sealed class TlsRecordProtector : IDisposable
         Span<byte> inner = destination.Slice(HeaderLength, innerLength);
         Span<byte> tag = destination.Slice(HeaderLength + innerLength, TagLength);
         ManagedAesGcm? direct = _managed ?? _trailer;
-        if (direct is not null && (plaintext.IsEmpty || !plaintext.Overlaps(inner)))
+        if (!NeedsBulk(innerLength) && direct is not null && (plaintext.IsEmpty || !plaintext.Overlaps(inner)))
         {
             direct.EncryptWithTrailer(nonce, plaintext, contentType, padding, inner, tag, aad);
         }
@@ -525,6 +538,7 @@ internal sealed class TlsRecordProtector : IDisposable
         _managed?.Dispose();
         _trailer?.Dispose();
         _aes?.Dispose();
+        Interlocked.Exchange(ref _bulk, null)?.Dispose();
         _chacha?.Dispose();
         CryptographicOperations.ZeroMemory(_iv);
     }
@@ -559,16 +573,69 @@ internal sealed class TlsRecordProtector : IDisposable
 
     private bool UsesAes => _managed is not null || _aes is not null;
 
+    /// <summary>
+    /// True when a record of this inner length goes to the platform cipher. A field read and a constant compare, so a small
+    /// record pays nothing more than that to be told the managed cipher still has it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool NeedsBulk(int innerLength) => innerLength >= BulkAesGcmPolicy.Threshold && _bulkEligible;
+
+    /// <summary>
+    /// The platform cipher for a record of this inner length, or null when the managed cipher takes it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private AesGcm? Bulk(int innerLength) => NeedsBulk(innerLength) ? ResolveBulk() : null;
+
+    /// <summary>
+    /// The platform cipher, built on the first record that needs it and cached for the rest of the connection. Nothing reaches
+    /// this call below <see cref="BulkAesGcmPolicy.Threshold"/>, so a small-record connection pays neither the instance nor the
+    /// key schedule behind it. A protector serves one direction, so this is the same non-atomic lazy init <c>TlsStream</c>
+    /// already uses for its encryption buffer; keeping it out of line leaves the record path a single hot compare.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private AesGcm ResolveBulk() => _bulk ??= CreatePlatform(_managed!);
+
+    /// <summary>
+    /// The platform cipher for full-size records, or null until one arrives. A connection that only ever carries small records
+    /// leaves it null, so it never pays for the instance or the key schedule behind it. The test reads it to check both halves:
+    /// that a small-record connection never builds it, and that <see cref="Dispose"/> strictly disposes the one a bulk
+    /// connection does build.
+    /// </summary>
+    internal AesGcm? BulkCipher => Volatile.Read(ref _bulk);
+
     private static (ManagedAesGcm? Managed, AesGcm? Platform) OpenAes(ReadOnlySpan<byte> key)
     {
         ManagedAesGcm? managed = ManagedAesGcm.TryCreate(key);
         return managed is not null ? (managed, null) : (null, new AesGcm(key, TagLength));
     }
 
+    // The platform cipher over the managed cipher's key. The key is read out of the managed schedule, so the connection never
+    // holds a second long-lived copy of it, and the stack copy is cleared before the call returns.
+    private static AesGcm CreatePlatform(ManagedAesGcm managed)
+    {
+        Span<byte> key = stackalloc byte[ManagedAesGcm.KeyLength256];
+        try
+        {
+            int keyLength = managed.CopyKey(key);
+            return new AesGcm(key[..keyLength], TagLength);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
     private void Encrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> aad)
     {
         if (_managed is not null)
         {
+            AesGcm? bulk = Bulk(plaintext.Length);
+            if (bulk is not null)
+            {
+                bulk.Encrypt(nonce, plaintext, ciphertext, tag, aad);
+                return;
+            }
+
             _managed.Encrypt(nonce, plaintext, ciphertext, tag, aad);
             return;
         }
@@ -586,6 +653,13 @@ internal sealed class TlsRecordProtector : IDisposable
     {
         if (_managed is not null)
         {
+            AesGcm? bulk = Bulk(ciphertext.Length);
+            if (bulk is not null)
+            {
+                bulk.Decrypt(nonce, ciphertext, tag, plaintext, aad);
+                return;
+            }
+
             if (!_managed.Decrypt(nonce, ciphertext, tag, plaintext, aad))
             {
                 throw new AuthenticationTagMismatchException();
