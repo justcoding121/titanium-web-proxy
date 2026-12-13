@@ -104,8 +104,10 @@ Other operating systems keep the socket stream.</p>
     </thead></thead><tbody>
       <tr>
         <td id="Titanium_Web_Proxy_LinuxTransportMode_Auto">Auto</td>
-        <td><p><code>io_uring</code> when <code>TITANIUM_IO_URING=1</code> and the probe accepts the kernel,
-the socket stream when <code>TITANIUM_LINUX_EPOLL=0</code>, otherwise epoll.</p>
+        <td><p>TCP uses <code>io_uring</code> when the probe accepts the kernel, unless <code>TITANIUM_IO_URING=0</code>.
+A miss uses epoll, or the socket stream when <code>TITANIUM_LINUX_EPOLL=0</code>.
+QUIC UDP stays on the socket transport unless the mode is <a class="xref" href="Titanium.Web.Proxy.LinuxTransportMode.html#Titanium_Web_Proxy_LinuxTransportMode_IoUring">IoUring</a>
+or <code>TITANIUM_IO_URING=1</code>.</p>
 </td>
       </tr>
       <tr>
