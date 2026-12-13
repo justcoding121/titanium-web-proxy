@@ -151,6 +151,9 @@ try {
     # Mac Apple Silicon wiki refresh uses finer shards (PERF-GATES.md).
     Assert-ShardUnion 'compare-product' 9 'Mac product'
     Assert-ShardUnion 'compare-bodies' 4 'Mac bodies'
+    Assert-ShardUnion 'compare-bulk' 4 'Mac bulk'
+    Assert-ShardUnion 'compare-sse' 3 'Mac sse'
+    Assert-ShardUnion 'compare-headers' 4 'Mac headers'
     Assert-ShardUnion 'compare-arch' 6 'Mac arch'
     Assert-ShardUnion 'compare-grpc' 4 'Mac grpc'
     Assert-ShardUnion 'compare-post' 2 'Mac post'
@@ -232,7 +235,8 @@ try {
     }
 
     $suiteModes = @('compare-product', 'compare-bodies', 'compare-post', 'compare-lossy', 'compare-tls-cost',
-        'compare-arch', 'compare-saturation', 'compare-grpc', 'compare-ws-h1tls', 'compare-ws-h2')
+        'compare-arch', 'compare-saturation', 'compare-grpc', 'compare-ws-h1tls', 'compare-ws-h2',
+        'compare-bulk', 'compare-sse', 'compare-headers', 'compare-tunnels', 'compare-scale')
     foreach ($mode in $suiteModes) {
         Assert-GroupKeys $mode
     }
@@ -303,8 +307,10 @@ try {
     # shared baseline legitimately appears in both tiers.
     foreach ($tierName in @('core', 'exotic')) {
         $groupTier = @(Get-Groups 'compare-editions' $tierName)
-        if ($tierName -eq 'core' -and $groupTier.Count -ne 19) {
-            throw "compare-editions core must list the 19 headline edition rows; got $($groupTier.Count)"
+        # 22 = the 19 original headline edition rows plus the Phase C3 mTLS, JWT+rate-limit, and
+        # JSON access-log rows (edition-cli-mtls, edition-cli-jwt-ratelimit, edition-cli-accesslog-json).
+        if ($tierName -eq 'core' -and $groupTier.Count -ne 22) {
+            throw "compare-editions core must list the 22 headline edition rows; got $($groupTier.Count)"
         }
         foreach ($g in $groupTier) {
             $armsForKey = @(Get-Arms 'compare-editions' $g.Key '' '')

@@ -34,11 +34,16 @@ on:
         options:
           - compare-product
           - compare-bodies
+          - compare-bulk
+          - compare-sse
+          - compare-headers
           - compare-post
           - compare-lossy
           - compare-tls-cost
           - compare-arch
           - compare-grpc
+          - compare-tunnels
+          - compare-scale
           - compare-ws-h1tls
           - compare-ws-h2
           - compare-saturation
@@ -252,12 +257,19 @@ jobs:
           # Concurrency and repeats: an explicit dispatch value wins; otherwise the tier picks
           # them. Exotic rows are long-tail evidence, not headline numbers, so one repeat at a
           # single concurrency step keeps a batch inside a short VM.
+          # compare-scale is the Tier-3 nightly scale/chaos mode: one concurrency step, one repeat,
+          # because its arms hold 2,048 connections open or assert a leak across an abort storm.
+          # compare-bulk is a 4 MiB streaming shape: its headline number is a single c=32 step, since a
+          # deeper ramp only multiplies the per-request byte cost without adding a breaking point.
           $concurrency = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_CONCURRENCY)) { $env:INPUT_CONCURRENCY.Trim() }
             elseif ($mode -eq 'compare-saturation') { '8,16,32,64' }
+            elseif ($mode -eq 'compare-scale') { '64' }
+            elseif ($mode -eq 'compare-bulk') { '32' }
             elseif ($tier -eq 'exotic') { '64' }
             else { '16,64' }
           $repeats = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_REPEATS)) { $env:INPUT_REPEATS.Trim() }
             elseif ($tier -eq 'exotic') { '1' }
+            elseif ($mode -eq 'compare-scale') { '1' }
             else { '3' }
           "concurrency=$concurrency" >> $env:GITHUB_OUTPUT
           "repeats=$repeats" >> $env:GITHUB_OUTPUT

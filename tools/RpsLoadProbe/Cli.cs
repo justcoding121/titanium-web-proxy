@@ -40,6 +40,7 @@ internal static class Cli
         var delayMs = 0;
         var lossPercent = 0.0;
         var earlyResponseAfter = 0;
+        var expectContinue = false;
         var enableWebSocket = false;
         var enableGrpc = false;
         var clientReadChunkBytes = 0;
@@ -215,6 +216,9 @@ internal static class Cli
                     earlyResponseAfter = int.Parse(RequireValue(args, ref i, "--early-response-after"),
                         CultureInfo.InvariantCulture);
                     break;
+                case "--expect-100-continue":
+                    expectContinue = true;
+                    break;
                 case "--websocket":
                     enableWebSocket = true;
                     break;
@@ -375,6 +379,7 @@ internal static class Cli
             EarlyResponseAfterBytes = Math.Max(0, earlyResponseAfter),
             IsWebSocket = enableWebSocket,
             IsGrpc = enableGrpc,
+            IsExpectContinue = expectContinue,
             ClientReadChunkBytes = Math.Max(0, clientReadChunkBytes),
             ClientReadSleepMs = Math.Max(0, clientReadSleepMs)
         };
@@ -879,6 +884,21 @@ internal static class Cli
             case "compare-editions":
                 mode = ProbeMode.CompareEditions;
                 return true;
+            case "compare-bulk":
+                mode = ProbeMode.CompareBulk;
+                return true;
+            case "compare-sse":
+                mode = ProbeMode.CompareSse;
+                return true;
+            case "compare-headers":
+                mode = ProbeMode.CompareHeaders;
+                return true;
+            case "compare-tunnels":
+                mode = ProbeMode.CompareTunnels;
+                return true;
+            case "compare-scale":
+                mode = ProbeMode.CompareScale;
+                return true;
             case "twp-cli-reverse-http1":
                 mode = ProbeMode.TwpCliReverseHttp1;
                 return true;
@@ -1020,6 +1040,39 @@ internal static class Cli
             case "twp-cli-hotrestart-http1":
                 mode = ProbeMode.TwpCliHotRestartHttp1;
                 return true;
+            case "twp-cli-reverse-http2":
+                mode = ProbeMode.TwpCliReverseHttp2;
+                return true;
+            case "twp-cli-reverse-http3-cleartext":
+                mode = ProbeMode.TwpCliReverseHttp3Cleartext;
+                return true;
+            case "twp-cli-mtls-http1":
+                mode = ProbeMode.TwpCliMutualTlsHttp1;
+                return true;
+            case "twp-cli-jwt-ratelimit-http1":
+                mode = ProbeMode.TwpCliPlusJwtRateLimitHttp1;
+                return true;
+            case "twp-cli-accesslog-json-http1":
+                mode = ProbeMode.TwpCliAccessLogJson;
+                return true;
+            case "connect-tunnel":
+                mode = ProbeMode.ConnectTunnel;
+                return true;
+            case "socks5-tunnel":
+                mode = ProbeMode.Socks5Tunnel;
+                return true;
+            case "masque-connect-udp":
+                mode = ProbeMode.MasqueConnectUdp;
+                return true;
+            case "twp-cli-connect-tunnel":
+                mode = ProbeMode.TwpCliConnectTunnel;
+                return true;
+            case "twp-cli-socks5-tunnel":
+                mode = ProbeMode.TwpCliSocks5Tunnel;
+                return true;
+            case "twp-cli-masque-connect-udp":
+                mode = ProbeMode.TwpCliMasqueConnectUdp;
+                return true;
             case "origin-direct":
                 mode = ProbeMode.OriginDirect;
                 return true;
@@ -1153,6 +1206,12 @@ internal static class Cli
               compare-product-smoke   Gate-arm subset + validate-compare-product-gates (Mac quick check)
               compare-ceiling         TWP vs bare C# vs control arms on H1 / H1 TLS / H2→H1 reverse
               compare-bodies          Heavier reverse GET (64 KiB + 256 KiB) vs control arms
+              compare-bulk            4 MiB download and 4 MiB upload (H1 TLS / H2 / H3) vs control arms
+              compare-sse             Server-sent events: 8 flushed small events vs control arms
+              compare-headers         Realistic 4 KiB request + response header blocks vs control arms
+              compare-tunnels         Opaque tunnels: HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP
+              compare-scale           Tier-3 nightly scale/chaos: 2,048-connection mass, abort storm,
+                                      Expect: 100-continue
               compare-post            POST 64 KiB request+response reverse vs control arms
               compare-lossy           64 KiB GET under userspace delay/loss vs control arms
               compare-tls-cost        H1 TLS terminate: keep-alive tiny / new-conn tiny / keep-alive 256 KiB

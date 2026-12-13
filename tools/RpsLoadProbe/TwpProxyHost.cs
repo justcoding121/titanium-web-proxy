@@ -764,6 +764,59 @@ internal sealed class TwpProxyHost : IDisposable
     }
 
     /// <summary>
+    /// Explicit cleartext proxy with a raw <c>CONNECT</c> relay and no interception: the tunnel arms
+    /// send non-HTTP bytes through it, so the arm measures the relay and not an HTTP parse.
+    /// </summary>
+    public static TwpProxyHost StartConnectTunnel(int? maxCachedConnections = null)
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false, maxCachedConnections);
+        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false);
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: true);
+    }
+
+    /// <summary>SOCKS5 listener that relays <c>CONNECT</c> to the address the client names.</summary>
+    public static TwpProxyHost StartSocks5Tunnel()
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false);
+        var endPoint = new SocksProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false);
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        // The listen URL is only for readiness probing and CSV context: a SOCKS listener has no HTTP
+        // surface, so the tunnel generator dials host:port directly.
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: true);
+    }
+
+    /// <summary>
+    /// MASQUE <c>CONNECT-UDP</c> listener with auth and private-target blocking off, and the UDP echo
+    /// port allowed, so the client's <c>/.well-known/masque/udp/127.0.0.1/{port}/</c> tunnel opens.
+    /// </summary>
+    public static TwpProxyHost StartMasqueConnectUdp(int udpEchoPort)
+    {
+        if (!QuicListener.IsSupported)
+            throw new PlatformNotSupportedException("QuicListener is not supported on this platform.");
+
+        var proxy = CreateBaseProxy(enableHttp2: true, enableHttp3: false);
+        ConfigureSharedTestCa(proxy);
+
+        var endPoint = new MasqueProxyEndPoint(IPAddress.Loopback, 0)
+        {
+            GenericCertificate = LoopbackCertificateAuthority.ServerCertificate
+        };
+        endPoint.Options.RequireAuth = false;
+        endPoint.Options.BlockPrivateTargets = false;
+        endPoint.Options.AllowedPorts = [udpEchoPort];
+        endPoint.Options.MaxDatagramsPerSecond = 1_000_000;
+        endPoint.Options.MaxBytesPerSecond = 1_000_000_000;
+        endPoint.Options.MaxTunnels = 4096;
+        endPoint.Options.MaxTunnelsPerClient = 4096;
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
+    }
+
+    /// <summary>
     /// Lossy H2 HOL: advertise MaxConcurrentStreams=8 so HttpClient opens multiple TCP connections.
     /// Tiny-GET keeps the default (256) — hardcoding 8 on NullOriginStream taxed Win tiny-GET bridges.
     /// </summary>
@@ -853,6 +906,11 @@ internal sealed class TwpProxyHost : IDisposable
             proxy.OriginNoDelay = originNoDelay != "0";
 
         proxy.MaxCachedConnections = maxCachedConnections ?? 256;
+        // Set by the expect-100-continue arm only (see Strict100ContinueEnvironmentVariable): that
+        // arm measures the strict interim handshake, and the product default drains the body first.
+        proxy.Enable100ContinueBehaviour = string.Equals(
+            Environment.GetEnvironmentVariable(TitaniumCliHost.Strict100ContinueEnvironmentVariable), "1",
+            StringComparison.Ordinal);
         // Lossy H2 HOL: cap client streams so EnableMultipleHttp2Connections spreads across TCP
         // connections (NullOriginStream omits SETTINGS_MAX_CONCURRENT_STREAMS; Http2Helper appends this).
         if (maxConcurrentStreamsPerConnection is { } maxStreams)

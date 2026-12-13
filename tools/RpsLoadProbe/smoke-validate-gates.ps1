@@ -19,6 +19,12 @@ function New-RatioRow([string] $arm, [int] $concurrency, [double] $rps, [int] $r
     return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,$p99,$p99,1,,,,,2.0,,GET,$responseBytes,0,0,0.00,1,$rss,,"
 }
 
+# Same column order as New-Row, with http_versions (column 18) set to the given hint.
+function New-VersionRow([string] $arm, [int] $concurrency, [double] $rps, [string] $versionHint, [int] $meetsSlo = 1) {
+    $ts = [DateTime]::UtcNow.ToString('o')
+    return "$ts,$arm,dotnet-httpclient,$concurrency,8.0,100,0,$rps,0.0000,1.0,2.0,3.0,$meetsSlo,,,,,$versionHint,,GET,65536,0,0,0.00,1,,,"
+}
+
 function Write-Fixture([string] $path, [string[]] $rows) {
     @(,$header) + $rows | Set-Content -Path $path -Encoding utf8
 }
@@ -68,6 +74,61 @@ try {
     Write-Fixture $grpcCsv @((New-Row 'twp-grpc-placeholder' 64 1))
     & pwsh -NoProfile -File (Join-Path $root 'validate-grpc-yarp-gates.ps1') -CsvPath $grpcCsv
     if ($LASTEXITCODE -ne 0) { throw "grpc gate smoke failed (exit $LASTEXITCODE)" }
+
+    Write-Host '=== smoke: validate-realworld-gates ===' -ForegroundColor Cyan
+    $bulkCsv = Join-Path $tmp 'bulk.csv'
+    Write-Fixture $bulkCsv @(
+        (New-Row 'twp-reverse-http1-tls-bulk4m' 64 900),
+        (New-Row 'yarp-reverse-http1-tls-bulk4m' 64 1000),
+        (New-Row 'twp-reverse-http3-cleartext-upload4m' 64 400),
+        (New-Row 'yarp-reverse-http3-cleartext-upload4m' 64 450)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $bulkCsv -Suite bulk
+    if ($LASTEXITCODE -ne 0) { throw "bulk real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $sseCsv = Join-Path $tmp 'sse.csv'
+    Write-Fixture $sseCsv @(
+        (New-Row 'twp-reverse-http2-cleartext-sse' 64 500),
+        (New-Row 'yarp-reverse-http2-sse' 64 600)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $sseCsv -Suite sse
+    if ($LASTEXITCODE -ne 0) { throw "sse real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $tunnelCsv = Join-Path $tmp 'tunnels.csv'
+    Write-Fixture $tunnelCsv @(
+        (New-Row 'twp-connect-tunnel' 64 4000),
+        (New-Row 'twp-cli-connect-tunnel' 64 5000),
+        (New-Row 'twp-socks5-tunnel' 64 3000),
+        (New-Row 'twp-cli-socks5-tunnel' 64 3500)
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $tunnelCsv -Suite tunnels
+    if ($LASTEXITCODE -ne 0) { throw "tunnel real-world smoke failed (exit $LASTEXITCODE)" }
+
+    $scaleCsv = Join-Path $tmp 'scale.csv'
+    Write-Fixture $scaleCsv @(
+        (New-Row 'twp-reverse-http1-tls-c2048-mixed' 64 2000),
+        (New-Row 'twp-reverse-http1-tls-abort-storm' 64 900),
+        (New-VersionRow 'twp-reverse-http1-tls-expect-continue' 64 3000 '1.1-expect100-interim9000')
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleCsv -Suite scale
+    if ($LASTEXITCODE -ne 0) { throw "scale real-world smoke failed (exit $LASTEXITCODE)" }
+
+    # An expect-100 row that never saw an interim response measured the client fallback, not the proxy.
+    $scaleFallbackCsv = Join-Path $tmp 'scale-fallback.csv'
+    Write-Fixture $scaleFallbackCsv @(
+        (New-VersionRow 'twp-reverse-http1-tls-expect-continue' 64 15 '1.1-expect100-nointerim')
+    )
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleFallbackCsv -Suite scale
+    if ($LASTEXITCODE -eq 0) { throw 'expect-100 without an interim response must fail the gate' }
+
+    # A leak verdict in http_versions must fail the scale gate.
+    $scaleLeakCsv = Join-Path $tmp 'scale-leak.csv'
+    $ts = [DateTime]::UtcNow.ToString('o')
+    # Same column order as New-Row, with http_versions (column 18) carrying the leak verdict.
+    $leakRow = "$ts,twp-reverse-http1-tls-abort-storm,scale-abort-storm,64,8.0,100,0,900,0.0000,1.0,2.0,3.0,1,,,,,abort-leak-fd900+rss180pct,,GET,262144,0,0,0.00,1,,,"
+    Write-Fixture $scaleLeakCsv @($leakRow)
+    & pwsh -NoProfile -File (Join-Path $root 'validate-realworld-gates.ps1') -CsvPath $scaleLeakCsv -Suite scale
+    if ($LASTEXITCODE -eq 0) { throw 'scale leak verdict must fail the gate' }
 
     Write-Host '=== smoke: validate-managed-vs-platform ===' -ForegroundColor Cyan
     $ratioScript = Join-Path $root 'validate-managed-vs-platform.ps1'

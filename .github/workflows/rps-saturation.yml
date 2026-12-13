@@ -163,6 +163,11 @@ on:
           - compare-editions
           - compare-ceiling
           - compare-bodies
+          - compare-bulk
+          - compare-sse
+          - compare-headers
+          - compare-tunnels
+          - compare-scale
           - compare-post
           - compare-lossy
           - compare-tls-cost
@@ -1119,6 +1124,36 @@ jobs:
           }
           pwsh tools/RpsLoadProbe/validate-grpc-yarp-gates.ps1 -CsvPath $csv.FullName
 
+      - name: Validate real-world gates (bulk / sse / headers / tunnels / scale)
+        id: gate-realworld
+        if: ${{ env.RPS_MODE == 'compare-bulk' || env.RPS_MODE == 'compare-sse' || env.RPS_MODE == 'compare-headers' || env.RPS_MODE == 'compare-tunnels' || env.RPS_MODE == 'compare-scale' }}
+        shell: pwsh
+        env:
+          TLS13_SKIP: ${{ steps.tls13skip.outputs.skip }}
+          GATE_MODE: ${{ env.RPS_MODE }}
+          GATE_CONCURRENCY: ${{ env.RPS_CONCURRENCY }}
+        run: |
+          $csv = Get-ChildItem tools/RpsLoadProbe/results -Filter 'rps-ramp-*.csv' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $csv) {
+            if ($env:TLS13_SKIP -eq 'true') { Write-Host 'skip OK: macOS TCP TLS 1.3 blocked upstream by dotnet/runtime#138774'; return }
+            throw "No CSV found for $($env:GATE_MODE) gate validation"
+          }
+          $suite = switch ($env:GATE_MODE) {
+            'compare-bulk' { 'bulk' }
+            'compare-sse' { 'sse' }
+            'compare-headers' { 'headers' }
+            'compare-tunnels' { 'tunnels' }
+            default { 'scale' }
+          }
+          # The scale rows measure at a single step; pass it so the gate reads the row it produced.
+          $concurrency = 64
+          if ($env:GATE_CONCURRENCY) {
+            $last = @($env:GATE_CONCURRENCY.Split(','))[-1].Trim()
+            if ($last -match '^\d+$') { $concurrency = [int]$last }
+          }
+          pwsh tools/RpsLoadProbe/validate-realworld-gates.ps1 -CsvPath $csv.FullName -Suite $suite -Concurrency $concurrency
+
       # One status file per leg, overwritten on re-run, so the suite aggregator reads the
       # last attempt rather than a stale incomplete marker from an earlier attempt.
       - name: Write leg status
@@ -1134,10 +1169,11 @@ jobs:
           GATE_LOSSY: ${{ steps.gate-lossy.outcome }}
           GATE_ARCH: ${{ steps.gate-arch.outcome }}
           GATE_GRPC: ${{ steps.gate-grpc.outcome }}
+          GATE_REALWORLD: ${{ steps.gate-realworld.outcome }}
         run: |
           $dir = 'tools/RpsLoadProbe/results'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $gateOutcomes = @($env:GATE_EDITIONS, $env:GATE_PRODUCT, $env:GATE_BODIES, $env:GATE_POST, $env:GATE_LOSSY, $env:GATE_ARCH, $env:GATE_GRPC)
+          $gateOutcomes = @($env:GATE_EDITIONS, $env:GATE_PRODUCT, $env:GATE_BODIES, $env:GATE_POST, $env:GATE_LOSSY, $env:GATE_ARCH, $env:GATE_GRPC, $env:GATE_REALWORLD)
           $gateOutcome = if ($gateOutcomes -contains 'failure') { 'failure' }
                          elseif ($env:RAMP_OUTCOME -eq 'success' -and $env:COMPLETENESS_OUTCOME -eq 'success') { 'success' }
                          else { 'skipped' }

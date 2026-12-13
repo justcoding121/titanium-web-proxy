@@ -79,9 +79,34 @@ Do **not** run full `compare-product` on every develop PR. Thresholds change onl
 | Beta / stable publish | push to `beta`/`stable` | Linux `compare-editions` + parallel `compare-spot` ([`run-spot-matrix.ps1`](run-spot-matrix.ps1)) | ~60 min wall |
 | Pre-wiki smoke (required) | after Core / harness changes | **`compare-product-smoke`** Linux **2** comparison-group shards (`repeats=1`) before full product | ~30–60 min |
 | Release / wiki refresh | release SHA | `compare-product` reverse, `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, `grpc`, both WebSocket modes, and `compare-saturation` (median of 3) via the [RPS suite](../../.github/workflows/rps-suite.yml) on Win/Linux/macOS. TWP MITM arms stay on Linux, in the same product job as that row's reverse peers. `compare-editions` is Linux only | ~5h wall on a Free account when macOS runs |
-| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c) | ~20–50 min |
+| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c, plus server-stream and bidi-stream) | ~20–50 min |
 | WebSocket dual-TLS / RFC 8441 | as needed | `compare-ws-h1tls` / `compare-ws-h2` on Win/Linux/macOS | ~15–40 min each |
 | Heavier wiki tables | as needed | `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, and `compare-saturation` on all three OS | one row per job |
+| Bulk / SSE / headers | as needed | `compare-bulk` (c=32), `compare-sse`, `compare-headers` on Win/Linux/macOS | ~20–45 min each |
+| Opaque tunnels | as needed | `compare-tunnels` (HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP; library + shipped CLI) | ~15–30 min |
+| Scale / chaos (Tier 3) | nightly, pre-release | `compare-scale` (2,048-connection mass, abort storm, `Expect: 100-continue`) at c=64, **one** repeat | ~30–60 min |
+
+### Shipped-CLI H2/H3 reverse arms are product-blocked
+
+`twp-cli-reverse-http2` and `twp-cli-reverse-http3-cleartext` are **not** in any table or dispatch
+list. `titanium run` with a `forwardHost` listener advertises `h2` (or `h3`) in ALPN and then serves
+HTTP/1 bytes on the same connection, so a conforming client aborts and the arm measures 0 RPS.
+
+Reproduced on linuxmini with `curl` against a CLI listener pointed at a real h2 TLS origin:
+
+```text
+Listener 127.0.0.1:18989 TLS-terminate ForwardHost=127.0.0.1:39231      # real h2 origin
+* using HTTP/2
+* Remote peer returned unexpected data while we expected SETTINGS frame.
+* nghttp2 shuts down connection with error 1: PROTOCOL_ERROR
+```
+
+An H1-only origin is worse: the CLI then advertises `http/1.1` only, and a client's
+`RequestVersionExact = 2.0` handshake dies with `SSL routines::tlsv1 alert no application protocol`.
+The mode, its origin recipe, and its CLI config generation are complete and unit covered, so the
+arm is one product fix away. Set `TWP_RPS_ALLOW_CLI_HTTP23=1` to schedule it and re-measure once
+the listener answers the protocol it advertises. The H1 TLS CLI row
+(`twp-cli-reverse-http1-tls-*`) is unaffected and does run.
 
 ### One job per wiki row
 
