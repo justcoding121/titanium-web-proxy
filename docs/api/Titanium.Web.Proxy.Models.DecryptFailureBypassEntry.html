@@ -124,11 +124,12 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_System_String_System_Int32_System_DateTime_System_DateTime_System_Boolean_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.%23ctor(System.String%2CSystem.Int32%2CSystem.DateTime%2CSystem.DateTime%2CSystem.Boolean)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L11">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L12">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.#ctor*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_System_String_System_Int32_System_DateTime_System_DateTime_System_Boolean_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.#ctor(System.String,System.Int32,System.DateTime,System.DateTime,System.Boolean)">DecryptFailureBypassEntry(string, int, DateTime, DateTime, bool)</h4>
-  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 summary"><p>Creates an entry without a recorded reason (same as <a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassReason.html#Titanium_Web_Proxy_Models_DecryptFailureBypassReason_Unknown">Unknown</a>).</p>
+</div>
   <div class="markdown level1 conceptual"></div>
   <h5 class="declaration">Declaration</h5>
   <div class="codewrapper">
@@ -171,6 +172,64 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
       </tr>
     </tbody>
   </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_System_String_System_Int32_System_DateTime_System_DateTime_System_Boolean_Titanium_Web_Proxy_Models_DecryptFailureBypassReason_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.%23ctor(System.String%2CSystem.Int32%2CSystem.DateTime%2CSystem.DateTime%2CSystem.Boolean%2CTitanium.Web.Proxy.Models.DecryptFailureBypassReason)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L19">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry__ctor_System_String_System_Int32_System_DateTime_System_DateTime_System_Boolean_Titanium_Web_Proxy_Models_DecryptFailureBypassReason_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.#ctor(System.String,System.Int32,System.DateTime,System.DateTime,System.Boolean,Titanium.Web.Proxy.Models.DecryptFailureBypassReason)">DecryptFailureBypassEntry(string, int, DateTime, DateTime, bool, DecryptFailureBypassReason)</h4>
+  <div class="markdown level1 summary"><p>Creates an entry that records why the host was learned.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public DecryptFailureBypassEntry(string host, int strikes, DateTime learnedAtUtc, DateTime expiresAtUtc, bool bypassActive, DecryptFailureBypassReason reason)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">host</span></td>
+        <td></td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td><span class="parametername">strikes</span></td>
+        <td></td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.datetime">DateTime</a></td>
+        <td><span class="parametername">learnedAtUtc</span></td>
+        <td></td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.datetime">DateTime</a></td>
+        <td><span class="parametername">expiresAtUtc</span></td>
+        <td></td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><span class="parametername">bypassActive</span></td>
+        <td></td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassReason.html">DecryptFailureBypassReason</a></td>
+        <td><span class="parametername">reason</span></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <h3 id="properties">Properties
 </h3>
   <span class="small pull-right mobile-hide">
@@ -178,7 +237,7 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_BypassActive.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.BypassActive%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L34">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L43">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_BypassActive_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.BypassActive*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_BypassActive" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.BypassActive">BypassActive</h4>
@@ -209,7 +268,7 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_ExpiresAtUtc.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.ExpiresAtUtc%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L31">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L40">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_ExpiresAtUtc_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.ExpiresAtUtc*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_ExpiresAtUtc" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.ExpiresAtUtc">ExpiresAtUtc</h4>
@@ -240,7 +299,7 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Host.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Host%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L22">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L31">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Host_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Host*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Host" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Host">Host</h4>
@@ -271,7 +330,7 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_LearnedAtUtc.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.LearnedAtUtc%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L28">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L37">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_LearnedAtUtc_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.LearnedAtUtc*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_LearnedAtUtc" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.LearnedAtUtc">LearnedAtUtc</h4>
@@ -299,10 +358,42 @@ handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Reason.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Reason%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L49">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Reason_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Reason*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Reason" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Reason">Reason</h4>
+  <div class="markdown level1 summary"><p>Why this host was learned, so a UI can show a distinct reason instead of a generic label.
+<a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassReason.html#Titanium_Web_Proxy_Models_DecryptFailureBypassReason_Unknown">Unknown</a> when the cause was not classified.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public DecryptFailureBypassReason Reason { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassReason.html">DecryptFailureBypassReason</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Strikes.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Strikes%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L25">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/DecryptFailureBypassEntry.cs/#L34">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Strikes_" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Strikes*"></a>
   <h4 id="Titanium_Web_Proxy_Models_DecryptFailureBypassEntry_Strikes" data-uid="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Strikes">Strikes</h4>

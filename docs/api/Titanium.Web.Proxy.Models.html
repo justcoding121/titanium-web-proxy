@@ -94,9 +94,16 @@ On an explicit TCP endpoint, null injects nothing. Set <a class="xref" href="Tit
 (<a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Port">Port</a> / <a class="xref" href="Titanium.Web.Proxy.Models.AltSvcOptions.html#Titanium_Web_Proxy_Models_AltSvcOptions_Host">Host</a>, or <a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html#Titanium_Web_Proxy_Models_ExplicitProxyEndPoint_Http3AltSvcEndPoint">Http3AltSvcEndPoint</a>).
 Assign a new instance to apply changes; the endpoint caches the header text when this object is assigned.</p>
 </section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.html">AuthDiagnosticEventArgs</a></h4>
+      <section><p>Structured payload for <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_AuthDiagnostic">AuthDiagnostic</a>.</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.html">DecryptFailureBypassEntry</a></h4>
       <section><p>A host that the proxy learned to tunnel without decrypt after repeated origin TLS
 handshake failures under MITM (e.g. bot / TLS-fingerprint rejection).</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.html">DelegateUpstreamImpersonationProvider</a></h4>
+      <section><p>Delegate-backed <a class="xref" href="Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.html">IUpstreamImpersonationProvider</a>: the lightweight adapter used for
+custom platforms, tests, and hosts that already hold a client credential elsewhere.</p>
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ExplicitProxyEndPoint.html">ExplicitProxyEndPoint</a></h4>
       <section><p>A proxy endpoint that the client is aware of.
@@ -149,8 +156,36 @@ Tunneled QUIC is terminated when <a class="xref" href="Titanium.Web.Proxy.ProxyS
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.html">ProxyAuthenticationContext</a></h4>
       <section><p>A context container for authentication flows</p>
 </section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.html">ProxyDigestAuthenticationOptions</a></h4>
+      <section><p>Downstream Digest authentication knobs for <code>ProxyServer.ProxyDigestAuthenticateFunc</code>.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.html">ProxyDigestAuthorization</a></h4>
+      <section><p>RFC 7616 HTTP Digest parameters as carried by a <code>Proxy-Authorization: Digest …</code> header.
+Passed to <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ProxyDigestAuthenticateFunc">ProxyDigestAuthenticateFunc</a> so a host can look credentials up
+by the exact realm, nonce, and URI the client used.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestChallenge.html">ProxyDigestChallenge</a></h4>
+      <section><p>RFC 7616 HTTP Digest parameters as carried by a <code>Proxy-Authenticate: Digest …</code> challenge.
+Exposed so a custom authenticator can inspect exactly what the proxy advertised.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestCredentials.html">ProxyDigestCredentials</a></h4>
+      <section><p>Credential material the proxy uses to verify an RFC 7616 HTTP Digest response from a downstream
+client. Supply either the plaintext <a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestCredentials.html#Titanium_Web_Proxy_Models_ProxyDigestCredentials_Password">Password</a> (the helper derives the HA1 hash) or a
+precomputed <a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestCredentials.html#Titanium_Web_Proxy_Models_ProxyDigestCredentials_Ha1">Ha1</a> when the proxy must never hold the password.</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyEndPoint.html">ProxyEndPoint</a></h4>
       <section><p>An abstract endpoint where the proxy listens</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.html">ProxyNegotiateAuthenticationOptions</a></h4>
+      <section><p>Built-in downstream <code>Proxy-Authorization: Negotiate</code> / <code>NTLM</code> / <code>Kerberos</code>
+acceptor settings.</p>
+<p>
+    The acceptor runs on <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.security.negotiateauthentication">NegotiateAuthentication</a>, so the same
+    configuration negotiates through SSPI on Windows, GSSAPI on Linux, and GSS.framework on
+    macOS. Setting <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ProxyNegotiateAuthenticateFunc">ProxyNegotiateAuthenticateFunc</a> is what enables the
+    built-in acceptor: the callback authorizes the identity the negotiation produced, which keeps
+    the accept decision with the host instead of this library.
+</p>
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.SniCertificateBinding.html">SniCertificateBinding</a></h4>
       <section><p>Certificate offered when the client SNI matches one of <a class="xref" href="Titanium.Web.Proxy.Models.SniCertificateBinding.html#Titanium_Web_Proxy_Models_SniCertificateBinding_Hosts">Hosts</a>.</p>
@@ -197,6 +232,15 @@ Clients are not aware of the proxy; traffic must be directed here via firewall/N
     process. Suppress <code>TWP001</code> to opt in.
 </p>
 </section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.UpstreamImpersonationContext.html">UpstreamImpersonationContext</a></h4>
+      <section><p>Everything an <a class="xref" href="Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.html">IUpstreamImpersonationProvider</a> needs to produce an origin
+authorization token for one handshake leg.</p>
+<p>
+    Deliberately transport-neutral: it carries the origin SPN and channel binding the provider
+    must bind into the token, the downstream identity when one was authenticated, and the UPN when
+    only a name is known. It never carries a password.
+</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.WebTransportOptions.html">WebTransportOptions</a></h4>
       <section><p>Origin and admission settings for a <a class="xref" href="Titanium.Web.Proxy.Models.WebTransportProxyEndPoint.html">WebTransportProxyEndPoint</a>.</p>
 </section>
@@ -222,14 +266,43 @@ Interfaces
 </h3>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.IExternalProxy.html">IExternalProxy</a></h4>
       <section></section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.html">IUpstreamImpersonationProvider</a></h4>
+      <section><p>Acquires an origin <code>Authorization</code> token under an impersonated client identity. Implement this
+to plug in a platform other than Windows (for example a GSSAPI S4U2Proxy path or a keytab-based
+S4U2Self/S4U2Proxy implementation).</p>
+<p>
+    The returned value is the base64 token only; the caller prefixes the challenge scheme.
+    Returning <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> means "no token", which the caller reports as an
+    authentication failure rather than retrying.
+</p>
+</section>
     <h3 id="enums">
 Enums
 </h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.AuthDiagnosticKind.html">AuthDiagnosticKind</a></h4>
+      <section><p>Classification of a structured authentication diagnostic reported through
+<a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_AuthDiagnostic">AuthDiagnostic</a>.</p>
+<p>
+    These describe conditions the proxy cannot fix on its own: an origin that rejects a token it
+    bound to a different TLS endpoint, a directory that refuses to delegate an identity, or a
+    protocol leg that cannot work on the connection it was attempted on. Reporting them as data
+    (instead of only logging) lets an operator react without scraping log text.
+</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ClientCertificateMode.html">ClientCertificateMode</a></h4>
       <section><p>How an inbound TLS handshake treats a client certificate.</p>
 </section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.DecryptFailureBypassReason.html">DecryptFailureBypassReason</a></h4>
+      <section><p>Why a host was learned as a decrypt-failure bypass. Lets a UI show a distinct reason instead of
+one generic &quot;decrypt failure&quot; label, so an operator can tell an origin TLS rejection from a
+bot-management HTTP block or a rejected certificate.</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.ExternalProxyType.html">ExternalProxyType</a></h4>
       <section></section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Models.KerberosDelegationMode.html">KerberosDelegationMode</a></h4>
+      <section><p>How the proxy obtains an origin credential for a client whose identity was authenticated at the
+proxy, i.e. which Active Directory delegation the origin hop is allowed to use.</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Models.OriginHttpVersionPolicy.html">OriginHttpVersionPolicy</a></h4>
       <section><p>Controls which HTTP version the proxy declares to the origin server on the request line, independently of
 the version the client itself declared on its own connection to the proxy.</p>

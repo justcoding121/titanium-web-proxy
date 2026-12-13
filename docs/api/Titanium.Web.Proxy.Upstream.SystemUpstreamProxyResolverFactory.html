@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class SystemUpstreamProxyResolverFactory | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class SystemUpstreamProxyResolverFactory | Titanium Web Proxy ">
+    
+    <meta name="description" content="Chooses the upstream-proxy resolver for the current platform.      Windows reads WinINet with a machine-wide WinHTTP fallback, macOS reads scutil --proxy,     and Linux reads GNOME gsettings, then KDE kioslaverc, then the process environment.     Any platform can be overridden by assigning     .">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory" class="text-break">Class SystemUpstreamProxyResolverFactory</h1>
+  <div class="markdown level0 summary"><p>Chooses the upstream-proxy resolver for the current platform.</p>
+<p>
+    Windows reads WinINet with a machine-wide WinHTTP fallback, macOS reads <code>scutil --proxy</code>,
+    and Linux reads GNOME gsettings, then KDE <code>kioslaverc</code>, then the process environment.
+    Any platform can be overridden by assigning
+    <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_SystemUpstreamProxyResolver">SystemUpstreamProxyResolver</a>.
+</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">SystemUpstreamProxyResolverFactory</span></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.memberwiseclone">object.MemberwiseClone()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Upstream.html">Upstream</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static class SystemUpstreamProxyResolverFactory</code></pre>
+  </div>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Create_System_Func_System_Collections_Generic_IReadOnlyList_System_Int32___System_Nullable_Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_UpstreamResolverPlatform__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Create(System.Func%7BSystem.Collections.Generic.IReadOnlyList%7BSystem.Int32%7D%7D%2CSystem.Nullable%7BTitanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Upstream/SystemUpstreamProxyResolverFactory.cs/#L27">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Create_" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Create*"></a>
+  <h4 id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Create_System_Func_System_Collections_Generic_IReadOnlyList_System_Int32___System_Nullable_Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_UpstreamResolverPlatform__" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Create(System.Func{System.Collections.Generic.IReadOnlyList{System.Int32}},System.Nullable{Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform})">Create(Func&lt;IReadOnlyList&lt;int&gt;&gt;, UpstreamResolverPlatform?)</h4>
+  <div class="markdown level1 summary"><p>Creates the resolver for the current platform.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static ISystemUpstreamProxyResolver Create(Func&lt;IReadOnlyList&lt;int&gt;&gt; ownPorts, SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform? platformOverride = null)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-1">Func</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;&gt;</td>
+        <td><span class="parametername">ownPorts</span></td>
+        <td><p>Returns the ports this proxy listens on, so a self-referential upstream is skipped.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.html">SystemUpstreamProxyResolverFactory</a>.<a class="xref" href="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.html">UpstreamResolverPlatform</a>?</td>
+        <td><span class="parametername">platformOverride</span></td>
+        <td><p>Forces one platform's resolver, for tests and for embedders that know better than the runtime
+check. <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> uses the real platform.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver.html">ISystemUpstreamProxyResolver</a></td>
+        <td><p>The resolver; never <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_CreateFromEnvironment_System_Func_System_Collections_Generic_IReadOnlyList_System_Int32___.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.CreateFromEnvironment(System.Func%7BSystem.Collections.Generic.IReadOnlyList%7BSystem.Int32%7D%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Upstream/SystemUpstreamProxyResolverFactory.cs/#L62">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_CreateFromEnvironment_" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.CreateFromEnvironment*"></a>
+  <h4 id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_CreateFromEnvironment_System_Func_System_Collections_Generic_IReadOnlyList_System_Int32___" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.CreateFromEnvironment(System.Func{System.Collections.Generic.IReadOnlyList{System.Int32}})">CreateFromEnvironment(Func&lt;IReadOnlyList&lt;int&gt;&gt;)</h4>
+  <div class="markdown level1 summary"><p>Reads the environment variables only, with no platform probing. Useful for a container where
+the deployment sets <code>HTTP_PROXY</code> and has no desktop configuration at all.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static ISystemUpstreamProxyResolver CreateFromEnvironment(Func&lt;IReadOnlyList&lt;int&gt;&gt; ownPorts)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-1">Func</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;&gt;</td>
+        <td><span class="parametername">ownPorts</span></td>
+        <td><p>Returns the ports this proxy listens on.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver.html">ISystemUpstreamProxyResolver</a></td>
+        <td><p>The environment resolver.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Detect.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Detect%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Upstream/SystemUpstreamProxyResolverFactory.cs/#L48">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Detect_" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Detect*"></a>
+  <h4 id="Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory_Detect" data-uid="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Detect">Detect()</h4>
+  <div class="markdown level1 summary"><p>The resolver for the current platform, including the environment fallback on a platform with
+no desktop configuration reader.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform Detect()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.html">SystemUpstreamProxyResolverFactory</a>.<a class="xref" href="Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.html">UpstreamResolverPlatform</a></td>
+        <td><p>The detected platform.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Upstream_SystemUpstreamProxyResolverFactory.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Upstream/SystemUpstreamProxyResolverFactory.cs/#L18" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

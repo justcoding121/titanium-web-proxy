@@ -110,6 +110,9 @@ Useful when requests are redirected to this proxy end point through port forward
       <a class="xref" href="Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentBaseProxyEndPoint_MaxConcurrentTlsHandshakes">TransparentBaseProxyEndPoint.MaxConcurrentTlsHandshakes</a>
     </div>
     <div>
+      <a class="xref" href="Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentBaseProxyEndPoint_OriginalDestinationResolver">TransparentBaseProxyEndPoint.OriginalDestinationResolver</a>
+    </div>
+    <div>
       <a class="xref" href="Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentBaseProxyEndPoint_TlsHandshakeTimeout">TransparentBaseProxyEndPoint.TlsHandshakeTimeout</a>
     </div>
     <div>
@@ -306,6 +309,109 @@ SOCKS4 CONNECT is rejected.</p>
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindRequiresExpectedAddress.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L82">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindRequiresExpectedAddress_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindRequiresExpectedAddress" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress">BindRequiresExpectedAddress</h4>
+  <div class="markdown level1 summary"><p>When set, a <code>BIND</code> request only accepts an inbound peer whose address matches the
+address the client named in its request. Leave null (the default) to accept the first peer.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool BindRequiresExpectedAddress { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindTimeout.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L76">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindTimeout_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_BindTimeout" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout">BindTimeout</h4>
+  <div class="markdown level1 summary"><p>How long a SOCKS <code>BIND</code> waits for the expected inbound peer before failing the request.
+Zero or negative uses the 60 second default.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public TimeSpan BindTimeout { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_EnableGssapiAuthentication.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L57">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_EnableGssapiAuthentication_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_EnableGssapiAuthentication" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication">EnableGssapiAuthentication</h4>
+  <div class="markdown level1 summary"><p>Offer SOCKS5 GSSAPI (method <code>0x01</code>, RFC 1961) on this endpoint and accept a client that
+completes a <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.security.negotiateauthentication">NegotiateAuthentication</a> handshake.</p>
+<p>
+    Off by default. It is also turned on implicitly when
+    <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ProxyNegotiateAuthenticateFunc">ProxyNegotiateAuthenticateFunc</a> is configured, so an operator who
+    already accepts Negotiate over HTTP gets the SOCKS equivalent. The identity proved by the
+    handshake is the one a host callback authorizes; RFC 1961 message protection after the
+    greeting is not negotiated, which is what RFC 1961 §4 allows a server to decline.
+</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool EnableGssapiAuthentication { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_GenericCertificateName.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.GenericCertificateName%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
@@ -338,6 +444,106 @@ This is valid only when UseServerNameIndication is set to false.</p>
   </table>
   <h5 class="overrides">Overrides</h5>
   <div><a class="xref" href="Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.html#Titanium_Web_Proxy_Models_TransparentBaseProxyEndPoint_GenericCertificateName">TransparentBaseProxyEndPoint.GenericCertificateName</a></div>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_GssapiPackage.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L63">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_GssapiPackage_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_GssapiPackage" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage">GssapiPackage</h4>
+  <div class="markdown level1 summary"><p>Package offered by the SOCKS5 GSSAPI acceptor. Null keeps the server-wide
+<a class="xref" href="Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.html#Titanium_Web_Proxy_Models_ProxyNegotiateAuthenticationOptions_Package">Package</a>, then <code>Negotiate</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? GssapiPackage { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_HandshakeTimeout.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L70">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_HandshakeTimeout_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_HandshakeTimeout" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout">HandshakeTimeout</h4>
+  <div class="markdown level1 summary"><p>How long a client may take to complete the SOCKS greeting, authentication, and request
+before the connection is closed. A stalled or silent client would otherwise hold a socket
+forever. Zero or negative uses the 30 second default.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public TimeSpan HandshakeTimeout { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_VerifyConnectBeforeReply.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L99">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_VerifyConnectBeforeReply_" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_VerifyConnectBeforeReply" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply">VerifyConnectBeforeReply</h4>
+  <div class="markdown level1 summary"><p>When true, a <code>CONNECT</code> request is verified with a real TCP connect to the target before
+the success reply is written, so an unreachable target produces the matching SOCKS error
+code instead of a granted connection that immediately closes. Default false: the target is
+connected by the interception pipeline, which is what keeps MITM and HTTPS interception from
+paying for a second connect.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool VerifyConnectBeforeReply { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <h3 id="events">Events
 </h3>
   <span class="small pull-right mobile-hide">
@@ -345,7 +551,7 @@ This is valid only when UseServerNameIndication is set to false.</p>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_SocksProxyEndPoint_BeforeSslAuthenticate.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.SocksProxyEndPoint.BeforeSslAuthenticate%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L49">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/SocksProxyEndPoint.cs/#L104">View Source</a>
   </span>
   <h4 id="Titanium_Web_Proxy_Models_SocksProxyEndPoint_BeforeSslAuthenticate" data-uid="Titanium.Web.Proxy.Models.SocksProxyEndPoint.BeforeSslAuthenticate">BeforeSslAuthenticate</h4>
   <div class="markdown level1 summary"><p>Before Ssl authentication this event is fired.</p>

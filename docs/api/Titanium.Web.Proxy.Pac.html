@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Namespace Titanium.Web.Proxy.Pac | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Namespace Titanium.Web.Proxy.Pac | Titanium Web Proxy ">
+    
+    
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Pac">
+
+  <h1 id="Titanium_Web_Proxy_Pac" data-uid="Titanium.Web.Proxy.Pac" class="text-break">Namespace Titanium.Web.Proxy.Pac</h1>
+  <div class="markdown level0 summary"></div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="markdown level0 remarks"></div>
+    <h3 id="classes">
+Classes
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.LocalPacServer.html">LocalPacServer</a></h4>
+      <section><p>Minimal HTTP server that serves the generated proxy auto-configuration script at
+<code>/proxy.pac</code> and <code>/wpad.dat</code>.</p>
+<p>
+    A dedicated <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a> listener is used rather than the platform HTTP listener:
+    on Windows an HTTP listener needs an administrative URL reservation, which would make this
+    opt-in feature require elevation. The request parser is deliberately minimal (a request line,
+    bounded headers, <code>GET</code> and <code>HEAD</code> only, no body, no keep-alive), so the endpoint
+    cannot become a general-purpose server on the proxy host.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacAddress.html">PacAddress</a></h4>
+      <section><p>Helpers over <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipaddress">IPAddress</a> text that proxy auto-configuration scripts need.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacDirective.html">PacDirective</a></h4>
+      <section><p>One parsed entry from a <code>FindProxyForURL</code> result string, for example <code>PROXY 10.0.0.1:8080</code>
+or <code>DIRECT</code>.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacEntryPoints.html">PacEntryPoints</a></h4>
+      <section><p>Names of the well-known proxy auto-configuration entry points.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacFailoverPlan.html">PacFailoverPlan</a></h4>
+      <section><p>Ordered failover over a proxy auto-configuration directive list: the first candidate is tried,
+and each connect failure advances to the next one, ending with <code>DIRECT</code>.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacResponse.html">PacResponse</a></h4>
+      <section><p>One response the local PAC server produces.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptEvaluator.html">PacScriptEvaluator</a></h4>
+      <section><p>Sandboxed evaluator for proxy auto-configuration scripts.</p>
+<p>
+    A script is untrusted third-party text that decides where every connection goes, so this
+    evaluator never hands it the runtime: no <code>eval</code>, no function expressions, no
+    reflection, no file system, and no socket. Name resolution and local-address enumeration go
+    through <a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a>. Every evaluation is bounded by
+    <a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a> in steps, call depth, and source size.
+</p>
+<p>
+    The supported language subset is the one real proxy auto-configuration scripts use:
+    <code>var</code>/<code>let</code>/<code>const</code>, <code>function</code> declarations, <code>if</code>/<code>else</code>,
+    <code>while</code>, <code>for</code>, <code>return</code>, <code>break</code>/<code>continue</code>, arithmetic and
+    comparison operators, string concatenation, ternary expressions, array literals, and
+    <code>new Date(...)</code>. Every standard and IPv6 PAC helper is provided.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptException.html">PacScriptException</a></h4>
+      <section><p>Thrown when a proxy auto-configuration script cannot be parsed, calls something that does not
+exist, or exceeds one of its <a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a>.</p>
+<p>
+    This is a script fault, not a transport fault: the caller is expected to fall back to
+    <code>DIRECT</code> (or the platform resolver) rather than fail the request.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptGenerator.html">PacScriptGenerator</a></h4>
+      <section><p>Builds the proxy auto-configuration script this proxy serves locally.</p>
+<p>
+    The generated script is deliberately simple and fully synthetic: it answers <code>PROXY host:port</code>
+    for everything except the bypass list, which it answers with <code>DIRECT</code>. Every string that
+    comes from configuration is escaped into a JavaScript string literal, so a host or bypass entry
+    containing a quote, backslash, or newline cannot break out of the literal and change the
+    script's behavior.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a></h4>
+      <section><p>Budget for one proxy auto-configuration evaluation. A script is third-party text that runs on
+the connection path, so every evaluation is bounded in work, in call depth, and in source size.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacServerOptions.html">PacServerOptions</a></h4>
+      <section><p>Settings for the local proxy auto-configuration endpoint this proxy can serve.</p>
+<p>
+    Serving <code>/proxy.pac</code> and <code>/wpad.dat</code> lets a deployment hand clients a script that
+    points at this proxy - the only route a client that cannot take a manual proxy setting (or a
+    container whose egress is script-driven) can use. The endpoint is opt-in and binds to
+    loopback by default.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.SystemPacHostEnvironment.html">SystemPacHostEnvironment</a></h4>
+      <section><p>Default <a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a> over the real platform resolver.</p>
+<p>
+    Results are cached per instance for the lifetime of one evaluation, and every failure is
+    reported as "does not resolve" rather than thrown, matching what a browser's PAC host does.
+</p>
+</section>
+    <h3 id="interfaces">
+Interfaces
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a></h4>
+      <section><p>The outside world a proxy auto-configuration script is allowed to see.</p>
+<p>
+    A script can never open a socket itself: name resolution and local-address enumeration are
+    funneled through this interface, so an embedder (and the test suite) can supply a fixed,
+    side-effect-free view instead of touching the real resolver.
+</p>
+</section>
+    <h3 id="enums">
+Enums
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Pac.PacDirectiveKind.html">PacDirectiveKind</a></h4>
+      <section><p>The access method named by one proxy auto-configuration directive.</p>
+</section>
+
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

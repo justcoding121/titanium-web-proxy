@@ -9,7 +9,7 @@
       <meta name="viewport" content="width=device-width">
       <meta name="title" content="Class ProxyProtocolReader | Titanium Web Proxy ">
     
-    <meta name="description" content="Parses a PROXY protocol v1 or v2 preamble.">
+    <meta name="description" content="Parses a PROXY protocol v1 or v2 preamble, including the v2 TLV block.">
       <link rel="shortcut icon" href="../favicon.ico">
       <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
       <link rel="stylesheet" href="../styles/docfx.css">
@@ -81,7 +81,7 @@
 
 
   <h1 id="Titanium_Web_Proxy_Network_ProxyProtocolReader" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader" class="text-break">Class ProxyProtocolReader</h1>
-  <div class="markdown level0 summary"><p>Parses a PROXY protocol v1 or v2 preamble.</p>
+  <div class="markdown level0 summary"><p>Parses a PROXY protocol v1 or v2 preamble, including the v2 TLV block.</p>
 </div>
   <div class="markdown level0 conceptual"></div>
   <div class="inheritance">
@@ -123,14 +123,72 @@
 </h3>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolReader_ParseTlvs_System_ReadOnlySpan_System_Byte__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolReader.ParseTlvs(System.ReadOnlySpan%7BSystem.Byte%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L291">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolReader_ParseTlvs_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.ParseTlvs*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolReader_ParseTlvs_System_ReadOnlySpan_System_Byte__" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.ParseTlvs(System.ReadOnlySpan{System.Byte})">ParseTlvs(ReadOnlySpan&lt;byte&gt;)</h4>
+  <div class="markdown level1 summary"><p>Parses the type-length-value block that follows the addresses. A truncated or malformed
+trailing entry ends the block without failing the preamble: the addresses are the part a
+caller cannot do without, and every major implementation tolerates a trailing unknown TLV.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static IReadOnlyList&lt;ProxyProtocolTlv&gt; ParseTlvs(ReadOnlySpan&lt;byte&gt; block)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</td>
+        <td><span class="parametername">block</span></td>
+        <td><p>The TLV block.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTlv.html">ProxyProtocolTlv</a>&gt;</td>
+        <td><p>The parsed TLVs, in wire order.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParse_System_ReadOnlySpan_System_Byte__System_Net_IPEndPoint__System_Int32__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParse(System.ReadOnlySpan%7BSystem.Byte%7D%2CSystem.Net.IPEndPoint%40%2CSystem.Int32%40)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L15">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L28">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParse_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParse*"></a>
   <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParse_System_ReadOnlySpan_System_Byte__System_Net_IPEndPoint__System_Int32__" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParse(System.ReadOnlySpan{System.Byte},System.Net.IPEndPoint@,System.Int32@)">TryParse(ReadOnlySpan&lt;byte&gt;, out IPEndPoint?, out int)</h4>
-  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 summary"><p>Parses a preamble and returns the client endpoint v1/v2 reported.</p>
+<p>
+    This overload keeps the original contract: it reports only the client address, which is all
+    the accept loop needs to attribute a connection. Use <a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolReader.html#Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParseHeader_System_ReadOnlySpan_System_Byte__Titanium_Web_Proxy_Network_ProxyProtocolHeader__System_Int32__">TryParseHeader(ReadOnlySpan&lt;byte&gt;, out ProxyProtocolHeader, out int)</a> when the
+    TLVs (ALPN, authority, TLS state, network namespace) are also required.
+</p>
+</div>
   <div class="markdown level1 conceptual"></div>
   <h5 class="declaration">Declaration</h5>
   <div class="codewrapper">
@@ -149,17 +207,20 @@
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</td>
         <td><span class="parametername">buffer</span></td>
-        <td></td>
+        <td><p>The buffer starting at the preamble.</p>
+</td>
       </tr>
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
         <td><span class="parametername">client</span></td>
-        <td></td>
+        <td><p>The client endpoint, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> for LOCAL/UNKNOWN.</p>
+</td>
       </tr>
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
         <td><span class="parametername">consumed</span></td>
-        <td></td>
+        <td><p>The number of bytes the preamble occupied.</p>
+</td>
       </tr>
     </tbody>
   </table>
@@ -174,7 +235,70 @@
     <tbody>
       <tr>
         <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
-        <td></td>
+        <td><p><a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> when a complete, well-formed preamble was parsed.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParseHeader_System_ReadOnlySpan_System_Byte__Titanium_Web_Proxy_Network_ProxyProtocolHeader__System_Int32__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParseHeader(System.ReadOnlySpan%7BSystem.Byte%7D%2CTitanium.Web.Proxy.Network.ProxyProtocolHeader%40%2CSystem.Int32%40)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L47">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParseHeader_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParseHeader*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryParseHeader_System_ReadOnlySpan_System_Byte__Titanium_Web_Proxy_Network_ProxyProtocolHeader__System_Int32__" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParseHeader(System.ReadOnlySpan{System.Byte},Titanium.Web.Proxy.Network.ProxyProtocolHeader@,System.Int32@)">TryParseHeader(ReadOnlySpan&lt;byte&gt;, out ProxyProtocolHeader, out int)</h4>
+  <div class="markdown level1 summary"><p>Parses a preamble into its full form, including the v2 TLV block.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static bool TryParseHeader(ReadOnlySpan&lt;byte&gt; buffer, out ProxyProtocolHeader header, out int consumed)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</td>
+        <td><span class="parametername">buffer</span></td>
+        <td><p>The buffer starting at the preamble.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolHeader.html">ProxyProtocolHeader</a></td>
+        <td><span class="parametername">header</span></td>
+        <td><p>The decoded preamble.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td><span class="parametername">consumed</span></td>
+        <td><p>The number of bytes the preamble occupied.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><p><a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> when a complete, well-formed preamble was parsed.</p>
+</td>
       </tr>
     </tbody>
   </table>
@@ -183,7 +307,7 @@
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolReader_TryReadAsync_System_Net_Sockets_Socket_System_Threading_CancellationToken_System_Net_IPEndPoint_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolReader.TryReadAsync(System.Net.Sockets.Socket%2CSystem.Threading.CancellationToken%2CSystem.Net.IPEndPoint)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L36">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L65">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryReadAsync_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryReadAsync*"></a>
   <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolReader_TryReadAsync_System_Net_Sockets_Socket_System_Threading_CancellationToken_System_Net_IPEndPoint_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolReader.TryReadAsync(System.Net.Sockets.Socket,System.Threading.CancellationToken,System.Net.IPEndPoint)">TryReadAsync(Socket, CancellationToken, IPEndPoint?)</h4>
@@ -249,7 +373,7 @@ ClientHello) stay in the socket. Returns false for a malformed or truncated prea
                     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolReader.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolReader%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
                   </li>
                   <li>
-                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L11" class="contribution-link">View Source</a>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolReader.cs/#L12" class="contribution-link">View Source</a>
                   </li>
                 </ul>
               </div>

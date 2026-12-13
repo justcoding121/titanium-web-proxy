@@ -102,7 +102,14 @@
     </thead></thead><tbody>
       <tr>
         <td id="Titanium_Web_Proxy_Models_ExternalProxyType_Http">Http</td>
-        <td><p>A HTTP/HTTPS proxy server.</p>
+        <td><p>A plaintext HTTP proxy server.</p>
+</td>
+      </tr>
+      <tr>
+        <td id="Titanium_Web_Proxy_Models_ExternalProxyType_Https">Https</td>
+        <td><p>An HTTP proxy reached over TLS. Titanium completes the TLS handshake with the proxy (validating
+its certificate like any origin) before sending <code>Proxy-Authorization</code>, <code>CONNECT</code>, or a
+plain HTTP request, so the proxy credentials and request never travel in the clear.</p>
 </td>
       </tr>
       <tr>
@@ -128,7 +135,7 @@
                     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ExternalProxyType.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ExternalProxyType%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
                   </li>
                   <li>
-                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExternalProxy.cs/#L119" class="contribution-link">View Source</a>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ExternalProxy.cs/#L135" class="contribution-link">View Source</a>
                   </li>
                 </ul>
               </div>

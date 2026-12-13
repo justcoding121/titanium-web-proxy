@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class ProxyDigestAuthorization | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class ProxyDigestAuthorization | Titanium Web Proxy ">
+    
+    <meta name="description" content="RFC 7616 HTTP Digest parameters as carried by a Proxy-Authorization: Digest … header. Passed to  so a host can look credentials up by the exact realm, nonce, and URI the client used.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization" class="text-break">Class ProxyDigestAuthorization</h1>
+  <div class="markdown level0 summary"><p>RFC 7616 HTTP Digest parameters as carried by a <code>Proxy-Authorization: Digest …</code> header.
+Passed to <a class="xref" href="Titanium.Web.Proxy.ProxyServer.html#Titanium_Web_Proxy_ProxyServer_ProxyDigestAuthenticateFunc">ProxyDigestAuthenticateFunc</a> so a host can look credentials up
+by the exact realm, nonce, and URI the client used.</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">ProxyDigestAuthorization</span></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Models.html">Models</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class ProxyDigestAuthorization</code></pre>
+  </div>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Algorithm.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L59">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Algorithm_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Algorithm" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm">Algorithm</h4>
+  <div class="markdown level1 summary"><p>Hash algorithm the client used; null when the header omitted it (MD5).</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Algorithm { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ClientNonce.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L68">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ClientNonce_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ClientNonce" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce">ClientNonce</h4>
+  <div class="markdown level1 summary"><p>Client nonce, as the client sent it.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? ClientNonce { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Nonce.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L50">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Nonce_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Nonce" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce">Nonce</h4>
+  <div class="markdown level1 summary"><p>Server nonce the client answered.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Nonce { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_NonceCount.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L65">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_NonceCount_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_NonceCount" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount">NonceCount</h4>
+  <div class="markdown level1 summary"><p>Nonce count, as the client sent it (hex).</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? NonceCount { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Opaque.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L71">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Opaque_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Opaque" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque">Opaque</h4>
+  <div class="markdown level1 summary"><p>Opaque value the client echoed.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Opaque { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ParsedNonceCount.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ParsedNonceCount%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L80">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ParsedNonceCount_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ParsedNonceCount*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_ParsedNonceCount" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ParsedNonceCount">ParsedNonceCount</h4>
+  <div class="markdown level1 summary"><p>The nonce count parsed from <a class="xref" href="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.html#Titanium_Web_Proxy_Models_ProxyDigestAuthorization_NonceCount">NonceCount</a> (hexadecimal), or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>
+when absent or malformed.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public long? ParsedNonceCount { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a>?</td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Qop.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L62">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Qop_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Qop" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop">Qop</h4>
+  <div class="markdown level1 summary"><p>Quality of protection the client selected; null for the legacy no-qop form.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Qop { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Realm.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L47">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Realm_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Realm" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm">Realm</h4>
+  <div class="markdown level1 summary"><p>Realm the client hashed into its response.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Realm { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Response.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L56">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Response_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Response" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response">Response</h4>
+  <div class="markdown level1 summary"><p>The client's response hash.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Response { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Uri.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L53">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Uri_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_Uri" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri">Uri</h4>
+  <div class="markdown level1 summary"><p>Request URI the client hashed into its response.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Uri { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserHash.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L74">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserHash_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserHash" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash">UserHash</h4>
+  <div class="markdown level1 summary"><p>Whether the client sent the username hashed rather than in the clear.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? UserHash { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserName.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L44">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserName_" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyDigestAuthorization_UserName" data-uid="Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName">UserName</h4>
+  <div class="markdown level1 summary"><p>Username the client claims. Null when the header omitted it.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? UserName { get; init; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyDigestAuthorization.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyDigestAuthorization%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyDigestMessage.cs/#L41" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

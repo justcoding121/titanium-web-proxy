@@ -126,7 +126,7 @@
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Continuation.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Continuation%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L35">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L37">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Continuation_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Continuation*"></a>
   <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Continuation" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Continuation">Continuation</h4>
@@ -154,10 +154,47 @@
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_RemoteIdentity.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L48">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_RemoteIdentity_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_RemoteIdentity" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity">RemoteIdentity</h4>
+  <div class="markdown level1 summary"><p>The authenticated caller identity, when the scheme produced one (Negotiate/NTLM/Kerberos).
+Populated by the built-in acceptor and by a <code>ProxySchemeAuthenticateFunc</code> implementation
+that negotiated one; <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> for password schemes.</p>
+<p>
+    Exposed on the session as <a class="xref" href="Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.html#Titanium_Web_Proxy_EventArguments_SessionEventArgsBase_RemoteIdentity">RemoteIdentity</a>
+    once authentication succeeds, which is what a delegation policy in Phase 3 keys off.
+</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IIdentity? RemoteIdentity { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.security.principal.iidentity">IIdentity</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Result.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Result%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L30">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L32">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Result_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Result*"></a>
   <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Result" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Result">Result</h4>
@@ -183,6 +220,38 @@
       </tr>
     </tbody>
   </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_StaleNonce.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L54">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_StaleNonce_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_StaleNonce" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce">StaleNonce</h4>
+  <div class="markdown level1 summary"><p>When true, the previous challenge's nonce was valid but expired, so the 407 should carry
+<code>stale=true</code> and the client can retry without prompting the user again.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool StaleNonce { get; set; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <h3 id="methods">Methods
 </h3>
   <span class="small pull-right mobile-hide">
@@ -190,7 +259,7 @@
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Failed.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Failed%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L37">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L56">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Failed_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Failed*"></a>
   <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Failed" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Failed">Failed()</h4>
@@ -217,10 +286,59 @@
   </table>
   <span class="small pull-right mobile-hide">
     <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_NeedContinuation_System_String_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.NeedContinuation(System.String)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L91">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_NeedContinuation_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.NeedContinuation*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_NeedContinuation_System_String_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.NeedContinuation(System.String)">NeedContinuation(string)</h4>
+  <div class="markdown level1 summary"><p>A continuation result: <code class="paramref">continuation</code> is written verbatim as the
+<code>Proxy-Authenticate</code> value for the 407, so the client can send its next leg.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static ProxyAuthenticationContext NeedContinuation(string continuation)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">continuation</span></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.html">ProxyAuthenticationContext</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
   </span>
   <span class="small pull-right mobile-hide">
-    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L46">View Source</a>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L65">View Source</a>
   </span>
   <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded*"></a>
   <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded">Succeeded()</h4>
@@ -230,6 +348,54 @@
   <div class="codewrapper">
     <pre><code class="lang-csharp hljs">public static ProxyAuthenticationContext Succeeded()</code></pre>
   </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.html">ProxyAuthenticationContext</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded_System_Security_Principal_IIdentity_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded(System.Security.Principal.IIdentity)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L77">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded*"></a>
+  <h4 id="Titanium_Web_Proxy_Models_ProxyAuthenticationContext_Succeeded_System_Security_Principal_IIdentity_" data-uid="Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded(System.Security.Principal.IIdentity)">Succeeded(IIdentity)</h4>
+  <div class="markdown level1 summary"><p>A successful result that also carries the identity the scheme authenticated.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static ProxyAuthenticationContext Succeeded(IIdentity identity)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.security.principal.iidentity">IIdentity</a></td>
+        <td><span class="parametername">identity</span></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
   <h5 class="returns">Returns</h5>
   <table class="table table-bordered table-condensed">
     <thead>
@@ -257,7 +423,7 @@
                     <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Models_ProxyAuthenticationContext.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Models.ProxyAuthenticationContext%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
                   </li>
                   <li>
-                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L25" class="contribution-link">View Source</a>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Models/ProxyAuthenticationContext.cs/#L27" class="contribution-link">View Source</a>
                   </li>
                 </ul>
               </div>

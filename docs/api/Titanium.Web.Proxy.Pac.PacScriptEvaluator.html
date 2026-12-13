@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class PacScriptEvaluator | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class PacScriptEvaluator | Titanium Web Proxy ">
+    
+    <meta name="description" content="Sandboxed evaluator for proxy auto-configuration scripts.      A script is untrusted third-party text that decides where every connection goes, so this     evaluator never hands it the runtime: no eval, no function expressions, no     reflection, no file system, and no socket. Name resolution and local-address enumeration go     through . Every evaluation is bounded by      in steps, call depth, and source size.       The supported language subset is the one real proxy auto-configuration scripts use:     var/let/const, function declarations, if/else,     while, for, return, break/continue, arithmetic and     comparison operators, string concatenation, ternary expressions, array literals, and     new Date(...). Every standard and IPv6 PAC helper is provided.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator" class="text-break">Class PacScriptEvaluator</h1>
+  <div class="markdown level0 summary"><p>Sandboxed evaluator for proxy auto-configuration scripts.</p>
+<p>
+    A script is untrusted third-party text that decides where every connection goes, so this
+    evaluator never hands it the runtime: no <code>eval</code>, no function expressions, no
+    reflection, no file system, and no socket. Name resolution and local-address enumeration go
+    through <a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a>. Every evaluation is bounded by
+    <a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a> in steps, call depth, and source size.
+</p>
+<p>
+    The supported language subset is the one real proxy auto-configuration scripts use:
+    <code>var</code>/<code>let</code>/<code>const</code>, <code>function</code> declarations, <code>if</code>/<code>else</code>,
+    <code>while</code>, <code>for</code>, <code>return</code>, <code>break</code>/<code>continue</code>, arithmetic and
+    comparison operators, string concatenation, ternary expressions, array literals, and
+    <code>new Date(...)</code>. Every standard and IPv6 PAC helper is provided.
+</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">PacScriptEvaluator</span></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Pac.html">Pac</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class PacScriptEvaluator</code></pre>
+  </div>
+  <h3 id="constructors">Constructors
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator__ctor_System_String_System_String_Titanium_Web_Proxy_Pac_IPacHostEnvironment_Titanium_Web_Proxy_Pac_PacScriptLimits_System_TimeProvider_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.%23ctor(System.String%2CSystem.String%2CTitanium.Web.Proxy.Pac.IPacHostEnvironment%2CTitanium.Web.Proxy.Pac.PacScriptLimits%2CSystem.TimeProvider)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L54">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator__ctor_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator__ctor_System_String_System_String_Titanium_Web_Proxy_Pac_IPacHostEnvironment_Titanium_Web_Proxy_Pac_PacScriptLimits_System_TimeProvider_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.#ctor(System.String,System.String,Titanium.Web.Proxy.Pac.IPacHostEnvironment,Titanium.Web.Proxy.Pac.PacScriptLimits,System.TimeProvider)">PacScriptEvaluator(string, string, IPacHostEnvironment?, PacScriptLimits?, TimeProvider?)</h4>
+  <div class="markdown level1 summary"><p>Creates an evaluator over one script.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public PacScriptEvaluator(string source, string entryPoint = &quot;FindProxyForURL&quot;, IPacHostEnvironment? environment = null, PacScriptLimits? limits = null, TimeProvider? timeProvider = null)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">source</span></td>
+        <td><p>The script text.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">entryPoint</span></td>
+        <td><p>The function to call. Defaults to <code>FindProxyForURL</code>.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a></td>
+        <td><span class="parametername">environment</span></td>
+        <td><p>The sandboxed network view. Defaults to the platform resolver.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a></td>
+        <td><span class="parametername">limits</span></td>
+        <td><p>The evaluation budget. Defaults to <a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html#Titanium_Web_Proxy_Pac_PacScriptLimits_Default">Default</a>.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a></td>
+        <td><span class="parametername">timeProvider</span></td>
+        <td><p>Clock used by <code>new Date()</code> and the range helpers.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator_EntryPoint.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.EntryPoint%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L72">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EntryPoint_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EntryPoint*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EntryPoint" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EntryPoint">EntryPoint</h4>
+  <div class="markdown level1 summary"><p>The function this evaluator calls, normally <code>FindProxyForURL</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string EntryPoint { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator_Evaluate_System_Uri_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.Evaluate(System.Uri)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L120">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_Evaluate_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.Evaluate*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_Evaluate_System_Uri_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.Evaluate(System.Uri)">Evaluate(Uri)</h4>
+  <div class="markdown level1 summary"><p>Evaluates the script for one destination and returns the ordered directive list.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IReadOnlyList&lt;PacDirective&gt; Evaluate(Uri destination)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td><span class="parametername">destination</span></td>
+        <td><p>The destination URL.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Pac.PacDirective.html">PacDirective</a>&gt;</td>
+        <td><p>The ordered directives; a single <code>DIRECT</code> when the script has no usable answer.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="exceptions">Exceptions</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Condition</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptException.html">PacScriptException</a></td>
+        <td><p>The script is invalid, over budget, or has no entry point.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluatePlan_System_Uri_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluatePlan(System.Uri)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L145">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluatePlan_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluatePlan*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluatePlan_System_Uri_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluatePlan(System.Uri)">EvaluatePlan(Uri)</h4>
+  <div class="markdown level1 summary"><p>Evaluates the script for one destination and returns an ordered failover plan.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public PacFailoverPlan EvaluatePlan(Uri destination)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td><span class="parametername">destination</span></td>
+        <td><p>The destination URL.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacFailoverPlan.html">PacFailoverPlan</a></td>
+        <td><p>The plan, always ending with an attempt to connect directly.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluateRaw_System_Uri_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluateRaw(System.Uri)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L158">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluateRaw_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluateRaw*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_EvaluateRaw_System_Uri_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluateRaw(System.Uri)">EvaluateRaw(Uri)</h4>
+  <div class="markdown level1 summary"><p>Evaluates the script and returns the raw <code>FindProxyForURL</code> text, for diagnostics.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? EvaluateRaw(Uri destination)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td><span class="parametername">destination</span></td>
+        <td><p>The destination URL.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><p>The raw directive string, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when the function returns nothing.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator_LoadAsync_System_Uri_System_Nullable_System_TimeSpan__System_String_Titanium_Web_Proxy_Pac_IPacHostEnvironment_Titanium_Web_Proxy_Pac_PacScriptLimits_System_TimeProvider_System_Threading_CancellationToken_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator.LoadAsync(System.Uri%2CSystem.Nullable%7BSystem.TimeSpan%7D%2CSystem.String%2CTitanium.Web.Proxy.Pac.IPacHostEnvironment%2CTitanium.Web.Proxy.Pac.PacScriptLimits%2CSystem.TimeProvider%2CSystem.Threading.CancellationToken)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L86">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_LoadAsync_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.LoadAsync*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_PacScriptEvaluator_LoadAsync_System_Uri_System_Nullable_System_TimeSpan__System_String_Titanium_Web_Proxy_Pac_IPacHostEnvironment_Titanium_Web_Proxy_Pac_PacScriptLimits_System_TimeProvider_System_Threading_CancellationToken_" data-uid="Titanium.Web.Proxy.Pac.PacScriptEvaluator.LoadAsync(System.Uri,System.Nullable{System.TimeSpan},System.String,Titanium.Web.Proxy.Pac.IPacHostEnvironment,Titanium.Web.Proxy.Pac.PacScriptLimits,System.TimeProvider,System.Threading.CancellationToken)">LoadAsync(Uri, TimeSpan?, string, IPacHostEnvironment?, PacScriptLimits?, TimeProvider?, CancellationToken)</h4>
+  <div class="markdown level1 summary"><p>Downloads a script from <code class="paramref">scriptUri</code> and returns an evaluator over it.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static Task&lt;PacScriptEvaluator&gt; LoadAsync(Uri scriptUri, TimeSpan? timeout = null, string entryPoint = &quot;FindProxyForURL&quot;, IPacHostEnvironment? environment = null, PacScriptLimits? limits = null, TimeProvider? timeProvider = null, CancellationToken cancellationToken = default)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td><span class="parametername">scriptUri</span></td>
+        <td><p>An absolute <code>http</code>, <code>https</code>, or <code>file</code> URI.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a>?</td>
+        <td><span class="parametername">timeout</span></td>
+        <td><p>Total time allowed for the download.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">entryPoint</span></td>
+        <td><p>The function to call.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.IPacHostEnvironment.html">IPacHostEnvironment</a></td>
+        <td><span class="parametername">environment</span></td>
+        <td><p>The sandboxed network view.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptLimits.html">PacScriptLimits</a></td>
+        <td><span class="parametername">limits</span></td>
+        <td><p>The evaluation budget.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a></td>
+        <td><span class="parametername">timeProvider</span></td>
+        <td><p>Clock used by the script helpers.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.cancellationtoken">CancellationToken</a></td>
+        <td><span class="parametername">cancellationToken</span></td>
+        <td><p>Cancellation token.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.task-1">Task</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptEvaluator.html">PacScriptEvaluator</a>&gt;</td>
+        <td><p>A ready evaluator.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="exceptions">Exceptions</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Condition</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacScriptException.html">PacScriptException</a></td>
+        <td><p>The URI is unusable or the download failed or exceeded the limit.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_PacScriptEvaluator.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.PacScriptEvaluator%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/PacScriptEvaluator.cs/#L29" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

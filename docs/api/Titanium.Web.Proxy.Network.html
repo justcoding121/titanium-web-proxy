@@ -99,8 +99,24 @@ profile <code>user.js</code> (and <code>prefs.js</code> when Firefox is not runn
 uses OS roots, plus optional NSS import into the default profile (<code>cert9.db</code>).
 Does not write into the Firefox.app bundle (that would invalidate the code signature).</p>
 </section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolHeader.html">ProxyProtocolHeader</a></h4>
+      <section><p>A fully decoded PROXY protocol preamble: the command, the address family and transport, the
+client and proxy endpoints, and every TLV the preamble carried.</p>
+</section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolReader.html">ProxyProtocolReader</a></h4>
-      <section><p>Parses a PROXY protocol v1 or v2 preamble.</p>
+      <section><p>Parses a PROXY protocol v1 or v2 preamble, including the v2 TLV block.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTlv.html">ProxyProtocolTlv</a></h4>
+      <section><p>One decoded TLV from a PROXY protocol v2 preamble.</p>
+<p>
+    A v2 preamble may carry a length-prefixed block of type-length-value extensions after the
+    addresses. The four this proxy understands are <code>ALPN</code> (the negotiated application
+    protocol), <code>AUTHORITY</code> (the request authority the frontend observed, which is the SNI or
+    <code>Host</code> it saw), <code>SSL</code> (whether the client hop was TLS, plus the certificate
+    verification outcome), and <code>NETNS</code> (the network namespace the connection arrived in).
+    Unknown types are preserved in <a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolHeader.html#Titanium_Web_Proxy_Network_ProxyProtocolHeader_Tlvs">Tlvs</a> so a caller can read
+    them without a parser change.
+</p>
 </section>
     <h3 id="structs">
 Structs
@@ -128,6 +144,15 @@ Enums
 </section>
       <h4><a class="xref" href="Titanium.Web.Proxy.Network.CertificateOsTrustKind.html">CertificateOsTrustKind</a></h4>
       <section><p>Outcome kind for OS / browser SSL trust helpers (Keychain, NSS, package install).</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.html">ProxyProtocolAddressFamily</a></h4>
+      <section><p>The transport family a PROXY protocol v2 preamble describes.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.html">ProxyProtocolSslFlags</a></h4>
+      <section><p>The client TLS state a v2 <code>PP2_TYPE_SSL</code> TLV reports.</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTransport.html">ProxyProtocolTransport</a></h4>
+      <section><p>The transport a PROXY protocol v2 preamble describes.</p>
 </section>
 
 

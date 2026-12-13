@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class ProxyProtocolHeader | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class ProxyProtocolHeader | Titanium Web Proxy ">
+    
+    <meta name="description" content="A fully decoded PROXY protocol preamble: the command, the address family and transport, the client and proxy endpoints, and every TLV the preamble carried.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader" class="text-break">Class ProxyProtocolHeader</h1>
+  <div class="markdown level0 summary"><p>A fully decoded PROXY protocol preamble: the command, the address family and transport, the
+client and proxy endpoints, and every TLV the preamble carried.</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">ProxyProtocolHeader</span></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Network.html">Network</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class ProxyProtocolHeader</code></pre>
+  </div>
+  <h3 id="constructors">Constructors
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader__ctor_System_Boolean_System_Boolean_System_Net_IPEndPoint_System_Net_IPEndPoint_Titanium_Web_Proxy_Network_ProxyProtocolAddressFamily_Titanium_Web_Proxy_Network_ProxyProtocolTransport_System_Collections_Generic_IReadOnlyList_Titanium_Web_Proxy_Network_ProxyProtocolTlv__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.%23ctor(System.Boolean%2CSystem.Boolean%2CSystem.Net.IPEndPoint%2CSystem.Net.IPEndPoint%2CTitanium.Web.Proxy.Network.ProxyProtocolAddressFamily%2CTitanium.Web.Proxy.Network.ProxyProtocolTransport%2CSystem.Collections.Generic.IReadOnlyList%7BTitanium.Web.Proxy.Network.ProxyProtocolTlv%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L150">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader__ctor_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader__ctor_System_Boolean_System_Boolean_System_Net_IPEndPoint_System_Net_IPEndPoint_Titanium_Web_Proxy_Network_ProxyProtocolAddressFamily_Titanium_Web_Proxy_Network_ProxyProtocolTransport_System_Collections_Generic_IReadOnlyList_Titanium_Web_Proxy_Network_ProxyProtocolTlv__" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.#ctor(System.Boolean,System.Boolean,System.Net.IPEndPoint,System.Net.IPEndPoint,Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily,Titanium.Web.Proxy.Network.ProxyProtocolTransport,System.Collections.Generic.IReadOnlyList{Titanium.Web.Proxy.Network.ProxyProtocolTlv})">ProxyProtocolHeader(bool, bool, IPEndPoint?, IPEndPoint?, ProxyProtocolAddressFamily, ProxyProtocolTransport, IReadOnlyList&lt;ProxyProtocolTlv&gt;?)</h4>
+  <div class="markdown level1 summary"><p>Creates a header.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ProxyProtocolHeader(bool isVersion2, bool isProxyCommand, IPEndPoint? source, IPEndPoint? destination, ProxyProtocolAddressFamily family, ProxyProtocolTransport transport, IReadOnlyList&lt;ProxyProtocolTlv&gt;? tlvs = null)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><span class="parametername">isVersion2</span></td>
+        <td><p>True for a v2 preamble, false for v1.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><span class="parametername">isProxyCommand</span></td>
+        <td><p>True when the preamble carries connection information; false for LOCAL, which means &quot;use the
+real socket peer&quot;.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">source</span></td>
+        <td><p>The client endpoint the preamble reports.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">destination</span></td>
+        <td><p>The proxy endpoint the preamble reports.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.html">ProxyProtocolAddressFamily</a></td>
+        <td><span class="parametername">family</span></td>
+        <td><p>The address family.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTransport.html">ProxyProtocolTransport</a></td>
+        <td><span class="parametername">transport</span></td>
+        <td><p>The transport.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTlv.html">ProxyProtocolTlv</a>&gt;</td>
+        <td><span class="parametername">tlvs</span></td>
+        <td><p>The TLVs, in wire order.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Alpn.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Alpn%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L185">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Alpn_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Alpn*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Alpn" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Alpn">Alpn</h4>
+  <div class="markdown level1 summary"><p>The <code>PP2_TYPE_ALPN</code> value, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when absent.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Alpn { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Authority.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Authority%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L188">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Authority_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Authority*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Authority" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Authority">Authority</h4>
+  <div class="markdown level1 summary"><p>The <code>PP2_TYPE_AUTHORITY</code> value, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when absent.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? Authority { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientCertificateValid.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientCertificateValid%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L201">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientCertificateValid_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientCertificateValid*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientCertificateValid" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientCertificateValid">ClientCertificateValid</h4>
+  <div class="markdown level1 summary"><p>True when the preamble reports a verified, valid client certificate.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool ClientCertificateValid { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientUsedTls.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientUsedTls%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L198">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientUsedTls_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientUsedTls*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ClientUsedTls" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientUsedTls">ClientUsedTls</h4>
+  <div class="markdown level1 summary"><p>True when the preamble reports that the client hop was TLS.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool ClientUsedTls { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Destination.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Destination%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L173">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Destination_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Destination*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Destination" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Destination">Destination</h4>
+  <div class="markdown level1 summary"><p>The proxy endpoint the preamble reports, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IPEndPoint? Destination { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Family.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Family%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L176">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Family_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Family*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Family" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Family">Family</h4>
+  <div class="markdown level1 summary"><p>The address family.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ProxyProtocolAddressFamily Family { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.html">ProxyProtocolAddressFamily</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsProxyCommand.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsProxyCommand%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L167">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsProxyCommand_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsProxyCommand*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsProxyCommand" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsProxyCommand">IsProxyCommand</h4>
+  <div class="markdown level1 summary"><p>True when the preamble carries a source and destination; false for a LOCAL command.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool IsProxyCommand { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsVersion2.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsVersion2%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L164">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsVersion2_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsVersion2*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_IsVersion2" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsVersion2">IsVersion2</h4>
+  <div class="markdown level1 summary"><p>True for a v2 preamble.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool IsVersion2 { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_NetworkNamespace.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.NetworkNamespace%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L191">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_NetworkNamespace_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.NetworkNamespace*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_NetworkNamespace" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.NetworkNamespace">NetworkNamespace</h4>
+  <div class="markdown level1 summary"><p>The <code>PP2_TYPE_NETNS</code> value, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when absent.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? NetworkNamespace { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Source.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Source%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L170">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Source_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Source*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Source" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Source">Source</h4>
+  <div class="markdown level1 summary"><p>The client endpoint, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> for LOCAL / UNSPEC.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IPEndPoint? Source { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_SslFlags.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.SslFlags%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L194">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_SslFlags_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.SslFlags*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_SslFlags" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.SslFlags">SslFlags</h4>
+  <div class="markdown level1 summary"><p>The client TLS flags from <code>PP2_TYPE_SSL</code>, or <a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.html#Titanium_Web_Proxy_Network_ProxyProtocolSslFlags_None">None</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ProxyProtocolSslFlags SslFlags { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.html">ProxyProtocolSslFlags</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Tlvs.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Tlvs%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L182">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Tlvs_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Tlvs*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Tlvs" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Tlvs">Tlvs</h4>
+  <div class="markdown level1 summary"><p>Every TLV the preamble carried, in wire order.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IReadOnlyList&lt;ProxyProtocolTlv&gt; Tlvs { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTlv.html">ProxyProtocolTlv</a>&gt;</td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_Transport.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.Transport%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L179">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Transport_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Transport*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_Transport" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.Transport">Transport</h4>
+  <div class="markdown level1 summary"><p>The transport.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ProxyProtocolTransport Transport { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTransport.html">ProxyProtocolTransport</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_FindFirst_System_Byte_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.FindFirst(System.Byte)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L213">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_FindFirst_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.FindFirst*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_FindFirst_System_Byte_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.FindFirst(System.Byte)">FindFirst(byte)</h4>
+  <div class="markdown level1 summary"><p>The first TLV of the given type, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ProxyProtocolTlv? FindFirst(byte type)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></td>
+        <td><span class="parametername">type</span></td>
+        <td><p>The type code.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Network.ProxyProtocolTlv.html">ProxyProtocolTlv</a></td>
+        <td><p>The TLV, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader_ToString.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader.ToString%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L224">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ToString_" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ToString*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_ProxyProtocolHeader_ToString" data-uid="Titanium.Web.Proxy.Network.ProxyProtocolHeader.ToString">ToString()</h4>
+  <div class="markdown level1 summary"><p>Returns a string that represents the current object.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public override string ToString()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><p>A string that represents the current object.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="overrides">Overrides</h5>
+  <div><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a></div>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_ProxyProtocolHeader.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.ProxyProtocolHeader%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/ProxyProtocolHeader.cs/#L137" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

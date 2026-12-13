@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class LocalPacServer | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class LocalPacServer | Titanium Web Proxy ">
+    
+    <meta name="description" content="Minimal HTTP server that serves the generated proxy auto-configuration script at /proxy.pac and /wpad.dat.      A dedicated  listener is used rather than the platform HTTP listener:     on Windows an HTTP listener needs an administrative URL reservation, which would make this     opt-in feature require elevation. The request parser is deliberately minimal (a request line,     bounded headers, GET and HEAD only, no body, no keep-alive), so the endpoint     cannot become a general-purpose server on the proxy host.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Pac_LocalPacServer" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer" class="text-break">Class LocalPacServer</h1>
+  <div class="markdown level0 summary"><p>Minimal HTTP server that serves the generated proxy auto-configuration script at
+<code>/proxy.pac</code> and <code>/wpad.dat</code>.</p>
+<p>
+    A dedicated <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a> listener is used rather than the platform HTTP listener:
+    on Windows an HTTP listener needs an administrative URL reservation, which would make this
+    opt-in feature require elevation. The request parser is deliberately minimal (a request line,
+    bounded headers, <code>GET</code> and <code>HEAD</code> only, no body, no keep-alive), so the endpoint
+    cannot become a general-purpose server on the proxy host.
+</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">LocalPacServer</span></div>
+  </div>
+  <div class="implements">
+    <h5>Implements</h5>
+    <div><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.iasyncdisposable">IAsyncDisposable</a></div>
+    <div><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.idisposable">IDisposable</a></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Pac.html">Pac</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Pac_LocalPacServer_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class LocalPacServer : IAsyncDisposable, IDisposable</code></pre>
+  </div>
+  <h3 id="constructors">Constructors
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer__ctor_Titanium_Web_Proxy_Pac_PacServerOptions_Microsoft_Extensions_Logging_ILogger_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.%23ctor(Titanium.Web.Proxy.Pac.PacServerOptions%2CMicrosoft.Extensions.Logging.ILogger)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L48">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer__ctor_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer__ctor_Titanium_Web_Proxy_Pac_PacServerOptions_Microsoft_Extensions_Logging_ILogger_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.#ctor(Titanium.Web.Proxy.Pac.PacServerOptions,Microsoft.Extensions.Logging.ILogger)">LocalPacServer(PacServerOptions, ILogger?)</h4>
+  <div class="markdown level1 summary"><p>Creates the server.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public LocalPacServer(PacServerOptions options, ILogger? logger = null)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacServerOptions.html">PacServerOptions</a></td>
+        <td><span class="parametername">options</span></td>
+        <td><p>The server options.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/microsoft.extensions.logging.ilogger">ILogger</a></td>
+        <td><span class="parametername">logger</span></td>
+        <td><p>Optional logger.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="fields">Fields
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_ContentType.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.ContentType%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L29">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_ContentType" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.ContentType">ContentType</h4>
+  <div class="markdown level1 summary"><p>The media type every client expects for a proxy auto-configuration script.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const string ContentType = &quot;application/x-ns-proxy-autoconfig&quot;</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_IsRunning.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.IsRunning%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L66">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_IsRunning_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.IsRunning*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_IsRunning" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.IsRunning">IsRunning</h4>
+  <div class="markdown level1 summary"><p>True while the listener is accepting connections.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool IsRunning { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_Options.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.Options%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L57">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_Options_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Options*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_Options" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Options">Options</h4>
+  <div class="markdown level1 summary"><p>The options in force.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public PacServerOptions Options { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacServerOptions.html">PacServerOptions</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_PacUrl.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.PacUrl%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L63">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_PacUrl_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.PacUrl*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_PacUrl" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.PacUrl">PacUrl</h4>
+  <div class="markdown level1 summary"><p>The URL clients should use for the script, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> before start.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Uri? PacUrl { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_Port.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.Port%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L60">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_Port_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Port*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_Port" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Port">Port</h4>
+  <div class="markdown level1 summary"><p>The bound port, or zero before <a class="xref" href="Titanium.Web.Proxy.Pac.LocalPacServer.html#Titanium_Web_Proxy_Pac_LocalPacServer_Start_System_String_System_Nullable_System_Int32__">Start(string?, int?)</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public int Port { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_BuildScript_System_String_System_Int32_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.BuildScript(System.String%2CSystem.Int32)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L189">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_BuildScript_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.BuildScript*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_BuildScript_System_String_System_Int32_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.BuildScript(System.String,System.Int32)">BuildScript(string, int)</h4>
+  <div class="markdown level1 summary"><p>Builds the script as it would be served right now. Exposed so a caller can compare, cache, or
+log the exact bytes rather than guess.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string BuildScript(string advertisedHost, int advertisedPort)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">advertisedHost</span></td>
+        <td><p>The host to advertise.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td><span class="parametername">advertisedPort</span></td>
+        <td><p>The port to advertise.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><p>The script text.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_Dispose.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.Dispose%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L376">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_Dispose_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Dispose*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_Dispose" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Dispose">Dispose()</h4>
+  <div class="markdown level1 summary"><p>Performs application-defined tasks associated with freeing, releasing, or resetting unmanaged resources.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void Dispose()</code></pre>
+  </div>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_DisposeAsync.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.DisposeAsync%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L368">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_DisposeAsync_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.DisposeAsync*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_DisposeAsync" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.DisposeAsync">DisposeAsync()</h4>
+  <div class="markdown level1 summary"><p>Performs application-defined tasks associated with freeing, releasing, or
+resetting unmanaged resources asynchronously.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ValueTask DisposeAsync()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask">ValueTask</a></td>
+        <td><p>A task that represents the asynchronous dispose operation.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_Handle_System_String_System_String_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.Handle(System.String%2CSystem.String)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L198">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_Handle_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Handle*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_Handle_System_String_System_String_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Handle(System.String,System.String)">Handle(string, string?)</h4>
+  <div class="markdown level1 summary"><p>The response for one request path, for tests and for a caller that fronts this itself.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public PacResponse Handle(string method, string? path)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">method</span></td>
+        <td><p>The request method.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">path</span></td>
+        <td><p>The request path, including any query string.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="Titanium.Web.Proxy.Pac.PacResponse.html">PacResponse</a></td>
+        <td><p>The response to write.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_Start_System_String_System_Nullable_System_Int32__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.Start(System.String%2CSystem.Nullable%7BSystem.Int32%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L74">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_Start_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Start*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_Start_System_String_System_Nullable_System_Int32__" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.Start(System.String,System.Nullable{System.Int32})">Start(string?, int?)</h4>
+  <div class="markdown level1 summary"><p>Binds the listener and starts accepting. Returns the URL clients should be given.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Uri Start(string? advertisingHost = null, int? advertisingPort = null)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">advertisingHost</span></td>
+        <td><p>Overrides <a class="xref" href="Titanium.Web.Proxy.Pac.PacServerOptions.html#Titanium_Web_Proxy_Pac_PacServerOptions_AdvertisingHost">AdvertisingHost</a>.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>?</td>
+        <td><span class="parametername">advertisingPort</span></td>
+        <td><p>Overrides <a class="xref" href="Titanium.Web.Proxy.Pac.PacServerOptions.html#Titanium_Web_Proxy_Pac_PacServerOptions_AdvertisingPort">AdvertisingPort</a>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uri">Uri</a></td>
+        <td><p>The script URL.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer_StopAsync.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer.StopAsync%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L130">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Pac_LocalPacServer_StopAsync_" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.StopAsync*"></a>
+  <h4 id="Titanium_Web_Proxy_Pac_LocalPacServer_StopAsync" data-uid="Titanium.Web.Proxy.Pac.LocalPacServer.StopAsync">StopAsync()</h4>
+  <div class="markdown level1 summary"><p>Stops accepting and closes the listener. In-flight responses are allowed to finish.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Task StopAsync()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.task">Task</a></td>
+        <td><p>A task that completes once the accept loop has exited.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="implements">Implements</h3>
+  <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.iasyncdisposable">IAsyncDisposable</a>
+  </div>
+  <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.idisposable">IDisposable</a>
+  </div>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Pac_LocalPacServer.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Pac.LocalPacServer%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Pac/LocalPacServer.cs/#L26" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

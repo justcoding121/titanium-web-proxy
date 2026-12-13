@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Namespace Titanium.Web.Proxy.Network.Transparent | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Namespace Titanium.Web.Proxy.Network.Transparent | Titanium Web Proxy ">
+    
+    
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Network.Transparent">
+
+  <h1 id="Titanium_Web_Proxy_Network_Transparent" data-uid="Titanium.Web.Proxy.Network.Transparent" class="text-break">Namespace Titanium.Web.Proxy.Network.Transparent</h1>
+  <div class="markdown level0 summary"></div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="markdown level0 remarks"></div>
+    <h3 id="classes">
+Classes
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.html">LinuxOriginalDestinationResolver</a></h4>
+      <section><p>Linux original-destination resolver for NAT-redirected TCP connections.</p>
+<p>
+    A <code>REDIRECT</code>/<code>TPROXY</code> rule rewrites the destination of an inbound connection to the
+    proxy's own port, so <code>getpeername</code> reports the proxy, not the origin. The kernel keeps the
+    pre-NAT destination in the connection's NAT state, and <code>getsockopt</code> with
+    <code>SO_ORIGINAL_DST</code> (<code>80</code>, the iptables value) or <code>IP6T_SO_ORIGINAL_DST</code>
+    (<code>80</code>, the ip6tables value on the IPv6 socket) reads it back.
+</p>
+<p>
+    Reading the NAT state needs no privilege; it only succeeds on a socket that was actually
+    redirected, which is why this resolver returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> (rather than throwing)
+    on a direct connection and lets the listener fall back to its fixed forward target.
+</p>
+<p>
+    QUIC needs a second mechanism because a UDP redirect does not keep a NAT entry the same way:
+    the listener must set <code>IP_TRANSPARENT</code> and read the original destination from an
+    <code>IP_RECVORIGDSTADDR</code> control message. LinuxUdpTransparentOptions covers the
+    socket-option half of that contract, and <a class="xref" href="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.html#Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_HasUdpTransparentPrivilege">HasUdpTransparentPrivilege()</a> lets a caller
+    check for <code>CAP_NET_ADMIN</code> before attempting it.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.html">MacOsPfOriginalDestinationResolver</a></h4>
+      <section><p>macOS original-destination resolver built on the packet filter's NAT lookup ioctl.</p>
+<p>
+    macOS has no <code>SO_ORIGINAL_DST</code>. A transparent redirect is expressed as a pf <code>rdr</code>
+    rule instead, and the pre-NAT destination is recovered by asking pf itself: open
+    <code>/dev/pf</code> and issue <code>DIOCNATLOOK</code> with the post-NAT 5-tuple (<code>saddr</code>,
+    <code>s_port</code>, <code>daddr</code>, <code>d_port</code>, <code>proto</code>). The reply fills in the redirect
+    address fields, which are the original destination.
+</p>
+<p>
+    Opening <code>/dev/pf</code> requires <code>root</code>. When the process is unprivileged the open fails
+    with <code>EACCES</code>/<code>EPERM</code>, and this resolver returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> so the
+    listener falls back to its <code>ForwardHost</code> - the documented behavior, not an error. The
+    struct encoding and decoding are pure and unit-tested; only the ioctl itself is platform-bound.
+</p>
+</section>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.html">OriginalDestinationResolverFactory</a></h4>
+      <section><p>Chooses the transparent-redirect resolver for the current platform.</p>
+<p>
+    Linux reads the connection's NAT state (<code>SO_ORIGINAL_DST</code>), macOS asks the packet filter
+    (<code>DIOCNATLOOK</code>), and Windows has no equivalent kernel contract here - a Windows deployment
+    supplies its own <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a> from its redirect driver, so this
+    factory returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> there rather than pretending to guess.
+</p>
+</section>
+    <h3 id="interfaces">
+Interfaces
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.html">ISocketOriginalDestinationResolver</a></h4>
+      <section><p>An <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a> that needs the accepted socket, not just its
+endpoints, because the pre-NAT destination lives in the socket's own NAT state or in a control
+message the kernel attached to the datagram.</p>
+<p>
+    <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html#Titanium_Web_Proxy_Network_Quic_IOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_">ResolveAsync(IPEndPoint, IPEndPoint, string?, CancellationToken)</a> only receives endpoints, which is the
+    right shape for a resolver that keeps its own mapping (a test double, or a control-plane cache),
+    but it cannot express "ask the kernel about this exact socket". A resolver that implements this
+    interface is asked first, and only falls back to <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a> when
+    it declines.
+</p>
+</section>
+    <h3 id="enums">
+Enums
+</h3>
+      <h4><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform.html">OriginalDestinationResolverFactory.ResolverPlatform</a></h4>
+      <section><p>The platform a resolver targets.</p>
+</section>
+
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

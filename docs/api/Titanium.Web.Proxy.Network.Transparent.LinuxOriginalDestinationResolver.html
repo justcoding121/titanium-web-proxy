@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class LinuxOriginalDestinationResolver | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class LinuxOriginalDestinationResolver | Titanium Web Proxy ">
+    
+    <meta name="description" content="Linux original-destination resolver for NAT-redirected TCP connections.      A REDIRECT/TPROXY rule rewrites the destination of an inbound connection to the     proxy&#39;s own port, so getpeername reports the proxy, not the origin. The kernel keeps the     pre-NAT destination in the connection&#39;s NAT state, and getsockopt with     SO_ORIGINAL_DST (80, the iptables value) or IP6T_SO_ORIGINAL_DST     (80, the ip6tables value on the IPv6 socket) reads it back.       Reading the NAT state needs no privilege; it only succeeds on a socket that was actually     redirected, which is why this resolver returns null (rather than throwing)     on a direct connection and lets the listener fall back to its fixed forward target.       QUIC needs a second mechanism because a UDP redirect does not keep a NAT entry the same way:     the listener must set IP_TRANSPARENT and read the original destination from an     IP_RECVORIGDSTADDR control message. LinuxUdpTransparentOptions covers the     socket-option half of that contract, and  lets a caller     check for CAP_NET_ADMIN before attempting it.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver" class="text-break">Class LinuxOriginalDestinationResolver</h1>
+  <div class="markdown level0 summary"><p>Linux original-destination resolver for NAT-redirected TCP connections.</p>
+<p>
+    A <code>REDIRECT</code>/<code>TPROXY</code> rule rewrites the destination of an inbound connection to the
+    proxy's own port, so <code>getpeername</code> reports the proxy, not the origin. The kernel keeps the
+    pre-NAT destination in the connection's NAT state, and <code>getsockopt</code> with
+    <code>SO_ORIGINAL_DST</code> (<code>80</code>, the iptables value) or <code>IP6T_SO_ORIGINAL_DST</code>
+    (<code>80</code>, the ip6tables value on the IPv6 socket) reads it back.
+</p>
+<p>
+    Reading the NAT state needs no privilege; it only succeeds on a socket that was actually
+    redirected, which is why this resolver returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> (rather than throwing)
+    on a direct connection and lets the listener fall back to its fixed forward target.
+</p>
+<p>
+    QUIC needs a second mechanism because a UDP redirect does not keep a NAT entry the same way:
+    the listener must set <code>IP_TRANSPARENT</code> and read the original destination from an
+    <code>IP_RECVORIGDSTADDR</code> control message. LinuxUdpTransparentOptions covers the
+    socket-option half of that contract, and <a class="xref" href="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.html#Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_HasUdpTransparentPrivilege">HasUdpTransparentPrivilege()</a> lets a caller
+    check for <code>CAP_NET_ADMIN</code> before attempting it.
+</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">LinuxOriginalDestinationResolver</span></div>
+  </div>
+  <div class="implements">
+    <h5>Implements</h5>
+    <div><a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a></div>
+    <div><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.html">ISocketOriginalDestinationResolver</a></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Network.html">Network</a>.<a class="xref" href="Titanium.Web.Proxy.Network.Transparent.html">Transparent</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class LinuxOriginalDestinationResolver : IOriginalDestinationResolver, ISocketOriginalDestinationResolver</code></pre>
+  </div>
+  <h3 id="constructors">Constructors
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver__ctor.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.%23ctor%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L66">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver__ctor_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver__ctor" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.#ctor">LinuxOriginalDestinationResolver()</h4>
+  <div class="markdown level1 summary"><p>Creates the resolver over the real socket options.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public LinuxOriginalDestinationResolver()</code></pre>
+  </div>
+  <h3 id="fields">Fields
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ip6tSoOriginalDst.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ip6tSoOriginalDst%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L49">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ip6tSoOriginalDst" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ip6tSoOriginalDst">Ip6tSoOriginalDst</h4>
+  <div class="markdown level1 summary"><p><code>IP6T_SO_ORIGINAL_DST</code> for an IPv6 socket.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int Ip6tSoOriginalDst = 80</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_IpRecvOrigDstAddr.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpRecvOrigDstAddr%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L55">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_IpRecvOrigDstAddr" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpRecvOrigDstAddr">IpRecvOrigDstAddr</h4>
+  <div class="markdown level1 summary"><p><code>IP_RECVORIGDSTADDR</code>: asks the kernel to report the pre-NAT UDP destination.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int IpRecvOrigDstAddr = 20</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_IpTransparent.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpTransparent%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L52">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_IpTransparent" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpTransparent">IpTransparent</h4>
+  <div class="markdown level1 summary"><p><code>IP_TRANSPARENT</code>: allows binding to a foreign address and receiving redirected traffic.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int IpTransparent = 19</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ipv6RecvOrigDstAddr.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6RecvOrigDstAddr%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L61">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ipv6RecvOrigDstAddr" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6RecvOrigDstAddr">Ipv6RecvOrigDstAddr</h4>
+  <div class="markdown level1 summary"><p><code>IPV6_RECVORIGDSTADDR</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int Ipv6RecvOrigDstAddr = 74</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ipv6Transparent.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6Transparent%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L58">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_Ipv6Transparent" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6Transparent">Ipv6Transparent</h4>
+  <div class="markdown level1 summary"><p><code>IPV6_TRANSPARENT</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int Ipv6Transparent = 75</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_SoOriginalDst.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.SoOriginalDst%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L46">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_SoOriginalDst" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.SoOriginalDst">SoOriginalDst</h4>
+  <div class="markdown level1 summary"><p><code>SO_ORIGINAL_DST</code> as consumed by iptables' REDIRECT target.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int SoOriginalDst = 80</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableReceiveOriginalDestination_System_Net_Sockets_Socket_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableReceiveOriginalDestination(System.Net.Sockets.Socket)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L254">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableReceiveOriginalDestination_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableReceiveOriginalDestination*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableReceiveOriginalDestination_System_Net_Sockets_Socket_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableReceiveOriginalDestination(System.Net.Sockets.Socket)">EnableReceiveOriginalDestination(Socket)</h4>
+  <div class="markdown level1 summary"><p>Sets <code>IP_RECVORIGDSTADDR</code> so the kernel attaches the pre-NAT destination to each received
+datagram as a control message.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static bool EnableReceiveOriginalDestination(Socket socket)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The UDP socket.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><p><a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> when the option was accepted.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableTransparent_System_Net_Sockets_Socket_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableTransparent(System.Net.Sockets.Socket)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L240">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableTransparent_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableTransparent*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_EnableTransparent_System_Net_Sockets_Socket_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableTransparent(System.Net.Sockets.Socket)">EnableTransparent(Socket)</h4>
+  <div class="markdown level1 summary"><p>Sets <code>IP_TRANSPARENT</code> (or its IPv6 form) so a UDP socket can receive traffic addressed to a
+foreign destination. Requires <code>CAP_NET_ADMIN</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static bool EnableTransparent(Socket socket)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The UDP socket.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><p><a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> when the option was accepted.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_HasUdpTransparentPrivilege.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.HasUdpTransparentPrivilege%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L87">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_HasUdpTransparentPrivilege_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.HasUdpTransparentPrivilege*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_HasUdpTransparentPrivilege" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.HasUdpTransparentPrivilege">HasUdpTransparentPrivilege()</h4>
+  <div class="markdown level1 summary"><p>True when this process can set <code>IP_TRANSPARENT</code>, which is what a UDP (QUIC) transparent
+listener needs. Reading a TCP socket's NAT state does not need it.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static bool HasUdpTransparentPrivilege()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ParseSockAddr_System_ReadOnlySpan_System_Byte__System_Boolean_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ParseSockAddr(System.ReadOnlySpan%7BSystem.Byte%7D%2CSystem.Boolean)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L180">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ParseSockAddr_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ParseSockAddr*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ParseSockAddr_System_ReadOnlySpan_System_Byte__System_Boolean_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ParseSockAddr(System.ReadOnlySpan{System.Byte},System.Boolean)">ParseSockAddr(ReadOnlySpan&lt;byte&gt;, bool)</h4>
+  <div class="markdown level1 summary"><p>Parses a <code>sockaddr</code> as returned by <code>SO_ORIGINAL_DST</code>.</p>
+<p>
+    Layout: <code>sa_family</code> (2 bytes, host order), then the port (2 bytes, network order), then
+    the address. IPv4 is <code>AF_INET</code> (2) with 4 address bytes at offset 4; IPv6 is
+    <code>AF_INET6</code> (10) with the flow-info and 16 address bytes after the port.
+</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static (string hostName, int port)? ParseSockAddr(ReadOnlySpan&lt;byte&gt; sockAddr, bool expectIpv6)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</td>
+        <td><span class="parametername">sockAddr</span></td>
+        <td><p>The raw option value.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><span class="parametername">expectIpv6</span></td>
+        <td><p>Whether an IPv6 layout is expected.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The parsed endpoint, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when the buffer is not a valid sockaddr.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ReadFromSocket_System_Net_Sockets_Socket_System_Net_IPEndPoint_System_Net_IPEndPoint_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket%2CSystem.Net.IPEndPoint%2CSystem.Net.IPEndPoint)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L140">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ReadFromSocket_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ReadFromSocket*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ReadFromSocket_System_Net_Sockets_Socket_System_Net_IPEndPoint_System_Net_IPEndPoint_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket,System.Net.IPEndPoint,System.Net.IPEndPoint)">ReadFromSocket(Socket, IPEndPoint?, IPEndPoint?)</h4>
+  <div class="markdown level1 summary"><p>Reads <code>SO_ORIGINAL_DST</code> / <code>IP6T_SO_ORIGINAL_DST</code> from a socket.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static (string hostName, int port)? ReadFromSocket(Socket socket, IPEndPoint? local, IPEndPoint? remote)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The client socket.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">local</span></td>
+        <td><p>Its local endpoint, if known.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">remote</span></td>
+        <td><p>Its remote endpoint, if known.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The original destination, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint%2CSystem.Net.IPEndPoint%2CSystem.String%2CSystem.Threading.CancellationToken)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L107">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveAsync_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveAsync*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint,System.Net.IPEndPoint,System.String,System.Threading.CancellationToken)">ResolveAsync(IPEndPoint, IPEndPoint, string?, CancellationToken)</h4>
+  <div class="markdown level1 summary"><p>Resolves the original destination host name and port for the given inbound QUIC connection.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ValueTask&lt;(string hostName, int port)?&gt; ResolveAsync(IPEndPoint localEndPoint, IPEndPoint remoteEndPoint, string? sniHostName, CancellationToken cancellationToken)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">localEndPoint</span></td>
+        <td><p>The local UDP endpoint the proxy is listening on.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">remoteEndPoint</span></td>
+        <td><p>The remote UDP endpoint of the connecting QUIC client.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">sniHostName</span></td>
+        <td><p>The SNI hostname from the QUIC ClientHello, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> if not present.
+May be used as a hint but should not be trusted as the authoritative destination.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.cancellationtoken">CancellationToken</a></td>
+        <td><span class="parametername">cancellationToken</span></td>
+        <td><p>Cancellation token for the lookup.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?&gt;</td>
+        <td><p>The resolved (<code>hostName</code>, <code>port</code>) tuple, where <code>hostName</code> is the original
+destination host name or IP address string and <code>port</code> is the original destination port.
+Returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> if resolution fails and the caller should fall back to
+<code>TransparentQuicProxyEndPoint.ForwardHost</code> / <code>TransparentQuicProxyEndPoint.ForwardPort</code>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveFromSocket_System_Net_Sockets_Socket_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L127">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveFromSocket_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveFromSocket*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveFromSocket_System_Net_Sockets_Socket_" data-uid="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket)">ResolveFromSocket(Socket)</h4>
+  <div class="markdown level1 summary"><p>Reads the original destination straight from a client socket. Call this from the accept path
+where the socket is available; <a class="xref" href="Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.html#Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_">ResolveAsync(IPEndPoint, IPEndPoint, string?, CancellationToken)</a> cannot see it.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public (string hostName, int port)? ResolveFromSocket(Socket socket)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The accepted client socket.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The original destination, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when the connection was not redirected.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="implements">Implements</h3>
+  <div>
+      <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a>
+  </div>
+  <div>
+      <a class="xref" href="Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.html">ISocketOriginalDestinationResolver</a>
+  </div>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_LinuxOriginalDestinationResolver.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/LinuxOriginalDestinationResolver.cs/#L33" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<!--[if IE]><![endif]-->
+<html>
+
+  <head>
+    <meta charset="utf-8">
+      <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+      <title>Class MacOsPfOriginalDestinationResolver | Titanium Web Proxy </title>
+      <meta name="viewport" content="width=device-width">
+      <meta name="title" content="Class MacOsPfOriginalDestinationResolver | Titanium Web Proxy ">
+    
+    <meta name="description" content="macOS original-destination resolver built on the packet filter&#39;s NAT lookup ioctl.      macOS has no SO_ORIGINAL_DST. A transparent redirect is expressed as a pf rdr     rule instead, and the pre-NAT destination is recovered by asking pf itself: open     /dev/pf and issue DIOCNATLOOK with the post-NAT 5-tuple (saddr,     s_port, daddr, d_port, proto). The reply fills in the redirect     address fields, which are the original destination.       Opening /dev/pf requires root. When the process is unprivileged the open fails     with EACCES/EPERM, and this resolver returns null so the     listener falls back to its ForwardHost - the documented behavior, not an error. The     struct encoding and decoding are pure and unit-tested; only the ioctl itself is platform-bound.">
+      <link rel="shortcut icon" href="../favicon.ico">
+      <link rel="stylesheet" href="../styles/docfx.vendor.min.css">
+      <link rel="stylesheet" href="../styles/docfx.css">
+      <link rel="stylesheet" href="../styles/main.css">
+      <meta property="docfx:navrel" content="">
+      <meta property="docfx:tocrel" content="toc.html">
+    
+    <meta property="docfx:rel" content="../">
+    
+  </head>
+  <body data-spy="scroll" data-target="#affix" data-offset="120">
+    <div id="wrapper">
+      <header>
+
+        <nav id="autocollapse" class="navbar navbar-inverse ng-scope" role="navigation">
+          <div class="container">
+            <div class="navbar-header">
+              <button type="button" class="navbar-toggle" data-toggle="collapse" data-target="#navbar">
+                <span class="sr-only">Toggle navigation</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+              </button>
+
+              <a class="navbar-brand" href="../index.html">
+                <img id="logo" class="svg" src="../logo.svg" alt="">
+              </a>
+            </div>
+            <div class="collapse navbar-collapse" id="navbar">
+              <form class="navbar-form navbar-right" role="search" id="search">
+                <div class="form-group">
+                  <input type="text" class="form-control" id="search-query" placeholder="Search" autocomplete="off">
+                </div>
+              </form>
+            </div>
+          </div>
+        </nav>
+
+        <div class="subnav navbar navbar-default">
+          <div class="container hide-when-search" id="breadcrumb">
+            <ul class="breadcrumb">
+              <li></li>
+            </ul>
+          </div>
+        </div>
+      </header>
+      <div class="container body-content">
+
+        <div id="search-results">
+          <div class="search-list">Search Results for <span></span></div>
+          <div class="sr-items">
+            <p><i class="glyphicon glyphicon-refresh index-loading"></i></p>
+          </div>
+          <ul id="pagination" data-first=First data-prev=Previous data-next=Next data-last=Last></ul>
+        </div>
+      </div>
+      <div role="main" class="container body-content hide-when-search">
+
+        <div class="sidenav hide-when-search">
+          <a class="btn toc-toggle collapse" data-toggle="collapse" href="#sidetoggle" aria-expanded="false" aria-controls="sidetoggle">Show / Hide Table of Contents</a>
+          <div class="sidetoggle collapse" id="sidetoggle">
+            <div id="sidetoc"></div>
+          </div>
+        </div>
+        <div class="article row grid-right">
+          <div class="col-md-10">
+            <article class="content wrap" id="_content" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver">
+
+
+
+  <h1 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver" class="text-break">Class MacOsPfOriginalDestinationResolver</h1>
+  <div class="markdown level0 summary"><p>macOS original-destination resolver built on the packet filter's NAT lookup ioctl.</p>
+<p>
+    macOS has no <code>SO_ORIGINAL_DST</code>. A transparent redirect is expressed as a pf <code>rdr</code>
+    rule instead, and the pre-NAT destination is recovered by asking pf itself: open
+    <code>/dev/pf</code> and issue <code>DIOCNATLOOK</code> with the post-NAT 5-tuple (<code>saddr</code>,
+    <code>s_port</code>, <code>daddr</code>, <code>d_port</code>, <code>proto</code>). The reply fills in the redirect
+    address fields, which are the original destination.
+</p>
+<p>
+    Opening <code>/dev/pf</code> requires <code>root</code>. When the process is unprivileged the open fails
+    with <code>EACCES</code>/<code>EPERM</code>, and this resolver returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> so the
+    listener falls back to its <code>ForwardHost</code> - the documented behavior, not an error. The
+    struct encoding and decoding are pure and unit-tested; only the ioctl itself is platform-bound.
+</p>
+</div>
+  <div class="markdown level0 conceptual"></div>
+  <div class="inheritance">
+    <h5>Inheritance</h5>
+    <div class="level0"><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object">object</a></div>
+    <div class="level1"><span class="xref">MacOsPfOriginalDestinationResolver</span></div>
+  </div>
+  <div class="implements">
+    <h5>Implements</h5>
+    <div><a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a></div>
+    <div><a class="xref" href="Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.html">ISocketOriginalDestinationResolver</a></div>
+  </div>
+  <div class="inheritedMembers">
+    <h5>Inherited Members</h5>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object-system-object)">object.Equals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gethashcode">object.GetHashCode()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.gettype">object.GetType()</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.referenceequals">object.ReferenceEquals(object, object)</a>
+    </div>
+    <div>
+      <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.tostring">object.ToString()</a>
+    </div>
+  </div>
+  <h6><strong>Namespace</strong>: <span class="xref">Titanium</span>.<span class="xref">Web</span>.<a class="xref" href="Titanium.Web.Proxy.html">Proxy</a>.<a class="xref" href="Titanium.Web.Proxy.Network.html">Network</a>.<a class="xref" href="Titanium.Web.Proxy.Network.Transparent.html">Transparent</a></h6>
+  <h6><strong>Assembly</strong>: Titanium.Web.Proxy.dll</h6>
+  <h5 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_syntax">Syntax</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public sealed class MacOsPfOriginalDestinationResolver : IOriginalDestinationResolver, ISocketOriginalDestinationResolver</code></pre>
+  </div>
+  <h3 id="constructors">Constructors
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver__ctor.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.%23ctor%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L64">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver__ctor_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.#ctor*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver__ctor" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.#ctor">MacOsPfOriginalDestinationResolver()</h4>
+  <div class="markdown level1 summary"><p>Creates the resolver over the real packet filter device.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public MacOsPfOriginalDestinationResolver()</code></pre>
+  </div>
+  <h3 id="fields">Fields
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_DirectionOut.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DirectionOut%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L59">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_DirectionOut" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DirectionOut">DirectionOut</h4>
+  <div class="markdown level1 summary"><p>The <code>PF_OUT</code> direction value.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const byte DirectionOut = 2</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_NatLookStructSize.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.NatLookStructSize%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L41">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_NatLookStructSize" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.NatLookStructSize">NatLookStructSize</h4>
+  <div class="markdown level1 summary"><p>Size of the <code>pfioc_natlook</code> request/reply buffer.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int NatLookStructSize = 84</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_PfDevicePath.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.PfDevicePath%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L32">View Source</a>
+  </span>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_PfDevicePath" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.PfDevicePath">PfDevicePath</h4>
+  <div class="markdown level1 summary"><p>Path to the packet filter device.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const string PfDevicePath = &quot;/dev/pf&quot;</code></pre>
+  </div>
+  <h5 class="fieldValue">Field Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="properties">Properties
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_DiocNatLook.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DiocNatLook%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L38">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_DiocNatLook_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DiocNatLook*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_DiocNatLook" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DiocNatLook">DiocNatLook</h4>
+  <div class="markdown level1 summary"><p><code>DIOCNATLOOK</code>: <code>_IOWR('D', 23, struct pfioc_natlook)</code>, as defined in
+<code>&lt;net/pfvar.h&gt;</code>. Encoded here so the constant is derived, not copied blind.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static uint DiocNatLook { get; }</code></pre>
+  </div>
+  <h5 class="propertyValue">Property Value</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uint32">uint</a></td>
+        <td></td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="methods">Methods
+</h3>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_BuildNatLookRequest_System_Net_IPAddress_System_Int32_System_Net_IPAddress_System_Int32_System_Byte_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.BuildNatLookRequest(System.Net.IPAddress%2CSystem.Int32%2CSystem.Net.IPAddress%2CSystem.Int32%2CSystem.Byte)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L175">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_BuildNatLookRequest_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.BuildNatLookRequest*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_BuildNatLookRequest_System_Net_IPAddress_System_Int32_System_Net_IPAddress_System_Int32_System_Byte_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.BuildNatLookRequest(System.Net.IPAddress,System.Int32,System.Net.IPAddress,System.Int32,System.Byte)">BuildNatLookRequest(IPAddress, int, IPAddress, int, byte)</h4>
+  <div class="markdown level1 summary"><p>Encodes a <code>pfioc_natlook</code> request. Pure, so the layout is asserted by unit tests rather
+than discovered in production.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static byte[] BuildNatLookRequest(IPAddress sourceAddress, int sourcePort, IPAddress destinationAddress, int destinationPort, byte protocol)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipaddress">IPAddress</a></td>
+        <td><span class="parametername">sourceAddress</span></td>
+        <td><p>The client address.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td><span class="parametername">sourcePort</span></td>
+        <td><p>The client port.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipaddress">IPAddress</a></td>
+        <td><span class="parametername">destinationAddress</span></td>
+        <td><p>The local (proxy) address.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></td>
+        <td><span class="parametername">destinationPort</span></td>
+        <td><p>The local (proxy) port.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></td>
+        <td><span class="parametername">protocol</span></td>
+        <td><p>6 for TCP, 17 for UDP.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>[]</td>
+        <td><p>The 84-byte request buffer.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_HasNatLookPrivilege.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.HasNatLookPrivilege%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L81">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_HasNatLookPrivilege_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.HasNatLookPrivilege*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_HasNatLookPrivilege" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.HasNatLookPrivilege">HasNatLookPrivilege()</h4>
+  <div class="markdown level1 summary"><p>True when this process can read the packet filter's NAT state, which needs <code>root</code>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static bool HasNatLookPrivilege()</code></pre>
+  </div>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></td>
+        <td><p><a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> when <code>/dev/pf</code> can be opened for the lookup.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ReadFromSocket_System_Net_Sockets_Socket_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L118">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ReadFromSocket_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ReadFromSocket*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ReadFromSocket_System_Net_Sockets_Socket_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket)">ReadFromSocket(Socket)</h4>
+  <div class="markdown level1 summary"><p>Performs the <code>DIOCNATLOOK</code> round trip for one accepted socket.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static (string hostName, int port)? ReadFromSocket(Socket socket)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The accepted client socket.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The original destination, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when pf declined or is unavailable.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint%2CSystem.Net.IPEndPoint%2CSystem.String%2CSystem.Threading.CancellationToken)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L92">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveAsync_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveAsync*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveAsync_System_Net_IPEndPoint_System_Net_IPEndPoint_System_String_System_Threading_CancellationToken_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint,System.Net.IPEndPoint,System.String,System.Threading.CancellationToken)">ResolveAsync(IPEndPoint, IPEndPoint, string?, CancellationToken)</h4>
+  <div class="markdown level1 summary"><p>Resolves the original destination host name and port for the given inbound QUIC connection.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public ValueTask&lt;(string hostName, int port)?&gt; ResolveAsync(IPEndPoint localEndPoint, IPEndPoint remoteEndPoint, string? sniHostName, CancellationToken cancellationToken)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">localEndPoint</span></td>
+        <td><p>The local UDP endpoint the proxy is listening on.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.ipendpoint">IPEndPoint</a></td>
+        <td><span class="parametername">remoteEndPoint</span></td>
+        <td><p>The remote UDP endpoint of the connecting QUIC client.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></td>
+        <td><span class="parametername">sniHostName</span></td>
+        <td><p>The SNI hostname from the QUIC ClientHello, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> if not present.
+May be used as a hint but should not be trusted as the authoritative destination.</p>
+</td>
+      </tr>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.cancellationtoken">CancellationToken</a></td>
+        <td><span class="parametername">cancellationToken</span></td>
+        <td><p>Cancellation token for the lookup.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?&gt;</td>
+        <td><p>The resolved (<code>hostName</code>, <code>port</code>) tuple, where <code>hostName</code> is the original
+destination host name or IP address string and <code>port</code> is the original destination port.
+Returns <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> if resolution fails and the caller should fall back to
+<code>TransparentQuicProxyEndPoint.ForwardHost</code> / <code>TransparentQuicProxyEndPoint.ForwardPort</code>.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveFromSocket_System_Net_Sockets_Socket_.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L107">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveFromSocket_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveFromSocket*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_ResolveFromSocket_System_Net_Sockets_Socket_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket)">ResolveFromSocket(Socket)</h4>
+  <div class="markdown level1 summary"><p>Resolves the pre-NAT destination of an accepted client socket.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public (string hostName, int port)? ResolveFromSocket(Socket socket)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.net.sockets.socket">Socket</a></td>
+        <td><span class="parametername">socket</span></td>
+        <td><p>The accepted socket. Must not be disposed by the callee.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The original destination, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when the connection was not redirected (a
+direct connection to the listener) so the caller falls back to its configured forward target.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <span class="small pull-right mobile-hide">
+    <span class="divider">|</span>
+    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_TryParseNatLookResult_System_ReadOnlySpan_System_Byte__.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.TryParseNatLookResult(System.ReadOnlySpan%7BSystem.Byte%7D)%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A">Edit this page</a>
+  </span>
+  <span class="small pull-right mobile-hide">
+    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L207">View Source</a>
+  </span>
+  <a id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_TryParseNatLookResult_" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.TryParseNatLookResult*"></a>
+  <h4 id="Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver_TryParseNatLookResult_System_ReadOnlySpan_System_Byte__" data-uid="Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.TryParseNatLookResult(System.ReadOnlySpan{System.Byte})">TryParseNatLookResult(ReadOnlySpan&lt;byte&gt;)</h4>
+  <div class="markdown level1 summary"><p>Decodes the reply of a <code>DIOCNATLOOK</code> call: the redirect address fields hold the original
+destination. Pure.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+  <h5 class="declaration">Declaration</h5>
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public static (string hostName, int port)? TryParseNatLookResult(ReadOnlySpan&lt;byte&gt; reply)</code></pre>
+  </div>
+  <h5 class="parameters">Parameters</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Name</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</td>
+        <td><span class="parametername">reply</span></td>
+        <td><p>The mutated request buffer.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h5 class="returns">Returns</h5>
+  <table class="table table-bordered table-condensed">
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.hostname">hostName</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.string,system.int32-.port">port</a>)?</td>
+        <td><p>The original destination, or <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/null">null</a> when the reply names no address.</p>
+</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3 id="implements">Implements</h3>
+  <div>
+      <a class="xref" href="Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver.html">IOriginalDestinationResolver</a>
+  </div>
+  <div>
+      <a class="xref" href="Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.html">ISocketOriginalDestinationResolver</a>
+  </div>
+
+</article>
+          </div>
+
+          <div class="hidden-sm col-md-2" role="complementary">
+            <div class="sideaffix">
+              <div class="contribution">
+                <ul class="nav">
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/new/develop/apiSpec/new?filename=Titanium_Web_Proxy_Network_Transparent_MacOsPfOriginalDestinationResolver.md&amp;value=---%0Auid%3A%20Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver%0Asummary%3A%20&#39;*You%20can%20override%20summary%20for%20the%20API%20here%20using%20*MARKDOWN*%20syntax&#39;%0A---%0A%0A*Please%20type%20below%20more%20information%20about%20this%20API%3A*%0A%0A" class="contribution-link">Edit this page</a>
+                  </li>
+                  <li>
+                    <a href="https://github.com/justcoding121/titanium-web-proxy/blob/develop/src/Titanium.Web.Proxy/Network/Transparent/MacOsPfOriginalDestinationResolver.cs/#L28" class="contribution-link">View Source</a>
+                  </li>
+                </ul>
+              </div>
+              <nav class="bs-docs-sidebar hidden-print hidden-xs hidden-sm affix" id="affix">
+                <h5>In this article</h5>
+                <div></div>
+              </nav>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer>
+        <div class="grad-bottom"></div>
+        <div class="footer">
+          <div class="container">
+            <span class="pull-right">
+              <a href="#top">Back to top</a>
+            </span>
+      
+      <span>Generated by <strong>DocFX</strong></span>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="text/javascript" src="../styles/docfx.vendor.min.js"></script>
+    <script type="text/javascript" src="../styles/docfx.js"></script>
+    <script type="text/javascript" src="../styles/main.js"></script>
+  </body>
+</html>
