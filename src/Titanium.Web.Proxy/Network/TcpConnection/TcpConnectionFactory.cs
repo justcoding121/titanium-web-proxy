@@ -22,6 +22,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Auth;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.ProxySocket;
 
@@ -1015,7 +1016,7 @@ internal partial class TcpConnectionFactory : IDisposable
         {
         try
         {
-            var socks = externalProxy != null && externalProxy.ProxyType != ExternalProxyType.Http;
+            var socks = externalProxy != null && !IsHttpUpstreamHop(externalProxy.ProxyType);
             var hostname = connectHostName;
             var port = connectPortNumber;
 
@@ -1400,19 +1401,29 @@ internal partial class TcpConnectionFactory : IDisposable
             var networkStream = TcpTransportFactory.CreateTcpTransport(
                 tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers());
 
+            // When the upstream hop itself is TLS, the handshake completes here — before any
+            // Proxy-Authorization, CONNECT, or plain HTTP request is written — so proxy credentials and
+            // the request never travel in the clear. Every later layer (CONNECT handling, request
+            // writing, origin TLS inside the tunnel) then stacks on top of this stream unchanged.
+            Stream transportStream = networkStream;
+            if (externalProxy != null && externalProxy.ProxyType == ExternalProxyType.Https)
+                transportStream = await EstablishUpstreamProxyTlsAsync(proxyServer, networkStream, externalProxy,
+                    sessionArgs, cancellationToken);
+
             // Direct HTTPS (no HTTP CONNECT hop): SslStream must wrap NetworkStream, not an
             // intermediate HttpServerStream. Nesting HttpServerStream→SslStream→HttpServerStream
             // (previous layout) forced 8 KiB inner reads that split TLS records and added a copy
             // on every MITM origin write — cleartext only has one HttpServerStream layer.
-            if (externalProxy != null && externalProxy.ProxyType == ExternalProxyType.Http && (isConnect || isHttps))
+            if (externalProxy != null && IsHttpUpstreamHop(externalProxy.ProxyType) && (isConnect || isHttps))
             {
-                stream = new HttpServerStream(proxyServer, networkStream, proxyServer.BufferPool, cancellationToken);
+                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool,
+                    cancellationToken);
 
                 // Ordered two-hop chain (issue #909): CONNECT to NextHop through the first proxy,
                 // then CONNECT to the origin through that tunnel. Only HTTP hops are supported.
                 if (externalProxy.NextHop != null)
                 {
-                    if (externalProxy.NextHop.ProxyType != ExternalProxyType.Http)
+                    if (!IsHttpUpstreamHop(externalProxy.NextHop.ProxyType))
                         throw new NotSupportedException(
                             "Upstream proxy chaining currently supports HTTP hops only (SOCKS NextHop is not implemented).");
 
@@ -1570,7 +1581,7 @@ internal partial class TcpConnectionFactory : IDisposable
             }
             else
             {
-                stream = new HttpServerStream(proxyServer, networkStream, proxyServer.BufferPool, cancellationToken);
+                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool, cancellationToken);
             }
         }
 #pragma warning disable SYSLIB0039 // TLS 1.0/1.1 are intentionally retained for legacy upstream compatibility fallback.
@@ -1752,6 +1763,50 @@ internal partial class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     True for upstream proxy types Titanium speaks HTTP to (plaintext or TLS-wrapped), as opposed to
+    ///     SOCKS.
+    /// </summary>
+    internal static bool IsHttpUpstreamHop(ExternalProxyType proxyType)
+    {
+        return proxyType is ExternalProxyType.Http or ExternalProxyType.Https;
+    }
+
+    /// <summary>
+    ///     Completes the TLS handshake with an HTTPS upstream proxy, so every byte after it — the
+    ///     <c>Proxy-Authorization</c> credentials, the <c>CONNECT</c>, the plain HTTP request — is
+    ///     confidential. Certificate validation goes through the same origin callback as any other
+    ///     upstream TLS hop, so pinning, custom CAs, and <c>IgnoreServerCertificateErrors</c> behave
+    ///     identically.
+    /// </summary>
+    private static async Task<Stream> EstablishUpstreamProxyTlsAsync(ProxyServer proxyServer, Stream networkStream,
+        IExternalProxy proxy, SessionEventArgsBase? sessionArgs, CancellationToken cancellationToken)
+    {
+        var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false,
+            (sender, certificate, chain, sslPolicyErrors) =>
+                proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors));
+
+        var options = new SslClientAuthenticationOptions
+        {
+            ApplicationProtocols = null,
+            TargetHost = proxy.HostName,
+            ClientCertificates = null,
+            EnabledSslProtocols = proxyServer.SupportedSslProtocols,
+            CertificateRevocationCheckMode = proxyServer.CheckCertificateRevocation
+        };
+
+        try
+        {
+            await sslStream.AuthenticateAsClientAsync(options, cancellationToken);
+            return sslStream;
+        }
+        catch
+        {
+            await sslStream.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>
     ///     Sends an HTTP CONNECT for <paramref name="authority" /> through an already-open stream to
     ///     <paramref name="proxy" />, handling Basic and WinAuth 407 challenges. Returns whether WinAuth
     ///     was used successfully.
@@ -1803,8 +1858,25 @@ internal partial class TcpConnectionFactory : IDisposable
             NoteUpstreamAuthCap(proxyServer, authenticationAttempts, maxAuthAttempts);
 
             if (httpStatus.StatusCode != (int)HttpStatusCode.ProxyAuthenticationRequired ||
-                !proxy.UseDefaultCredentials ||
-                authenticationAttempts >= maxAuthAttempts ||
+                authenticationAttempts >= maxAuthAttempts)
+                throw CreateUpstreamProxyConnectException(httpStatus, headers, bodyPreview);
+
+            // RFC 7616 Digest is answered from configured user name/password credentials. It carries no
+            // per-socket context, so it is tried before the connection-oriented schemes below.
+            if (!proxy.UseDefaultCredentials &&
+                TryGetUpstreamProxyDigestChallenge(headers, out var digestParameters) &&
+                UpstreamDigestClient.TryCreateAuthorization(proxy, digestParameters!, "CONNECT", authority,
+                    authenticationData))
+            {
+                connectRequest.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyAuthorization,
+                    "Digest " + UpstreamDigestClient.CurrentHeaderValue(authenticationData));
+                connectRequest.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyConnection,
+                    KnownHeaders.ConnectionKeepAlive.String);
+                authenticationAttempts++;
+                continue;
+            }
+
+            if (!proxy.UseDefaultCredentials ||
                 !TryGetUpstreamProxyAuthenticationChallenge(headers, out var scheme, out var challenge))
             {
                 throw CreateUpstreamProxyConnectException(httpStatus, headers, bodyPreview);
@@ -1830,6 +1902,36 @@ internal partial class TcpConnectionFactory : IDisposable
                 KnownHeaders.ConnectionKeepAlive.String);
             authenticationAttempts++;
         }
+    }
+
+    /// <summary>
+    ///     Finds a <c>Proxy-Authenticate: Digest</c> challenge and returns its parameters (the value
+    ///     with the scheme token removed).
+    /// </summary>
+    private static bool TryGetUpstreamProxyDigestChallenge(HeaderCollection headers,
+        out string? challengeParameters)
+    {
+        challengeParameters = null;
+
+        var authenticationHeaders = headers.GetHeaders(KnownHeaders.ProxyAuthenticate.String);
+        if (authenticationHeaders == null) return false;
+
+        const string scheme = "Digest";
+        foreach (var header in authenticationHeaders)
+        {
+            var value = header.Value.AsSpan().TrimStart();
+            if (!value.StartsWith(scheme, StringComparison.OrdinalIgnoreCase)) continue;
+
+            // Reject a longer token that merely begins with the scheme name ("Digestish").
+            if (value.Length > scheme.Length && !char.IsWhiteSpace(value[scheme.Length])) continue;
+
+            challengeParameters = value.Length == scheme.Length
+                ? string.Empty
+                : value[scheme.Length..].Trim().ToString();
+            return true;
+        }
+
+        return false;
     }
 
     private static void NoteUpstreamAuthCap(ProxyServer proxyServer, int authenticationAttempts, int maxAuthAttempts)

@@ -164,7 +164,7 @@ public partial class ProxyServer
         if (endPoint.Options.RequireAuth && !await WebTransportAuthenticatedAsync(endPoint, session).ConfigureAwait(false))
         {
             session.GenericResponse("proxy authentication required", HttpStatusCode.ProxyAuthenticationRequired,
-                [new HttpHeader("proxy-authenticate", "Basic realm=\"webtransport\"")]);
+                BuildListenerProxyAuthenticateHeaders("webtransport", listenerBasicAuth: true));
             return;
         }
 
@@ -307,7 +307,7 @@ public partial class ProxyServer
                 .ConfigureAwait(false))
         {
             await WriteHttp11StatusAsync(clientStream, 407, "Proxy Authentication Required", cancellationToken,
-                "Proxy-Authenticate: Basic realm=\"webtransport\"\r\n").ConfigureAwait(false);
+                BuildWebTransportHttp11AuthenticateHeaders()).ConfigureAwait(false);
             return;
         }
 
@@ -353,41 +353,31 @@ public partial class ProxyServer
     private async Task<bool> WebTransportAuthenticatedAsync(WebTransportProxyEndPoint endPoint, SessionEventArgs session)
     {
         var header = session.HttpClient.Request.Headers.GetFirstHeader("proxy-authorization")?.Value;
-        return await WebTransportAuthenticatedHeaderAsync(endPoint, header).ConfigureAwait(false);
+        return await WebTransportAuthenticatedHeaderAsync(endPoint, header, session).ConfigureAwait(false);
     }
 
-    private async Task<bool> WebTransportAuthenticatedHeaderAsync(WebTransportProxyEndPoint endPoint, string? header)
+    private async Task<bool> WebTransportAuthenticatedHeaderAsync(WebTransportProxyEndPoint endPoint, string? header,
+        SessionEventArgsBase? session = null)
     {
-        if (header is null || !header.StartsWith(WebTransportBasicPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
+        // Reuses the server-wide callbacks (Basic, Bearer, scheme) so a configured Bearer or scheme
+        // authenticator is honored on this listener instead of being silently replaced by Basic-only.
+        return await AuthenticateProxyAuthorizationHeaderAsync(session, header, endPoint.Options.AuthenticateFunc)
+            .ConfigureAwait(false);
+    }
 
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[WebTransportBasicPrefix.Length..].Trim()));
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
+    /// <summary>
+    ///     Every <c>Proxy-Authenticate</c> value a 407 from this listener should carry, so a client learns
+    ///     the schemes actually configured instead of assuming Basic.
+    /// </summary>
+    private string BuildWebTransportHttp11AuthenticateHeaders()
+    {
+        var builder = new StringBuilder();
+        foreach (var header in BuildListenerProxyAuthenticateHeaders("webtransport", listenerBasicAuth: true))
+            builder.Append(header.Name).Append(": ").Append(header.Value).Append("\r\n");
 
-        var split = decoded.IndexOf(':');
-        if (split <= 0)
-        {
-            return false;
-        }
+        if (builder.Length == 0) builder.Append("Proxy-Authenticate: Basic realm=\"webtransport\"\r\n");
 
-        var user = decoded[..split];
-        var password = decoded[(split + 1)..];
-        if (endPoint.Options.AuthenticateFunc is { } listenerAuth)
-        {
-            return await listenerAuth(user, password).ConfigureAwait(false);
-        }
-
-        return ProxyBasicAuthenticateFunc is not null
-            && await ProxyBasicAuthenticateFunc(null, user, password).ConfigureAwait(false);
+        return builder.ToString();
     }
 
     private static async Task WriteHttp11StatusAsync(Stream stream, int status, string reason, CancellationToken cancellationToken,

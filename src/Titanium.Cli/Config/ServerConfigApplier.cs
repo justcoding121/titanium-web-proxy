@@ -42,6 +42,11 @@ internal static class ServerConfigApplier
         ApplyDecryptFailureBypass(proxy, server);
         if (!string.IsNullOrWhiteSpace(server.ProxyAuthenticationRealm))
             proxy.ProxyAuthenticationRealm = server.ProxyAuthenticationRealm;
+
+        // Applied after the realm so a digest config that omits its own realm hashes against the
+        // configured one rather than the library default.
+        ProxyAuthConfigApplier.Apply(proxy, server.ProxyAuth);
+
         if (server.RequestId is { Enabled: true } requestId)
             proxy.RequestIdHeader = string.IsNullOrWhiteSpace(requestId.Header) ? "X-Request-Id" : requestId.Header;
         if (server.Tracing is { Enabled: true } tracing)
@@ -571,11 +576,18 @@ internal static class ServerConfigApplier
             return null;
         }
 
+        var hasExplicitCredentials = !string.IsNullOrEmpty(config.UserName);
+
         var proxy = new ExternalProxy(config.HostName, config.Port)
         {
             UserName = config.UserName,
             Password = config.Password,
-            UseDefaultCredentials = config.UseDefaultCredentials,
+
+            // Explicit credentials win. UseDefaultCredentials is an alternative source, not an overlay:
+            // setting it while UserName/Password are present silently replaced the configured identity
+            // with the process identity, which then failed or authenticated as the wrong account.
+            UseDefaultCredentials = config.UseDefaultCredentials && !hasExplicitCredentials,
+
             BypassLocalhost = config.BypassLocalhost,
             ProxyDnsRequests = config.ProxyDnsRequests,
         };

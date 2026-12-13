@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Net.Security;
+using System.Security.Principal;
 
 namespace Titanium.Web.Proxy.Network.WinAuth.Security;
 
@@ -18,39 +20,66 @@ internal sealed class State : IDisposable
         Authorized
     }
 
+    private NegotiateAuthentication? authentication;
+
     /// <summary>
     ///     Current state of the authentication process
     /// </summary>
     internal WinAuthState AuthState;
 
     /// <summary>
-    ///     Context will be used to validate HTLM hashes
-    /// </summary>
-    internal readonly SafeSspiHandle Context;
-
-    /// <summary>
-    ///     Credentials used to validate NTLM hashes
-    /// </summary>
-    internal readonly SafeSspiHandle Credentials;
-
-    /// <summary>
     ///     Timestamp needed to calculate validity of the authenticated session
     /// </summary>
     internal DateTime LastSeen;
 
+    /// <summary>
+    ///     The negotiated client context. Null once the negotiation reached a terminal state or this
+    ///     state was disposed; every challenge leg up to that point must use the same instance, because
+    ///     a multi-round exchange carries per-connection context that a fresh instance cannot resume.
+    /// </summary>
+    internal NegotiateAuthentication? Authentication => authentication;
+
+    /// <summary>
+    ///     Identity the peer authenticated, captured eagerly because <see cref="NegotiateAuthentication" />
+    ///     can no longer report it once the context is released.
+    /// </summary>
+    internal IIdentity? RemoteIdentity { get; private set; }
+
     internal State()
     {
-        Credentials = new SafeSspiHandle(SafeSspiHandle.HandleKind.Credential);
-        Context = new SafeSspiHandle(SafeSspiHandle.HandleKind.Context);
-
         LastSeen = DateTime.UtcNow;
         AuthState = WinAuthState.Unauthorized;
     }
 
+    internal void SetAuthentication(NegotiateAuthentication value)
+    {
+        authentication = value;
+        LastSeen = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    ///     Records the peer identity (if one is reported) so it survives the context disposal below.
+    /// </summary>
+    internal void CaptureRemoteIdentity()
+    {
+        if (authentication == null) return;
+
+        try
+        {
+            if (authentication.IsAuthenticated) RemoteIdentity = authentication.RemoteIdentity;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
+                                       or PlatformNotSupportedException)
+        {
+            // Some platform providers do not expose an identity (or drop the context as soon as the
+            // exchange completes). Authentication itself already succeeded; the identity is optional.
+        }
+    }
+
     internal void ResetHandles()
     {
-        Credentials.Free();
-        Context.Free();
+        authentication?.Dispose();
+        authentication = null;
         AuthState = WinAuthState.Unauthorized;
     }
 
@@ -60,14 +89,13 @@ internal sealed class State : IDisposable
     }
 
     /// <summary>
-    ///     Releases the native SSPI credentials and security-context handles owned by this state.
-    ///     Safe to call once the negotiation has reached a terminal state (<see cref="WinAuthState.Authorized" />
-    ///     or a failed round); do not call while a multi-round negotiation is still in progress, since
-    ///     a later round needs both handles to still be valid.
+    ///     Releases the negotiated client context. Safe to call once the negotiation reached a terminal
+    ///     state (<see cref="WinAuthState.Authorized" /> or a failed round); do not call while a multi-round
+    ///     negotiation is still in progress, since the next leg needs the same context.
     /// </summary>
     public void Dispose()
     {
-        Credentials.Dispose();
-        Context.Dispose();
+        authentication?.Dispose();
+        authentication = null;
     }
 }

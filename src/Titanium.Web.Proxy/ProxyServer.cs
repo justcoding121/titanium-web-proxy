@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -351,7 +352,7 @@ public partial class ProxyServer : IDisposable
         UpstreamProxyWinAuthTokenGenerator { get; set; }
 
     internal string? GenerateUpstreamProxyWinAuthToken(IExternalProxy proxy, string scheme, string? challenge,
-        InternalDataStore data)
+        InternalDataStore data, WinAuthCredentials? credentials = null)
     {
         if (UpstreamProxyWinAuthTokenGenerator != null)
             return UpstreamProxyWinAuthTokenGenerator(proxy, scheme, challenge, data);
@@ -359,12 +360,14 @@ public partial class ProxyServer : IDisposable
         // Negotiate/Kerberos require the service principal name of the proxy, not the bare host:
         // "HTTP/proxy.example.com" is an SPN, "proxy.example.com" is not. An explicit TargetSpn
         // wins so an operator can point at a clustered service identity.
-        var targetName = string.IsNullOrWhiteSpace(proxy.TargetSpn)
-            ? "HTTP/" + proxy.HostName
-            : proxy.TargetSpn!;
+        var targetName = string.IsNullOrWhiteSpace(credentials?.TargetSpn)
+            ? string.IsNullOrWhiteSpace(proxy.TargetSpn)
+                ? "HTTP/" + proxy.HostName
+                : proxy.TargetSpn!
+            : credentials!.TargetSpn!;
 
         return challenge == null
-            ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data)
+            ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data, credentials)
             : WinAuthHandler.GetFinalProxyAuthToken(targetName, challenge, data);
     }
 
@@ -1664,6 +1667,47 @@ public partial class ProxyServer : IDisposable
     public IEnumerable<string> ProxyAuthenticationSchemes { get; set; } = Array.Empty<string>();
 
     /// <summary>
+    ///     A callback to authenticate proxy clients via RFC 7616 HTTP Digest.
+    ///     Parameters are the current session, the username the client claims, and the authorization the
+    ///     client sent.
+    ///     Return the credentials that let the proxy verify the response (<see cref="ProxyDigestCredentials.Password" />
+    ///     or a precomputed <see cref="ProxyDigestCredentials.Ha1" />), or <see langword="null" /> to reject.
+    ///     Setting this enables the Digest challenge: a 407 then advertises
+    ///     <c>Proxy-Authenticate: Digest</c> next to any Basic or scheme challenge already configured.
+    /// </summary>
+    public Func<SessionEventArgsBase?, string, ProxyDigestAuthorization, Task<ProxyDigestCredentials?>>?
+        ProxyDigestAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     Realm, algorithm, and nonce lifetime for <see cref="ProxyDigestAuthenticateFunc" />. Optional; the
+    ///     defaults are the proxy authentication realm, MD5, and a five-minute nonce lifetime.
+    /// </summary>
+    public ProxyDigestAuthenticationOptions ProxyDigestAuthentication { get; set; } = new();
+
+    /// <summary>
+    ///     A callback to authenticate proxy clients from a <c>Proxy-Authorization: Bearer &lt;token&gt;</c> header.
+    ///     Parameters are the current session and the token exactly as the client sent it (no prefix decoding).
+    ///     Should return <see langword="true" /> for a valid token.
+    /// </summary>
+    public Func<SessionEventArgsBase?, string, Task<bool>>? ProxyBearerAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     A callback that authorizes the identity a downstream <c>Proxy-Authorization: Negotiate</c>
+    ///     (or <c>NTLM</c> / <c>Kerberos</c>) handshake produced. Setting it enables the built-in
+    ///     cross-platform acceptor: the proxy runs the token exchange itself and asks this callback only
+    ///     whether the authenticated identity may use the proxy.
+    ///     Parameters are the session and the authenticated identity. Should return <see langword="true" />
+    ///     to allow the client.
+    /// </summary>
+    public Func<SessionEventArgsBase, IIdentity, Task<bool>>? ProxyNegotiateAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     Package, required impersonation level, and round cap for the built-in downstream
+    ///     <see cref="ProxyNegotiateAuthenticateFunc" /> acceptor. Optional.
+    /// </summary>
+    public ProxyNegotiateAuthenticationOptions ProxyNegotiateAuthentication { get; set; } = new();
+
+    /// <summary>
     ///     Event occurs when client connection count changed.
     /// </summary>
     public event EventHandler? ClientConnectionCountChanged;
@@ -1870,6 +1914,30 @@ public partial class ProxyServer : IDisposable
         || ReverseProxy is { HasHandledPolicies: true }
         || ReverseProxy is { HasRoutePlugins: true }
         || ReverseProxy is { HasScriptHooks: true };
+
+    /// <summary>
+    ///     True when a configured upstream proxy may answer 407 with a challenge this proxy has to
+    ///     answer itself (credentials or a Negotiate identity are configured for that hop).
+    ///     <para>
+    ///         The relay fast paths hand the origin/proxy response straight to the client without running
+    ///         <c>Handle407ProxyAuthorization</c>. With an authenticating upstream hop that would forward
+    ///         the hop's own 407 — and its <c>Proxy-Authenticate</c> challenge — to the client, which then
+    ///         tries to authenticate against the wrong proxy. Those paths must therefore stand down.
+    ///     </para>
+    /// </summary>
+    internal bool UpstreamProxyAuthenticationConfigured =>
+        UpstreamHopNeedsAuth(UpStreamHttpProxy) || UpstreamHopNeedsAuth(UpStreamHttpsProxy)
+        || GetCustomUpStreamProxyFunc is not null;
+
+    private static bool UpstreamHopNeedsAuth(IExternalProxy? proxy)
+    {
+        if (proxy == null) return false;
+
+        // Any credential material, or a Negotiate identity, means this hop can challenge us.
+        return proxy.UseDefaultCredentials
+               || !string.IsNullOrEmpty(proxy.UserName)
+               || proxy.Password != null;
+    }
 
     /// <summary>
     /// Returns <see langword="true"/> when this specific request/stream should go through the

@@ -108,6 +108,15 @@ internal class TcpClientConnection : IDisposable
     /// </summary>
     internal bool Http2CleartextClient { get; set; }
 
+    /// <summary>
+    ///     Per-connection downstream Negotiate/NTLM/Kerberos acceptor state, keyed implicitly by this
+    ///     connection's <see cref="Id" />. A connection-oriented handshake binds every leg to one client
+    ///     connection, so the acceptor lives exactly as long as that connection and is disposed with it
+    ///     (see <see cref="Dispose(bool)" />) — including when the handshake completes, so the platform
+    ///     security-context handle is never held for the life of the process.
+    /// </summary>
+    internal Auth.ProxyNegotiateAcceptor? DownstreamNegotiate { get; set; }
+
     public void Dispose()
     {
         Dispose(true);
@@ -122,6 +131,12 @@ internal class TcpClientConnection : IDisposable
         {
             ClientCertificate?.Dispose();
             ClientCertificate = null;
+
+            // Release the per-connection downstream negotiation context, if a handshake was abandoned
+            // mid-flight. A completed handshake has already released it.
+            DownstreamNegotiate?.Dispose();
+            DownstreamNegotiate = null;
+
             // Prefer peer-first close (push TIME_WAIT to the client) only when explicitly requested.
             // Default TcpTimeWaitSeconds==0: close immediately — matches Kestrel SocketConnection
             // and avoids scheduling ~1 Task.Delay per new-connection handshake onto the worker pool.
@@ -202,6 +217,9 @@ internal class TcpClientConnection : IDisposable
 
         ClientCertificate?.Dispose();
         ClientCertificate = null;
+
+        DownstreamNegotiate?.Dispose();
+        DownstreamNegotiate = null;
 
         if (trackClientConnectionCount)
             ProxyServer.UpdateClientConnectionCount(false);

@@ -489,6 +489,40 @@ Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableDecryptFailureBypass.
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.EnableDecryptFailureBypass.set -> void
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.ProxyAuthenticationRealm.get -> string?
 Titanium.Web.Proxy.Configuration.Models.ServerConfig.ProxyAuthenticationRealm.set -> void
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ProxyAuth.get -> Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig?
+Titanium.Web.Proxy.Configuration.Models.ServerConfig.ProxyAuth.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.ProxyAuthConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Realm.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Realm.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BasicUsers.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BasicUsers.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.UsersFile.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.UsersFile.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Digest.get -> Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Digest.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BearerTokens.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BearerTokens.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BearerTokensFile.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.BearerTokensFile.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Negotiate.get -> bool
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.Negotiate.set -> void
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.NegotiatePackage.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ProxyAuthConfig.NegotiatePackage.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.DigestAuthConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Algorithm.get -> string?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Algorithm.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Ha1.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Ha1.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Ha1File.get -> string?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Ha1File.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Users.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.Users.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.UsersFile.get -> string?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.UsersFile.set -> void
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.NonceLifetimeMinutes.get -> int?
+Titanium.Web.Proxy.Configuration.Models.DigestAuthConfig.NonceLifetimeMinutes.set -> void
 Titanium.Web.Proxy.Configuration.Models.RequestIdConfig
 Titanium.Web.Proxy.Configuration.Models.RequestIdConfig.Enabled.get -> bool
 Titanium.Web.Proxy.Configuration.Models.RequestIdConfig.Enabled.set -> void

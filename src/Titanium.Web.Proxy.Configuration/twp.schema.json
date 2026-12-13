@@ -2016,6 +2016,69 @@
         "profile": {
           "type": "string"
         },
+        "proxyAuth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "basicUsers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "bearerTokens": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "bearerTokensFile": {
+              "type": "string"
+            },
+            "digest": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "type": "string"
+                },
+                "ha1": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "ha1File": {
+                  "type": "string"
+                },
+                "nonceLifetimeMinutes": {
+                  "type": "integer"
+                },
+                "users": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "usersFile": {
+                  "type": "string"
+                }
+              }
+            },
+            "negotiate": {
+              "type": "boolean"
+            },
+            "negotiatePackage": {
+              "type": "string"
+            },
+            "realm": {
+              "type": "string"
+            },
+            "usersFile": {
+              "type": "string"
+            }
+          }
+        },
         "proxyAuthenticationRealm": {
           "type": "string"
         },

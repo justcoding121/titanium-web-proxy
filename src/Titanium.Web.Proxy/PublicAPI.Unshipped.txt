@@ -720,3 +720,91 @@ Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.get -> string?
 Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.set -> void
 Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.get -> string?
 Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.ExternalProxyType.Https = 3 -> Titanium.Web.Proxy.Models.ExternalProxyType
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.RemoteIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity.set -> void
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce.get -> bool
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce.set -> void
+static Titanium.Web.Proxy.Models.ProxyAuthenticationContext.NeedContinuation(string! continuation) -> Titanium.Web.Proxy.Models.ProxyAuthenticationContext!
+static Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded(System.Security.Principal.IIdentity! identity) -> Titanium.Web.Proxy.Models.ProxyAuthenticationContext!
+Titanium.Web.Proxy.Models.ProxyDigestCredentials
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Algorithm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Ha1.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Ha1.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.HasSecret.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Password.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Password.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.ProxyDigestCredentials() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Algorithm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.NonceLifetime.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.NonceLifetime.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.ProxyDigestAuthenticationOptions() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Realm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Realm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.RechallengeStaleNonce.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.RechallengeStaleNonce.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.MaxRounds.get -> int
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.MaxRounds.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.Package.get -> string!
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.Package.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.ProxyNegotiateAuthenticationOptions() -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.RequiredImpersonationLevel.get -> System.Security.Principal.TokenImpersonationLevel
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.RequiredImpersonationLevel.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Algorithm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Charset.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Charset.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Nonce.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Nonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Opaque.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Opaque.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.ProxyDigestChallenge() -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Qop.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Qop.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.RawParameters.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.RawParameters.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Realm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Realm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Stale.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Stale.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ParsedNonceCount.get -> long?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ProxyDigestAuthorization() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName.init -> void
+Titanium.Web.Proxy.ProxyServer.ProxyBearerAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?, string!, System.Threading.Tasks.Task<bool>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyBearerAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?, string!, Titanium.Web.Proxy.Models.ProxyDigestAuthorization!, System.Threading.Tasks.Task<Titanium.Web.Proxy.Models.ProxyDigestCredentials?>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthentication.get -> Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions!
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthentication.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, System.Security.Principal.IIdentity!, System.Threading.Tasks.Task<bool>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.get -> Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions!
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.set -> void

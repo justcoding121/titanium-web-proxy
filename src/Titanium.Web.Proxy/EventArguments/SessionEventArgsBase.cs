@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
+using System.Security.Principal;
 using System.Threading;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.Abstractions.Clusters;
@@ -77,7 +78,11 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
                 ? new Lazy<int>(() => clientStream.Connection.GetProcessId(endPoint))
                 : UnknownClientProcessId);
         ProxyEndPoint = endPoint;
-        EnableWinAuth = server.EnableWinAuth && IsWindowsAuthenticationSupported;
+
+        // Negotiation is cross-platform (SSPI / GSSAPI / GSS.framework), so the server-wide flag now
+        // applies on every OS. A platform with no usable package fails the handshake with a reported
+        // authentication error rather than silently ignoring the operator's intent.
+        EnableWinAuth = server.EnableWinAuth;
         StampLiteAccess();
     }
 
@@ -89,8 +94,6 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
         if (Server.LiteAccessLogSink != null)
             LiteAccessStarted = Stopwatch.GetTimestamp();
     }
-
-    private static bool IsWindowsAuthenticationSupported => RunTime.IsWindows;
 
     internal TcpServerConnection ServerConnection => HttpClient.Connection;
 
@@ -171,18 +174,44 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     internal string? GrpcWebClientContentType { get; set; }
 
     /// <summary>
-    ///     Enable/disable Windows Authentication (NTLM/Kerberos) for the current session.
+    ///     Enable/disable NTLM/Negotiate/Kerberos authentication for the current session.
+    ///     <para>
+    ///         Negotiation runs on <see cref="System.Net.Security.NegotiateAuthentication" />, so it is
+    ///         supported wherever the platform provides a package: SSPI on Windows, GSSAPI on Linux, and
+    ///         GSS.framework on macOS. Enabling it on a host with no usable package or credential no
+    ///         longer throws here — the handshake itself fails and the session is reported as an
+    ///         authentication failure, which leaves the operator with a diagnosable error instead of an
+    ///         exception thrown from a property setter.
+    ///     </para>
     /// </summary>
     public bool EnableWinAuth
     {
         get => enableWinAuth;
-        set
-        {
-            if (value && !IsWindowsAuthenticationSupported)
-                throw new NotSupportedException("Windows Authentication is not supported");
+        set => enableWinAuth = value;
+    }
 
-            enableWinAuth = value;
-        }
+    /// <summary>
+    ///     The identity the peer authenticated for this session, when one was negotiated
+    ///     (<see cref="EnableWinAuth" /> on an origin 401, or the downstream
+    ///     <c>Proxy-Authorization: Negotiate</c> acceptor). <see langword="null" /> until a handshake
+    ///     completes, and on platforms whose provider reports no identity.
+    ///     <para>
+    ///         This is the identity Phase 3 constrained delegation needs: it names who the client is,
+    ///         independently of the TLS client certificate.
+    ///     </para>
+    /// </summary>
+    public IIdentity? RemoteIdentity => remoteIdentity;
+
+    private IIdentity? remoteIdentity;
+
+    /// <summary>
+    ///     Records the identity produced by a completed negotiation. Only the transport/auth layers set
+    ///     this; the first non-null value wins, so a later leg cannot rewrite an established identity
+    ///     (a delegation decision must not be re-pointed by a second authenticator on the same session).
+    /// </summary>
+    internal void SetRemoteIdentity(IIdentity? identity)
+    {
+        if (identity != null && remoteIdentity == null) remoteIdentity = identity;
     }
 
     /// <summary>
@@ -362,6 +391,10 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
             // Releases requests waiting behind this fetch and returns any staging buffer, on every exit path.
             ResponseCache?.Dispose();
             ResponseCache = null;
+
+            // Release any in-flight NTLM/Negotiate context before the per-session data store is cleared;
+            // otherwise an abandoned handshake would leave a platform security-context handle alive.
+            Network.WinAuth.Security.WinAuthEndPoint.ResetAuthState(HttpClient.Data);
 
             HttpClient.FinishSession();
 

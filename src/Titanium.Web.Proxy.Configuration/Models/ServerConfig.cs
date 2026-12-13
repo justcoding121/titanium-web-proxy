@@ -108,6 +108,12 @@ public sealed class ServerConfig
 
     public string? ProxyAuthenticationRealm { get; set; }
 
+    /// <summary>
+    ///     Downstream <c>Proxy-Authorization</c> authentication for explicit listeners. Null leaves proxy
+    ///     authentication off.
+    /// </summary>
+    public ProxyAuthConfig? ProxyAuth { get; set; }
+
     /// <summary>PreserveClientVersion or NormalizeToHttp11.</summary>
     public string? OriginHttpVersionPolicy { get; set; }
 
@@ -525,12 +531,83 @@ public sealed class ExternalProxyConfig
 
     public bool BypassLocalhost { get; set; }
 
-    /// <summary>Http, Socks4, or Socks5.</summary>
+    /// <summary>Http, Https, Socks4, or Socks5.</summary>
     public string ProxyType { get; set; } = "Http";
 
     public bool ProxyDnsRequests { get; set; }
 
     public ExternalProxyConfig? NextHop { get; set; }
+}
+
+/// <summary>
+///     Downstream proxy authentication: the credential schemes an explicit listener accepts in
+///     <c>Proxy-Authorization</c>. At least one of the callbacks selects a scheme; the proxy advertises
+///     every configured one in its 407.
+/// </summary>
+public sealed class ProxyAuthConfig
+{
+    /// <summary>Realm sent in Basic/Digest/Bearer challenges. Null keeps <c>server.proxyAuthenticationRealm</c>.</summary>
+    public string? Realm { get; set; }
+
+    /// <summary>
+    ///     Static <c>username:password</c> pairs accepted over Basic. Use <see cref="UsersFile" /> (or a
+    ///     mounted secret) instead of inline credentials where the config is committed.
+    /// </summary>
+    public IList<string>? BasicUsers { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> pair per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>Digest acceptor settings. Null disables the Digest challenge.</summary>
+    public DigestAuthConfig? Digest { get; set; }
+
+    /// <summary>
+    ///     Static bearer tokens accepted verbatim in <c>Proxy-Authorization: Bearer</c>. Use
+    ///     <see cref="BearerTokensFile" /> for a mounted secret.
+    /// </summary>
+    public IList<string>? BearerTokens { get; set; }
+
+    /// <summary>File holding one bearer token per line, read at startup.</summary>
+    public string? BearerTokensFile { get; set; }
+
+    /// <summary>
+    ///     Accept <c>Proxy-Authorization: Negotiate</c> (NTLM/Kerberos) and authorize the identity the
+    ///     handshake produced. Any identity that completes the handshake is allowed; use the library
+    ///     callback when the decision depends on who the caller is.
+    /// </summary>
+    public bool Negotiate { get; set; }
+
+    /// <summary>Package the Negotiate acceptor offers. Null keeps <c>Negotiate</c>.</summary>
+    public string? NegotiatePackage { get; set; }
+}
+
+/// <summary>RFC 7616 Digest acceptor settings.</summary>
+public sealed class DigestAuthConfig
+{
+    /// <summary>MD5 or SHA-256. Null keeps MD5, which every Digest client supports.</summary>
+    public string? Algorithm { get; set; }
+
+    /// <summary>
+    ///     Precomputed HA1 entries as <c>username:hash</c>, letting the proxy verify responses without
+    ///     holding plaintext passwords. Prefer this (or <see cref="Ha1File" />) over
+    ///     <see cref="Users" />.
+    /// </summary>
+    public IList<string>? Ha1 { get; set; }
+
+    /// <summary>File holding one <c>username:ha1</c> entry per line, read at startup.</summary>
+    public string? Ha1File { get; set; }
+
+    /// <summary>
+    ///     Plaintext entries as <c>username:password</c>, for a config that is not committed. The proxy
+    ///     derives HA1 from these at startup.
+    /// </summary>
+    public IList<string>? Users { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> entry per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>Minutes a minted nonce stays fresh. Null keeps 5.</summary>
+    public int? NonceLifetimeMinutes { get; set; }
 }
 
 /// <summary>MITM certificate engine knobs (ACME / listener leaf paths stay under top-level <c>certificates</c>).</summary>

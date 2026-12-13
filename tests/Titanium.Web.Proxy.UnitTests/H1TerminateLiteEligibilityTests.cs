@@ -315,4 +315,37 @@ public class H1TerminateLiteEligibilityTests
         ClusterManager = manager,
         LoadBalancer = new LoadBalancer(),
     };
+
+    [TestMethod]
+    public void CanUseH1TerminateLite_False_WhenAnUpstreamProxyCanChallengeUs()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var ep = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "origin.local",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        var request = new Request { Method = "GET", HttpVersion = HttpHeader.Version11 };
+        request.RequestUriString8 = "/".GetByteString();
+
+        Assert.IsTrue(proxy.CanUseH1TerminateLite(ep, request, false, false, false, null));
+
+        // Reverse lite relays the origin response without the 407 state machine, so an upstream hop with
+        // credentials would forward its own Proxy-Authenticate challenge to the client. Those requests must
+        // take the full session path instead.
+        proxy.UpStreamHttpProxy = new ExternalProxy("proxy.test", 8080, "alice", "secret");
+        Assert.IsFalse(proxy.CanUseH1TerminateLite(ep, request, false, false, false, null));
+
+        proxy.UpStreamHttpProxy = null;
+        proxy.UpStreamHttpsProxy = new ExternalProxy("proxy.test", 8443) { UseDefaultCredentials = true };
+        Assert.IsFalse(proxy.CanUseH1TerminateLite(ep, request, false, false, false, null));
+
+        // A custom per-request upstream selector can hand back an authenticating hop at any time, so it is
+        // treated the same way even with no static hop configured.
+        proxy.UpStreamHttpsProxy = null;
+        Assert.IsTrue(proxy.CanUseH1TerminateLite(ep, request, false, false, false, null));
+        Assert.IsFalse(proxy.CanUseH1TerminateLite(ep, request, false, false, hasCustomUpstreamProxyFunc: true,
+            null));
+    }
 }

@@ -10,6 +10,7 @@ using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Auth;
 using Titanium.Web.Proxy.Network.WinAuth.Security;
 using WinAuthHandler = Titanium.Web.Proxy.Network.WinAuth.WinAuthHandler;
 
@@ -268,7 +269,9 @@ public partial class ProxyServer
                 WinAuthEndPoint.ResetAuthState(args.HttpClient.Data);
 
                 var clientToken = WinAuthHandler.GetInitialAuthToken(targetName, scheme, args.HttpClient.Data,
-                    credentials, maxTokenBytes);
+                    credentials, channelBinding: null);
+
+                EnforceTokenSize(clientToken, maxTokenBytes, args.HttpClient.Data);
 
                 var auth = string.Concat(scheme, clientToken);
 
@@ -281,7 +284,9 @@ public partial class ProxyServer
             else
             {
                 var clientToken = WinAuthHandler.GetFinalAuthToken(targetName, challengeToken,
-                    args.HttpClient.Data, maxTokenBytes);
+                    args.HttpClient.Data);
+
+                EnforceTokenSize(clientToken, maxTokenBytes, args.HttpClient.Data);
 
                 var auth = string.Concat(scheme, clientToken);
 
@@ -291,6 +296,10 @@ public partial class ProxyServer
                 // send body for final auth request
                 if (request.OriginalHasBody) request.ContentLength = request.Body.Length;
             }
+
+            // The platform provider may report the identity it authenticated. Capture it so a
+            // delegation policy can read it from the session after the handshake completes.
+            args.SetRemoteIdentity(WinAuthHandler.GetRemoteIdentity(args.HttpClient.Data));
 
             // Every leg - including the very first challenge - makes this socket part of a
             // connection-oriented handshake. Pin it now so a failure on any later leg closes it
@@ -307,18 +316,31 @@ public partial class ProxyServer
     }
 
     /// <summary>
-    ///     Handles NTLM/Kerberos authentication challenges from an upstream proxy.
+    ///     Handles NTLM/Kerberos/Digest authentication challenges from an upstream proxy.
     /// </summary>
     private async Task Handle407ProxyAuthorization(SessionEventArgs args) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
         if (!args.HttpClient.HasConnection) return;
 
         var upstreamProxy = args.HttpClient.Connection.UpStreamProxy;
-        if (upstreamProxy?.UseDefaultCredentials != true) return;
+        if (upstreamProxy == null) return;
+
+        // A Digest challenge is answered from configured user name/password credentials; a Negotiate
+        // challenge from the process identity or from WinAuthCredentialsProvider. Either way the
+        // proxy has to own credentials for this hop, otherwise there is nothing to answer with.
+        var useDefaultCredentials = upstreamProxy.UseDefaultCredentials;
+        if (!useDefaultCredentials && !UpstreamDigestClient.HasDigestCredentials(upstreamProxy)) return;
 
         var response = args.HttpClient.Response;
         var authHeaders = response.Headers.GetHeaders(KnownHeaders.ProxyAuthenticate.String);
         if (authHeaders == null) return;
+
+        // A Digest challenge is answered from configured user name/password credentials. It is not
+        // connection-oriented, so it is handled before the Negotiate state machine below and needs no
+        // round tracking against the origin socket: the response header is simply recomputed.
+        if (!useDefaultCredentials && TryHandleUpstreamDigestChallenge(args, upstreamProxy, authHeaders)) return;
+
+        if (!useDefaultCredentials) return;
 
         // Take the first header that names a supported scheme; the parsing below also rejects a
         // scheme-like token ("Negotiate-x") and reports whether a challenge token came with it.
@@ -366,9 +388,9 @@ public partial class ProxyServer
         var restartHandshake = ChallengeClosesConnection(response);
         if (restartHandshake)
         {
-            // The SSPI context was built against a socket that is now gone, so it can never complete.
-            // Dropping it makes the retry start a clean initial-token exchange on the new socket
-            // (and keeps a second initial-token acquisition from colliding with the stale state).
+            // The negotiation context was built against a socket that is now gone, so it can never
+            // complete. Dropping it makes the retry start a clean initial-token exchange on the new
+            // socket (and keeps a second initial-token acquisition from colliding with the stale state).
             WinAuthEndPoint.ResetAuthState(args.HttpClient.Data);
 
             args.HttpClient.OriginSocketUnusableAfterAuthChallenge = true;
@@ -397,8 +419,13 @@ public partial class ProxyServer
         // token belongs to was discarded with the socket, so replaying it would fail the handshake.
         var carriesServerToken = !restartHandshake && challengeToken != null;
 
+        // The upstream 407 path resolves credentials through the same provider as an origin 401, so an
+        // operator configures one callback for both hops.
+        WinAuthCredentials? credentials = null;
+        if (WinAuthCredentialsProvider != null) credentials = await WinAuthCredentialsProvider(args);
+
         var clientToken = GenerateUpstreamProxyWinAuthToken(upstreamProxy, scheme,
-            carriesServerToken ? challengeToken : null, args.HttpClient.Data);
+            carriesServerToken ? challengeToken : null, args.HttpClient.Data, credentials);
         if (string.IsNullOrEmpty(clientToken))
         {
             await RewriteUnauthorizedResponse(args);
@@ -407,6 +434,8 @@ public partial class ProxyServer
 
         request.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyAuthorization,
             string.Concat(scheme, clientToken));
+
+        args.SetRemoteIdentity(WinAuthHandler.GetRemoteIdentity(args.HttpClient.Data));
 
         if (carriesServerToken)
         {
@@ -419,6 +448,74 @@ public partial class ProxyServer
         }
 
         args.ReRequest = true;
+    }
+
+    /// <summary>
+    ///     Answers an upstream <c>407 Proxy-Authenticate: Digest</c> challenge from configured user
+    ///     name/password credentials. Unlike Negotiate this needs no per-socket context, so a single
+    ///     recomputed header is enough; returns false when no Digest challenge was present.
+    /// </summary>
+    private bool TryHandleUpstreamDigestChallenge(SessionEventArgs args, IExternalProxy upstreamProxy,
+        List<HttpHeader> authHeaders)
+    {
+        string? challengeParameters = null;
+        foreach (var header in authHeaders)
+        {
+            var value = header.Value.AsSpan().TrimStart();
+            if (!value.StartsWith("Digest", StringComparison.OrdinalIgnoreCase)) continue;
+
+            // Reject a longer token that merely starts with the scheme name ("Digestish").
+            if (value.Length > 6 && !char.IsWhiteSpace(value[6])) continue;
+
+            challengeParameters = value.Length == 6 ? string.Empty : value[6..].Trim().ToString();
+            break;
+        }
+
+        if (challengeParameters == null) return false;
+
+        var request = args.HttpClient.Request;
+
+        // CONNECT digests cover the authority; a plain HTTP request digests the absolute-form target,
+        // which is exactly what the upstream proxy will see on the wire.
+        var uri = request.Method.Equals("CONNECT", StringComparison.OrdinalIgnoreCase)
+            ? request.Authority.GetString()
+            : request.Url;
+
+        if (!UpstreamDigestClient.TryCreateAuthorization(upstreamProxy, challengeParameters, request.Method, uri,
+                args.HttpClient.Data))
+            return false;
+
+        request.Headers.RemoveHeader(KnownHeaders.ProxyAuthorization);
+        request.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyAuthorization,
+            "Digest " + UpstreamDigestClient.CurrentHeaderValue(args.HttpClient.Data));
+
+        // A Digest leg that carries the final response hash can be sent with the body; the first leg
+        // is a fresh request against a challenge, so it must not replay a consumed body.
+        if (args.HttpClient.OriginSocketUnusableAfterAuthChallenge) return true;
+        if (request.HasBody && request.ContentLength > request.Body.Length) request.ContentLength = 0;
+
+        ProxyMetrics.AuthRoundCompleted("Digest");
+        args.ReRequest = true;
+        return true;
+    }
+
+    /// <summary>
+    ///     Rejects a negotiation token that exceeds <c>MaxWinAuthTokenBytes</c>. The platform provider
+    ///     decides how many bytes an exchange needs, so the limit has to be enforced on its output rather
+    ///     than on an allocation the proxy controls.
+    /// </summary>
+    internal static void EnforceTokenSize(string token, int maxTokenBytes, InternalDataStore data)
+    {
+        if (maxTokenBytes <= 0) return;
+
+        // A base64 token carries 4 characters per 3 bytes; compare the decoded length so the cap
+        // means the same thing for every caller regardless of encoding overhead.
+        var decodedLength = token.Length / 4 * 3;
+        if (decodedLength <= maxTokenBytes) return;
+
+        WinAuthEndPoint.ResetAuthState(data);
+        throw new InvalidOperationException(
+            $"The authentication token exceeded the {maxTokenBytes}-byte limit (MaxWinAuthTokenBytes).");
     }
 
     /// <summary>

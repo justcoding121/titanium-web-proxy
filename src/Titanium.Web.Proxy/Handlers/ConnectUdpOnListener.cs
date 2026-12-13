@@ -144,37 +144,11 @@ public partial class ProxyServer
     private async Task<bool> ConnectUdpAuthenticatedAsync(MasqueProxyEndPoint endPoint, SessionEventArgs session)
     {
         var header = session.HttpClient.Request.Headers.GetFirstHeader("proxy-authorization")?.Value;
-        const string prefix = "Basic ";
-        if (header is null || !header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
 
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[prefix.Length..].Trim()));
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-
-        var split = decoded.IndexOf(':');
-        if (split <= 0)
-        {
-            return false;
-        }
-
-        var user = decoded[..split];
-        var password = decoded[(split + 1)..];
-        if (endPoint.Options.AuthenticateFunc is { } listenerAuth)
-        {
-            return await listenerAuth(user, password).ConfigureAwait(false);
-        }
-
-        return ProxyBasicAuthenticateFunc is not null
-            && await ProxyBasicAuthenticateFunc(session, user, password).ConfigureAwait(false);
+        // Reuses the server-wide callbacks (Basic, Digest-only listeners excluded, Bearer, scheme) with
+        // the listener's own Basic callback taking precedence.
+        return await AuthenticateProxyAuthorizationHeaderAsync(session, header, endPoint.Options.AuthenticateFunc)
+            .ConfigureAwait(false);
     }
 
     private async Task RunConnectUdpOnListenerAsync(SessionEventArgs session, Http2StreamContext ctx,

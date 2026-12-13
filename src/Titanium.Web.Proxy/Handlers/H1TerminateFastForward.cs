@@ -102,6 +102,11 @@ public partial class ProxyServer
         if (enable100Continue || enableWinAuth || hasCustomUpstreamProxyFunc)
             return false;
 
+        // Reverse lite relays the origin response without the 401/407 state machine, so an upstream hop
+        // that can challenge us would hand its own Proxy-Authenticate to the client.
+        if (UpstreamProxyAuthenticationConfigured)
+            return false;
+
         // Response compression buffers and rewrites the response, which lite never does.
         if (CompressionPolicy is not null || RequestDecompressionPolicy is not null)
             return false;

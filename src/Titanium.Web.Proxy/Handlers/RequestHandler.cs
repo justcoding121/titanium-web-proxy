@@ -1219,10 +1219,13 @@ public partial class ProxyServer
 
         // Transparent reverse tiny GET: send + receive + write without WinAuth / 1xx loop /
         // SetOriginalHeaders / BeforeResponse. Probe and no-interception servers hit this.
+        // An upstream hop that can challenge us (407) must not take this path: the relay below would
+        // hand the hop's own challenge to the client instead of authenticating to it.
         if (args.IsFastPath
             && !request.HasBody
             && !Enable100ContinueBehaviour
-            && !args.EnableWinAuth)
+            && !args.EnableWinAuth
+            && !UpstreamProxyAuthenticationConfigured)
         {
             await args.HttpClient.SendRequest(false, args.IsTransparent,
                 args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, cancellationToken);
