@@ -226,7 +226,7 @@ public class AuthInspectWiringTests
                 Assert.IsTrue(vm.ShowAuthTab);
                 vm.SelectedInspectTabIndex = (int)InspectTab.Auth;
                 StringAssert.Contains(vm.AuthHeadersText, "Username: alice");
-                StringAssert.Contains(vm.AuthHeadersText, BasicTokenInfo.MaskedPassword);
+                StringAssert.Contains(vm.AuthHeadersText, BasicTokenInfo.RedactedDisplayMask);
                 Assert.IsFalse(vm.AuthHeadersText.Contains("s3cret", StringComparison.Ordinal));
                 StringAssert.Contains(vm.AuthDiagnosticText, LanguageService.Get("auth.noDiagnostics"));
                 Assert.IsFalse(vm.ShowAuthDiagnosticBanner);

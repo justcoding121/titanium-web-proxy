@@ -295,7 +295,7 @@ public static class AuthTokenDecoder
         {
             "Scheme: Basic",
             "Username: " + (userName.Length == 0 ? "(empty)" : userName),
-            "Password: " + (hasPassword ? BasicTokenInfo.MaskedPassword : "(empty)"),
+            "Password: " + (hasPassword ? BasicTokenInfo.RedactedDisplayMask : "(empty)"),
         };
 
         return new AuthHeaderInspection

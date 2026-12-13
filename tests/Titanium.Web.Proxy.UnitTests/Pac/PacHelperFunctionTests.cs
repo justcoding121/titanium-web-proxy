@@ -294,6 +294,40 @@ public class PacHelperFunctionTests
     }
 
     [TestMethod]
+    public void NewDate_WithoutAnArgumentUsesTheClock()
+    {
+        AssertTrue("(new Date()).getUTCFullYear() == 2026");
+        AssertTrue("(new Date()).getUTCSeconds() == 45");
+    }
+
+    [TestMethod]
+    public void NewDate_WithExtraArguments_StillUsesOnlyTheFirstValue()
+    {
+        // The language evaluates every argument expression but only the first one selects the instant,
+        // so a second argument that the sandbox would reject if it were used must not change the result.
+        AssertTrue("(new Date(0, \"ignored\")).getUTCFullYear() == 1970");
+        AssertBody("var d = new Date(0, 1, 2); if (d.getUTCFullYear() == 1970) { return \"PROXY matched:1\"; }" +
+                   " return \"DIRECT\";");
+    }
+
+    [TestMethod]
+    public void NewDate_WithOneArgumentThatIsNeitherAStringNorANumber_UsesTheClock()
+    {
+        AssertTrue("(new Date(undefined)).getUTCFullYear() == 2026");
+        AssertTrue("(new Date(true)).getUTCFullYear() == 1970");
+    }
+
+    [TestMethod]
+    public void NewDate_AnyConstructorOtherThanDate_IsRejected()
+    {
+        var evaluator = new PacScriptEvaluator(
+            "function FindProxyForURL(url, host) { return \"\" + new RegExp(\"a\"); }",
+            environment: Environment(), timeProvider: new FixedTimeProvider(Now));
+
+        Assert.ThrowsExactly<PacScriptException>(() => evaluator.EvaluateRaw(new Uri("http://www.example.com/")));
+    }
+
+    [TestMethod]
     public void StringMethods_AreAvailable()
     {
         AssertTrue("\"ABC\".toLowerCase() == \"abc\"");

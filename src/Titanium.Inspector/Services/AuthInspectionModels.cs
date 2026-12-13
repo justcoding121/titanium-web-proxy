@@ -84,7 +84,7 @@ public sealed class BasicTokenInfo
     public bool HasPassword { get; init; }
 
     /// <summary>Placeholder shown in place of the password so it cannot leak from the Inspect pane.</summary>
-    public const string MaskedPassword = "••••••";
+    public static string RedactedDisplayMask { get; } = new('•', 6);
 }
 
 /// <summary>RFC 7616 Digest challenge or response parameters.</summary>

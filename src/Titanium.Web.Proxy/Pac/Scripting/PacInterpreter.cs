@@ -422,34 +422,35 @@ internal sealed class PacInterpreter
 
     private JsValue EvaluateNew(NewNode node)
     {
-        var arguments = new JsValue[node.Arguments.Count];
-        for (var i = 0; i < node.Arguments.Count; i++) arguments[i] = Evaluate(node.Arguments[i]);
-
         if (!node.TypeName.Equals("Date", StringComparison.Ordinal))
             throw new PacScriptException(
                 $"The '{node.TypeName}' constructor is not available in the proxy auto-configuration sandbox.");
 
-        DateTimeOffset instant;
-        if (arguments.Length == 0)
+        // Every supplied argument expression is evaluated, as the language does, but only the first
+        // value selects the instant. With no argument at all the clock supplies it.
+        var instant = now;
+        for (var i = 0; i < node.Arguments.Count; i++)
         {
-            instant = now;
-        }
-        else if (arguments[0].Kind == JsKind.String &&
-                 DateTimeOffset.TryParse(arguments[0].Text, CultureInfo.InvariantCulture,
-                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed))
-        {
-            instant = parsed;
-        }
-        else if (!double.IsNaN(arguments[0].ToNumber()))
-        {
-            instant = DateTimeOffset.FromUnixTimeMilliseconds((long)arguments[0].ToNumber());
-        }
-        else
-        {
-            instant = now;
+            var argument = Evaluate(node.Arguments[i]);
+            if (i == 0) instant = ResolveDateInstant(argument);
         }
 
         return JsValue.NewDate(new JsDate(instant));
+    }
+
+    /// <summary>Turns the first <c>new Date(...)</c> argument into an instant: a parsed string, epoch
+    /// milliseconds, or the clock when the value is not a usable timestamp.</summary>
+    private DateTimeOffset ResolveDateInstant(JsValue argument)
+    {
+        if (argument.Kind == JsKind.String &&
+            DateTimeOffset.TryParse(argument.Text, CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed))
+            return parsed;
+
+        var milliseconds = argument.ToNumber();
+        return double.IsNaN(milliseconds)
+            ? now
+            : DateTimeOffset.FromUnixTimeMilliseconds((long)milliseconds);
     }
 
     private JsValue GetMember(JsValue target, JsValue name)
@@ -601,8 +602,11 @@ internal sealed class PacInterpreter
         if (left.Kind == right.Kind) return left.StrictEquals(right);
         if (left.Kind is JsKind.Null or JsKind.Undefined || right.Kind is JsKind.Null or JsKind.Undefined)
             return left.Kind is JsKind.Null or JsKind.Undefined && right.Kind is JsKind.Null or JsKind.Undefined;
+
+        // Comparing both sides as text is what <c>==</c> does once either side is a string; the value
+        // kinds reach text through their own coercion, so "7" == 7 and null == undefined both hold.
         if (left.Kind == JsKind.String || right.Kind == JsKind.String) return left.ToText() == right.ToText();
-        return left.ToNumber().Equals(right.ToNumber());
+        return JsValue.NumbersEqual(left.ToNumber(), right.ToNumber());
     }
 
     private static int Compare(JsValue left, JsValue right)

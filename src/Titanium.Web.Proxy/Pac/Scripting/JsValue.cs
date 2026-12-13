@@ -160,11 +160,21 @@ internal sealed class JsValue
         {
             JsKind.Undefined or JsKind.Null => true,
             JsKind.Boolean => Boolean == other.Boolean,
-            // NaN is not equal to anything, itself included - the one place a plain .Equals would lie.
-            JsKind.Number => !double.IsNaN(Number) && Number.Equals(other.Number),
+            JsKind.Number => NumbersEqual(Number, other.Number),
             JsKind.String => string.Equals(Text, other.Text, StringComparison.Ordinal),
             _ => ReferenceEquals(this, other),
         };
+    }
+
+    /// <summary>
+    ///     Numeric equality for <c>===</c> and <c>==</c>: a number equals itself exactly, except that
+    ///     <c>NaN</c> equals nothing at all - the one case a plain floating-point equality gets wrong, and
+    ///     the reason this is not written as <c>left == right</c>. <see cref="double.CompareTo(double)" />
+    ///     is the exact comparison and keeps <c>+0</c> equal to <c>-0</c>, as the language requires.
+    /// </summary>
+    internal static bool NumbersEqual(double left, double right)
+    {
+        return !double.IsNaN(left) && !double.IsNaN(right) && left.CompareTo(right) == 0;
     }
 
     public string TypeName() => Kind switch
@@ -198,8 +208,13 @@ internal sealed class JsValue
     {
         if (double.IsNaN(value)) return "NaN";
         if (double.IsInfinity(value)) return value > 0 ? "Infinity" : "-Infinity";
-        if (value == Math.Floor(value) && Math.Abs(value) < 1e21)
+
+        // An integral value below the 1e21 exponent switches to exponential notation, so it prints
+        // without a fractional part. The integrality test is exact on purpose - rounding a fractional
+        // value onto an integer would print a different number than the script computed.
+        if (value.CompareTo(Math.Floor(value)) == 0 && Math.Abs(value) < 1e21)
             return ((long)value).ToString(CultureInfo.InvariantCulture);
+
         return value.ToString("R", CultureInfo.InvariantCulture);
     }
 

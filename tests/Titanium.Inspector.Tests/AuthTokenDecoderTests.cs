@@ -74,7 +74,7 @@ public class AuthTokenDecoderTests
         Assert.IsTrue(basic.Basic.HasPassword);
         Assert.IsFalse(basic.Lines.Any(l => l.Contains("s3cret", StringComparison.Ordinal)),
             "the password must never reach the decoded text");
-        Assert.IsTrue(basic.Lines.Any(l => l.Contains(BasicTokenInfo.MaskedPassword, StringComparison.Ordinal)));
+        Assert.IsTrue(basic.Lines.Any(l => l.Contains(BasicTokenInfo.RedactedDisplayMask, StringComparison.Ordinal)));
     }
 
     [TestMethod]

@@ -20,7 +20,6 @@ internal sealed class ScriptUpstreamProxyResolver : ISystemUpstreamProxyResolver
     private readonly Func<IReadOnlyList<string>>? discoveredScripts;
     private readonly TimeSpan? scriptTimeout;
     private PacScriptEvaluator? evaluator;
-    private Uri? evaluatorUri;
     private bool disposed;
 
     /// <summary>Creates a resolver over a fixed script URI.</summary>
@@ -127,6 +126,10 @@ internal sealed class ScriptUpstreamProxyResolver : ISystemUpstreamProxyResolver
 
     private async ValueTask<PacScriptEvaluator?> EnsureEvaluatorAsync(CancellationToken cancellationToken)
     {
+        // A disposed resolver never reloads: the caller sees DIRECT rather than a resurrected script.
+        if (disposed) return null;
+
+        // A loaded evaluator is cached for the resolver's lifetime, so the script is fetched once.
         if (evaluator is not null) return evaluator;
 
         if (discoveredScripts is not null)
@@ -138,13 +141,11 @@ internal sealed class ScriptUpstreamProxyResolver : ISystemUpstreamProxyResolver
         }
 
         if (scriptUri is null) return null;
-        if (evaluatorUri == scriptUri && evaluator is not null) return evaluator;
 
         try
         {
             evaluator = await PacScriptEvaluator.LoadAsync(scriptUri, scriptTimeout,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
-            evaluatorUri = scriptUri;
             return evaluator;
         }
         catch (PacScriptException)
@@ -162,7 +163,6 @@ internal sealed class ScriptUpstreamProxyResolver : ISystemUpstreamProxyResolver
     {
         if (disposed) return;
         evaluator = null;
-        evaluatorUri = null;
         disposed = true;
     }
 }

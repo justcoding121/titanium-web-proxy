@@ -302,6 +302,55 @@ public class ScriptUpstreamProxyResolverTests
     }
 
     [TestMethod]
+    public async Task Resolve_FileUri_LoadsTheScriptOnlyOnce()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "twp-pac-" + Guid.NewGuid().ToString("N") + ".pac");
+        File.WriteAllText(path, Script);
+        try
+        {
+            using var resolver = new ScriptUpstreamProxyResolver(new Uri(path), () => []);
+            Assert.AreEqual("proxy.corp",
+                (await resolver.ResolveAsync(new Uri("https://example.com/"), CancellationToken.None))[0].HostName);
+
+            // Removing the script after the first resolution proves the cached evaluator is reused:
+            // a second load would fail and degrade to DIRECT.
+            File.Delete(path);
+
+            Assert.AreEqual("proxy.corp",
+                (await resolver.ResolveAsync(new Uri("https://other.example/"), CancellationToken.None))[0].HostName);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [TestMethod]
+    public async Task Resolve_AfterDispose_DoesNotResurrectTheScript()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "twp-pac-" + Guid.NewGuid().ToString("N") + ".pac");
+        File.WriteAllText(path, Script);
+        try
+        {
+            var resolver = new ScriptUpstreamProxyResolver(new Uri(path), () => []);
+            Assert.AreEqual("proxy.corp",
+                (await resolver.ResolveAsync(new Uri("https://example.com/"), CancellationToken.None))[0].HostName);
+
+            resolver.Dispose();
+
+            // Dispose drops the cached evaluator and closes the resolver, so a later resolution answers
+            // DIRECT instead of reloading a script the owner has already released.
+            File.Delete(path);
+            Assert.IsTrue(
+                (await resolver.ResolveAsync(new Uri("https://example.com/"), CancellationToken.None))[0].IsDirect);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [TestMethod]
     public void FilterSelf_RemovesSelfReferencesAndKeepsOneDirect()
     {
         var filtered = ScriptUpstreamProxyResolver.FilterSelf(new List<SystemProxyCandidate>

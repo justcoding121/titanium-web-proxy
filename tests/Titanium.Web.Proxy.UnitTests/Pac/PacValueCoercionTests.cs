@@ -1,6 +1,7 @@
 using System;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Pac;
+using Titanium.Web.Proxy.Pac.Scripting;
 
 namespace Titanium.Web.Proxy.UnitTests.PacScripts;
 
@@ -142,6 +143,48 @@ public class PacValueCoercionTests
         var evaluator = new PacScriptEvaluator(script,
             environment: new FakePacHostEnvironment(), timeProvider: new FixedTimeProvider(Now));
         Assert.AreEqual("PROXY ok:1", evaluator.EvaluateRaw(new Uri("http://example.com/")));
+    }
+
+    [TestMethod]
+    public void NumericEquality_IsExactButNeverTrueForNaN()
+    {
+        var script = """
+            function FindProxyForURL(url, host) {
+              if (0 === -0 && (1 / 0) === (1 / 0) && 0.1 + 0.2 !== 0.3 &&
+                  !((0 / 0) === (0 / 0)) && !((0 / 0) == (0 / 0)) && (0 / 0) != (0 / 0)) {
+                return "PROXY ok:1";
+              }
+              return "DIRECT";
+            }
+            """;
+        var evaluator = new PacScriptEvaluator(script,
+            environment: new FakePacHostEnvironment(), timeProvider: new FixedTimeProvider(Now));
+        Assert.AreEqual("PROXY ok:1", evaluator.EvaluateRaw(new Uri("http://example.com/")));
+    }
+
+    [TestMethod]
+    public void NumericEquality_ComparesEveryDoubleBitPatternLikeTheLanguage()
+    {
+        Assert.IsTrue(JsValue.FromNumber(0).StrictEquals(JsValue.FromNumber(-0.0)));
+        Assert.IsTrue(JsValue.FromNumber(double.PositiveInfinity)
+            .StrictEquals(JsValue.FromNumber(double.PositiveInfinity)));
+        Assert.IsTrue(JsValue.FromNumber(double.Epsilon).StrictEquals(JsValue.FromNumber(double.Epsilon)));
+        Assert.IsFalse(JsValue.FromNumber(double.Epsilon).StrictEquals(JsValue.FromNumber(0)));
+
+        // NaN is the only value that never equals itself.
+        var nan = JsValue.FromNumber(double.NaN);
+        Assert.IsFalse(nan.StrictEquals(JsValue.FromNumber(double.NaN)));
+        Assert.IsFalse(JsValue.NumbersEqual(double.NaN, double.NaN));
+        Assert.IsFalse(JsValue.NumbersEqual(1, double.NaN));
+        Assert.IsFalse(JsValue.NumbersEqual(double.NaN, 1));
+
+        Assert.IsTrue(JsValue.FromNumber(-0.0).StrictEquals(JsValue.FromNumber(0)));
+
+        // Fractions compare by value, so equal fractions are equal and no tolerance is applied.
+        Assert.IsTrue(JsValue.FromNumber(0.1 + 0.2).StrictEquals(JsValue.FromNumber(0.30000000000000004)));
+        Assert.IsFalse(JsValue.FromNumber(0.1 + 0.2).StrictEquals(JsValue.FromNumber(0.3)));
+
+        Assert.IsFalse(JsValue.FromNumber(1).StrictEquals(JsValue.FromString("1")));
     }
 
     [TestMethod]

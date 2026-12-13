@@ -115,9 +115,14 @@ internal static class ProxyAuthConfigApplier
     {
         var material = Encoding.UTF8.GetBytes($"{userName}:{realm}:{password}");
 
+        // RFC 2617 Digest HA1 is MD5 unless the challenge names SHA-256 (RFC 7616), so the algorithm here
+        // is the peer's choice, not a local policy. This value is a Digest response intermediate, not a
+        // stored credential: only the HA1 digest is kept, never the password.
+#pragma warning disable S4790 // RFC 2617 Digest MD5 interop; the SHA-256 path is preferred when selected.
         var hash = string.Equals(algorithm, "SHA-256", StringComparison.OrdinalIgnoreCase)
             ? SHA256.HashData(material)
             : MD5.HashData(material);
+#pragma warning restore S4790
 
         return Convert.ToHexString(hash).ToLowerInvariant();
     }

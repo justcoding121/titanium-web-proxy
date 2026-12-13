@@ -372,7 +372,13 @@ internal static class DigestAuthenticationHelper
         if (NormalizeAlgorithm(algorithm) == Sha256)
             return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
+        // RFC 2617 Digest with algorithm=MD5 is a fixed on-the-wire contract: a peer that answers an MD5
+        // challenge hashes with MD5, so anything else here would reject every such credential. SHA-256
+        // (RFC 7616) is used whenever the challenge names it, and a Digest handshake never stores a
+        // password, so this is protocol interop rather than a credential hash.
+#pragma warning disable S4790 // RFC 2617 Digest MD5 interop; the SHA-256 path above is preferred.
         return Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
+#pragma warning restore S4790
     }
 
     internal static bool FixedTimeEquals(string? left, string? right)
