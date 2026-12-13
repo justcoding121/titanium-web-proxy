@@ -2112,7 +2112,11 @@ public partial class ProxyServer : IDisposable
         UpstreamHopNeedsAuth(UpStreamHttpProxy) || UpstreamHopNeedsAuth(UpStreamHttpsProxy)
         || GetCustomUpStreamProxyFunc is not null;
 
-    private static bool UpstreamHopNeedsAuth(IExternalProxy? proxy)
+    /// <summary>
+    ///     True when this single hop carries credentials or a Negotiate identity, so it can answer 407
+    ///     and expects this proxy to run the challenge-response rather than relay the challenge onward.
+    /// </summary>
+    internal static bool UpstreamHopNeedsAuth(IExternalProxy? proxy)
     {
         if (proxy == null) return false;
 

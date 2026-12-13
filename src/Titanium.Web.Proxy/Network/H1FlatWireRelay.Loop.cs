@@ -110,6 +110,14 @@ internal static partial class H1FlatWireRelay
             // to the session path.
             if (transparent.ForwardHost is { Length: > 0 })
             {
+                // A cleartext forward through a hop that may answer 407 needs the session path's
+                // Digest/Negotiate challenge-response; the relay only ever offers Basic.
+                var https = !transparent.ForwardCleartext;
+                var port = transparent.ForwardPort ?? (https ? 443 : 80);
+                if (!https && CleartextLegBehindAuthenticatingHop(server.UpStreamHttpProxy,
+                        transparent.ForwardHost, port))
+                    return false;
+
                 return ForwardTargetIsStable(server, endPoint, transparent) ||
                        Routing.ReverseProxyFastPath.IsFlatDispatchable(server.ReverseProxy);
             }
@@ -304,6 +312,12 @@ internal static partial class H1FlatWireRelay
         var https = originIsHttps && !transparent.ForwardCleartext;
         var port = transparent.ForwardPort ?? (https ? 443 : 80);
         var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+
+        // A cleartext leg to a hop that may answer 407 needs the session path's Digest/Negotiate
+        // challenge-response; the relay would only ever offer the Basic credentials it injects itself.
+        if (!https && CleartextLegBehindAuthenticatingHop(upstream, host, port))
+            return false;
+
         var destination = new FlatDestination
         {
             Host = host,
@@ -342,8 +356,7 @@ internal static partial class H1FlatWireRelay
 
         lane.Destination = destination;
         lane.PoolKey = PoolKeyFor(server, transparent, destination);
-        ApplyFlatCluster(server, transparent, ref lane);
-        return true;
+        return ApplyFlatCluster(server, transparent, ref lane);
     }
 
     private static bool TryBeginClusterSupplied(
@@ -352,14 +365,46 @@ internal static partial class H1FlatWireRelay
         ref TransparentLane lane)
     {
         lane.ClusterSuppliesHost = true;
-        ApplyFlatCluster(server, transparent, ref lane);
+        if (!ApplyFlatCluster(server, transparent, ref lane))
+            return false;
+
         return lane.SelectEachRequest || lane.Destination.Host is { Length: > 0 };
     }
 
-    private static void ApplyFlatCluster(ProxyServer server, TransparentBaseProxyEndPoint endPoint, ref TransparentLane lane)
+    /// <summary>
+    ///     True when this leg would put a <em>cleartext</em> request on a hop that may answer
+    ///     <c>407 Proxy Authentication Required</c>. The relay only ever offers the Basic credentials it
+    ///     injects itself, so a Digest or Negotiate challenge from that hop would reach the client instead
+    ///     of being answered here and retried; the session path owns that state machine.
+    /// </summary>
+    private static bool CleartextLegBehindAuthenticatingHop(IExternalProxy? upstream, string host, int port)
+    {
+        if (upstream == null)
+            return false;
+
+        var effective = TcpConnectionFactory.GetEffectiveUpstreamProxy(upstream, host, port);
+        return effective != null
+               && TcpConnectionFactory.IsHttpUpstreamHop(effective.ProxyType)
+               && ProxyServer.UpstreamHopNeedsAuth(effective);
+    }
+
+    /// <summary>
+    ///     True when the hop holds credentials for any destination, so any cleartext leg through it may be
+    ///     answered with a <c>407</c> challenge.
+    /// </summary>
+    private static bool MayChallenge(IExternalProxy? upstream) =>
+        upstream != null
+        && TcpConnectionFactory.IsHttpUpstreamHop(upstream.ProxyType)
+        && ProxyServer.UpstreamHopNeedsAuth(upstream);
+
+    /// <summary>
+    ///     Applies the cluster's static destination. Returns <see langword="false" /> when the resulting
+    ///     cleartext leg sits behind a hop that may answer <c>407</c>, which the session path must own.
+    /// </summary>
+    private static bool ApplyFlatCluster(ProxyServer server, TransparentBaseProxyEndPoint endPoint, ref TransparentLane lane)
     {
         if (!Routing.ReverseProxyFastPath.TryGetFlatCluster(server.ReverseProxy, out var route, out var cluster))
-            return;
+            return true;
 
         lane.RouteId = route.Id;
         lane.ClusterId = cluster.Id;
@@ -371,6 +416,36 @@ internal static partial class H1FlatWireRelay
         if (lane.SelectEachRequest || route.Transforms is { Count: > 0 } ||
             Routing.FlatWirePlan.ForwardedIsActive(server.ForwardedHeaders))
             lane.Dynamic = true;
+
+        return !LaneNeedsSessionPath(server, endPoint, cluster, lane);
+    }
+
+    /// <summary>
+    ///     A cleartext leg to a hop that may answer <c>407</c> has to run the session path's Digest/Negotiate
+    ///     challenge-response instead of being relayed (the relay only ever offers Basic). A single static
+    ///     destination can be checked exactly; a per-request pick cannot, so any cleartext destination in
+    ///     that cluster keeps the whole lane off the relay.
+    /// </summary>
+    private static bool LaneNeedsSessionPath(ProxyServer server, TransparentBaseProxyEndPoint endPoint,
+        Abstractions.Clusters.ClusterConfig cluster, in TransparentLane lane)
+    {
+        if (!MayChallenge(server.UpStreamHttpProxy))
+            return false;
+
+        if (!lane.SelectEachRequest)
+            return !lane.Destination.OriginHttps;
+
+        if (endPoint.ForwardCleartext)
+            return true;
+
+        var destinations = cluster.Destinations;
+        for (var i = 0; i < destinations.Count; i++)
+        {
+            if (!destinations[i].UseHttps)
+                return true;
+        }
+
+        return false;
     }
 
     private static void ApplyStaticDestination(
@@ -443,6 +518,14 @@ internal static partial class H1FlatWireRelay
         var port = picked.Port == 0 ? (https ? 443 : 80) : picked.Port;
         var rewrite = BaseRewrite(server, head, mode);
         var upstream = https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy;
+
+        // A cleartext leg to a hop that may challenge us needs the session path's 407 state machine.
+        if (!https && CleartextLegBehindAuthenticatingHop(upstream, picked.Address, port))
+        {
+            destination = new FlatDestination { Handoff = true };
+            return true;
+        }
+
         if (mode == H1FlatModeKind.Explicit)
         {
             rewrite.StripProxyHeaders = true;
@@ -2927,6 +3010,11 @@ internal static partial class H1FlatWireRelay
         var rewrite = BaseRewrite(server, head, H1FlatModeKind.Explicit);
         rewrite.StripProxyHeaders = true;
         var upstream = server.UpStreamHttpProxy;
+
+        // Explicit plain HTTP is always a cleartext leg, and this destination is only known now.
+        if (CleartextLegBehindAuthenticatingHop(upstream, host, port))
+            return new FlatDestination { Handoff = true };
+
         ApplyUpstreamForm(upstream, host, port, false, message, head, ref rewrite);
         if (rewrite.AbsolutePrefix == null)
             rewrite.ToOriginForm = true;
