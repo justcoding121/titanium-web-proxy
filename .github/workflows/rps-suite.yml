@@ -1,6 +1,7 @@
-# One job per wiki row for a single ramp mode.
-# Every mode runs on Windows, Linux, and macOS except compare-editions, which is Linux only.
-# Skipped Windows and macOS jobs on editions must not fail the suite.
+# One job per wiki row for a single ramp mode, or per shard batch for the exotic tier.
+# Every mode runs on Windows, Linux, and macOS. compare-editions runs its Plus / Intercept /
+# scripting matrix on Linux only; its Windows and macOS legs are limited to the cross-OS CLI
+# rows (edition-cli-h1, edition-cli-tls, edition-route), which is what --for-os emits.
 # compare-product on Windows and macOS drops twp-mitm-* arms. Linux keeps them in the same
 # job as that row's reverse peers so Lite÷Reverse stays same-VM.
 # compare-spot on beta/stable pull requests is not this workflow.
@@ -9,6 +10,13 @@
 # compare-saturation stays one job per OS (key "all"): saturation Block A compares proxy
 # arms against origin-direct from the same job. compare-editions is one group per wiki row;
 # each group contains the feature arm and the baseline it is divided by.
+#
+# Tiers (see ComparisonGroup.MatchesTier in tools/RpsLoadProbe):
+#   core   headline wiki rows — the cheap run that refreshes the published tables.
+#   exotic the exact complement of core, so core ∪ exotic == all with no overlap.
+#   all    every row (the default before tiers existed).
+# Exotic keys are batched into 1/N..N/N shards (N = min(6, key count)) so one OS leg covers
+# several long-tail rows; each batch is a separate VM with its own status/CSV artifact.
 #
 # Free-plan account limits: 20 concurrent jobs, 5 of them macOS. This workflow caps each OS
 # matrix itself; runs of different modes still queue together against the account limit.
@@ -35,10 +43,30 @@ on:
           - compare-ws-h2
           - compare-saturation
           - compare-editions
-      repeats:
-        description: 'Repeats per arm (median peaks)'
+      tier:
+        description: 'Group tier: core = headline rows, exotic = long tail, all = every row'
         required: true
-        default: '3'
+        default: core
+        type: choice
+        options:
+          - core
+          - exotic
+          - all
+      repeats:
+        description: 'Repeats per arm (median peaks). Empty = 3 for core/all, 1 for exotic'
+        required: false
+        default: ''
+        type: string
+      concurrency:
+        description: 'Concurrency steps. Empty = 8,16,32,64 (saturation), 64 (exotic), 16,64 (core/all)'
+        required: false
+        default: ''
+        type: string
+      client_tls:
+        description: 'Load-generator TLS stack: empty = dotnet-httpclient, or managed'
+        required: false
+        default: ''
+        type: string
       max_parallel_mac:
         description: 'Concurrent macOS legs (Free plan allows 5)'
         required: true
@@ -48,7 +76,7 @@ on:
         required: true
         default: '15'
       only_keys:
-        description: 'Comma-separated group keys (empty = every group for the mode)'
+        description: 'Comma-separated group keys (empty = every group for the mode and tier)'
         required: false
         default: ''
         type: string
@@ -68,8 +96,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       keys: ${{ steps.groups.outputs.keys }}
+      windows_keys: ${{ steps.groups.outputs.windows_keys }}
       macos_keys: ${{ steps.groups.outputs.macos_keys }}
+      has_windows_keys: ${{ steps.groups.outputs.has_windows_keys }}
       has_macos_keys: ${{ steps.groups.outputs.has_macos_keys }}
+      concurrency: ${{ steps.groups.outputs.concurrency }}
+      repeats: ${{ steps.groups.outputs.repeats }}
     steps:
       - uses: actions/checkout@v7
 
@@ -84,18 +116,31 @@ jobs:
         shell: pwsh
         env:
           SUITE_MODE: ${{ inputs.mode }}
+          SUITE_TIER: ${{ inputs.tier }}
           ONLY_KEYS: ${{ inputs.only_keys }}
           ALLOW_MACOS_TLS13: ${{ inputs.allow_macos_tls13 }}
+          CLIENT_TLS: ${{ inputs.client_tls }}
+          INPUT_REPEATS: ${{ inputs.repeats }}
+          INPUT_CONCURRENCY: ${{ inputs.concurrency }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $mode = $env:SUITE_MODE
+          $tier = if ($env:SUITE_TIER) { $env:SUITE_TIER.Trim().ToLowerInvariant() } else { 'core' }
+          if ($tier -notin @('core', 'exotic', 'all')) { throw "tier must be core, exotic, or all (got '$tier')" }
+          Write-Host "tier=$tier mode=$mode"
+
           # macOS .NET 11 cannot run TCP TLS 1.3 rows (upstream dotnet/runtime#138774), so the
           # macOS matrix keeps cleartext TCP and cleartext HTTP/3 (h3-h1c, h3-h2c, h3-h3).
           # HTTP/3 with TCP-TLS origins (h3-h1tls, h3-h2tls) is skipped. The probe
           # owns that classification (ComparisonGroup.KeyUsesTcpTls); do not re-derive it here.
-          function Get-Groups([string] $Mode, [switch] $ForMac) {
-            $extra = if ($ForMac) { @('--for-os', 'macos') } else { @() }
+          # --for-os windows|macos on compare-editions additionally keeps only the cross-OS
+          # CLI rows, so both legs come from the same single source of truth.
+          function Get-Groups([string] $ForOs) {
+            $extra = @('--tier', $tier)
+            if ($ForOs) { $extra += @('--for-os', $ForOs) }
+            if ($env:CLIENT_TLS -eq 'managed') { $extra += @('--client-tls', 'managed') }
             $lines = & dotnet run --project tools/RpsLoadProbe/RpsLoadProbe.csproj --no-build -c Release -- `
-              --ramp --mode $Mode --print-groups @extra 2>$null
+              --ramp --mode $mode --print-groups @extra 2>$null
             return @($lines | Where-Object { $_ -match '^\S+\t\d+$' } | ForEach-Object {
                 $p = $_ -split "`t"
                 [pscustomobject]@{ Key = $p[0]; Arms = [int]$p[1] }
@@ -103,60 +148,120 @@ jobs:
           }
           # Saturation compares proxy arms against origin-direct from the same job.
           $unsharded = @('compare-saturation')
-          $macosKeys = @()
-          if ($unsharded -contains $env:SUITE_MODE) {
-            $keys = @('all')
+          if ($unsharded -contains $mode) {
+            $groupKeys = @('all')
+            $linuxKeys = @('all')
+            $windowsKeys = @('all')
             $macosKeys = @('all')
           }
           else {
             dotnet build -c Release tools/RpsLoadProbe/RpsLoadProbe.csproj --nologo -v q | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'Probe build failed' }
-            $groups = @(Get-Groups $env:SUITE_MODE)
-            if ($groups.Count -eq 0) { throw "No comparison groups for $($env:SUITE_MODE)" }
+            # First-seen order, exactly the order ComparisonGroup.ApplyShard walks, so the shard
+            # index computed here is the shard the probe's i/n partition will run.
+            $groups = @(Get-Groups '')
+            if ($groups.Count -eq 0) { throw "No comparison groups for $mode tier $tier" }
             if ($groups.Count -gt 256) { throw "$($groups.Count) groups exceeds the 256-job matrix limit" }
-            # Longest rows first so the slowest work starts in the first wave.
-            $keys = @($groups | Sort-Object Arms -Descending | Select-Object -ExpandProperty Key)
+            $groupKeys = @($groups | Select-Object -ExpandProperty Key)
 
-            # compare-editions is Linux only, so it never needs a macOS matrix.
-            if ($env:SUITE_MODE -ne 'compare-editions') {
-              if ($env:ALLOW_MACOS_TLS13 -eq 'true') {
-                # Maintainer re-test after the upstream fix: macOS runs every row.
-                $macosKeys = $keys
+            if ($mode -eq 'compare-editions') {
+              # Windows and macOS run only the shipped-CLI rows they can start.
+              $windowsKeys = @(Get-Groups 'windows' | Select-Object -ExpandProperty Key)
+              Write-Host ("{0}: {1} Windows cross-OS group(s): {2}" -f $mode, $windowsKeys.Count, ($windowsKeys -join ', '))
+            }
+            else {
+              $windowsKeys = $groupKeys
+            }
+
+            if ($env:ALLOW_MACOS_TLS13 -eq 'true' -or $env:CLIENT_TLS -eq 'managed') {
+              # Maintainer re-test after the upstream fix, or the managed client TLS stack,
+              # which does not use the blocked Network.framework backend.
+              $macosKeys = if ($mode -eq 'compare-editions') { @(Get-Groups 'macos' | Select-Object -ExpandProperty Key) }
+                else { $groupKeys }
+            }
+            else {
+              $macosKeys = @(Get-Groups 'macos' | Select-Object -ExpandProperty Key)
+              $skipped = $groupKeys.Count - $macosKeys.Count
+              Write-Host ("macOS: {0} of {1} group(s) run; {2} skipped on TCP TLS 1.3 (dotnet/runtime#138774)." -f $macosKeys.Count, $groupKeys.Count, $skipped)
+            }
+            # Longest rows first so the slowest work starts in the first matrix wave.
+            $armsByKey = @{}
+            foreach ($g in $groups) { $armsByKey[$g.Key] = $g.Arms }
+            $sortDescending = { param($list) @($list | Sort-Object { $armsByKey[$_] } -Descending) }
+
+            if (-not [string]::IsNullOrWhiteSpace($env:ONLY_KEYS)) {
+              $want = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+              foreach ($part in $env:ONLY_KEYS.Split(',')) {
+                $trimmed = $part.Trim()
+                if ($trimmed) { [void]$want.Add($trimmed) }
               }
-              else {
-                $macGroups = @(Get-Groups $env:SUITE_MODE -ForMac)
-                $macosKeys = @($macGroups | Sort-Object Arms -Descending | Select-Object -ExpandProperty Key)
-                $skipped = $keys.Count - $macosKeys.Count
-                Write-Host ("macOS: {0} of {1} group(s) run; {2} skipped on TCP TLS 1.3 (dotnet/runtime#138774)." -f $macosKeys.Count, $keys.Count, $skipped)
-              }
+              $groupKeys = @($groupKeys | Where-Object { $want.Contains($_) })
+              $windowsKeys = @($windowsKeys | Where-Object { $want.Contains($_) })
+              $macosKeys = @($macosKeys | Where-Object { $want.Contains($_) })
+              if ($groupKeys.Count -eq 0) { throw "only_keys matched no groups: $($env:ONLY_KEYS)" }
+            }
+
+            # Exotic rows are the long tail: batch them into a few shards so one VM per OS covers
+            # several rows. The probe's i/n partition keeps each wiki row atomic (a row and the
+            # baseline it is divided by never split). Shard membership is modulo first-seen group
+            # order over the *unfiltered* tier list, because that is the order ApplyShard walks;
+            # a macOS leg is then dispatched only for a shard that actually contains a row macOS
+            # can run (the probe drops TCP-TLS arms after sharding).
+            $batching = ($tier -eq 'exotic') -and [string]::IsNullOrWhiteSpace($env:ONLY_KEYS) -and $groupKeys.Count -gt 1
+            if ($batching) {
+              $n = [Math]::Min(6, $groupKeys.Count)
+              $shardOf = @{}
+              for ($i = 0; $i -lt $groupKeys.Count; $i++) { $shardOf[$groupKeys[$i]] = (($i % $n) + 1) }
+              $macShards = @($macosKeys | ForEach-Object { if ($shardOf.ContainsKey($_)) { $shardOf[$_] } } | Sort-Object -Unique)
+              $linuxKeys = @(1..$n | ForEach-Object { "$_/$n" })
+              $windowsKeys = if ($windowsKeys.Count -gt 0) { @(1..$n | ForEach-Object { "$_/$n" }) } else { @() }
+              $macosKeys = @($macShards | ForEach-Object { "$_/$n" })
+              Write-Host ("exotic: batched {0} group(s) into up to {1} shard(s) per OS ({2} macOS shard(s))" -f $groupKeys.Count, $n, $macShards.Count)
+            }
+            else {
+              $linuxKeys = & $sortDescending $groupKeys
+              $windowsKeys = & $sortDescending $windowsKeys
+              $macosKeys = & $sortDescending $macosKeys
             }
           }
-          if (-not [string]::IsNullOrWhiteSpace($env:ONLY_KEYS)) {
-            $want = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            foreach ($part in $env:ONLY_KEYS.Split(',')) {
-              $trimmed = $part.Trim()
-              if ($trimmed) { [void]$want.Add($trimmed) }
-            }
-            $keys = @($keys | Where-Object { $want.Contains($_) })
-            if ($keys.Count -eq 0) { throw "only_keys matched no groups: $($env:ONLY_KEYS)" }
-            $macosKeys = @($macosKeys | Where-Object { $want.Contains($_) })
+
+          if ($linuxKeys.Count -gt 256 -or $windowsKeys.Count -gt 256 -or $macosKeys.Count -gt 256) {
+            throw "A matrix exceeds the 256-job limit"
           }
-          Write-Host ("{0}: {1} group(s): {2}" -f $env:SUITE_MODE, $keys.Count, ($keys -join ', '))
-          Write-Host ("{0}: {1} macOS group(s): {2}" -f $env:SUITE_MODE, $macosKeys.Count, ($macosKeys -join ', '))
+
+          Write-Host ("{0} [{1}]: {2} Linux leg(s): {3}" -f $mode, $tier, $linuxKeys.Count, ($linuxKeys -join ', '))
+          Write-Host ("{0} [{1}]: {2} Windows leg(s): {3}" -f $mode, $tier, $windowsKeys.Count, ($windowsKeys -join ', '))
+          Write-Host ("{0} [{1}]: {2} macOS leg(s): {3}" -f $mode, $tier, $macosKeys.Count, ($macosKeys -join ', '))
+
           # Piping a one-element array into ConvertTo-Json unwraps it to a JSON string.
           # fromJSON then is not an array, and the OS matrices are skipped (saturation,
           # editions, and any mode with a single comparison group).
-          $keysJson = '[' + (($keys | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) }) -join ',') + ']'
-          $roundTrip = @($keysJson | ConvertFrom-Json)
-          if ($roundTrip.Count -ne $keys.Count) { throw "keys output must be a JSON array of $($keys.Count): $keysJson" }
-          "keys=$keysJson" >> $env:GITHUB_OUTPUT
-          # An empty macOS matrix is a syntax error for fromJSON, so the job is gated on has_macos_keys.
-          $macKeysJson = '[' + (($macosKeys | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) }) -join ',') + ']'
-          $macRoundTrip = @($macKeysJson | ConvertFrom-Json | Where-Object { $_ })
-          if ($macRoundTrip.Count -ne $macosKeys.Count) { throw "macos_keys output must be a JSON array of $($macosKeys.Count): $macKeysJson" }
-          "macos_keys=$macKeysJson" >> $env:GITHUB_OUTPUT
-          $hasMacosKeys = ($macosKeys.Count -gt 0 -and $env:SUITE_MODE -ne 'compare-editions')
-          "has_macos_keys=$($hasMacosKeys.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          function Write-Array([string] $Name, [string[]] $Values) {
+            $json = '[' + (($Values | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) }) -join ',') + ']'
+            $roundTrip = @($json | ConvertFrom-Json | Where-Object { $_ })
+            if ($roundTrip.Count -ne $Values.Count) { throw "$Name output must be a JSON array of $($Values.Count): $json" }
+            "$Name=$json" >> $env:GITHUB_OUTPUT
+            return $json
+          }
+          [void](Write-Array 'keys' $linuxKeys)
+          [void](Write-Array 'windows_keys' $windowsKeys)
+          [void](Write-Array 'macos_keys' $macosKeys)
+          "has_windows_keys=$(($windowsKeys.Count -gt 0).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "has_macos_keys=$(($macosKeys.Count -gt 0).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+          # Concurrency and repeats: an explicit dispatch value wins; otherwise the tier picks
+          # them. Exotic rows are long-tail evidence, not headline numbers, so one repeat at a
+          # single concurrency step keeps a batch inside a short VM.
+          $concurrency = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_CONCURRENCY)) { $env:INPUT_CONCURRENCY.Trim() }
+            elseif ($mode -eq 'compare-saturation') { '8,16,32,64' }
+            elseif ($tier -eq 'exotic') { '64' }
+            else { '16,64' }
+          $repeats = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_REPEATS)) { $env:INPUT_REPEATS.Trim() }
+            elseif ($tier -eq 'exotic') { '1' }
+            else { '3' }
+          "concurrency=$concurrency" >> $env:GITHUB_OUTPUT
+          "repeats=$repeats" >> $env:GITHUB_OUTPUT
+          Write-Host "concurrency=$concurrency repeats=$repeats"
 
   linux:
     name: ${{ inputs.mode }} / ${{ matrix.key }} / linux
@@ -169,25 +274,33 @@ jobs:
     uses: ./.github/workflows/rps-saturation.yml
     with:
       mode: ${{ inputs.mode }}
+      tier: ${{ inputs.tier }}
       runner_os: ubuntu-26.04
       arm_shard: ${{ matrix.key }}
-      repeats: ${{ inputs.repeats }}
+      repeats: ${{ needs.prep.outputs.repeats }}
+      concurrency: ${{ needs.prep.outputs.concurrency }}
+      client_tls: ${{ inputs.client_tls }}
+      allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
   windows:
     name: ${{ inputs.mode }} / ${{ matrix.key }} / windows
     needs: prep
-    if: ${{ inputs.mode != 'compare-editions' }}
+    if: ${{ needs.prep.outputs.has_windows_keys == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel_other) }}
       matrix:
-        key: ${{ fromJSON(needs.prep.outputs.keys) }}
+        key: ${{ fromJSON(needs.prep.outputs.windows_keys) }}
     uses: ./.github/workflows/rps-saturation.yml
     with:
       mode: ${{ inputs.mode }}
+      tier: ${{ inputs.tier }}
       runner_os: windows-latest
       arm_shard: ${{ matrix.key }}
-      repeats: ${{ inputs.repeats }}
+      repeats: ${{ needs.prep.outputs.repeats }}
+      concurrency: ${{ needs.prep.outputs.concurrency }}
+      client_tls: ${{ inputs.client_tls }}
+      allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
 
   macos:
@@ -195,7 +308,7 @@ jobs:
     needs: prep
     # macOS .NET 11 runs only the rows that do not need TCP TLS 1.3 (blocked upstream by
     # dotnet/runtime#138774). An empty matrix is a fromJSON error, so gate the job on has_macos_keys.
-    if: ${{ inputs.mode != 'compare-editions' && needs.prep.outputs.has_macos_keys == 'true' }}
+    if: ${{ needs.prep.outputs.has_macos_keys == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel_mac) }}
@@ -204,9 +317,12 @@ jobs:
     uses: ./.github/workflows/rps-saturation.yml
     with:
       mode: ${{ inputs.mode }}
+      tier: ${{ inputs.tier }}
       runner_os: macos-15
       arm_shard: ${{ matrix.key }}
-      repeats: ${{ inputs.repeats }}
+      repeats: ${{ needs.prep.outputs.repeats }}
+      concurrency: ${{ needs.prep.outputs.concurrency }}
+      client_tls: ${{ inputs.client_tls }}
       arm_excludes: ${{ inputs.mode == 'compare-product' && 'twp-mitm-' || '' }}
       allow_macos_tls13: ${{ inputs.allow_macos_tls13 }}
 
@@ -221,8 +337,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SUITE_MODE: ${{ inputs.mode }}
+          SUITE_TIER: ${{ inputs.tier }}
           KEYS_JSON: ${{ needs.prep.outputs.keys }}
+          WINDOWS_KEYS_JSON: ${{ needs.prep.outputs.windows_keys }}
           MACOS_KEYS_JSON: ${{ needs.prep.outputs.macos_keys }}
+          HAS_WINDOWS_KEYS: ${{ needs.prep.outputs.has_windows_keys }}
           HAS_MACOS_KEYS: ${{ needs.prep.outputs.has_macos_keys }}
           LINUX_RESULT: ${{ needs.linux.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
@@ -230,40 +349,37 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $keys = @($env:KEYS_JSON | ConvertFrom-Json)
+          $windowsKeys = @($env:WINDOWS_KEYS_JSON | ConvertFrom-Json | Where-Object { $_ })
           $macosKeys = @($env:MACOS_KEYS_JSON | ConvertFrom-Json | Where-Object { $_ })
+          if ($env:HAS_WINDOWS_KEYS -ne 'true') { $windowsKeys = @() }
+          if ($env:HAS_MACOS_KEYS -ne 'true') { $macosKeys = @() }
           $arts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.name | startswith("rps-status-")) | .name'
           if ($LASTEXITCODE -ne 0) { throw "Could not list status artifacts (gh exit $LASTEXITCODE)" }
           $statusNames = @($arts | Where-Object { $_ })
-          $linuxOnly = $env:SUITE_MODE -eq 'compare-editions'
-          # macOS .NET 11 skips the rows that need TCP TLS 1.3 (upstream dotnet/runtime#138774),
-          # so only $macosKeys get a macos-15 status artifact.
-          if ($linuxOnly -or $env:HAS_MACOS_KEYS -ne 'true') { $macosKeys = @() }
+
+          # Same label rule as rps-saturation.yml: a group key stays as-is; an i/n shard batch
+          # becomes i-of-n in the artifact name.
+          function Get-LegLabel([string] $Shard) {
+            if ($Shard -match '^(\d+)/(\d+)$') { return "$($Matches[1])-of-$($Matches[2])" }
+            return ($Shard -replace '/', '-')
+          }
           $missing = @()
           foreach ($key in $keys) {
-            $label = ($key -replace '/', '-')
-            $name = "rps-status-ubuntu-26.04-shard-$label"
+            $name = "rps-status-ubuntu-26.04-shard-$(Get-LegLabel $key)"
             if ($statusNames -notcontains $name) { $missing += $name }
           }
-          if (-not $linuxOnly) {
-            foreach ($key in $keys) {
-              $label = ($key -replace '/', '-')
-              $name = "rps-status-windows-latest-shard-$label"
-              if ($statusNames -notcontains $name) { $missing += $name }
-            }
-            foreach ($key in $macosKeys) {
-              $label = ($key -replace '/', '-')
-              $name = "rps-status-macos-15-shard-$label"
-              if ($statusNames -notcontains $name) { $missing += $name }
-            }
+          foreach ($key in $windowsKeys) {
+            $name = "rps-status-windows-latest-shard-$(Get-LegLabel $key)"
+            if ($statusNames -notcontains $name) { $missing += $name }
           }
-          $macSkipped = if ($linuxOnly) { 0 } else { $keys.Count - $macosKeys.Count }
-          $expected = if ($linuxOnly) {
-            "$($keys.Count) x Linux only"
-          } else {
-            "$($keys.Count) x Linux + $($keys.Count) x Windows + $($macosKeys.Count) x macOS"
+          foreach ($key in $macosKeys) {
+            $name = "rps-status-macos-15-shard-$(Get-LegLabel $key)"
+            if ($statusNames -notcontains $name) { $missing += $name }
           }
+
+          $expected = "$($keys.Count) x Linux + $($windowsKeys.Count) x Windows + $($macosKeys.Count) x macOS"
           $summary = @(
-            "### RPS suite: $env:SUITE_MODE",
+            "### RPS suite: $env:SUITE_MODE ($env:SUITE_TIER)",
             "",
             "| OS | Result |",
             "|---|---|",
@@ -271,10 +387,11 @@ jobs:
             "| windows | $env:WINDOWS_RESULT |",
             "| macos | $env:MACOS_RESULT |",
             "",
-            "Expected rows: $expected.",
+            "Expected legs: $expected.",
             "Status artifacts found: $($statusNames.Count)."
           )
-          if ($macSkipped -gt 0) {
+          $macSkipped = $keys.Count - $macosKeys.Count
+          if ($macSkipped -gt 0 -and $env:SUITE_MODE -ne 'compare-saturation') {
             $summary += ""
             $summary += ("macOS skipped $macSkipped row(s): macOS .NET 11 TCP TLS 1.3 is blocked upstream " +
               "by [dotnet/runtime#138774](https://github.com/dotnet/runtime/issues/138774). " +
@@ -287,20 +404,24 @@ jobs:
             $summary += ($missing | ForEach-Object { "- $_" })
           }
           $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-          $checked = @($env:LINUX_RESULT)
+
+          $checked = @("linux=$env:LINUX_RESULT")
           $osFailed = @()
-          if (-not $linuxOnly) {
-            $checked += @($env:WINDOWS_RESULT)
-            # 'skipped' is the expected macOS result when every row needs TCP TLS 1.3
-            # (dotnet/runtime#138774) and no macOS leg was dispatched.
-            if ($macosKeys.Count -eq 0) {
-              if ($env:MACOS_RESULT -notin @('skipped', 'success')) { $osFailed += "macos=$env:MACOS_RESULT" }
-            }
-            else {
-              $checked += @($env:MACOS_RESULT)
-            }
+          # A gated-off matrix (0 keys) reports 'skipped': that is success, not a failure. A matrix
+          # that was expected to run must be 'success'.
+          if ($windowsKeys.Count -eq 0) {
+            if ($env:WINDOWS_RESULT -notin @('skipped', 'success')) { $osFailed += "windows=$env:WINDOWS_RESULT" }
           }
-          $osFailed += @($checked | Where-Object { $_ -ne 'success' })
+          else {
+            $checked += "windows=$env:WINDOWS_RESULT"
+          }
+          if ($macosKeys.Count -eq 0) {
+            if ($env:MACOS_RESULT -notin @('skipped', 'success')) { $osFailed += "macos=$env:MACOS_RESULT" }
+          }
+          else {
+            $checked += "macos=$env:MACOS_RESULT"
+          }
+          $osFailed += @($checked | Where-Object { $_ -notlike '*=success' })
           if ($missing -or $osFailed) {
             throw "Suite incomplete: $($missing.Count) status artifact(s) missing, OS results: linux=$env:LINUX_RESULT windows=$env:WINDOWS_RESULT macos=$env:MACOS_RESULT"
           }

@@ -407,6 +407,22 @@ internal sealed class RampOptions
     /// <c>Network.framework</c>, so the macOS platform TCP TLS 1.3 skip does not apply.
     /// </summary>
     public bool UseManagedStack { get; init; }
+
+    /// <summary>
+    /// Comparison-group tier: <c>core</c> (headline wiki rows), <c>exotic</c> (the exact
+    /// complement), or <c>all</c> (default). Applied in <c>ListArms</c> before the shard /
+    /// group-key selection and in <c>ListArmGroups</c>, so <c>i/n</c> batching and
+    /// <c>--print-groups</c> always describe the same rows.
+    /// </summary>
+    public string Tier { get; init; } = ComparisonGroup.TierAll;
+
+    /// <summary>
+    /// Target OS for a cross-OS matrix build: <c>windows</c>, <c>macos</c>, or null for the
+    /// local host. For <c>compare-editions</c> it restricts the emitted rows to
+    /// <see cref="ComparisonGroup.CrossOsEditionKeys"/> so the Windows and macOS legs run the
+    /// shipped CLI rows they can actually start.
+    /// </summary>
+    public string? ForOs { get; init; }
 }
 
 internal static class RampOrchestrator
@@ -430,9 +446,14 @@ internal static class RampOrchestrator
     public static IReadOnlyList<(string Key, int ArmCount)> ListArmGroups(RampOptions options,
         bool excludeMacOsTcpTls = false)
     {
+        var tier = ComparisonGroup.NormalizeTier(options.Tier);
+        var forOs = NormalizeForOs(options.ForOs);
+
         if (options.Mode == ProbeMode.CompareEditions)
         {
             return ComparisonGroup.ListEditionGroups()
+                .Where(g => CrossOsEditionFilter(g.Key, forOs))
+                .Where(g => ComparisonGroup.MatchesTier("compare-editions", g.Key, tier))
                 .Where(g => !excludeMacOsTcpTls || !ComparisonGroup.KeyUsesTcpTls(g.Key))
                 .ToList();
         }
@@ -445,17 +466,90 @@ internal static class RampOrchestrator
     }
 
     /// <summary>
+    /// Apply the <c>--tier</c> and <c>--for-os</c> selections to an arm list. Both are properties
+    /// of the requested matrix, not of the host, so this must run before any <c>i/n</c> shard:
+    /// otherwise a shard would batch a different arm set than <c>--print-groups</c> reports.
+    /// <c>--print-arms</c> passes <paramref name="log"/> false because its stdout is the arm list.
+    /// </summary>
+    private static List<ArmSpec> ApplyTierAndForOs(List<ArmSpec> arms, RampOptions options, bool log)
+    {
+        var tier = ComparisonGroup.NormalizeTier(options.Tier);
+        if (!ComparisonGroup.IsAllTier(tier))
+        {
+            var modeName = ServeProxyHost.ModeName(options.Mode);
+            var beforeTier = arms.Count;
+            arms = arms.Where(a => ComparisonGroup.ArmMatchesTier(a.Mode, modeName, a.Name, tier)).ToList();
+            if (log)
+                ProbeLog.Info($"tier {tier}: {arms.Count}/{beforeTier} arms.");
+        }
+
+        var forOs = NormalizeForOs(options.ForOs);
+        if (forOs != null && options.Mode == ProbeMode.CompareEditions)
+        {
+            var beforeOs = arms.Count;
+            arms = arms.Where(a => EditionArmRunsOn(a.Name, forOs)).ToList();
+            if (log)
+                ProbeLog.Info($"for-os {forOs}: {arms.Count}/{beforeOs} edition arms.");
+        }
+
+        return arms;
+    }
+
+    /// <summary>
+    /// Keep only arms that belong to the cross-OS CLI edition rows. Windows and macOS run three
+    /// shipped-CLI rows (<c>edition-cli-h1</c>, <c>edition-cli-tls</c>, <c>edition-route</c>); every
+    /// other edition row needs a Linux-only native or a Plus/Intercept feature arm.
+    /// </summary>
+    private static bool EditionArmRunsOn(string armName, string forOs)
+    {
+        if (forOs is not ("windows" or "macos"))
+            return true;
+        foreach (var key in ComparisonGroup.CrossOsEditionKeys)
+        {
+            if (ComparisonGroup.EditionGroupContainsArm(key, armName))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Restrict a cross-OS editions build to the rows Windows and macOS can actually start.
+    /// Linux (<c>forOs</c> null) keeps every edition row.
+    /// </summary>
+    private static bool CrossOsEditionFilter(string groupKey, string? forOs) =>
+        forOs == null || ComparisonGroup.CrossOsEditionKeys.Contains(groupKey);
+
+    /// <summary>Accept <c>windows</c>, <c>macos</c> (alias <c>mac</c>), and <c>linux</c>; anything else is local host.</summary>
+    private static string? NormalizeForOs(string? forOs)
+    {
+        if (string.IsNullOrWhiteSpace(forOs))
+            return null;
+        var value = forOs.Trim();
+        if (value.Equals("windows", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("win", StringComparison.OrdinalIgnoreCase))
+            return "windows";
+        if (value.Equals("macos", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("mac", StringComparison.OrdinalIgnoreCase))
+            return "macos";
+        return null;
+    }
+
+    /// <summary>
     /// macOS .NET 11 TCP TLS 1.3 runs on <c>Network.framework</c> (<c>UseNetworkFramework</c>), which
     /// cannot sustain concurrent handshakes (about one or two per process) and can crash the origin in
     /// <c>SafeDeleteNwContext</c> on a TCP RST. Both are upstream: dotnet/runtime#138774. Setting
     /// <c>TWP_RPS_ALLOW_MACOS_TLS13=1</c> re-enables those arms to re-test a fixed .NET preview.
     /// Cleartext TCP and cleartext HTTP/3 (<c>h3-h1c</c>, <c>h3-h2c</c>, <c>h3-h3</c>) arms keep running.
     /// HTTP/3 with a TCP-TLS origin (<c>h3-h1tls</c>, <c>h3-h2tls</c>) is still skipped.
-    /// Managed TLS 1.3 does not use that backend, so <see cref="RampOptions.UseManagedStack"/> keeps
-    /// the TCP TLS 1.3 arms.
+    /// Managed stacks do not use that backend: <see cref="RampOptions.UseManagedStack"/> covers the
+    /// proxy, and <c>--client-tls managed</c> covers the load generator, so either one keeps the
+    /// TCP TLS 1.3 arms. The same predicate gates <c>--print-groups --for-os macos</c> in
+    /// <c>Cli.cs</c>, so the listed rows and the ramp always agree.
     /// </summary>
     internal static bool IsMacOsTcpTlsBlocked(RampOptions options) =>
         !options.UseManagedStack
+        && !EmbeddedLoadGenerator.UseManagedClientTls
         && OperatingSystem.IsMacOS()
         && !IsEnvTrue("TWP_RPS_ALLOW_MACOS_TLS13");
 
@@ -519,10 +613,15 @@ internal static class RampOrchestrator
 
         arms = MoveNginxArmsLastWithinGroups(arms);
 
+        // Tier and cross-OS selection are properties of the arm set, not of the host, so they run
+        // before the shard partition: `i/n` then batches the same rows that `--print-groups`
+        // lists for the same tier, and an exotic shard never depends on a core arm's position.
+        arms = ApplyTierAndForOs(arms, options, log: false);
+
         if (applySelection)
         {
             if (options.ArmShard is { } shard)
-                arms = ApplyArmShard(arms, shard.Index, shard.Count);
+                arms = ApplyArmShard(arms, options.Mode, shard.Index, shard.Count);
             if (!string.IsNullOrWhiteSpace(options.ArmGroupKey))
                 arms = ApplyArmGroup(arms, options.ArmGroupKey);
         }
@@ -643,10 +742,14 @@ internal static class RampOrchestrator
 
         arms = MoveNginxArmsLastWithinGroups(arms);
 
+        // Tier / cross-OS selection before the shard, exactly as ListArms does for --print-arms,
+        // so a `--tier exotic --arm-shard i/n` run covers the same rows --print-groups listed.
+        arms = ApplyTierAndForOs(arms, options, log: true);
+
         if (options.ArmShard is { } shard)
         {
             var before = arms.Count;
-            arms = ApplyArmShard(arms, shard.Index, shard.Count);
+            arms = ApplyArmShard(arms, options.Mode, shard.Index, shard.Count);
             ProbeLog.Info(
                 $"arm-shard {shard.Index}/{shard.Count}: {arms.Count}/{before} arms after capability filter.");
         }
@@ -2674,8 +2777,30 @@ internal static class RampOrchestrator
         return nonNginx;
     }
 
-    private static List<ArmSpec> ApplyArmShard(List<ArmSpec> arms, int shardIndex, int shardCount) =>
-        ComparisonGroup.ApplyShard(arms, a => ComparisonGroup.Key(a.Mode, a.Name), shardIndex, shardCount);
+    private static List<ArmSpec> ApplyArmShard(List<ArmSpec> arms, ProbeMode mode, int shardIndex, int shardCount)
+    {
+        // Edition rows share their baseline arm, so sharding by arm key would split a row from the
+        // baseline it is divided by (every edition arm is its own Key group). Shard whole rows in
+        // EditionGroups order — the order --print-groups lists them — and keep every arm of the
+        // selected rows. Guarded on the mode: library arm names such as twp-reverse-http1 also
+        // appear in edition rows, and that must not divert a compare-product shard.
+        if (mode == ProbeMode.CompareEditions)
+        {
+            var rowKeys = ComparisonGroup.EditionRowKeysForArms(arms.Select(a => a.Name).ToList());
+            if (rowKeys.Count > 0)
+            {
+                var names = ComparisonGroup.EditionArmsForShard(rowKeys, shardIndex, shardCount);
+                var set = new HashSet<string>(names, StringComparer.Ordinal);
+                // Arms in no edition row belong to no wiki row; keep them on shard 1 only so the
+                // union of all shards still equals the mode's full arm list.
+                return arms.Where(a =>
+                    set.Contains(a.Name)
+                    || (shardIndex == 1 && !ComparisonGroup.ArmIsEditionGroupMember(a.Name))).ToList();
+            }
+        }
+
+        return ComparisonGroup.ApplyShard(arms, a => ComparisonGroup.Key(a.Mode, a.Name), shardIndex, shardCount);
+    }
 
     private static List<ArmSpec> ApplyArmGroup(List<ArmSpec> arms, string groupKey)
     {

@@ -18,14 +18,33 @@ $ErrorActionPreference = 'Stop'
 if ($RunIds.Count -eq 1 -and $RunIds[0] -match ',') {
     $RunIds = $RunIds[0].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 }
-$Steps = 4  # concurrency 8,16,32,64 per repeat
+# Split one arm's rows into repeats. The probe writes each repeat's concurrency steps in
+# ascending order, so a step that is not higher than the previous one starts a new repeat.
+# A fixed 4-step chunk mis-grouped a 2-step run (tier core default 16,64) and a 1-step run
+# (tier exotic 64), which silently zeroed the sustain column.
+function Get-RepeatChunks($rows) {
+    $chunks = @()
+    $current = @()
+    $previous = $null
+    foreach ($row in $rows) {
+        $step = 0
+        [void][int]::TryParse([string]$row.concurrency, [ref]$step)
+        if ($null -ne $previous -and $step -le $previous -and $current.Count -gt 0) {
+            $chunks += ,$current
+            $current = @()
+        }
+        $current += $row
+        $previous = $step
+    }
+    if ($current.Count -gt 0) { $chunks += ,$current }
+    return $chunks
+}
 
 function Get-ArmSustainRps([string]$CsvPath, [string]$Arm) {
     $rows = @(Import-Csv $CsvPath | Where-Object { $_.arm -eq $Arm })
     if ($rows.Count -eq 0) { return $null }
     $sustains = @()
-    for ($i = 0; $i + $Steps -le $rows.Count; $i += $Steps) {
-        $chunk = $rows[$i..($i + $Steps - 1)]
+    foreach ($chunk in (Get-RepeatChunks $rows)) {
         $c64 = $chunk | Where-Object { $_.concurrency -eq '64' -and $_.meets_slo -eq '1' } | Select-Object -Last 1
         if ($c64) { $sustains += [double]$c64.rps }
     }

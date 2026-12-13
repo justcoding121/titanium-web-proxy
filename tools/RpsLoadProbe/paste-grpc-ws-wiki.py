@@ -81,7 +81,31 @@ def find_csvs(root: Path) -> dict[str, list[Path]]:
     return by_os
 
 
-STEPS = 4  # concurrency ladder 8,16,32,64 per repeat
+STEPS = 4  # fallback only; the real ladder is derived from row order
+
+def _repeat_chunks(rows: list[dict[str, str]]) -> list[list[dict[str, str]]]:
+    """Split one arm's rows into repeats without assuming the concurrency-ladder length.
+
+    The probe writes each repeat's steps in ascending order, so a step that is not higher than
+    the previous one starts a new repeat. A fixed 4-step chunk mis-grouped a 2-step run
+    (rps-suite tier core default 16,64) and a 1-step run (tier exotic 64).
+    """
+    chunks: list[list[dict[str, str]]] = []
+    current: list[dict[str, str]] = []
+    previous: Optional[int] = None
+    for row in rows:
+        try:
+            step = int(row.get("concurrency") or 0)
+        except ValueError:
+            step = 0
+        if previous is not None and step <= previous and current:
+            chunks.append(current)
+            current = []
+        current.append(row)
+        previous = step
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def load_arm_medians(csvs: list[Path]) -> dict[str, dict[str, float]]:
@@ -108,7 +132,7 @@ def load_arm_medians(csvs: list[Path]) -> dict[str, dict[str, float]]:
                 by_rep[r.get("repeat", "0")].append(r)
             chunks = list(by_rep.values())
         else:
-            chunks = [rows[i : i + STEPS] for i in range(0, len(rows), STEPS) if i + STEPS <= len(rows)]
+            chunks = _repeat_chunks(rows)
             if not chunks and rows:
                 chunks = [rows]
         for chunk in chunks:

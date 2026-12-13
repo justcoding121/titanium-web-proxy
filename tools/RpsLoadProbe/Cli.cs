@@ -55,6 +55,7 @@ internal static class Cli
         var printGroups = false;
         var excludeMacOsTls13 = false;
         string? forOs = null;
+        var tier = ComparisonGroup.TierAll;
         string? armGroupKey = null;
         var compareManagedVsPlatform = false;
         string? managedCsv = null;
@@ -285,7 +286,14 @@ internal static class Cli
                 case "--for-os":
                     forOs = RequireValue(args, ref i, "--for-os").Trim();
                     if (forOs.Length == 0)
-                        return Fail("--for-os must name an OS (macos)");
+                        return Fail("--for-os must name an OS (windows, macos, or linux)");
+                    if (!IsKnownForOs(forOs))
+                        return Fail($"--for-os supports only 'windows', 'macos' or 'linux' (got '{forOs}')");
+                    break;
+                case "--tier":
+                    tier = RequireValue(args, ref i, "--tier").Trim();
+                    if (!ComparisonGroup.TryNormalizeTier(tier, out tier))
+                        return Fail($"--tier must be core, exotic or all (got '{tier}')");
                     break;
                 default:
                     if (args[i].StartsWith("--linux-transport=", StringComparison.Ordinal))
@@ -298,6 +306,22 @@ internal static class Cli
                     {
                         if (!TryApplyClientTls(args[i]["--client-tls=".Length..]))
                             return Fail("--client-tls must be managed or dotnet");
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--tier=", StringComparison.Ordinal))
+                    {
+                        tier = args[i]["--tier=".Length..].Trim();
+                        if (!ComparisonGroup.TryNormalizeTier(tier, out tier))
+                            return Fail($"--tier must be core, exotic or all (got '{tier}')");
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--for-os=", StringComparison.Ordinal))
+                    {
+                        forOs = args[i]["--for-os=".Length..].Trim();
+                        if (forOs.Length == 0 || !IsKnownForOs(forOs))
+                            return Fail($"--for-os supports only 'windows', 'macos' or 'linux' (got '{forOs}')");
                         break;
                     }
 
@@ -379,7 +403,7 @@ internal static class Cli
                     originHttpsExtraPorts, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "serve" => RunServe(modeText, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "ramp" => RunRamp(modeText, nginxPath, haproxyPath, envoyPath, resultsDir, concurrency, warmupSec, durationSec,
-                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, managedStack != false, cts.Token),
+                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, tier, armTimeoutMin, managedStack != false, cts.Token),
                 _ => Fail("Required: --serve | --serve-origin | --serve-proxy | --ramp")
             };
         }
@@ -434,7 +458,8 @@ internal static class Cli
         string? resultsDir, List<int> concurrency, int warmupSec, int durationSec, int? maxCachedConnections,
         int repeats, WorkloadOptions workload, bool stopOnSloFail, (int Index, int Count)? armShard,
         string? armGroupKey, string? armNameContains, string? armNameExcludes, bool printArms, bool printGroups,
-        bool excludeMacOsTls13, string? forOs, int? armTimeoutMin, bool useManagedStack, CancellationToken ct)
+        bool excludeMacOsTls13, string? forOs, string tier, int? armTimeoutMin, bool useManagedStack,
+        CancellationToken ct)
     {
         if (modeText == null || !TryParseMode(modeText, out var mode))
             return Fail("Required: --ramp --mode <see --help>");
@@ -460,19 +485,21 @@ internal static class Cli
                 ? concurrency.ToArray()
                 : [8, 16, 24, 32, 48, 64, 128, 256, 512],
             Workload = workload,
-            UseManagedStack = useManagedStack
+            UseManagedStack = useManagedStack,
+            Tier = tier,
+            ForOs = forOs
         };
         if (printGroups)
         {
             // Tab-separated: <group-key>\t<arm-count>. Stdout only; ProbeLog lines start with '['.
             // --for-os macos (or --exclude-macos-tls13) drops the rows that need macOS TCP TLS 1.3
             // (dotnet/runtime#138774) so the suite reuses ComparisonGroup.KeyUsesTcpTls instead of
-            // duplicating wire regexes in PowerShell.
-            var excludeMacTcpTls = excludeMacOsTls13
+            // duplicating wire regexes in PowerShell. --for-os windows / macos on compare-editions
+            // restricts the list to the cross-OS CLI rows the workflow actually dispatches.
+            var excludeMacTcpTls = (excludeMacOsTls13
                 || string.Equals(forOs, "macos", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(forOs, "mac", StringComparison.OrdinalIgnoreCase);
-            if (forOs != null && !excludeMacTcpTls)
-                return Fail($"--for-os supports only 'macos' (got '{forOs}')");
+                || string.Equals(forOs, "mac", StringComparison.OrdinalIgnoreCase))
+                && !EmbeddedLoadGenerator.UseManagedClientTls;
             foreach (var (key, armCount) in RampOrchestrator.ListArmGroups(options, excludeMacTcpTls))
                 Console.WriteLine($"{key}\t{armCount}");
             return 0;
@@ -487,6 +514,17 @@ internal static class Cli
 
         return RampOrchestrator.RunAsync(options, ct).GetAwaiter().GetResult();
     }
+
+    /// <summary>
+    /// <c>--for-os</c> values understood by the probe. <c>macos</c> additionally implies the
+    /// TCP TLS 1.3 exclusion for <c>--print-groups</c> (dotnet/runtime#138774).
+    /// </summary>
+    private static bool IsKnownForOs(string value) =>
+        value.Equals("windows", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("win", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("macos", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("mac", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("linux", StringComparison.OrdinalIgnoreCase);
 
     private static bool TryApplyClientTls(string value)
     {
@@ -1187,8 +1225,16 @@ internal static class Cli
               --tls12                 Use TLS 1.2 for the proxy listener and the load generator (TWP_RPS_TLS12=1).
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
-              --for-os macos          With --print-groups: omit rows that need macOS TCP TLS 1.3
-                                      (blocked upstream by dotnet/runtime#138774)
+              --tier core|exotic|all  Which comparison-group tier to run (default all). core is the
+                                      headline wiki rows; exotic is the exact complement, so
+                                      core ∪ exotic == all and core ∩ exotic == ∅ for every mode.
+                                      Applied before --arm-shard, so i/n batching always matches
+                                      --print-groups for the same tier.
+              --for-os windows|macos|linux
+                                      Build the cross-OS matrix list for that OS. macos omits rows
+                                      that need macOS TCP TLS 1.3 (dotnet/runtime#138774); windows
+                                      and macos on compare-editions keep only the cross-OS CLI rows
+                                      (edition-cli-h1, edition-cli-tls, edition-route).
               --exclude-macos-tls13   Alias of --for-os macos for --print-groups
             """);
     }

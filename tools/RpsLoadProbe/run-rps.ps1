@@ -83,6 +83,8 @@ param(
     [string] $ArmShard = 'all',
     [string] $ArmContains = '',
     [string] $ArmExcludes = '',
+    # core | exotic | all. Empty falls back to RPS_TIER, then to all.
+    [string] $Tier = '',
     [string] $ResultsDir,
     [ValidateSet('GET', 'POST')]
     [string] $Method = 'GET',
@@ -107,9 +109,21 @@ if (-not $ResultsDir) {
     $ResultsDir = Join-Path $PSScriptRoot 'results'
 }
 
+# Comparison-group tier: -Tier wins, then RPS_TIER (set by rps-suite.yml), then all.
+# The probe owns the (mode, key) → tier mapping; this only validates the token so a typo
+# fails here instead of silently running every row.
+$tierText = if ($Tier) { $Tier } elseif ($env:RPS_TIER) { $env:RPS_TIER } else { 'all' }
+$Tier = switch ($tierText.Trim().ToLowerInvariant()) {
+    'core' { 'core' }
+    'exotic' { 'exotic' }
+    'all' { 'all' }
+    '' { 'all' }
+    default { throw "-Tier must be core, exotic or all (got '$tierText')" }
+}
+
 Write-Host ''
 Write-Host 'RpsLoadProbe — close browsers / heavy apps before a publishable run.' -ForegroundColor Yellow
-Write-Host "Mode=$Mode  concurrency=$Concurrency  warmup=${WarmupSec}s  duration=${DurationSec}s  repeats=$Repeats  arm-shard=$ArmShard$(if ($ArmContains) { "  arm-contains=$ArmContains" })$(if ($ArmExcludes) { "  arm-excludes=$ArmExcludes" })" -ForegroundColor Cyan
+Write-Host "Mode=$Mode  tier=$Tier  concurrency=$Concurrency  warmup=${WarmupSec}s  duration=${DurationSec}s  repeats=$Repeats  arm-shard=$ArmShard$(if ($ArmContains) { "  arm-contains=$ArmContains" })$(if ($ArmExcludes) { "  arm-excludes=$ArmExcludes" })" -ForegroundColor Cyan
 Write-Host ''
 
 if (-not $SkipBuild) {
@@ -180,6 +194,7 @@ New-Item -ItemType Directory -Path $ResultsDir -Force | Out-Null
 $probeArgs = $probePrefix + @(
     '--ramp',
     '--mode', $Mode,
+    '--tier', $Tier,
     '--concurrency', $Concurrency,
     '--warmup-sec', $WarmupSec,
     '--duration-sec', $DurationSec,
@@ -190,6 +205,14 @@ $probeArgs = $probePrefix + @(
     '--delay-ms', $DelayMs,
     '--loss-percent', $LossPercent
 )
+# RPS_CLIENT_TLS / TWP_PROBE_CLIENT_TLS select the load-generator TLS stack. 'managed' is the
+# TitaniumHttpHandler path (labelled titanium-httpclient) and skips the macOS platform TLS 1.3
+# problem, so the macOS legs can run the TCP TLS rows. Empty keeps dotnet-httpclient.
+$clientTls = if ($env:RPS_CLIENT_TLS) { $env:RPS_CLIENT_TLS.Trim().ToLowerInvariant() } else { '' }
+if ($clientTls -and $clientTls -ne 'dotnet' -and $clientTls -ne 'default') {
+    if ($clientTls -ne 'managed') { throw "RPS_CLIENT_TLS must be managed or dotnet (got '$clientTls')" }
+    $probeArgs += @('--client-tls', 'managed')
+}
 if ($ArmContains) {
     $probeArgs += @('--arm-contains', $ArmContains)
 }
