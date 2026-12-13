@@ -54,6 +54,22 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private readonly int _extArg = 1;
 
+    /// <summary>
+    /// Backstop when an eventfd poke does not interrupt <c>io_uring_enter</c>.
+    /// A multishot recv stays in the kernel until that enter returns and the cancel is reaped, so the
+    /// owned socket descriptor stays visible until then. 100ms is inside the descriptor-close budget.
+    /// </summary>
+    internal const long IdleEnterTimeoutNanoseconds = 100_000_000;
+
+    /// <summary>
+    /// Single issuer, without cooperative task-run. Cooperative task-run does not signal a reactor
+    /// blocked in <c>io_uring_enter</c>, so a cross-thread eventfd poke never reaps a dispose cancel
+    /// until the idle timeout.
+    /// </summary>
+    internal static uint RingSetupFlags => LinuxIoUringNative.SetupSingleIssuer;
+
+    internal static (long Seconds, long Nanoseconds) IdleEnterTimeout() => (0, IdleEnterTimeoutNanoseconds);
+
     private int _pollUnsupported;
 
     private int _localPages;
@@ -103,7 +119,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         sqEntries = NextPower(sqEntries);
         bufferCount = NextPower(bufferCount);
         byte* parameters = stackalloc byte[LinuxIoUringNative.ParamsBytes];
-        LinuxIoUringNative.WriteParams(parameters, LinuxIoUringNative.SetupSingleIssuer | LinuxIoUringNative.SetupCoopTaskrun);
+        LinuxIoUringNative.WriteParams(parameters, RingSetupFlags);
         int simulated = LinuxIoUringProbe.SimulatedSetupErrno;
         nint setup;
         if (simulated != 0)
@@ -207,9 +223,10 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         nint argSize = 0;
         if (wait && _extArg != 0 && _enterTimeout != null)
         {
-            // A lost eventfd poke must not sit in io_uring_enter until a datagram arrives. One second is the same bound the timeout SQE used.
-            *(long*)_enterTimeout = 1;
-            *(long*)(_enterTimeout + 8) = 0;
+            // A lost eventfd poke must not sit in io_uring_enter until a datagram arrives.
+            (long seconds, long nanoseconds) = IdleEnterTimeout();
+            *(long*)_enterTimeout = seconds;
+            *(long*)(_enterTimeout + 8) = nanoseconds;
             *(ulong*)arg = 0;
             *(uint*)(arg + 8) = 0;
             *(uint*)(arg + 12) = 0;

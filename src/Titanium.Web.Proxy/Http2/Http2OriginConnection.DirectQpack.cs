@@ -30,12 +30,21 @@ internal sealed partial class Http2OriginConnection
         Touch();
         AcquireLease();
         var leaseOwned = true;
+        var gateHeld = false;
+        SemaphoreSlim? gate = null;
         try
         {
             await initialSettingsReceived.Task.WaitAsync(cancellationToken);
-            var gate = concurrencyGate ?? throw new InvalidOperationException("Origin settings were never processed.");
-            if (!gate.Wait(0, CancellationToken.None))
+            gate = concurrencyGate ?? throw new InvalidOperationException("Origin settings were never processed.");
+            // The take and the flag sit in this try. The outer finally releases whenever gateHeld is still set,
+            // including when the pending stream fails to construct or a later await throws.
+            if (gate.Wait(0, CancellationToken.None))
+                gateHeld = true;
+            else
+            {
                 await gate.WaitAsync(cancellationToken);
+                gateHeld = true;
+            }
 
             var pending = new PendingStream(createInterimChannel: false)
             {
@@ -117,16 +126,12 @@ internal sealed partial class Http2OriginConnection
                 TryUnregisterStream(streamId, out _);
                 pending.Dispose();
                 sendFlow.RemoveStream(streamId);
-                gate.Release();
                 throw;
             }
             finally
             {
                 if (!opened)
-                {
                     pending.Dispose();
-                    gate.Release();
-                }
             }
 
             try
@@ -154,10 +159,12 @@ internal sealed partial class Http2OriginConnection
                             TryUnregisterStream(streamId, out _);
                             pending.Dispose();
                             sendFlow.RemoveStream(streamId);
-                            gate.Release();
+                            gate!.Release();
                             ReleaseLease();
                         }
                     };
+                    // The trailer callback now owns the slot. Clearing the flag keeps the outer finally from releasing twice.
+                    gateHeld = false;
                 }
 
                 return result;
@@ -169,12 +176,13 @@ internal sealed partial class Http2OriginConnection
                     TryUnregisterStream(streamId, out _);
                     pending.Dispose();
                     sendFlow.RemoveStream(streamId);
-                    gate.Release();
                 }
             }
         }
         finally
         {
+            if (gateHeld)
+                gate!.Release();
             if (leaseOwned)
                 ReleaseLease();
         }

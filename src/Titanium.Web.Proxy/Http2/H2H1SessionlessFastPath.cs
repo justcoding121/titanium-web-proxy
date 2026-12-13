@@ -33,7 +33,8 @@ namespace Titanium.Web.Proxy.Http2;
 
 /// <summary>
 ///     H2→H1 reverse exchanges that never allocate a session, a response, or a header collection.
-///     The frame loop calls <see cref="TryStart"/> and continues; the returned task owns origin I/O.
+///     The frame loop calls <see cref="TryStart"/> and continues. A true result hands back a non-null task
+///     that owns origin I/O.
 /// </summary>
 internal static partial class H2H1SessionlessFastPath
 {
@@ -120,7 +121,7 @@ internal static partial class H2H1SessionlessFastPath
         context.HoistedTransforms = target.Transforms;
     }
 
-    internal static Task? TryStart(
+    internal static bool TryStart(
         Http2ConnectionState connectionState,
         Stream input,
         Stream output,
@@ -135,14 +136,18 @@ internal static partial class H2H1SessionlessFastPath
         int streamId,
         ReadOnlySpan<byte> block,
         bool endStream,
-        Http2StreamState? existing)
+        Http2StreamState? existing,
+        out Task task)
     {
         _ = input;
         _ = output;
         _ = enableRfc8441;
         var context = connectionState.SessionlessH2H1;
         if (!isClient || context is not { Eligible: true } || existing != null || output is not NullOriginStream)
-            return null;
+        {
+            task = Task.CompletedTask;
+            return false;
+        }
 
         var decoded = context.Decoded;
         decoded.Reset();
@@ -156,7 +161,8 @@ internal static partial class H2H1SessionlessFastPath
         {
             ProxyDiagnostics.ReportException(logger, "HTTP/2 header list too large", ex);
             Rst(connectionState, streamId, Http2ErrorCode.EnhanceYourCalm);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
         catch (Exception ex)
         {
@@ -168,7 +174,8 @@ internal static partial class H2H1SessionlessFastPath
         if (!decoded.HasMethod)
         {
             Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
 
         if (streamId % 2 == 0 || streamId <= connectionState.LastClientStreamId)
@@ -183,7 +190,8 @@ internal static partial class H2H1SessionlessFastPath
         if (connectionState.ServerGoingAway && streamId > connectionState.ServerLastStreamId)
         {
             Rst(connectionState, streamId, Http2ErrorCode.RefusedStream);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
 
         var enforce = connectionState.Http2RelayValidation != PolicyMode.Observe;
@@ -192,20 +200,23 @@ internal static partial class H2H1SessionlessFastPath
             ProxyDiagnostics.ReportException(logger, decoded.RstReason,
                 new ProxyHttpException(decoded.RstReason, null, null));
             Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
 
         if (decoded.Method is "POST" or "PUT" && endStream && decoded.ContentLength > 0)
         {
             Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
 
         if (decoded.RstReason != null || !decoded.IsFast(endStream))
         {
             Interlocked.Increment(ref FallbackRequests);
-            return Fallback(connectionState, cancellationToken, syntheticStreams, sessionFactory, onBeforeRequest,
+            task = Fallback(connectionState, cancellationToken, syntheticStreams, sessionFactory, onBeforeRequest,
                 streamId, decoded, endStream);
+            return true;
         }
 
         Http2StreamState state;
@@ -217,7 +228,8 @@ internal static partial class H2H1SessionlessFastPath
             {
                 connectionState.ReturnStreamState(state);
                 Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
-                return Task.CompletedTask;
+                task = Task.CompletedTask;
+                return true;
             }
         }
         else
@@ -249,12 +261,14 @@ internal static partial class H2H1SessionlessFastPath
             && BodilessFastRunner.TryTake(out var runner))
         {
             runner.Begin(context, connectionState, logger, syntheticStreams, state, work, cancellationToken);
-            return Task.CompletedTask;
+            task = Task.CompletedTask;
+            return true;
         }
 
         var started = RunAsync(context, connectionState, logger, syntheticStreams, streamId, state, work, cancellationToken);
         connectionState.PendingSynthetics.Consume(started);
-        return Task.CompletedTask;
+        task = Task.CompletedTask;
+        return true;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

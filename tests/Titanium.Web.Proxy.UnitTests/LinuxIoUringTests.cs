@@ -586,6 +586,16 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    public void RingSetup_WakesABlockedReactorWithoutCooperativeTaskRun()
+    {
+        Assert.AreEqual(LinuxIoUringNative.SetupSingleIssuer, IoUringRing.RingSetupFlags);
+        Assert.AreEqual(0u, IoUringRing.RingSetupFlags & LinuxIoUringNative.SetupCoopTaskrun);
+        (long seconds, long nanoseconds) = IoUringRing.IdleEnterTimeout();
+        Assert.AreEqual(0L, seconds);
+        Assert.IsTrue(nanoseconds > 0 && nanoseconds <= 100_000_000);
+    }
+
+    [TestMethod]
     [Timeout(15000)]
     public void CloseClientSocket_DefersWhileTheRegistrationHoldsTheHandle()
     {

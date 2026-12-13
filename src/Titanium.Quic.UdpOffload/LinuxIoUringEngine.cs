@@ -608,8 +608,8 @@ internal static class LinuxIoUringEngine
             }
 
             int entered = _ring.Submit(1, true);
-            // -ETIME means the one-second wait expired. The multishot level poll is still in the kernel;
-            // clearing the flag here submits a fresh wake poll every second until the queue overflows.
+            // -ETIME means the idle wait expired. The multishot level poll is still in the kernel;
+            // clearing the flag here submits a fresh wake poll on every idle wait until the queue overflows.
             if (!IoUringRing.IdleWaitLeftWakeArmed(entered))
             {
                 _ring.DisarmWake();
@@ -929,7 +929,7 @@ internal static class LinuxIoUringEngine
         private void Wake()
         {
             // A cancel queued while the reactor is between its idle check and io_uring_enter never sees _asleep == 1.
-            // Always write the eventfd, matching WakeForStop, or that cancel waits out the one-second enter timeout.
+            // Always write the eventfd, matching WakeForStop, or that cancel waits out the idle enter timeout.
             Volatile.Write(ref _asleep, 0);
             _ring?.Poke();
         }

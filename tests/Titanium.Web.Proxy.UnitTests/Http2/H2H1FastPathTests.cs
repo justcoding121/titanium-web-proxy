@@ -1297,7 +1297,9 @@ public class H2H1FastPathTests
                 new ConcurrentDictionary<int, byte>(),
                 () => new SessionEventArgs(_proxy, State.SessionlessH2H1!.EndPoint, State.SessionlessH2H1.ClientStream, null, _cts),
                 (_, _) => Task.CompletedTask,
-                false, streamId, block, endStream, null);
+                false, streamId, block, endStream, null, out var task)
+                ? task
+                : null;
         }
 
         public void Cancel() => _cts.Cancel();

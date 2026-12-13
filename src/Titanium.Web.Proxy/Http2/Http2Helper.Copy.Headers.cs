@@ -1664,7 +1664,7 @@ namespace Titanium.Web.Proxy.Http2
             return method.GetString();
         }
 
-        private static Task? TryStartSessionlessH2H1(
+        private static bool TryStartSessionlessH2H1(
             Http2ConnectionState connectionState,
             Stream input,
             Stream output,
@@ -1681,7 +1681,8 @@ namespace Titanium.Web.Proxy.Http2
             int streamId,
             ReadOnlySpan<byte> block,
             bool endStream,
-            Http2StreamState? existing)
+            Http2StreamState? existing,
+            out Task task)
         {
             if (hpack.Decoder == null)
             {
@@ -1697,7 +1698,7 @@ namespace Titanium.Web.Proxy.Http2
             return H2H1SessionlessFastPath.TryStart(
                 connectionState, input, output, isClient, cancellationToken, hpack.Decoder, logger,
                 syntheticStreams, sessionFactory, onBeforeRequest, enableRfc8441, streamId, block, endStream,
-                existing);
+                existing, out task);
         }
     }
 }

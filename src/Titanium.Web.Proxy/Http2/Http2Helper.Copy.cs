@@ -1272,13 +1272,12 @@ namespace Titanium.Web.Proxy.Http2
                         }
 
                         var sessionlessLength = length - sessionlessOffset - padLength;
-                        var sessionlessTask = TryStartSessionlessH2H1(
+                        if (TryStartSessionlessH2H1(
                             connectionState, input, output, isClient, cancellationToken, hpack, remoteSettings,
                             maxDecodedHeaderListBytes, logger, syntheticStreams, sessionFactory,
                             onBeforeRequestResponse, enableRfc8441, streamId,
                             buffer.AsSpan(sessionlessOffset, sessionlessLength), endStreamFlag,
-                            existingStreamState);
-                        if (sessionlessTask != null)
+                            existingStreamState, out var sessionlessTask))
                         {
                             offset = sessionlessOffset;
                             if (!sessionlessTask.IsCompleted)

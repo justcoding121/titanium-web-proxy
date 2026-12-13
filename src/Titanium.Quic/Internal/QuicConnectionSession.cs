@@ -1646,24 +1646,36 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         bool multiplex = !wait && CoalesceWrites && ActiveBidirectionalStreams > 1;
         if (multiplex)
         {
-            // Another turn already owns the gate, or this thread is inside it. Queue instead of re-entering the drain.
-            if (Monitor.IsEntered(_gate) || !Monitor.TryEnter(_gate))
+            // This thread is already inside the gate. Queue instead of re-entering the drain.
+            if (Monitor.IsEntered(_gate))
             {
                 QueuedFlushes++;
                 ScheduleActor();
                 return default;
             }
 
-            bool idle;
-            bool dirty;
+            // TryEnter sits inside the try so every successful take, including an exception before the reads,
+            // reaches Exit. A failed take leaves lockTaken false and does not exit.
+            bool lockTaken = false;
+            bool idle = false;
+            bool dirty = false;
             try
             {
+                Monitor.TryEnter(_gate, ref lockTaken);
+                if (!lockTaken)
+                {
+                    QueuedFlushes++;
+                    ScheduleActor();
+                    return default;
+                }
+
                 idle = Volatile.Read(ref _actorState) == ActorIdle;
                 dirty = HasDirty;
             }
             finally
             {
-                Monitor.Exit(_gate);
+                if (lockTaken)
+                    Monitor.Exit(_gate);
             }
 
             // Dirty streams are already staged. An inline drain would seal one datagram per writer.
