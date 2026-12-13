@@ -142,6 +142,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [Timeout(60000)]
     public void Probe_AcceptsTheKernelWhenEnabled()
     {
@@ -151,8 +152,15 @@ public sealed class LinuxIoUringTests
             return;
         }
 
+        // /proc/self/fd is process-wide. A sibling test's private ring is one io_uring fd plus one
+        // eventfd, so the count is only compared after this probe's own sockets have closed.
         int before = LinuxIoUringProbe.CountDescriptors();
         Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "probe errno");
+        Wait.Until(
+            () => LinuxIoUringProbe.CountDescriptors() == before,
+            "probe descriptor leak",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
+            TimeSpan.FromMilliseconds(500));
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "probe descriptor leak");
         Assert.IsTrue(LinuxIoUringEngine.IsSelected);
     }
@@ -359,6 +367,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [Timeout(30000)]
     public async Task Dispose_ReleasesTheSocketDescriptor()
     {
@@ -368,10 +377,14 @@ public sealed class LinuxIoUringTests
             return;
         }
 
+        // One private shard, started before the baseline, so a later connection cannot open a
+        // second ring and eventfd in the shared engine during the measured window.
+        using LinuxIoUringEngine.Shard? shard = LinuxIoUringEngine.StartPrivate(8, 4096);
+        Assert.IsNotNull(shard);
         (Socket warmClient, Socket warmServer) = Pair();
-        await using (var warm = new LinuxIoUringStream(warmClient, ownsSocket: true))
+        await using (var warm = new LinuxIoUringStream(warmClient, ownsSocket: true, shard!.Register))
         {
-            await using var peer = new LinuxIoUringStream(warmServer, ownsSocket: true);
+            await using var peer = new LinuxIoUringStream(warmServer, ownsSocket: true, shard.Register);
             await warm.WriteAsync(new byte[] { 9 });
             _ = await ReadExactAsync(peer, 1);
         }
@@ -393,17 +406,26 @@ public sealed class LinuxIoUringTests
             TimeSpan.FromMilliseconds(500));
         int before = observed ?? LinuxIoUringProbe.CountDescriptors();
         (Socket clientSocket, Socket serverSocket) = Pair();
-        var client = new LinuxIoUringStream(clientSocket, ownsSocket: true);
-        var server = new LinuxIoUringStream(serverSocket, ownsSocket: true);
+        int clientFd = (int)clientSocket.Handle.ToInt64();
+        int serverFd = (int)serverSocket.Handle.ToInt64();
+        string clientInode = SocketLink(clientFd);
+        string serverInode = SocketLink(serverFd);
+        var client = new LinuxIoUringStream(clientSocket, ownsSocket: true, shard.Register);
+        var server = new LinuxIoUringStream(serverSocket, ownsSocket: true, shard.Register);
         await client.WriteAsync(new byte[] { 4, 5 });
         _ = await ReadExactAsync(server, 2);
         await client.DisposeAsync();
         server.Dispose();
         Wait.Until(
-            () => LinuxIoUringProbe.CountDescriptors() == before,
+            () => !DescriptorShows(clientFd, clientInode)
+                && !DescriptorShows(serverFd, serverInode)
+                && LinuxIoUringProbe.CountDescriptors() == before,
             "dispose released both socket descriptors",
-            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before
+                + " client=" + SocketLink(clientFd) + " server=" + SocketLink(serverFd),
             TimeSpan.FromMilliseconds(500));
+        Assert.IsFalse(DescriptorShows(clientFd, clientInode), "client socket inode still open");
+        Assert.IsFalse(DescriptorShows(serverFd, serverInode), "server socket inode still open");
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors());
     }
 
@@ -832,6 +854,34 @@ public sealed class LinuxIoUringTests
         Assert.IsTrue(added);
         Assert.IsTrue(shard.Adopt((int)socket.Handle.ToInt64(), handle, out LinuxIoUringEngine.Registration? registration));
         return registration!;
+    }
+
+    private static string SocketLink(int descriptor)
+    {
+        string path = "/proc/self/fd/" + descriptor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: false)?.ToString() ?? string.Empty;
+        }
+        catch (IOException)
+        {
+            return string.Empty;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>True while <paramref name="descriptor"/> still names the same socket inode.</summary>
+    private static bool DescriptorShows(int descriptor, string inode)
+    {
+        if (inode.Length == 0)
+        {
+            return false;
+        }
+
+        return string.Equals(SocketLink(descriptor), inode, StringComparison.Ordinal);
     }
 
     private static (Socket Client, Socket Server) Pair()

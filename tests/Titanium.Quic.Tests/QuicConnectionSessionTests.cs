@@ -370,6 +370,20 @@ public sealed class QuicConnectionSessionTests
         int queued = session.QueuedFlushes;
         session.RunWithGate(() => session.ScheduleFlush());
         Assert.IsTrue(session.QueuedFlushes > queued, "a flush that already holds the gate must not re-enter");
+
+        int queuedWhileHeld = session.QueuedFlushes;
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        Task worker = Task.Run(() => session.RunWithGate(() =>
+        {
+            held.Set();
+            Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(5)));
+        }));
+        Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)));
+        session.ScheduleFlush();
+        Assert.IsTrue(session.QueuedFlushes > queuedWhileHeld, "a flush queues when another thread holds the gate");
+        release.Set();
+        Assert.IsTrue(worker.Wait(TimeSpan.FromSeconds(5)));
         session.Dispose();
     }
 
