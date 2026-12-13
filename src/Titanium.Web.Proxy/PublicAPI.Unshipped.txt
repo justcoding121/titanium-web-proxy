@@ -327,10 +327,18 @@ const Titanium.Web.Proxy.ProxyServer.DefaultViaHeaderPseudonym = "titanium-web-p
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.BypassActive.get -> bool
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.DecryptFailureBypassEntry(string! host, int strikes, System.DateTime learnedAtUtc, System.DateTime expiresAtUtc, bool bypassActive) -> void
+Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.DecryptFailureBypassEntry(string! host, int strikes, System.DateTime learnedAtUtc, System.DateTime expiresAtUtc, bool bypassActive, Titanium.Web.Proxy.Models.DecryptFailureBypassReason reason) -> void
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.ExpiresAtUtc.get -> System.DateTime
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Host.get -> string!
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.LearnedAtUtc.get -> System.DateTime
+Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Reason.get -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
 Titanium.Web.Proxy.Models.DecryptFailureBypassEntry.Strikes.get -> int
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason.CertificateRejected = 2 -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason.Http403Block = 3 -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason.Http429Block = 4 -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason.OriginTlsFailure = 1 -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
+Titanium.Web.Proxy.Models.DecryptFailureBypassReason.Unknown = 0 -> Titanium.Web.Proxy.Models.DecryptFailureBypassReason
 Titanium.Web.Proxy.ProxyServer.ClearDecryptFailureBypass() -> void
 Titanium.Web.Proxy.ProxyServer.DecryptFailureBypassChanged -> System.EventHandler<Titanium.Web.Proxy.Models.DecryptFailureBypassEntry!>?
 Titanium.Web.Proxy.ProxyServer.DecryptFailureBypassMaxEntries.get -> int

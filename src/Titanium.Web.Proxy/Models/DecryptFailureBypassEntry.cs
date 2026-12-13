@@ -8,14 +8,23 @@ namespace Titanium.Web.Proxy.Models;
 /// </summary>
 public sealed class DecryptFailureBypassEntry
 {
+    /// <summary>Creates an entry without a recorded reason (same as <see cref="DecryptFailureBypassReason.Unknown" />).</summary>
     public DecryptFailureBypassEntry(string host, int strikes, DateTime learnedAtUtc, DateTime expiresAtUtc,
         bool bypassActive)
+        : this(host, strikes, learnedAtUtc, expiresAtUtc, bypassActive, DecryptFailureBypassReason.Unknown)
+    {
+    }
+
+    /// <summary>Creates an entry that records why the host was learned.</summary>
+    public DecryptFailureBypassEntry(string host, int strikes, DateTime learnedAtUtc, DateTime expiresAtUtc,
+        bool bypassActive, DecryptFailureBypassReason reason)
     {
         Host = host;
         Strikes = strikes;
         LearnedAtUtc = learnedAtUtc;
         ExpiresAtUtc = expiresAtUtc;
         BypassActive = bypassActive;
+        Reason = reason;
     }
 
     /// <summary>Normalized hostname (no port).</summary>
@@ -32,4 +41,10 @@ public sealed class DecryptFailureBypassEntry
 
     /// <summary>True when subsequent CONNECTs skip decrypt for this host.</summary>
     public bool BypassActive { get; }
+
+    /// <summary>
+    ///     Why this host was learned, so a UI can show a distinct reason instead of a generic label.
+    ///     <see cref="DecryptFailureBypassReason.Unknown" /> when the cause was not classified.
+    /// </summary>
+    public DecryptFailureBypassReason Reason { get; }
 }

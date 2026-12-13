@@ -227,9 +227,11 @@ public class LearnedBypassProcessDiagnosticsTests
             {
                 var window = new ExcludedHostsWindow(settings, readOnly: true, onSaved: null, interception: svc);
                 window.Show();
-                var shown = ((IEnumerable)window.LearnedList.ItemsSource!).Cast<string>().ToList();
+                var shown = ((IEnumerable)window.LearnedList.ItemsSource!).Cast<LearnedHostRow>().ToList();
                 Assert.AreEqual(1, shown.Count);
-                StringAssert.Contains(shown[0], "ui.example  ·  msedge (browser)  ·  Decrypt failure  ·  ");
+                Assert.AreEqual("ui.example", shown[0].Host);
+                Assert.AreEqual("msedge (browser)", shown[0].Process);
+                StringAssert.Contains(shown[0].Summary, "ui.example  ·  msedge (browser)  ·  Decrypt failure  ·  ");
                 window.Close();
             }, CancellationToken.None);
         }

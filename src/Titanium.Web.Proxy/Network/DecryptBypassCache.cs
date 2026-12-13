@@ -86,7 +86,14 @@ internal sealed class DecryptBypassCache
     ///     bypass on. Two connections to one host often fail in the same millisecond; callers that log or raise an
     ///     event on activation must act on this result, not on a separate <see cref="IsBypassActive" /> read.
     /// </summary>
-    internal bool RecordFailure(string? host, out bool becameActive)
+    internal bool RecordFailure(string? host, out bool becameActive) =>
+        RecordFailure(host, DecryptFailureBypassReason.Unknown, out becameActive);
+
+    /// <summary>
+    ///     Records a classified origin failure. The reason is stored for the UI so an operator can tell an
+    ///     origin TLS rejection from a bot-management HTTP block.
+    /// </summary>
+    internal bool RecordFailure(string? host, DecryptFailureBypassReason reason, out bool becameActive)
     {
         becameActive = false;
         if (string.IsNullOrWhiteSpace(host))
@@ -111,12 +118,14 @@ internal sealed class DecryptBypassCache
                 entry.Strikes = 1;
                 entry.LearnedAtUtc = now;
                 entry.BypassActive = 1 >= StrikeThreshold;
+                entry.Reason = reason;
             }
             else
             {
                 entry.Strikes++;
                 if (entry.Strikes >= StrikeThreshold)
                     entry.BypassActive = true;
+                entry.Reason = PreferReason(entry.Reason, reason);
             }
 
             entry.ExpiresAtUtc = now.Add(Ttl);
@@ -130,17 +139,43 @@ internal sealed class DecryptBypassCache
     }
 
     /// <summary>
+    ///     Keeps the most specific reason when one host is learned by more than one path: a
+    ///     <see cref="DecryptFailureBypassReason.Unknown" /> first strike must not overwrite the real cause,
+    ///     and a concrete reason is kept over <see cref="DecryptFailureBypassReason.Unknown" />.
+    /// </summary>
+    private static DecryptFailureBypassReason PreferReason(DecryptFailureBypassReason existing,
+        DecryptFailureBypassReason incoming)
+    {
+        if (existing == DecryptFailureBypassReason.Unknown)
+            return incoming;
+        return incoming == DecryptFailureBypassReason.Unknown ? existing : incoming;
+    }
+
+    /// <summary>
     ///     Forces bypass for a host (same-CONNECT opaque fallback after an awaited probe failure).
     ///     Returns true when this call turned bypass on, false when it was already active.
     /// </summary>
-    internal bool MarkBypassed(string? host)
+    internal bool MarkBypassed(string? host) =>
+        MarkBypassed(host, DecryptFailureBypassReason.Unknown, out _);
+
+    /// <summary>
+    ///     Forces bypass for a host and records why it was learned. Returns true when this call turned bypass on.
+    /// </summary>
+    internal bool MarkBypassed(string? host, DecryptFailureBypassReason reason) =>
+        MarkBypassed(host, reason, out _);
+
+    /// <summary>
+    ///     Forces bypass for a host and reports whether this call turned it on (used to gate the log line and
+    ///     the <c>DecryptFailureBypassChanged</c> event exactly once).
+    /// </summary>
+    internal bool MarkBypassed(string? host, DecryptFailureBypassReason reason, out bool becameActive)
     {
+        becameActive = false;
         if (string.IsNullOrWhiteSpace(host))
             return false;
 
         var key = Normalize(host);
         var now = DateTime.UtcNow;
-        bool becameActive;
         lock (writeGate)
         {
             if (!cache.TryGetValue(key, out var entry))
@@ -154,6 +189,7 @@ internal sealed class DecryptBypassCache
             entry.BypassActive = true;
             entry.ExpiresAtUtc = now.Add(Ttl);
             entry.LastAccessUtc = now;
+            entry.Reason = PreferReason(entry.Reason, reason);
             if (entry.LearnedAtUtc == default || becameActive)
                 entry.LearnedAtUtc = now;
         }
@@ -182,7 +218,8 @@ internal sealed class DecryptBypassCache
                 kv.Value.Strikes,
                 kv.Value.LearnedAtUtc,
                 kv.Value.ExpiresAtUtc,
-                kv.Value.BypassActive))
+                kv.Value.BypassActive,
+                kv.Value.Reason))
             .ToList();
     }
 
@@ -250,5 +287,6 @@ internal sealed class DecryptBypassCache
         internal DateTime ExpiresAtUtc;
         internal DateTime LastAccessUtc;
         internal bool BypassActive;
+        internal DecryptFailureBypassReason Reason;
     }
 }

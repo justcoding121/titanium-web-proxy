@@ -2,8 +2,10 @@ using System;
 using System.Linq;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using Titanium.Tls;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Models;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -13,21 +15,104 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// </summary>
 internal static class DecryptFailureLearning
 {
-    internal static bool IsLearnableOriginTlsFailure(Exception? error)
+    // RFC 8446 alerts that mean the certificate itself was refused. A local alert with one of these
+    // descriptions is a genuine certificate verdict (the origin certificate failed validation), so the
+    // host is still safe to learn. Every other local alert is this stack reporting its own protocol or
+    // engine state, and must not be turned into a permanent host bypass.
+    private const byte BadCertificate = 42;
+    private const byte UnsupportedCertificate = 43;
+    private const byte CertificateRevoked = 44;
+    private const byte CertificateExpired = 45;
+    private const byte CertificateUnknown = 46;
+    private const byte UnknownCa = 48;
+
+    internal static bool IsLearnableOriginTlsFailure(Exception? error) =>
+        ClassifyOriginTlsFailure(error) is not null;
+
+    /// <summary>
+    ///     Classifies an origin TLS failure into the reason recorded on the learned-bypass entry.
+    ///     Returns <see langword="null" /> when the failure must not be learned:
+    ///     <list type="bullet">
+    ///         <item><description>ALPN negotiation mismatch (handled elsewhere).</description></item>
+    ///         <item><description>Pure connectivity failure (<see cref="SocketException" />).</description></item>
+    ///         <item><description>
+    ///             A local non-certificate alert sent by <c>Titanium.Tls</c> (for example
+    ///             <c>illegal_parameter</c>, <c>unexpected_message</c>, <c>decode_error</c>,
+    ///             <c>internal_error</c>). Those are this stack's own engine/protocol complaints;
+    ///             learning them would silently mask a local TLS bug as a permanent host bypass.
+    ///         </description></item>
+    ///     </list>
+    /// </summary>
+    internal static DecryptFailureBypassReason? ClassifyOriginTlsFailure(Exception? error)
     {
         if (error == null || AlpnNegotiation.IsAlpnNegotiationFailure(error))
-            return false;
+            return null;
 
         // Prefer not to learn pure connectivity failures.
         for (Exception? e = error; e != null; e = e.InnerException)
         {
             if (e is SocketException)
-                return false;
+                return null;
         }
 
+        if (HasLocalNonCertificateAlert(error))
+            return null;
+
+        var sawAuthenticationFailure = false;
         for (Exception? e = error; e != null; e = e.InnerException)
         {
+            if (e is TlsAlertException alert)
+            {
+                // A certificate alert (local or remote) is a certificate verdict.
+                if (IsCertificateAlert(alert.Description))
+                    return DecryptFailureBypassReason.CertificateRejected;
+                // Only a remote non-certificate alert is the origin's decision. Local ones were
+                // rejected above by HasLocalNonCertificateAlert.
+                return DecryptFailureBypassReason.OriginTlsFailure;
+            }
+
             if (e is AuthenticationException)
+                sawAuthenticationFailure = true;
+        }
+
+        if (!sawAuthenticationFailure)
+            return null;
+
+        return IsCertificateValidationFailure(error)
+            ? DecryptFailureBypassReason.CertificateRejected
+            : DecryptFailureBypassReason.OriginTlsFailure;
+    }
+
+    private static bool IsCertificateAlert(byte description) =>
+        description is BadCertificate or UnsupportedCertificate or CertificateRevoked
+            or CertificateExpired or CertificateUnknown or UnknownCa;
+
+    /// <summary>
+    ///     True when this stack sent a fatal alert that is not a certificate verdict, i.e. a local
+    ///     protocol/engine complaint.
+    /// </summary>
+    private static bool HasLocalNonCertificateAlert(Exception error)
+    {
+        for (Exception? e = error; e != null; e = e.InnerException)
+        {
+            if (e is TlsAlertException { WasSent: true } alert && !IsCertificateAlert(alert.Description))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     An <see cref="AuthenticationException" /> raised by the certificate validation path rather than
+    ///     by the handshake protocol itself. Covers both the callback-rejected and the chain-invalid
+    ///     messages produced when the origin certificate fails validation.
+    /// </summary>
+    private static bool IsCertificateValidationFailure(Exception error)
+    {
+        for (Exception? e = error; e != null; e = e.InnerException)
+        {
+            if (e is AuthenticationException auth
+                && auth.Message.Contains("remote certificate", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
 

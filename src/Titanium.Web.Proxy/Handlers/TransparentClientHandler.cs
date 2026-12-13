@@ -376,7 +376,7 @@ public partial class ProxyServer
 
                             if (EnableDecryptFailureBypass && negotiation.LearnableOriginTlsFailure)
                             {
-                                TryRecordDecryptFailure(httpsHostName, error: null, forceBypass: true);
+                                TryRecordLearnedProbeFailure(httpsHostName, negotiation);
                                 var doomedPrefetch = prefetchConnectionTask;
                                 prefetchConnectionTask = null;
                                 if (doomedPrefetch != null)
