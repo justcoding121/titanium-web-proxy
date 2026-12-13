@@ -27,6 +27,15 @@ internal static class MlKem768
 
         return ManagedMlKem768.Instance;
     }
+
+    /// <summary>
+    ///     The implementation for encapsulation and decapsulation. Both are import, run once, dispose,
+    ///     so the platform path leaves nothing resident between handshakes — which is why the
+    ///     server-side key generation still takes <see cref="ManagedMlKem768" /> instead.
+    ///     Falls back to managed code where the platform has no ML-KEM.
+    /// </summary>
+    internal static IMlKem768 CreateForOperations() =>
+        MLKem.IsSupported ? BclMlKem768.Instance : ManagedMlKem768.Instance;
 }
 
 internal sealed class BclMlKem768 : IMlKem768
