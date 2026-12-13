@@ -14,9 +14,11 @@ using Titanium.Tls;
 namespace Titanium.Quic.Tests;
 
 /// <summary>
-/// The fingerprint profile over QUIC. A profile ClientHello is larger than one Initial datagram, so it is
-/// split across several CRYPTO packets. These tests prove the split seals at or below the path ceiling, pads
-/// the first Initial to the RFC 9000 section 14.1 minimum, and that the peer reassembles and completes.
+/// The fingerprint profile over QUIC. A full profile ClientHello is larger than one Initial datagram, so it is
+/// split across several CRYPTO packets. A reduced profile drops the post-quantum key share and may fit in one.
+/// These tests prove the split seals at or below the path ceiling, pads the first Initial to the RFC 9000
+/// section 14.1 minimum, splits a hello that is oversized on every platform, and that the peer reassembles and
+/// completes.
 /// </summary>
 [TestClass]
 public sealed class QuicFingerprintProfileTests
@@ -28,6 +30,17 @@ public sealed class QuicFingerprintProfileTests
     private static readonly byte[] ClientId = [0xC1, 0xC1, 0xC1, 0xC1];
 
     private static readonly byte[] ServerId = [0x51, 0x51, 0x51, 0x51];
+
+    /// <summary>
+    /// A full profile hello carries the 1216-byte X25519MLKEM768 share and always needs more than one Initial.
+    /// A reduced profile drops that share (no MLKem on this platform, or a FIPS policy), so its hello can fit
+    /// exactly one Initial datagram at the 1200-byte unprobed ceiling.
+    /// </summary>
+    private static readonly bool FullProfile = TlsFingerprintProfiles.Chrome.Fidelity == TlsFingerprintFidelity.Full;
+
+    private static readonly int ProfileMinimumInitialPackets = FullProfile ? 2 : 1;
+
+    private static readonly string ProfileFidelity = FullProfile ? "full" : "reduced";
 
     [TestMethod]
     public void AProfileClientHelloIsSplitAcrossInitialPacketsThatFitThePath()
@@ -52,12 +65,52 @@ public sealed class QuicFingerprintProfileTests
             server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
         }
 
-        Assert.IsTrue(sizes.Count >= 2, "a profile ClientHello needs more than one Initial packet: " + sizes.Count);
+        Assert.IsTrue(sizes.Count >= ProfileMinimumInitialPackets, "a " + ProfileFidelity + " profile ClientHello needs at least " + ProfileMinimumInitialPackets + " Initial packet(s): " + sizes.Count + " of " + Join(sizes));
         Assert.IsTrue(sizes[0] >= 1200, "the first Initial datagram is padded to at least 1200 bytes, got " + sizes[0]);
         foreach (int size in sizes)
         {
             Assert.IsTrue(size <= client.PathMtu, "a datagram of " + size + " bytes is over the path ceiling of " + client.PathMtu);
         }
+    }
+
+    [TestMethod]
+    public void AnOversizedProfileClientHelloIsSplitAcrossInitialPacketsOnEveryPlatform()
+    {
+        // A reduced profile drops the 1216-byte post-quantum share, so its hello can fit one Initial. A hello
+        // that is over one Initial on every platform still has to fragment, so this proves the CRYPTO split runs
+        // whether or not MLKem is supported. The bytes come from a transport parameter this endpoint does not
+        // understand, which RFC 9000 section 18.1 tells the peer to ignore.
+        using X509Certificate2 certificate = Certificate();
+        using var client = new QuicConnectionCore();
+        using var server = new QuicConnectionCore();
+        byte[] oversized = Parameters(client: true, match: true, extraParameterBytes: 2400);
+        client.StartClient(Path, ClientId, ServerId, oversized, serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: TlsFingerprintProfiles.Chrome);
+        server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
+
+        var sizes = new List<int>();
+        byte[] buffer = new byte[16384];
+        for (int i = 0; i < 8; i++)
+        {
+            int count = client.PollTransmit(Now, buffer, out PathInfo path);
+            if (count == 0)
+            {
+                break;
+            }
+
+            sizes.Add(count);
+            server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
+        }
+
+        Assert.IsTrue(sizes.Count >= 2, "an oversized ClientHello needs more than one Initial packet: " + sizes.Count + " of " + Join(sizes));
+        Assert.IsTrue(sizes[0] >= 1200, "the first Initial datagram is padded to at least 1200 bytes, got " + sizes[0]);
+        foreach (int size in sizes)
+        {
+            Assert.IsTrue(size <= client.PathMtu, "a datagram of " + size + " bytes is over the path ceiling of " + client.PathMtu);
+        }
+
+        Pump(client, server);
+        Assert.IsTrue(server.HandshakeComplete, "server: " + server.HandshakeCloseDetail());
+        Assert.IsTrue(client.HandshakeComplete, "client: " + client.HandshakeCloseDetail());
     }
 
     [TestMethod]
@@ -134,8 +187,8 @@ public sealed class QuicFingerprintProfileTests
         Assert.IsTrue(client.HandshakeCompleted);
         Assert.IsTrue(server.HandshakeCompleted);
 
-        // The first Initial datagram carried a ClientHello that needed more than one packet, and both sides
-        // still reached application data. The path stays at the unprobed 1200-byte ceiling.
+        // The first Initial datagram carried the profile ClientHello, and both sides still reached application
+        // data. The path stays at the unprobed 1200-byte ceiling.
         Assert.AreEqual(1200, client.PathMtu);
 
         ManagedQuicStream outbound = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
@@ -180,15 +233,16 @@ public sealed class QuicFingerprintProfileTests
             drained++;
         }
 
-        Assert.IsTrue(drained >= 2, "the first flight needed more than one Initial packet, got " + drained);
+        Assert.IsTrue(drained >= ProfileMinimumInitialPackets, "the first flight needed at least " + ProfileMinimumInitialPackets + " Initial packet(s), got " + drained);
 
         int retry = server.PollTransmit(Now, buffer, out path);
         Assert.IsTrue(retry > 0);
         Assert.AreEqual(0xF0, buffer[0], "the server answered with a Retry");
         client.HandleDatagram(Now, buffer.AsSpan(0, retry), path);
 
-        // The retried hello is larger than one Initial, so it is staged again across several packets. Every
-        // one carries the token and stays inside the path ceiling.
+        // The retried hello is staged again from the start, so every packet carries the token: a full profile
+        // splits it across several Initials, and a reduced profile's hello may fit in one. Every datagram stays
+        // inside the path ceiling.
         int retried = 0;
         for (int i = 0; i < 4; i++)
         {
@@ -207,7 +261,7 @@ public sealed class QuicFingerprintProfileTests
             server.HandleDatagram(Now, buffer.AsSpan(0, count), path);
         }
 
-        Assert.IsTrue(retried >= 2, "the retried hello needs more than one Initial packet, got " + retried);
+        Assert.IsTrue(retried >= ProfileMinimumInitialPackets, "the retried hello needs at least " + ProfileMinimumInitialPackets + " Initial packet(s), got " + retried);
         CollectionAssert.AreEqual(token, server.ReceivedInitialToken);
         Pump(client, server);
         Assert.IsTrue(server.HandshakeComplete, "server: " + server.HandshakeCloseDetail());
@@ -233,7 +287,7 @@ public sealed class QuicFingerprintProfileTests
         }
     }
 
-    private static byte[] Parameters(bool client, bool match)
+    private static byte[] Parameters(bool client, bool match, int extraParameterBytes = 0)
     {
         var parameters = new QuicTransportParameters
         {
@@ -250,9 +304,47 @@ public sealed class QuicFingerprintProfileTests
             parameters.OriginalDestinationConnectionId = match ? ServerId : [0xFF];
         }
 
-        byte[] buffer = new byte[512];
+        byte[] buffer = new byte[512 + extraParameterBytes + 16];
         int written = QuicTransportParametersCodec.Write(parameters, buffer);
+        Assert.IsTrue(written > 0);
+        if (extraParameterBytes > 0)
+        {
+            written += AppendUnknownParameter(buffer.AsSpan(written), extraParameterBytes);
+        }
+
         return buffer[..written];
+    }
+
+    /// <summary>
+    /// Appends one transport parameter with an unassigned identifier (0x21). RFC 9000 section 18.1 requires a
+    /// peer to ignore a parameter it does not understand, so the bytes enlarge the ClientHello without
+    /// changing the handshake.
+    /// </summary>
+    private static int AppendUnknownParameter(Span<byte> destination, int payloadBytes)
+    {
+        Span<byte> header = stackalloc byte[16];
+        int headerLength = QuicVarInt.Encode(0x21, header);
+        headerLength += QuicVarInt.Encode((ulong)payloadBytes, header[headerLength..]);
+        Assert.IsTrue(headerLength > 0 && destination.Length >= headerLength + payloadBytes);
+        header[..headerLength].CopyTo(destination);
+        destination.Slice(headerLength, payloadBytes).Clear();
+        return headerLength + payloadBytes;
+    }
+
+    private static string Join(List<int> sizes)
+    {
+        var text = new System.Text.StringBuilder("[");
+        for (int i = 0; i < sizes.Count; i++)
+        {
+            if (i > 0)
+            {
+                text.Append(", ");
+            }
+
+            text.Append(sizes[i]);
+        }
+
+        return text.Append(']').ToString();
     }
 
     private static X509Certificate2 Certificate()
