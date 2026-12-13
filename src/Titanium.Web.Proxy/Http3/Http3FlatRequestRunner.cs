@@ -1311,7 +1311,6 @@ internal sealed class H3FlatRequestRunner
         }
 
         _stream.Dispose();
-        _connection.ExitBackground();
     }
 
     private static async Task WriteH1ChunkAsync(Stream destination, ReadOnlyMemory<byte> payload)
@@ -1343,7 +1342,9 @@ internal sealed class H3FlatRequestRunner
         ReturnLists();
         if (Volatile.Read(ref _clientSettled) == 0)
             PublishClientCompletion();
+        var connection = _connection;
         ReturnToPool();
+        connection.ExitBackground();
     }
 
     private void Fail(Exception ex)
@@ -1383,10 +1384,11 @@ internal sealed class H3FlatRequestRunner
 
             if (ex is Http3ConnectionException connectionError)
                 _connection.TrackAbort(connectionError);
-            _connection.ExitBackground();
         }
 
+        var connection = _connection;
         ReturnToPool();
+        connection.ExitBackground();
     }
 
     private void ReleaseSimpleOrigin(bool forceClose = false)
