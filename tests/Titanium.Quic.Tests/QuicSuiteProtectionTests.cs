@@ -140,6 +140,38 @@ public sealed class QuicSuiteProtectionTests
         CollectionAssert.AreEqual(payload, plain[..plainLength]);
     }
 
+    [TestMethod]
+    public void ATamperedPacketFailsAuthenticationUnderEverySuite()
+    {
+        // The header protection is removed first, so a damaged body must fail the AEAD open rather than throw.
+        // ChaCha20-Poly1305 reports that as AuthenticationTagMismatchException, and a protector that let it escape
+        // would abort the receive loop instead of dropping the packet.
+        Span<byte> secret = stackalloc byte[48];
+        for (int i = 0; i < secret.Length; i++)
+        {
+            secret[i] = (byte)(0x60 + i);
+        }
+
+        foreach (SuiteCase expected in Suites)
+        {
+            Assert.IsTrue(QuicProtection.TryFromCipherSuite(expected.Suite, out QuicProtection protection));
+            byte[] traffic = secret[..protection.HashLength].ToArray();
+            byte[] payload = [0x11, 0x22, 0x33, 0x44];
+            using QuicPacketProtector sealer = QuicPacketProtector.FromSecret(traffic, protection);
+            using QuicPacketProtector opener = QuicPacketProtector.FromSecret(traffic, protection);
+
+            byte[] packet = new byte[1 + DestinationId.Length + 2 + payload.Length + 16];
+            Assert.IsTrue(QuicPackets.SealShort(packet, DestinationId, 0x0201, payload, sealer) > 0);
+
+            byte[] tampered = (byte[])packet.Clone();
+            tampered[^1] ^= 0x01;
+            byte[] plain = new byte[payload.Length];
+            Assert.IsFalse(
+                opener.Open(tampered, 1 + DestinationId.Length, largest: 0, out _, plain, out _),
+                expected.Name + " must reject a packet with a flipped tag bit instead of throwing");
+        }
+    }
+
     private static void AssertSealedUnderItsOwnSuite(byte[] trafficSecret, in QuicProtection protection, byte[] packet, SuiteCase expected)
     {
         // A peer that assumes AES-128-GCM-SHA256, which is what a hardcoded protector does, must fail to open a
