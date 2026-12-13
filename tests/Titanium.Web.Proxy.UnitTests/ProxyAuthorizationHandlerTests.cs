@@ -150,6 +150,134 @@ public class ProxyAuthorizationHandlerTests
     }
 
     [TestMethod]
+    public async Task SchemeAuth_Failure_Emits407Challenge()
+    {
+        using var proxy = StartProxy(p =>
+        {
+            p.ProxySchemeAuthenticateFunc = (_, _, _) =>
+                Task.FromResult(ProxyAuthenticationContext.Failed());
+            p.ProxyAuthenticationSchemes = NegotiateNtlmSchemes;
+        });
+
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port, "Negotiate stale-token");
+
+        // A Failure that returned false without writing a response left the caller with an
+        // empty/aborted session instead of a challenge the client can answer.
+        AssertStatusLine(response, 407, "Proxy Authentication Invalid");
+        StringAssert.Contains(response, "Proxy-Authenticate: Negotiate");
+        StringAssert.Contains(response, "Proxy-Authenticate: NTLM");
+    }
+
+    [TestMethod]
+    public async Task BasicAndScheme_Coexist_BasicCredentialsReachOnlyBasicCallback()
+    {
+        var basicCalls = 0;
+        var schemeCalls = 0;
+        using var proxy = StartProxy(p =>
+        {
+            p.ProxyBasicAuthenticateFunc = (_, user, pass) =>
+            {
+                basicCalls++;
+                return Task.FromResult(user == "alice" && pass == "secret");
+            };
+            p.ProxySchemeAuthenticateFunc = (_, scheme, creds) =>
+            {
+                schemeCalls++;
+                return Task.FromResult(scheme == "Negotiate" && creds == "tok"
+                    ? ProxyAuthenticationContext.Succeeded()
+                    : ProxyAuthenticationContext.Failed());
+            };
+            p.ProxyAuthenticationSchemes = NegotiateNtlmSchemes;
+        });
+
+        var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes("alice:secret"));
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port, $"Basic {encoded}");
+
+        Assert.IsFalse(response.StartsWith("HTTP/1.1 407", StringComparison.Ordinal), response);
+        Assert.AreEqual(1, basicCalls);
+        Assert.AreEqual(0, schemeCalls, "Basic must not be routed to the scheme callback");
+    }
+
+    [TestMethod]
+    public async Task BasicAndScheme_Coexist_NegotiateTokenReachesOnlySchemeCallback()
+    {
+        var basicCalls = 0;
+        var schemeCalls = 0;
+        using var proxy = StartProxy(p =>
+        {
+            p.ProxyBasicAuthenticateFunc = (_, _, _) =>
+            {
+                basicCalls++;
+                return Task.FromResult(true);
+            };
+            p.ProxySchemeAuthenticateFunc = (_, scheme, creds) =>
+            {
+                schemeCalls++;
+                return Task.FromResult(scheme == "Negotiate" && creds == "tok"
+                    ? ProxyAuthenticationContext.Succeeded()
+                    : ProxyAuthenticationContext.Failed());
+            };
+            p.ProxyAuthenticationSchemes = NegotiateNtlmSchemes;
+        });
+
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port, "Negotiate tok");
+
+        // A configured Basic callback must not force the "Basic" branch onto a Negotiate request.
+        Assert.IsFalse(response.StartsWith("HTTP/1.1 407", StringComparison.Ordinal), response);
+        Assert.AreEqual(0, basicCalls, "Negotiate must not be routed to the Basic callback");
+        Assert.AreEqual(1, schemeCalls);
+    }
+
+    [TestMethod]
+    public async Task BasicConfigured_WithoutSchemeAuth_UnsupportedScheme_Returns407()
+    {
+        using var proxy = StartProxy(p => p.ProxyBasicAuthenticateFunc = (_, _, _) => Task.FromResult(true));
+
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port, "Negotiate tok");
+
+        // Basic alone cannot serve a Negotiate request; the client still needs a challenge back.
+        AssertStatusLine(response, 407, "Proxy Authentication Invalid");
+    }
+
+    [TestMethod]
+    public async Task BothConfigured_407AdvertisesBothBasicAndSchemeChallenges()
+    {
+        using var proxy = StartProxy(p =>
+        {
+            p.ProxyBasicAuthenticateFunc = (_, _, _) => Task.FromResult(true);
+            p.ProxySchemeAuthenticateFunc = (_, _, _) => Task.FromResult(ProxyAuthenticationContext.Failed());
+            p.ProxyAuthenticationSchemes = NegotiateNtlmSchemes;
+        });
+
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port);
+
+        AssertStatusLine(response, 407, "Proxy Authentication Required");
+        StringAssert.Contains(response, "Proxy-Authenticate: Basic realm=");
+        StringAssert.Contains(response, "Proxy-Authenticate: Negotiate");
+    }
+
+    [TestMethod]
+    public async Task SchemeAuth_ContinuationKeepsConnectionAlive()
+    {
+        using var proxy = StartProxy(p =>
+        {
+            p.ProxySchemeAuthenticateFunc = (_, _, _) => Task.FromResult(new ProxyAuthenticationContext
+            {
+                Result = ProxyAuthenticationResult.ContinuationNeeded,
+                Continuation = "Negotiate round2"
+            });
+            p.ProxyAuthenticationSchemes = NegotiateNtlmSchemes;
+        });
+
+        var response = await SendConnectAsync(proxy.ProxyEndPoints[0].Port, "Negotiate start");
+
+        // A continuation is only answerable if the client socket survives the 407.
+        AssertStatusLine(response, 407, "Proxy Authentication Invalid");
+        StringAssert.Contains(response, "Connection: keep-alive");
+        Assert.IsFalse(response.Contains("Connection: close", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [TestMethod]
     public async Task Callback_Exception_Returns_407_AndReportsProxyAuthorizationException()
     {
         var capture = new ExceptionCapture();

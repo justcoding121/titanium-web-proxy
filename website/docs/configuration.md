@@ -75,6 +75,37 @@ Engine knobs live under `server:` ([reference](#server-reference)). Plus feature
 
 On a `udp` listener `idleTimeoutSeconds` is how long a session may go without a datagram in either direction (1 to 86400, default `30`).
 
+### SOCKS listeners
+
+A `type: socks` listener speaks SOCKS4, SOCKS4a, and SOCKS5. Two optional blocks tune it; both are ignored on other listener types.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `auth.users` | list | `username:password` pairs accepted through RFC 1929. Use `auth.usersFile` for a mounted secret |
+| `auth.usersFile` | string? | One `username:password` per line, read at startup. `#` starts a comment |
+| `auth.gssapi` | bool | Offer RFC 1961 GSS-API (`0x01`) so a client authenticates with its platform Negotiate/Kerberos credential |
+| `auth.gssapiPackage` | string? | Package the GSS-API acceptor offers. Null keeps `server.proxyAuth.negotiatePackage`, then `Negotiate` |
+| `socks.handshakeTimeoutSeconds` | int? | Time a client has for the greeting, authentication, and request. Default `30` |
+| `socks.bindTimeoutSeconds` | int? | Time a `BIND` waits for its inbound peer. Default `60` |
+| `socks.bindRequiresExpectedAddress` | bool | Only accept the `BIND` peer the client named. Default `false` |
+| `socks.verifyConnectBeforeReply` | bool | Connect the target before granting, so an unreachable target answers `REP=0x05`/`0x04` instead of a tunnel that closes. Default `false` |
+
+```yaml twp-fragment
+listeners:
+  - host: "0.0.0.0"
+    port: 1080
+    type: socks
+    decryptSsl: false
+    auth:
+      usersFile: "secrets/socks-users.txt"
+      gssapi: true
+    socks:
+      handshakeTimeoutSeconds: 15
+      verifyConnectBeforeReply: true
+```
+
+A listener is never silent about a failed request: SOCKS4 answers `CD=91` when a request is rejected, unsupported, or cannot be satisfied, and SOCKS5 answers `0x01`/`0x03`/`0x04`/`0x05`/`0x06`/`0x07`/`0x08` for the matching failure (general, network unreachable, host unreachable, refused, TTL expired, command unsupported, address type unsupported). GSS-API declines message protection, which RFC 1961 §4 allows a server to do.
+
 ### TCP passthrough with SNI
 
 A passthrough listener copies bytes between the client and an upstream and never decrypts them. With `sniRoutes`, it first reads the client's TLS ClientHello, takes the server name from it, and sends the connection to a cluster. The ClientHello bytes are forwarded unchanged, so the origin completes the handshake and presents its own certificate.

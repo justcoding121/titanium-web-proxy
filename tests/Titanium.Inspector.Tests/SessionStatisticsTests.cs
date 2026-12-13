@@ -144,6 +144,7 @@ public class SessionStatisticsTests
             "TabFrames",
             "TabSse",
             "TabProtobuf",
+            "TabAuth",
             "TabStatistics",
         };
         var previous = -1;

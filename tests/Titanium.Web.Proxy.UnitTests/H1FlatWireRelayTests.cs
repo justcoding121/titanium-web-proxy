@@ -372,6 +372,48 @@ public class H1FlatWireRelayTests
         Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(new ProxyServer(false, false, false), new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false), new ConnectRequest(default), null));
     }
 
+    /// <summary>
+    ///     A cleartext leg through a hop that may answer 407 must not be relayed: the relay only offers the
+    ///     Basic credentials it injects itself, so it would forward that hop's Digest/Negotiate challenge to
+    ///     the client instead of answering it. A CONNECT tunnel keeps the fast path.
+    /// </summary>
+    [TestMethod]
+    public void Eligibility_CleartextBehindAuthenticatingUpstreamHop_StaysOnSessionPath()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        var transparent = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H1FlatWireRelay.IsConnectionEligible(proxy, transparent, null, null));
+
+        // Credentials alone make the hop able to challenge us.
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.9", 8080, "alice", "secret");
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(proxy, transparent, null, null));
+
+        // A hop with no credential material cannot answer 407 itself, so the relay is still safe.
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.9", 8080);
+        Assert.IsTrue(H1FlatWireRelay.IsConnectionEligible(proxy, transparent, null, null));
+
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.9", 8080) { UseDefaultCredentials = true };
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(proxy, transparent, null, null));
+
+        // TLS to the origin is a tunnel hop even when the same credentials are configured.
+        var tlsForward = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+        };
+        Assert.IsTrue(H1FlatWireRelay.IsConnectionEligible(proxy, tlsForward, null, null));
+
+        // A CONNECT tunnel negotiates the hop's challenge in the connection factory, not in the relay.
+        var connect = new ConnectRequest((ByteString)"127.0.0.1:443") { IsHttps = true };
+        Assert.IsTrue(H1FlatWireRelay.IsConnectionEligible(proxy, new ExplicitProxyEndPoint(IPAddress.Loopback, 0, false),
+            connect, null));
+    }
+
     [TestMethod]
     [Timeout(30_000)]
     public async Task Transparent_GetHeadPostKeepAlive_MatchTier2()

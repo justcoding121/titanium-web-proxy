@@ -2,6 +2,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication.ExtendedProtection;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Diagnostics;
@@ -232,6 +233,64 @@ internal class TcpServerConnection : IDisposable
     internal bool IsWinAuthenticated { get; set; }
 
     /// <summary>
+    ///     Endpoint channel binding (<c>tls-server-end-point</c>, RFC 5929) of the origin TLS handshake,
+    ///     or <see langword="null" /> for a cleartext hop, a managed TLS stack that does not expose a
+    ///     transport context, or before the handshake completed.
+    ///     <para>
+    ///         Extended protection (EPA/CBT) binds an NTLM/Negotiate token to the exact origin TLS
+    ///         endpoint, so an origin that enforces it rejects a token that was produced without the
+    ///         binding. Kept on the connection (not per session) because the binding describes this
+    ///         TLS socket and every session that later reuses the socket needs the same one.
+    ///     </para>
+    ///     <para>Owned by this connection and disposed with it.</para>
+    /// </summary>
+    internal ChannelBinding? OriginChannelBinding { get; set; }
+
+    /// <summary>True when this connection carries a usable origin endpoint channel binding.</summary>
+    internal bool HasOriginChannelBinding => OriginChannelBinding != null;
+
+    /// <summary>
+    ///     True once <see cref="AuthDiagnosticKind.ChannelBindingUnavailable" /> has been reported for this
+    ///     connection. Extended protection cannot work on a TLS hop whose handshake exposed no binding, and
+    ///     every re-authentication on the socket would hit the same condition, so the signal is reported once
+    ///     per connection instead of once per request.
+    /// </summary>
+    internal bool ChannelBindingUnavailableReported { get; set; }
+
+    /// <summary>
+    ///     Client connection this origin socket is pinned to because a connection-oriented
+    ///     (NTLM/Negotiate/Kerberos) authentication handshake is in progress on it, or
+    ///     <see langword="null" /> when the socket is not pinned. A pinned socket belongs to exactly
+    ///     one client session: it is never returned to the shared pool and is closed when that
+    ///     session ends (or when a handshake leg fails), because every further leg of the handshake
+    ///     is only valid on this same TCP connection.
+    /// </summary>
+    internal TcpClientConnection? PinnedClientConnection { get; private set; }
+
+    /// <summary>
+    ///     True while this connection is pinned to a connection-oriented authentication handshake.
+    /// </summary>
+    internal bool IsAuthenticationPinned => PinnedClientConnection != null;
+
+    /// <summary>
+    ///     Pins this origin connection to <paramref name="clientConnection" /> for a pass-through
+    ///     NTLM/Negotiate/Kerberos handshake. Marking the connection authenticated as well means a
+    ///     socket abandoned mid-handshake is disposed by <see cref="Tcp.TcpConnectionFactory.Release" />
+    ///     instead of being pooled for an unrelated client.
+    ///     <para>
+    ///         A socket only ever belongs to the session that started the handshake: a second call -
+    ///         whether a repeat leg from the same session or a stray call from another one - must not
+    ///         transfer ownership, because the SSPI context in flight is bound to the original peer.
+    ///     </para>
+    /// </summary>
+    internal void PinToClientConnection(TcpClientConnection clientConnection)
+    {
+        // First writer wins; only the empty case adopts the caller.
+        PinnedClientConnection ??= clientConnection;
+        IsWinAuthenticated = true;
+    }
+
+    /// <summary>
     ///     True when a per-session client certificate was presented on this TLS connection.
     ///     Such connections are identity-specific and must not be reused from the shared pool.
     /// </summary>
@@ -301,6 +360,12 @@ internal class TcpServerConnection : IDisposable
 
         if (disposing)
         {
+            // The channel binding wraps a platform handle for this TLS endpoint; it is released with the
+            // connection rather than left to finalization, because every session that re-authenticated
+            // through this socket already copied what it needed.
+            OriginChannelBinding?.Dispose();
+            OriginChannelBinding = null;
+
             // No finalizer: sockets/streams already have their own finalization, and scheduling
             // Task.Run / logging from a finalizer thread is unsafe.
             Task.Run(async () =>

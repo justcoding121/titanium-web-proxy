@@ -1,13 +1,20 @@
 using System;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 
 namespace Titanium.Web.Proxy.Network;
 
-/// <summary>Builds the PROXY protocol v2 header a relay writes ahead of the client's bytes.</summary>
+/// <summary>Builds the PROXY protocol header a relay writes ahead of the client's bytes.</summary>
 internal static class ProxyProtocolWriter
 {
     private static ReadOnlySpan<byte> V2Signature => [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a];
+
+    /// <summary>
+    ///     The longest legal v1 line: <c>PROXY TCP6 </c>, two full IPv6 literals, two ports, and CRLF.
+    /// </summary>
+    public const int MaxV1LineLength = 107;
 
     /// <summary>
     ///     A v2 PROXY header for a TCP connection from <paramref name="source" /> to <paramref name="destination" />.
@@ -49,6 +56,61 @@ internal static class ProxyProtocolWriter
         header[offset] = (byte)destination.Port;
         return header;
     }
+
+    /// <summary>
+    ///     A v1 PROXY header, the human-readable form a load balancer or CDN frontend expects on a
+    ///     cleartext TCP hop: <c>PROXY TCP4 192.0.2.1 198.51.100.2 56324 443\r\n</c>.
+    ///     <para>
+    ///         The family token is derived from the addresses, not guessed: two IPv4 endpoints produce
+    ///         <c>TCP4</c>, and anything else produces <c>TCP6</c> with both addresses rendered as IPv6
+    ///         (an IPv4 endpoint is mapped) so the receiver always sees two addresses of one family.
+    ///         Without both endpoints the header is <c>PROXY UNKNOWN\r\n</c>, the v1 way of saying "use the
+    ///         real socket peer", which is what the specification requires for an unknown source.
+    ///     </para>
+    /// </summary>
+    /// <param name="source">The client endpoint, or <see langword="null" /> when unknown.</param>
+    /// <param name="destination">The proxy endpoint, or <see langword="null" /> when unknown.</param>
+    /// <returns>The ASCII header including the trailing CRLF.</returns>
+    public static byte[] BuildV1(IPEndPoint? source, IPEndPoint? destination)
+    {
+        if (source is null || destination is null) return "PROXY UNKNOWN\r\n"u8.ToArray();
+
+        var src = Normalize(source.Address);
+        var dst = Normalize(destination.Address);
+        var v4 = src.AddressFamily == AddressFamily.InterNetwork && dst.AddressFamily == AddressFamily.InterNetwork;
+        if (!v4)
+        {
+            src = ToV6(src);
+            dst = ToV6(dst);
+        }
+
+        var line = string.Concat(
+            v4 ? "PROXY TCP4 " : "PROXY TCP6 ",
+            src.ToString(),
+            " ",
+            dst.ToString(),
+            " ",
+            source.Port.ToString(CultureInfo.InvariantCulture),
+            " ",
+            destination.Port.ToString(CultureInfo.InvariantCulture),
+            "\r\n");
+
+        // A compliant receiver rejects a longer line; the only way to exceed the bound with valid
+        // input is a full-length IPv6 pair, which is 107 bytes exactly. Guard anyway so a caller can
+        // never emit a preamble that a strict peer drops.
+        if (line.Length > MaxV1LineLength) return "PROXY UNKNOWN\r\n"u8.ToArray();
+
+        return Encoding.ASCII.GetBytes(line);
+    }
+
+    /// <summary>
+    ///     True when a v1 header can be built for these endpoints: both present, both ports in range.
+    /// </summary>
+    /// <param name="source">The client endpoint.</param>
+    /// <param name="destination">The proxy endpoint.</param>
+    /// <returns><see langword="true" /> when <see cref="BuildV1" /> would produce a TCP4/TCP6 line.</returns>
+    public static bool CanWriteV1(IPEndPoint? source, IPEndPoint? destination) =>
+        source is { Port: >= 1 and <= 65535 } && destination is { Port: >= 1 and <= 65535 };
 
     private static byte[] BuildLocal()
     {

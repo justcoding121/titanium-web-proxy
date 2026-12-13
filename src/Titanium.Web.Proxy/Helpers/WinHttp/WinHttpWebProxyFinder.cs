@@ -115,11 +115,29 @@ internal sealed class WinHttpWebProxyFinder : IDisposable
             return new ExternalProxy(host, port) { UseDefaultCredentials = true };
         }
 
-        if (Proxy?.IsBypassed(destination) == true) return null;
+        if (IsBypassedByStaticRules(destination)) return null;
 
         var protocolType = ProxyInfo.ParseProtocolType(destination.Scheme);
         if (protocolType.HasValue)
         {
+            // Prefer the entry that preserves the configured wire protocol (socks=, https=), then fall
+            // back to the legacy HttpSystemProxyValue map that only knows HTTP/HTTPS.
+            var staticEntries = ProxyInfo?.StaticProxies;
+            if (staticEntries != null)
+            {
+                foreach (var (protocol, candidate) in staticEntries)
+                {
+                    if (protocol != protocolType.Value) continue;
+
+                    return new ExternalProxy(candidate.HostName, candidate.Port)
+                    {
+                        ProxyType = candidate.ProxyType,
+                        UseDefaultCredentials = candidate.ProxyType is ExternalProxyType.Http
+                            or ExternalProxyType.Https,
+                    };
+                }
+            }
+
             HttpSystemProxyValue? value = null;
             if (ProxyInfo?.Proxies?.TryGetValue(protocolType.Value, out value) == true)
             {
@@ -130,6 +148,27 @@ internal sealed class WinHttpWebProxyFinder : IDisposable
 
         return null;
     }
+
+    /// <summary>
+    ///     Applies the static bypass rules to one destination.
+    ///     <para>
+    ///         WinINet bypasses loopback unless the override list contains <c>&lt;-loopback&gt;</c>. That
+    ///         pseudo-entry is what makes "send localhost through the proxy" work, so it has to be
+    ///         honored here rather than folded away by <see cref="WebProxy" />'s own local-bypass flag,
+    ///         which has no way to express "do not bypass loopback".
+    ///     </para>
+    /// </summary>
+    private bool IsBypassedByStaticRules(Uri destination)
+    {
+        var bypass = ProxyInfo?.Bypass;
+        if (bypass != null)
+            return bypass.IsBypassed(destination.Host, destination.IsDefaultPort ? DefaultPort(destination) : destination.Port);
+
+        return Proxy?.IsBypassed(destination) == true;
+    }
+
+    private static int DefaultPort(Uri destination) =>
+        destination.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ? 443 : 80;
 
     /// <summary>
     ///     Picks the first usable "host:port" entry from an ordered PAC/auto-detect proxy candidate

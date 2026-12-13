@@ -63,6 +63,20 @@ public class HttpWebClient
     internal bool HasConnection => connection != null;
 
     /// <summary>
+    ///     Unbinds the origin connection without touching the socket. The caller keeps ownership and
+    ///     is responsible for releasing or disposing it - used when the origin socket is known to be
+    ///     unusable (e.g. an upstream proxy answered 407 with <c>Connection: close</c>) and the retry
+    ///     must open a fresh connection instead of writing into the closed one.
+    /// </summary>
+    internal void ClearConnection()
+    {
+        connection = null;
+        upstreamConnectionId = null;
+        upstreamRemoteEndPoint = null;
+        upstreamConnectionTiming = null;
+    }
+
+    /// <summary>
     ///     Upstream connection identity when bound via <see cref="BindUpstreamConnection(TcpServerConnection)" />
     ///     or <see cref="SetConnection" />; otherwise <see langword="null" />.
     /// </summary>
@@ -86,6 +100,22 @@ public class HttpWebClient
     ///     Should we close the server connection at the end of this HTTP request/response session.
     /// </summary>
     internal bool CloseServerConnection { get; set; }
+
+    /// <summary>
+    ///     Set when an authentication challenge (407) arrived on a socket the peer declared it is
+    ///     closing (<c>Connection: close</c> / <c>Proxy-Connection: close</c>). That socket cannot
+    ///     carry the next handshake leg, so the re-request must not reuse or drain it.
+    /// </summary>
+    internal bool OriginSocketUnusableAfterAuthChallenge { get; set; }
+
+    /// <summary>
+    ///     Set when a client-supplied NTLM/Negotiate token was rejected by an HTTPS origin with a fresh
+    ///     challenge while the proxy was relaying the handshake rather than terminating it. The usual cause
+    ///     is extended protection (EPA/CBT): the origin bound its challenge to its own TLS endpoint and the
+    ///     client's token carried a different binding, so no retry of the same token can succeed.
+    ///     <para>Exposed as <see cref="EventArguments.SessionEventArgsBase.SuspectedChannelBindingMismatch" />.</para>
+    /// </summary>
+    internal bool SuspectedChannelBindingMismatch { get; set; }
 
     /// <summary>
     ///     Stores internal data for the session (lazy — most H2/H3 Lite streams never touch it).
@@ -317,7 +347,8 @@ public class HttpWebClient
 
         var upstreamProxy = Connection.UpStreamProxy;
 
-        var useUpstreamProxy = upstreamProxy != null && upstreamProxy.ProxyType == ExternalProxyType.Http &&
+        var useUpstreamProxy = upstreamProxy != null &&
+                               TcpConnectionFactory.IsHttpUpstreamHop(upstreamProxy.ProxyType) &&
                                !Connection.IsHttps;
 
         var serverStream = Connection.Stream;
@@ -343,8 +374,15 @@ public class HttpWebClient
             if (!upstreamProxy!.UseDefaultCredentials &&
                 !string.IsNullOrEmpty(upstreamProxy.UserName) && upstreamProxy.Password != null)
             {
-                upstreamProxyUserName = upstreamProxy.UserName;
-                upstreamProxyPassword = upstreamProxy.Password;
+                // A scheme-driven handshake (Digest, Negotiate/NTLM, ...) already put its own value on the
+                // request. Adding Basic here as well would send two Proxy-Authorization headers, and the
+                // upstream proxy would read the Basic one first - silently discarding the handshake this
+                // proxy just completed.
+                if (Request.Headers.GetFirstHeader(KnownHeaders.ProxyAuthorization) == null)
+                {
+                    upstreamProxyUserName = upstreamProxy.UserName;
+                    upstreamProxyPassword = upstreamProxy.Password;
+                }
             }
         }
         else if (!isTransparent)
@@ -584,6 +622,8 @@ public class HttpWebClient
         upstreamConnectionId = null;
         upstreamRemoteEndPoint = null;
         upstreamConnectionTiming = null;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
 
         ConnectRequest?.FinishSession();
         Request?.FinishSession();
@@ -605,6 +645,8 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request.ResetForKeepAlive();
         response?.ResetForKeepAlive();
         data?.Clear();
@@ -624,6 +666,8 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request = request;
         if (response is not null)
             response.ResetForKeepAlive();

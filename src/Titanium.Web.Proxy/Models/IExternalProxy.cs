@@ -37,10 +37,17 @@ public interface IExternalProxy
     int Port { get; set; }
 
     /// <summary>
-    ///     Optional next hop for an ordered two-hop HTTP upstream chain (issue #909).
-    ///     When set, the proxy TCP-connects to this proxy, CONNECTs to
-    ///     <c>NextHop.HostName:NextHop.Port</c>, then CONNECTs to the origin through that tunnel.
-    ///     Only HTTP hops are supported; SOCKS chaining is not implemented.
+    ///     Optional service principal name used for Negotiate/Kerberos when authenticating to this
+    ///     upstream proxy. When unset, <c>HTTP/{HostName}</c> is used, which is what SSPI expects for
+    ///     an HTTP hop. Set this only when the proxy's Kerberos identity differs from its host name.
+    /// </summary>
+    string? TargetSpn { get; set; }
+
+    /// <summary>
+    ///     Optional next hop for an ordered two-hop upstream chain (issue #909).
+    ///     When set, the proxy TCP-connects to this proxy, asks it to reach
+    ///     <c>NextHop.HostName:NextHop.Port</c>, then reaches the origin through that tunnel. Each hop may be
+    ///     an HTTP/HTTPS proxy (CONNECT) or a SOCKS4/SOCKS5 proxy (RFC 1928 CONNECT), in either order.
     /// </summary>
     IExternalProxy? NextHop { get; set; }
 

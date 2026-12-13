@@ -44,10 +44,59 @@ internal sealed class Socks5Handler : SocksHandler
 {
     private const int ConnectOffset = 4;
 
+    private const byte Version5 = 5;
+
+    private const byte MethodNoAuthentication = 0x00;
+
+    private const byte MethodGssapi = 0x01;
+
+    private const byte MethodUsernamePassword = 0x02;
+
+    /// <summary>RFC 1928 §4 encodes a domain-name target length in a single octet.</summary>
+    private const int MaxDomainLength = 255;
+
+    /// <summary>
+    ///     Provider package for RFC 1961 GSS-API authentication, or null when that method is not offered.
+    ///     The caller sets it (through <see cref="ProxySocket.GssapiPackage" />) only when the upstream
+    ///     proxy is configured for default credentials on SOCKS5.
+    /// </summary>
+    private readonly string? gssapiPackage;
+
+    /// <summary>Service principal name for RFC 1961, or null to derive <c>rcmd/&lt;proxy host&gt;</c>.</summary>
+    private readonly string? gssapiTargetName;
+
+    /// <summary>Address of the SOCKS server, used to derive the RFC 1961 service principal name.</summary>
+    private string proxyHost = "localhost";
+
     /// <summary>
     ///     The length of the connect request.
     /// </summary>
     private int handShakeLength;
+
+    /// <summary>
+    ///     Number of CONNECT request bytes confirmed written by the socket so far.
+    /// </summary>
+    private int connectBytesSent;
+
+    /// <summary>
+    ///     Method byte this handler offered in the RFC 1928 §3 greeting. The server's selection is
+    ///     only honored when it equals this value: a reply naming a method that was never offered is
+    ///     a downgrade attempt (for example a server answering 0x00 to skip the RFC 1929
+    ///     subnegotiation Titanium demanded because credentials are configured).
+    /// </summary>
+    private byte offeredMethod = MethodNoAuthentication;
+
+    /// <summary>
+    ///     True when the caller configured SOCKS5 username/password credentials. RFC 1928 method
+    ///     selection then advertises only the username/password method (0x02).
+    /// </summary>
+    private bool HasCredentials => Username.Length > 0 || Password.Length > 0;
+
+    /// <summary>
+    ///     True when the caller asked for RFC 1961 GSS-API authentication (method 0x01). Credentials win
+    ///     when both are configured, because the RFC 1929 subnegotiation is the caller's explicit choice.
+    /// </summary>
+    private bool HasGssapi => !HasCredentials && gssapiPackage is not null;
 
     // private variables
     /// <summary>Holds the value of the Password property.</summary>
@@ -82,6 +131,22 @@ internal sealed class Socks5Handler : SocksHandler
     public Socks5Handler(Socket server, string user, string pass) : base(server, user)
     {
         Password = pass;
+    }
+
+    /// <summary>
+    ///     Initializes a new Socks5Handler that offers RFC 1961 GSS-API authentication.
+    /// </summary>
+    /// <param name="server">The socket connection with the proxy server.</param>
+    /// <param name="user">The username to use.</param>
+    /// <param name="pass">The password to use.</param>
+    /// <param name="gssapiPackage">Provider package for RFC 1961, or null to keep that method off.</param>
+    /// <param name="gssapiTargetName">Service principal name, or null to derive <c>rcmd/&lt;host&gt;</c>.</param>
+    public Socks5Handler(Socket server, string user, string pass, string? gssapiPackage, string? gssapiTargetName)
+        : base(server, user)
+    {
+        Password = pass;
+        this.gssapiPackage = string.IsNullOrWhiteSpace(gssapiPackage) ? null : gssapiPackage;
+        this.gssapiTargetName = gssapiTargetName;
     }
 
     /// <summary>
@@ -182,7 +247,17 @@ internal sealed class Socks5Handler : SocksHandler
         IPEndPoint proxyEndPoint, AsyncProxyResult asyncResult)
     {
         ProtocolComplete = callback;
-        Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(258, 10 + host.Length + Username.Length + Password.Length));
+
+        // The RFC 1961 service principal name defaults to rcmd/<proxy host>, so remember which server this
+        // negotiation is aimed at before the socket connects.
+        proxyHost = proxyEndPoint.Address.ToString();
+
+        // The CONNECT request is written at ConnectOffset and is 7 + host.Length bytes long (VER CMD
+        // RSV ATYP LEN host port), so the buffer must hold ConnectOffset + that, plus the largest
+        // reply this handler reads back (ATYP=domain, 1-byte length + 255-byte name + port).
+        Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(
+            ConnectOffset + 7 + host.Length,
+            ConnectOffset + 5 + 1 + MaxDomainLength + 2));
 
         // first {ConnectOffset} bytes are reserved for authentication 
         handShakeLength = GetHostPortBytes(host, port, Buffer.AsMemory(ConnectOffset));
@@ -203,7 +278,16 @@ internal sealed class Socks5Handler : SocksHandler
         IPEndPoint proxyEndPoint, AsyncProxyResult asyncResult)
     {
         ProtocolComplete = callback;
-        Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(258, 13 + Username.Length + Password.Length));
+
+        // The RFC 1961 service principal name defaults to rcmd/<proxy host>, so remember which server this
+        // negotiation is aimed at before the socket connects.
+        proxyHost = proxyEndPoint.Address.ToString();
+
+        // Longest CONNECT request is the IPv6 form (VER CMD RSV ATYP + 16-byte address + port = 22
+        // bytes) at ConnectOffset; the reply read needs room for a 255-byte domain name.
+        Buffer = ArrayPool<byte>.Shared.Rent(Math.Max(
+            ConnectOffset + 22,
+            ConnectOffset + 5 + 1 + MaxDomainLength + 2));
 
         // first {ConnectOffset} bytes are reserved for authentication 
         handShakeLength = GetEndPointBytes(remoteEp, Buffer.AsMemory(ConnectOffset));
@@ -231,11 +315,18 @@ internal sealed class Socks5Handler : SocksHandler
 
         try
         {
-            Buffer[0] = 5;
-            Buffer[1] = 2;
-            Buffer[2] = 0;
-            Buffer[3] = 2;
-            Server.BeginSend(Buffer, 0, 4, SocketFlags.None, OnAuthSent,
+            // RFC 1928 §3: offer exactly the method(s) we can complete. Advertising "no
+            // authentication" first when the caller configured credentials lets a server pick
+            // 0x00 and skip authentication entirely; advertising only the username/password
+            // method forces the RFC 1929 subnegotiation (and fails cleanly when unconfigured
+            // credentials are what the server demands).
+            offeredMethod = HasCredentials ? MethodUsernamePassword
+                : HasGssapi ? MethodGssapi
+                : MethodNoAuthentication;
+            Buffer[0] = Version5;
+            Buffer[1] = 1;
+            Buffer[2] = offeredMethod;
+            Server.BeginSend(Buffer, 0, 3, SocketFlags.None, OnAuthSent,
                 Server);
         }
         catch (Exception e)
@@ -252,7 +343,7 @@ internal sealed class Socks5Handler : SocksHandler
     {
         try
         {
-            HandleEndSend(ar, 4);
+            HandleEndSend(ar, 3);
         }
         catch (Exception e)
         {
@@ -298,19 +389,30 @@ internal sealed class Socks5Handler : SocksHandler
             }
             else
             {
-                AuthMethod authenticate;
-                switch (Buffer[1])
-                {
-                    case 0:
-                        authenticate = new AuthNone(Server);
-                        break;
-                    case 2:
-                        authenticate = new AuthUserPass(Server, Username, Password);
-                        break;
-                    default:
-                        OnProtocolComplete(new SocketException());
-                        return;
-                }
+                if (Buffer[0] != Version5)
+                    throw new ProtocolViolationException("SOCKS5 method selection reply has an unexpected version.");
+
+                var selected = Buffer[1];
+                if (selected == 0xFF)
+                    // RFC 1928 §3: the server's "no acceptable methods" answer.
+                    throw new ProxyException("No acceptable SOCKS5 authentication method was selected.");
+
+                // Only the method this handler actually offered may be selected. Accepting anything
+                // else would let a server "choose" no-auth on a connection whose caller demanded
+                // username/password, silently dropping the credentials the caller configured.
+                if (selected != offeredMethod)
+                    throw new ProxyException(
+                        $"SOCKS5 server selected authentication method 0x{selected:X2}, " +
+                        $"which was not offered (only 0x{offeredMethod:X2} was).");
+
+                AuthMethod authenticate = selected == MethodUsernamePassword
+                    ? new AuthUserPass(Server, Username, Password)
+                    : selected == MethodGssapi
+                        ? new AuthGssapi(Server, gssapiPackage ?? "Negotiate",
+                            string.IsNullOrWhiteSpace(gssapiTargetName)
+                                ? AuthGssapi.DefaultTargetName(proxyHost)
+                                : gssapiTargetName!)
+                        : new AuthNone(Server);
 
                 authenticate.BeginAuthenticate(OnAuthenticated);
             }
@@ -335,6 +437,11 @@ internal sealed class Socks5Handler : SocksHandler
 
         try
         {
+            // BufferCount must describe the CONNECT request itself (not the 2-byte method-selection
+            // reply left over in the same buffer) so OnSent can detect a short write and drain the
+            // rest instead of reading a reply stream that is still missing request bytes.
+            BufferCount = handShakeLength;
+            connectBytesSent = 0;
             Server.BeginSend(Buffer, ConnectOffset, handShakeLength, SocketFlags.None, OnSent,
                 Server);
         }
@@ -352,7 +459,20 @@ internal sealed class Socks5Handler : SocksHandler
     {
         try
         {
-            HandleEndSend(ar, BufferCount - ConnectOffset);
+            var sent = Server.EndSend(ar);
+            if (sent <= 0) throw new SocketException(10054);
+
+            connectBytesSent += sent;
+
+            // A TCP write may accept only part of the request. Reading the reply now would block
+            // forever (the server is still waiting for the remaining CONNECT bytes), so keep
+            // sending until the whole request is on the wire.
+            if (connectBytesSent < BufferCount)
+            {
+                Server.BeginSend(Buffer, ConnectOffset + connectBytesSent, BufferCount - connectBytesSent,
+                    SocketFlags.None, OnSent, Server);
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -410,6 +530,14 @@ internal sealed class Socks5Handler : SocksHandler
     /// <exception cref="ProtocolViolationException">The received reply is invalid.</exception>
     private void ProcessReply(byte[] buffer)
     {
+        // The reply header (VER REP RSV ATYP …) is still intact in `buffer` here; it is overwritten
+        // below by the bound-address read. Validate it before that happens, otherwise a failed
+        // CONNECT (REP != 0) is silently treated as a success once the buffer is reused.
+        if (buffer[0] != Version5)
+            throw new ProtocolViolationException("SOCKS5 connect reply has an unexpected version.");
+
+        if (buffer[1] != 0) throw new ProxyException(buffer[1]);
+
         int lengthToRead;
         switch (buffer[3])
         {

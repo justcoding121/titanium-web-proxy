@@ -34,6 +34,10 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.1" />
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.94.1" />
+    <!-- Auth token decoding in the inspector only; the proxy core stays dependency-free.
+         Pkcs is lifted to a patched build because Kerberos.NET asks for the 8.0.1 baseline. -->
+    <PackageReference Include="Kerberos.NET" Version="4.6.168" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Titanium.Web.Proxy.Abstractions\Titanium.Web.Proxy.Abstractions.csproj" />

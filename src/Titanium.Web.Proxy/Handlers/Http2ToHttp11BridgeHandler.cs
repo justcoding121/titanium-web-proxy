@@ -675,6 +675,16 @@ public partial class ProxyServer
             if (perTryTimeout is not null)
                 throw perTryTimeout;
 
+            // A connection-bound NTLM/Negotiate challenge cannot be answered on an HTTP/2 stream: the
+            // handshake is bound to one TCP connection, and RFC 7540 §9.1.2 forbids carrying it across
+            // streams. Reset this stream with HTTP_1_1_REQUIRED so the client retries over HTTP/1.1
+            // instead of watching the handshake fail here.
+            if (TryDowngradeHttp2ForConnectionBoundAuth(sessionArgs, streamId, connectionState, clientStream))
+            {
+                closeConnection = true;
+                return BridgeAttemptResult.Completed;
+            }
+
             // The origin here is always HTTP/1.1 (see the GetServerConnection call above), so this
             // response is genuine wire bytes even though the client leg is h2 - the same wire-framing
             // rules ResponseHandler applies to a plain HTTP/1.1-to-HTTP/1.1 exchange apply here too.

@@ -132,6 +132,19 @@ internal class ProxySocket : Socket
     public ProxyTypes ProxyType { get; set; } = ProxyTypes.None;
 
     /// <summary>
+    ///     When set on a SOCKS5 connection, RFC 1961 GSS-API authentication (method <c>0x01</c>) is
+    ///     offered and driven by <see cref="Network.Socks.SocksGssapi" />. Null keeps the method off, which
+    ///     is what a server without a GSS-API acceptor needs.
+    /// </summary>
+    public string? GssapiPackage { get; set; }
+
+    /// <summary>
+    ///     Service principal name used for RFC 1961 GSS-API authentication. Null derives
+    ///     <c>rcmd/&lt;host&gt;</c> from the proxy address, which is the name RFC 1961 §3.1 names.
+    /// </summary>
+    public string? GssapiTargetName { get; set; }
+
+    /// <summary>
     ///     Gets or sets the username to use when authenticating with the proxy.
     /// </summary>
     /// <value>A string that holds the username that's used when authenticating with the proxy.</value>
@@ -197,8 +210,8 @@ internal class ProxySocket : Socket
 
         if (ProxyType == ProxyTypes.Socks5)
         {
-            return new Socks5Handler(this, ProxyUser, ProxyPass).BeginNegotiate((IPEndPoint)remoteEp,
-                protocolComplete, ProxyEndPoint, result);
+            return new Socks5Handler(this, ProxyUser, ProxyPass, GssapiPackage, GssapiTargetName).BeginNegotiate(
+                (IPEndPoint)remoteEp, protocolComplete, ProxyEndPoint, result);
         }
 
         throw new InvalidOperationException($"Unsupported proxy type: {ProxyType}.");
@@ -237,8 +250,8 @@ internal class ProxySocket : Socket
 
         if (ProxyType == ProxyTypes.Socks5)
         {
-            return new Socks5Handler(this, ProxyUser, ProxyPass).BeginNegotiate(host, port,
-                protocolComplete, ProxyEndPoint, result);
+            return new Socks5Handler(this, ProxyUser, ProxyPass, GssapiPackage, GssapiTargetName).BeginNegotiate(
+                host, port, protocolComplete, ProxyEndPoint, result);
         }
 
         throw new InvalidOperationException($"Unsupported proxy type: {ProxyType}.");

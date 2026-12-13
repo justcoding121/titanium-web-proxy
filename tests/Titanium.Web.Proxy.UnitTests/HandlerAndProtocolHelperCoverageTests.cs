@@ -18,6 +18,7 @@ using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Http3.Dns;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network.Socks;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Extensions;
 
@@ -201,25 +202,22 @@ public class HandlerAndProtocolHelperCoverageTests
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // SocksClientHandler.TryReadExactAsync
+    // SocksIo.ReadExactAsync
     // ─────────────────────────────────────────────────────────────────────────
 
     [TestMethod]
     public async Task TryReadExactAsync_ReadsAcrossChunks_AndFailsOnEof()
     {
-        var method = typeof(ProxyServer).GetMethod("TryReadExactAsync", PrivateStatic)!;
         var buffer = new byte[6];
 
         await using var ok = new MemoryStream([1, 2, 3, 4, 5, 6]);
-        var okTask = (Task<bool>)method.Invoke(null, [ok, buffer, 0, 6, CancellationToken.None])!;
-        Assert.IsTrue(await okTask);
+        Assert.IsTrue(await SocksIo.ReadExactAsync(ok, buffer, 0, 6, CancellationToken.None));
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6 }, buffer);
 
         await using var shortStream = new MemoryStream([9, 8]);
         var shortBuf = new byte[4];
-        var shortTask = (Task<bool>)method.Invoke(null,
-            [shortStream, shortBuf, 0, 4, CancellationToken.None])!;
-        Assert.IsFalse(await shortTask);
+        Assert.IsFalse(await SocksIo.ReadExactAsync(shortStream, shortBuf, 0, 4, CancellationToken.None),
+            "a peer that closes before the frame is complete must be reported, not blocked on.");
     }
 
     // ─────────────────────────────────────────────────────────────────────────

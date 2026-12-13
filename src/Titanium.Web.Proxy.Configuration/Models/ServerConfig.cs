@@ -108,6 +108,12 @@ public sealed class ServerConfig
 
     public string? ProxyAuthenticationRealm { get; set; }
 
+    /// <summary>
+    ///     Downstream <c>Proxy-Authorization</c> authentication for explicit listeners. Null leaves proxy
+    ///     authentication off.
+    /// </summary>
+    public ProxyAuthConfig? ProxyAuth { get; set; }
+
     /// <summary>PreserveClientVersion or NormalizeToHttp11.</summary>
     public string? OriginHttpVersionPolicy { get; set; }
 
@@ -185,6 +191,22 @@ public sealed class ServerConfig
 
     /// <summary>When true, localhost uses the proxy (platform loopback rule). Used with system-proxy helpers.</summary>
     public bool? ProxyLoopback { get; set; }
+
+    /// <summary>
+    ///     Opt-in local proxy auto-configuration endpoint serving <c>/proxy.pac</c> and <c>/wpad.dat</c>.
+    ///     Null or <c>enabled: false</c> = off (zero cost, nothing bound).
+    /// </summary>
+    public PacServerConfig? PacServer { get; set; }
+
+    /// <summary>
+    ///     Opt-in registration of this proxy as the operating system's proxy for the duration of the run.
+    ///     Null or <c>enabled: false</c> leaves the OS configuration untouched (the default).
+    ///     <para>
+    ///         On macOS and Linux this may prompt for elevation, so it is never enabled by default; on
+    ///         Windows it writes the current user's Internet Options and needs no elevation.
+    ///     </para>
+    /// </summary>
+    public SystemProxyRegistrationConfig? SystemProxy { get; set; }
 
     /// <summary>Opt-in JSON access log (path + optional sample rate). Null = off (zero cost).</summary>
     public AccessLogConfig? AccessLog { get; set; }
@@ -498,6 +520,14 @@ public sealed class UpstreamConfig
     /// <summary>PAC script URI for upstream detection.</summary>
     public string? UpstreamProxyConfigurationScript { get; set; }
 
+    /// <summary>
+    ///     Where system-proxy discovery reads its configuration from. Null keeps the platform default
+    ///     (WinINet/WinHTTP, <c>scutil</c>, or GNOME/KDE/environment). <c>environment</c> reads only
+    ///     <c>HTTP_PROXY</c>/<c>HTTPS_PROXY</c>/<c>ALL_PROXY</c>/<c>NO_PROXY</c>, which suits a container
+    ///     with no desktop configuration. <c>none</c> disables discovery.
+    /// </summary>
+    public string? SystemDiscovery { get; set; }
+
     public ExternalProxyConfig? HttpProxy { get; set; }
 
     public ExternalProxyConfig? HttpsProxy { get; set; }
@@ -510,10 +540,61 @@ public sealed class UpstreamConfig
     public string? UpStreamEndPointIPv6 { get; set; }
 }
 
+/// <summary>
+///     Opt-in local proxy auto-configuration endpoint under <c>server.pacServer</c>.
+///     <para>
+///         Serving a script lets a deployment point clients at this proxy without writing a system
+///         proxy setting. The endpoint binds loopback unless <see cref="ListenAddress" /> says otherwise.
+///     </para>
+/// </summary>
+public sealed class PacServerConfig
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>Address the endpoint listens on. Default <c>127.0.0.1</c>.</summary>
+    public string? ListenAddress { get; set; }
+
+    /// <summary>Port the endpoint listens on; 0 picks an ephemeral port.</summary>
+    public int? Port { get; set; }
+
+    /// <summary>Host clients are told to use for the proxy. Null keeps the listener address.</summary>
+    public string? AdvertisingHost { get; set; }
+
+    /// <summary>Port clients are told to use for the proxy. Null keeps the first TCP listener's port.</summary>
+    public int? AdvertisingPort { get; set; }
+
+    /// <summary>Extra bypass entries the generated script answers with <c>DIRECT</c>.</summary>
+    public IList<string>? BypassHosts { get; set; }
+
+    /// <summary>Whether to serve <c>/proxy.pac</c>. Default true.</summary>
+    public bool? ServePacPath { get; set; }
+
+    /// <summary>Whether to serve <c>/wpad.dat</c>. Default true.</summary>
+    public bool? ServeWpadPath { get; set; }
+}
+
+/// <summary>
+///     Opt-in operating-system proxy registration under <c>server.systemProxy</c>.
+///     <para>
+///         When enabled, the CLI registers the first explicit listener as the OS HTTP/HTTPS proxy on start
+///         and restores the original configuration on exit. This is the same operation the desktop
+///         application performs from its UI, made available to a headless deployment.
+///     </para>
+/// </summary>
+public sealed class SystemProxyRegistrationConfig
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>Which protocols to register. Default <c>httpAndHttps</c>; also <c>http</c> or <c>https</c>.</summary>
+    public string? Protocols { get; set; }
+
+    /// <summary>Bypass hosts written to the OS proxy override. Null keeps the platform default list.</summary>
+    public IList<string>? BypassHosts { get; set; }
+}
+
 /// <summary>Serializable fixed upstream proxy.</summary>
 public sealed class ExternalProxyConfig
-{
-    public string? HostName { get; set; }
+{    public string? HostName { get; set; }
 
     public int Port { get; set; }
 
@@ -525,12 +606,89 @@ public sealed class ExternalProxyConfig
 
     public bool BypassLocalhost { get; set; }
 
-    /// <summary>Http, Socks4, or Socks5.</summary>
+    /// <summary>Http, Https, Socks4, or Socks5.</summary>
     public string ProxyType { get; set; } = "Http";
 
     public bool ProxyDnsRequests { get; set; }
 
+    /// <summary>
+    ///     Service principal name used for Negotiate/Kerberos to this upstream proxy. Null keeps
+    ///     <c>HTTP/&lt;host&gt;</c> for an HTTP hop and <c>rcmd/&lt;host&gt;</c> for a SOCKS5 hop.
+    /// </summary>
+    public string? TargetSpn { get; set; }
+
     public ExternalProxyConfig? NextHop { get; set; }
+}
+
+/// <summary>
+///     Downstream proxy authentication: the credential schemes an explicit listener accepts in
+///     <c>Proxy-Authorization</c>. At least one of the callbacks selects a scheme; the proxy advertises
+///     every configured one in its 407.
+/// </summary>
+public sealed class ProxyAuthConfig
+{
+    /// <summary>Realm sent in Basic/Digest/Bearer challenges. Null keeps <c>server.proxyAuthenticationRealm</c>.</summary>
+    public string? Realm { get; set; }
+
+    /// <summary>
+    ///     Static <c>username:password</c> pairs accepted over Basic. Use <see cref="UsersFile" /> (or a
+    ///     mounted secret) instead of inline credentials where the config is committed.
+    /// </summary>
+    public IList<string>? BasicUsers { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> pair per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>Digest acceptor settings. Null disables the Digest challenge.</summary>
+    public DigestAuthConfig? Digest { get; set; }
+
+    /// <summary>
+    ///     Static bearer tokens accepted verbatim in <c>Proxy-Authorization: Bearer</c>. Use
+    ///     <see cref="BearerTokensFile" /> for a mounted secret.
+    /// </summary>
+    public IList<string>? BearerTokens { get; set; }
+
+    /// <summary>File holding one bearer token per line, read at startup.</summary>
+    public string? BearerTokensFile { get; set; }
+
+    /// <summary>
+    ///     Accept <c>Proxy-Authorization: Negotiate</c> (NTLM/Kerberos) and authorize the identity the
+    ///     handshake produced. Any identity that completes the handshake is allowed; use the library
+    ///     callback when the decision depends on who the caller is.
+    /// </summary>
+    public bool Negotiate { get; set; }
+
+    /// <summary>Package the Negotiate acceptor offers. Null keeps <c>Negotiate</c>.</summary>
+    public string? NegotiatePackage { get; set; }
+}
+
+/// <summary>RFC 7616 Digest acceptor settings.</summary>
+public sealed class DigestAuthConfig
+{
+    /// <summary>MD5 or SHA-256. Null keeps MD5, which every Digest client supports.</summary>
+    public string? Algorithm { get; set; }
+
+    /// <summary>
+    ///     Precomputed HA1 entries as <c>username:hash</c>, letting the proxy verify responses without
+    ///     holding plaintext passwords. Prefer this (or <see cref="Ha1File" />) over
+    ///     <see cref="Users" />.
+    /// </summary>
+    public IList<string>? Ha1 { get; set; }
+
+    /// <summary>File holding one <c>username:ha1</c> entry per line, read at startup.</summary>
+    public string? Ha1File { get; set; }
+
+    /// <summary>
+    ///     Plaintext entries as <c>username:password</c>, for a config that is not committed. The proxy
+    ///     derives HA1 from these at startup.
+    /// </summary>
+    public IList<string>? Users { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> entry per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>Minutes a minted nonce stays fresh. Null keeps 5.</summary>
+    public int? NonceLifetimeMinutes { get; set; }
 }
 
 /// <summary>MITM certificate engine knobs (ACME / listener leaf paths stay under top-level <c>certificates</c>).</summary>

@@ -25,37 +25,17 @@
 //
 
 using System;
-using System.Runtime.InteropServices;
 
 namespace Titanium.Web.Proxy.Network.WinAuth.Security;
 
+/// <summary>
+///     NTLM flag constants used when inspecting a Type 3 message. The SSPI credential/context
+///     structures that used to live here were removed when outbound negotiation moved to
+///     <see cref="System.Net.Security.NegotiateAuthentication" />, which owns those handles per platform
+///     (SSPI on Windows, GSSAPI on Linux, GSS.framework on macOS).
+/// </summary>
 internal class Common
 {
-    #region internal constants
-
-    internal const int IscReqReplayDetect = 0x00000004;
-    internal const int IscReqSequenceDetect = 0x00000008;
-    internal const int IscReqConfidentiality = 0x00000010;
-    internal const int IscReqConnection = 0x00000800;
-
-    internal const int SecurityNativeDataRepresentation = 0x10;
-    internal const int MaximumTokenSize = 12288;
-    internal const int SecurityCredentialsOutbound = 2;
-    internal const int SuccessfulResult = 0;
-    internal const int IntermediateResult = 0x90312;
-
-    #endregion
-
-    #region internal enumerations
-
-    internal enum SecurityBufferType
-    {
-        SecbufferVersion = 0,
-        SecbufferEmpty = 0, // NOSONAR CA1069 -- SSPI defines both native constants as zero.
-        SecbufferData = 1,
-        SecbufferToken = 2
-    }
-
     [Flags]
     internal enum NtlmFlags // NOSONAR S2344 -- Name mirrors the native NTLM flags API.
     {
@@ -74,7 +54,7 @@ internal class Common
         // When set, the client will send with the message the name of the domain in which the workstation has membership.
         NegotiateDomainSupplied = 0x00001000,
 
-        // Indicates that the client is sending its workstation name with the message.  
+        // Indicates that the client is sending its workstation name with the message.
         NegotiateWorkstationSupplied = 0x00002000,
 
         // Indicates that communication between the client and server after authentication should carry a "dummy" signature.
@@ -89,147 +69,4 @@ internal class Common
         // Indicates that this client supports medium (56-bit) encryption.
         Negotiate56 = unchecked((int)0x80000000)
     }
-
-    #endregion
-
-    #region internal structures
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct SecurityHandle
-    {
-        internal IntPtr LowPart;
-        internal IntPtr HighPart;
-
-        internal SecurityHandle(int dummy)
-        {
-            LowPart = HighPart = IntPtr.Zero;
-        }
-
-        /// <summary>
-        ///     Resets all internal pointers to default value
-        /// </summary>
-        internal void Reset()
-        {
-            LowPart = HighPart = IntPtr.Zero;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct SecurityInteger
-    {
-        internal uint LowPart;
-        internal int HighPart;
-
-        internal SecurityInteger(int dummy)
-        {
-            LowPart = 0;
-            HighPart = 0;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct SecurityBuffer
-    {
-        internal int cbBuffer;
-        internal int cbBufferType;
-        internal IntPtr pvBuffer;
-
-        internal SecurityBuffer(int bufferSize)
-        {
-            cbBuffer = bufferSize;
-            cbBufferType = (int)SecurityBufferType.SecbufferToken;
-            pvBuffer = Marshal.AllocHGlobal(bufferSize);
-        }
-
-        internal SecurityBuffer(byte[] secBufferBytes)
-        {
-            cbBuffer = secBufferBytes.Length;
-            cbBufferType = (int)SecurityBufferType.SecbufferToken;
-            pvBuffer = Marshal.AllocHGlobal(cbBuffer);
-            Marshal.Copy(secBufferBytes, 0, pvBuffer, cbBuffer);
-        }
-
-        internal SecurityBuffer(byte[] secBufferBytes, SecurityBufferType bufferType)
-        {
-            cbBuffer = secBufferBytes.Length;
-            cbBufferType = (int)bufferType;
-            pvBuffer = Marshal.AllocHGlobal(cbBuffer);
-            Marshal.Copy(secBufferBytes, 0, pvBuffer, cbBuffer);
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct SecurityBufferDescription
-    {
-        internal int ulVersion;
-        internal int cBuffers;
-        internal IntPtr pBuffers; // Point to SecBuffer
-
-        internal SecurityBufferDescription(int bufferSize)
-        {
-            ulVersion = (int)SecurityBufferType.SecbufferVersion;
-            cBuffers = 1;
-            var thisSecBuffer = new SecurityBuffer(bufferSize);
-            pBuffers = Marshal.AllocHGlobal(Marshal.SizeOf(thisSecBuffer));
-            Marshal.StructureToPtr(thisSecBuffer, pBuffers, false);
-        }
-
-        internal SecurityBufferDescription(byte[] secBufferBytes)
-        {
-            ulVersion = (int)SecurityBufferType.SecbufferVersion;
-            cBuffers = 1;
-            var thisSecBuffer = new SecurityBuffer(secBufferBytes);
-            pBuffers = Marshal.AllocHGlobal(Marshal.SizeOf(thisSecBuffer));
-            Marshal.StructureToPtr(thisSecBuffer, pBuffers, false);
-        }
-
-
-        internal byte[]? GetBytes()
-        {
-            byte[]? buffer = null;
-
-            if (pBuffers == IntPtr.Zero) throw new InvalidOperationException("Object has already been disposed!!!");
-
-            if (cBuffers == 1)
-            {
-                var thisSecBuffer = Marshal.PtrToStructure<SecurityBuffer>(pBuffers);
-
-                if (thisSecBuffer.cbBuffer > 0)
-                {
-                    buffer = new byte[thisSecBuffer.cbBuffer];
-                    Marshal.Copy(thisSecBuffer.pvBuffer, buffer, 0, thisSecBuffer.cbBuffer);
-                }
-            }
-            else
-            {
-                var bytesToAllocate = 0;
-
-                for (var index = 0; index < cBuffers; index++)
-                {
-                    // SecurityBuffer layout in memory: cbBuffer, BufferType, pvBuffer.
-                    // Sum cbBuffer across all entries to size the destination array.
-                    var currentOffset = index * Marshal.SizeOf<SecurityBuffer>();
-                    bytesToAllocate += Marshal.ReadInt32(pBuffers, currentOffset);
-                }
-
-                buffer = new byte[bytesToAllocate];
-
-                for (int index = 0, bufferIndex = 0; index < cBuffers; index++)
-                {
-                    // SecurityBuffer layout in memory: cbBuffer, BufferType, pvBuffer.
-                    // Copy each native buffer into the combined byte array.
-                    var currentOffset = index * Marshal.SizeOf<SecurityBuffer>();
-                    var bytesToCopy = Marshal.ReadInt32(pBuffers, currentOffset);
-                    var secBufferpvBuffer = Marshal.ReadIntPtr(pBuffers,
-                        currentOffset + Marshal.SizeOf<int>() + Marshal.SizeOf<int>());
-                    Marshal.Copy(secBufferpvBuffer, buffer, bufferIndex, bytesToCopy);
-                    bufferIndex += bytesToCopy;
-                }
-            }
-
-            return buffer;
-        }
-    }
-
-    #endregion
 }

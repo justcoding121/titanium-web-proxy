@@ -255,6 +255,12 @@ public sealed class InspectorSettings
     public string WinAuthHosts { get; set; } = string.Empty;
 
     /// <summary>
+    /// Optional keytab used by the Inspect Auth tab to decrypt Kerberos tickets for the selected session.
+    /// Null or empty leaves tickets encrypted.
+    /// </summary>
+    public string? AuthKeyTabPath { get; set; }
+
+    /// <summary>
     /// When set, the user chose whether the Inspect headers pane is collapsed.
     /// Null keeps the automatic rule (collapsed when the pane is shorter than 420px).
     /// </summary>

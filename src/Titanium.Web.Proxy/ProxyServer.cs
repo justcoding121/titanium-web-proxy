@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -25,7 +26,9 @@ using Titanium.Web.Proxy.Network.WinAuth;
 using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Routing;
 using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.Pac;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
+using Titanium.Web.Proxy.Upstream;
 
 namespace Titanium.Web.Proxy;
 
@@ -105,9 +108,12 @@ public partial class ProxyServer : IDisposable
     private int http3ServerConnectionCount;
 
     /// <summary>
-    ///     Upstream proxy manager.
+    ///     Resolver for the operating system's upstream proxy configuration. Created by
+    ///     <see cref="Start" /> when <see cref="ForwardToUpstreamGateway" /> is on and no
+    ///     <see cref="GetCustomUpStreamProxyFunc" /> is set, unless the caller supplied one through
+    ///     <see cref="SystemUpstreamProxyResolver" />.
     /// </summary>
-    private WinHttpWebProxyFinder? systemProxyResolver;
+    private ISystemUpstreamProxyResolver? systemProxyResolver;
 
     /// <summary>
     ///     Backing field for <see cref="Logging" />.
@@ -320,8 +326,51 @@ public partial class ProxyServer : IDisposable
     /// <summary>
     ///     Gets or sets a value indicating whether requests will be chained to upstream gateway.
     ///     Defaults to false.
+    ///     <para>
+    ///         When <see langword="true" />, <see cref="Start" /> creates a platform resolver (WinINet +
+    ///         WinHTTP on Windows, <c>scutil</c> on macOS, GNOME/KDE/environment on Linux) and uses it as
+    ///         the upstream-proxy callback unless one is already set. Assign
+    ///         <see cref="SystemUpstreamProxyResolver" /> first to supply your own.
+    ///     </para>
     /// </summary>
     public bool ForwardToUpstreamGateway { get; set; }
+
+    /// <summary>
+    ///     An explicit upstream-proxy resolver, overriding the platform default. Assign before
+    ///     <see cref="Start" />; the instance is owned by this proxy and disposed on stop unless
+    ///     <see cref="OwnsSystemUpstreamProxyResolver" /> is cleared.
+    /// </summary>
+    public ISystemUpstreamProxyResolver? SystemUpstreamProxyResolver { get; set; }
+
+    /// <summary>
+    ///     Whether this proxy disposes <see cref="SystemUpstreamProxyResolver" /> when it stops. Default
+    ///     <see langword="true" />; clear it when the resolver outlives this proxy instance.
+    /// </summary>
+    public bool OwnsSystemUpstreamProxyResolver { get; set; } = true;
+
+    /// <summary>
+    ///     When <see langword="true" />, <see cref="Start" /> also serves the generated proxy
+    ///     auto-configuration script at <c>/proxy.pac</c> and <c>/wpad.dat</c> from
+    ///     <see cref="PacServerOptions" />. Default <see langword="false" />.
+    /// </summary>
+    public bool EnablePacServer { get; set; }
+
+    /// <summary>
+    ///     Settings for the local PAC endpoint. Used only when <see cref="EnablePacServer" /> is on.
+    ///     Assign a configured instance before <see cref="Start" />; <see cref="PacServerOptions.PacUrl" />
+    ///     is filled in once the endpoint is bound.
+    /// </summary>
+    public PacServerOptions PacServerOptions
+    {
+        get => pacServerOptions ??= new PacServerOptions();
+        set => pacServerOptions = value;
+    }
+
+    /// <summary>The running local PAC server, or <see langword="null" /> when not enabled.</summary>
+    public Pac.LocalPacServer? PacServer => pacServer;
+
+    private PacServerOptions? pacServerOptions;
+    private Pac.LocalPacServer? pacServer;
 
     /// <summary>
     ///     If set, the upstream proxy will be detected by a script that will be loaded from the provided Uri
@@ -344,6 +393,141 @@ public partial class ProxyServer : IDisposable
     public Func<SessionEventArgs, Task<WinAuthCredentials?>>? WinAuthCredentialsProvider { get; set; }
 
     /// <summary>
+    ///     When <see langword="true" /> (the default), an origin NTLM/Negotiate re-authentication over TLS is
+    ///     bound to the origin's TLS endpoint with an RFC 5929 channel binding
+    ///     (<c>tls-server-end-point</c>), which is what extended protection (EPA / CBT) requires.
+    ///     <para>
+    ///         Capturing the binding happens on the origin handshake in
+    ///         <c>TcpConnectionFactory</c> and costs a platform handle per HTTPS origin connection, so an
+    ///         operator who knows no origin enforces extended protection can turn it off. Leave it on
+    ///         otherwise: an origin that enforces extended protection rejects any token without it.
+    ///     </para>
+    /// </summary>
+    public bool EnableWinAuthChannelBinding { get; set; } = true;
+
+    /// <summary>
+    ///     Hosts that are known to require connection-bound authentication (NTLM/Negotiate/Kerberos), or
+    ///     that reject client tokens which cannot be delegated. For these hosts the proxy offers only
+    ///     <c>http/1.1</c> in ALPN, so a connection-bound handshake never has to fail on an HTTP/2 stream
+    ///     and then be retried. Matching is case-insensitive on the request host, and a leading
+    ///     <c>*.</c> matches any subdomain (<c>*.corp.example</c>).
+    ///     <para>Empty by default.</para>
+    /// </summary>
+    public IReadOnlyCollection<string> WinAuthHosts
+    {
+        get => winAuthHosts.Hosts;
+        set => winAuthHosts.Hosts = value ?? Array.Empty<string>();
+    }
+
+    /// <summary>Per-server host allow-list for connection-bound authentication.</summary>
+    private readonly Network.WinAuth.WinAuthHostMatcher winAuthHosts = new();
+
+    /// <summary>
+    ///     True when <paramref name="host" /> is configured in <see cref="WinAuthHosts" />, so the origin TLS
+    ///     handshake for it must offer only <c>http/1.1</c>.
+    /// </summary>
+    internal bool IsWinAuthHost(string? host) => winAuthHosts.IsMatch(host);
+
+    /// <summary>
+    ///     When <see langword="true" /> (the default), an HTTP/2 stream whose origin answers a
+    ///     connection-bound <c>401</c>/<c>407</c> challenge (<c>NTLM</c>/<c>Negotiate</c>) is reset with
+    ///     <c>RST_STREAM(HTTP_1_1_REQUIRED)</c>, which tells the client to retry over HTTP/1.1. HTTP/2 has
+    ///     no way to carry such a handshake, so without the reset the stream would simply fail.
+    /// </summary>
+    public bool DowngradeHttp2OnConnectionBoundAuth { get; set; } = true;
+
+    /// <summary>
+    ///     Which Active Directory delegation the origin hop uses when the client authenticated at the proxy.
+    ///     Defaults to <see cref="KerberosDelegationMode.None" /> (origin calls use the proxy's own
+    ///     identity), which is the historical behavior.
+    /// </summary>
+    public KerberosDelegationMode KerberosDelegationMode { get; set; } = KerberosDelegationMode.None;
+
+    /// <summary>
+    ///     Provider that produces the origin token under the client's identity for
+    ///     <see cref="KerberosDelegationMode" />. When <see langword="null" /> and a delegation mode other
+    ///     than <see cref="KerberosDelegationMode.None" /> is selected, the built-in
+    ///     <see cref="WindowsKerberosDelegationProvider" /> is used on Windows; on other hosts delegation is
+    ///     reported unavailable so a custom provider can be plugged in instead.
+    /// </summary>
+    public IUpstreamImpersonationProvider? UpstreamImpersonationProvider { get; set; }
+
+    /// <summary>
+    ///     Resolves the client user principal name used for
+    ///     <see cref="KerberosDelegationMode.ProtocolTransition" /> when the session itself carries no usable
+    ///     name (mTLS certificate SAN, Basic user, or identity name). Return <see langword="null" /> when no
+    ///     UPN can be determined, which makes the proxy report
+    ///     <see cref="AuthDiagnosticKind.DelegationDenied" /> instead of attempting the handshake.
+    /// </summary>
+    public Func<SessionEventArgsBase, string?>? ClientUpnResolverFunc { get; set; }
+
+    /// <summary>
+    ///     Raised when an authentication condition needs operator attention and cannot be resolved by
+    ///     retrying: an origin rejected a pass-through token that carried the wrong channel binding, the
+    ///     directory refused to delegate the client identity, delegation is unavailable on this host, or an
+    ///     HTTP/2 stream had to be downgraded because a connection-bound challenge arrived on it.
+    ///     <para>Handlers must not block.</para>
+    /// </summary>
+    public event EventHandler<AuthDiagnosticEventArgs>? AuthDiagnostic;
+
+    /// <summary>
+    ///     Raises <see cref="AuthDiagnostic" />, swallowing (and reporting) a throwing subscriber so a
+    ///     diagnostic never fails the session it describes.
+    /// </summary>
+    internal void RaiseAuthDiagnostic(AuthDiagnosticEventArgs args)
+    {
+        var handler = AuthDiagnostic;
+        if (handler == null) return;
+
+        try
+        {
+            handler.Invoke(this, args);
+        }
+        catch (Exception ex)
+        {
+            ProxyDiagnostics.ReportCaught(logger,
+                "A ProxyServer.AuthDiagnostic subscriber threw", ex);
+        }
+    }
+
+    /// <summary>
+    ///     Resolves the delegation provider for this server: the configured one, or the built-in Windows
+    ///     provider when a delegation mode is selected.
+    /// </summary>
+    internal IUpstreamImpersonationProvider? ResolveUpstreamImpersonationProvider()
+    {
+        if (KerberosDelegationMode == KerberosDelegationMode.None) return null;
+
+        return UpstreamImpersonationProvider ?? BuiltInImpersonationProvider.Value;
+    }
+
+    /// <summary>
+    ///     Created lazily so a server that never delegates never constructs the platform provider.
+    /// </summary>
+    private Lazy<IUpstreamImpersonationProvider> BuiltInImpersonationProvider =>
+        builtInImpersonationProvider ??= new Lazy<IUpstreamImpersonationProvider>(
+            () => CreateBuiltInImpersonationProvider());
+
+    /// <summary>
+    ///     Builds the built-in provider with a resolver that reads the server's current
+    ///     <see cref="ClientUpnResolverFunc" />, so assigning the callback after the provider was created
+    ///     still takes effect. Separated out so the public surface can be exercised without a live directory.
+    /// </summary>
+    internal IUpstreamImpersonationProvider CreateBuiltInImpersonationProvider() =>
+        new Network.WinAuth.WindowsKerberosDelegationProvider(
+            session => ClientUpnResolverFunc?.Invoke(session), logger);
+
+    private Lazy<IUpstreamImpersonationProvider>? builtInImpersonationProvider;
+
+    /// <summary>
+    ///     Overrides origin 401 Windows-authentication token generation (the process-identity path).
+    ///     Intended for internal testing; production uses the process identity through the platform provider.
+    /// </summary>
+    internal Func<SessionEventArgs, string, string?, InternalDataStore,
+        System.Security.Authentication.ExtendedProtection.ChannelBinding?, string?>?
+        OriginWinAuthTokenGenerator { get; set; }
+
+    /// <summary>
     ///     Overrides upstream proxy Windows authentication token generation.
     ///     Intended for internal testing; production uses the current process identity through SSPI.
     /// </summary>
@@ -351,16 +535,22 @@ public partial class ProxyServer : IDisposable
         UpstreamProxyWinAuthTokenGenerator { get; set; }
 
     internal string? GenerateUpstreamProxyWinAuthToken(IExternalProxy proxy, string scheme, string? challenge,
-        InternalDataStore data)
+        InternalDataStore data, WinAuthCredentials? credentials = null)
     {
         if (UpstreamProxyWinAuthTokenGenerator != null)
             return UpstreamProxyWinAuthTokenGenerator(proxy, scheme, challenge, data);
 
-        // Negotiate/Kerberos require the service principal name of the proxy, not the bare host.
-        var targetName = "HTTP/" + proxy.HostName;
+        // Negotiate/Kerberos require the service principal name of the proxy, not the bare host:
+        // "HTTP/proxy.example.com" is an SPN, "proxy.example.com" is not. An explicit TargetSpn
+        // wins so an operator can point at a clustered service identity.
+        var targetName = string.IsNullOrWhiteSpace(credentials?.TargetSpn)
+            ? string.IsNullOrWhiteSpace(proxy.TargetSpn)
+                ? "HTTP/" + proxy.HostName
+                : proxy.TargetSpn!
+            : credentials!.TargetSpn!;
 
         return challenge == null
-            ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data)
+            ? WinAuthHandler.GetInitialProxyAuthToken(targetName, scheme, data, credentials)
             : WinAuthHandler.GetFinalProxyAuthToken(targetName, challenge, data);
     }
 
@@ -1660,6 +1850,47 @@ public partial class ProxyServer : IDisposable
     public IEnumerable<string> ProxyAuthenticationSchemes { get; set; } = Array.Empty<string>();
 
     /// <summary>
+    ///     A callback to authenticate proxy clients via RFC 7616 HTTP Digest.
+    ///     Parameters are the current session, the username the client claims, and the authorization the
+    ///     client sent.
+    ///     Return the credentials that let the proxy verify the response (<see cref="ProxyDigestCredentials.Password" />
+    ///     or a precomputed <see cref="ProxyDigestCredentials.Ha1" />), or <see langword="null" /> to reject.
+    ///     Setting this enables the Digest challenge: a 407 then advertises
+    ///     <c>Proxy-Authenticate: Digest</c> next to any Basic or scheme challenge already configured.
+    /// </summary>
+    public Func<SessionEventArgsBase?, string, ProxyDigestAuthorization, Task<ProxyDigestCredentials?>>?
+        ProxyDigestAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     Realm, algorithm, and nonce lifetime for <see cref="ProxyDigestAuthenticateFunc" />. Optional; the
+    ///     defaults are the proxy authentication realm, MD5, and a five-minute nonce lifetime.
+    /// </summary>
+    public ProxyDigestAuthenticationOptions ProxyDigestAuthentication { get; set; } = new();
+
+    /// <summary>
+    ///     A callback to authenticate proxy clients from a <c>Proxy-Authorization: Bearer &lt;token&gt;</c> header.
+    ///     Parameters are the current session and the token exactly as the client sent it (no prefix decoding).
+    ///     Should return <see langword="true" /> for a valid token.
+    /// </summary>
+    public Func<SessionEventArgsBase?, string, Task<bool>>? ProxyBearerAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     A callback that authorizes the identity a downstream <c>Proxy-Authorization: Negotiate</c>
+    ///     (or <c>NTLM</c> / <c>Kerberos</c>) handshake produced. Setting it enables the built-in
+    ///     cross-platform acceptor: the proxy runs the token exchange itself and asks this callback only
+    ///     whether the authenticated identity may use the proxy.
+    ///     Parameters are the session and the authenticated identity. Should return <see langword="true" />
+    ///     to allow the client.
+    /// </summary>
+    public Func<SessionEventArgsBase, IIdentity, Task<bool>>? ProxyNegotiateAuthenticateFunc { get; set; }
+
+    /// <summary>
+    ///     Package, required impersonation level, and round cap for the built-in downstream
+    ///     <see cref="ProxyNegotiateAuthenticateFunc" /> acceptor. Optional.
+    /// </summary>
+    public ProxyNegotiateAuthenticationOptions ProxyNegotiateAuthentication { get; set; } = new();
+
+    /// <summary>
     ///     Event occurs when client connection count changed.
     /// </summary>
     public event EventHandler? ClientConnectionCountChanged;
@@ -1868,6 +2099,34 @@ public partial class ProxyServer : IDisposable
         || ReverseProxy is { HasScriptHooks: true };
 
     /// <summary>
+    ///     True when a configured upstream proxy may answer 407 with a challenge this proxy has to
+    ///     answer itself (credentials or a Negotiate identity are configured for that hop).
+    ///     <para>
+    ///         The relay fast paths hand the origin/proxy response straight to the client without running
+    ///         <c>Handle407ProxyAuthorization</c>. With an authenticating upstream hop that would forward
+    ///         the hop's own 407 — and its <c>Proxy-Authenticate</c> challenge — to the client, which then
+    ///         tries to authenticate against the wrong proxy. Those paths must therefore stand down.
+    ///     </para>
+    /// </summary>
+    internal bool UpstreamProxyAuthenticationConfigured =>
+        UpstreamHopNeedsAuth(UpStreamHttpProxy) || UpstreamHopNeedsAuth(UpStreamHttpsProxy)
+        || GetCustomUpStreamProxyFunc is not null;
+
+    /// <summary>
+    ///     True when this single hop carries credentials or a Negotiate identity, so it can answer 407
+    ///     and expects this proxy to run the challenge-response rather than relay the challenge onward.
+    /// </summary>
+    internal static bool UpstreamHopNeedsAuth(IExternalProxy? proxy)
+    {
+        if (proxy == null) return false;
+
+        // Any credential material, or a Negotiate identity, means this hop can challenge us.
+        return proxy.UseDefaultCredentials
+               || !string.IsNullOrEmpty(proxy.UserName)
+               || proxy.Password != null;
+    }
+
+    /// <summary>
     /// Returns <see langword="true"/> when this specific request/stream should go through the
     /// full interception path. If the gate is off the result is always <see langword="false"/>.
     /// If the gate is on and <see cref="ShouldInterceptHttp"/> is <see langword="null"/> the
@@ -2058,17 +2317,55 @@ public partial class ProxyServer : IDisposable
     }
 
     /// <summary>
-    ///     Gets the system up stream proxy.
+    ///     The TCP ports this proxy listens on, used to skip a resolved upstream that would loop back
+    ///     into this process.
+    /// </summary>
+    /// <returns>The listening ports; empty before the listeners are bound.</returns>
+    public IReadOnlyList<int> GetOwnListeningPorts()
+    {
+        var ports = new List<int>();
+        foreach (var endPoint in ProxyEndPoints)
+        {
+            if (endPoint.Port <= 0) continue;
+            if (!ports.Contains(endPoint.Port)) ports.Add(endPoint.Port);
+        }
+
+        return ports;
+    }
+
+    /// <summary>
+    ///     Resolves the upstream proxy for one session from the configured system resolver, and records
+    ///     the ordered failover plan so a connect failure can advance to the next candidate.
     /// </summary>
     /// <param name="sessionEventArgs">The session.</param>
-    /// <returns>The external proxy as task result.</returns>
-    private Task<IExternalProxy?> GetSystemUpStreamProxy(SessionEventArgsBase sessionEventArgs)
+    /// <returns>The external proxy for the first candidate, or <see langword="null" /> for <c>DIRECT</c>.</returns>
+    private async Task<IExternalProxy?> GetSystemUpStreamProxy(SessionEventArgsBase sessionEventArgs)
     {
-        if (!RunTime.IsWindows)
-            throw new PlatformNotSupportedException("System upstream proxy discovery is only supported on Windows.");
+        var resolver = systemProxyResolver;
+        if (resolver is null) return null;
 
-        var proxy = systemProxyResolver!.GetProxy(sessionEventArgs.HttpClient.Request.RequestUri);
-        return Task.FromResult(proxy);
+        var destination = sessionEventArgs.HttpClient.Request.RequestUri;
+        IReadOnlyList<SystemProxyCandidate> candidates;
+        try
+        {
+            candidates = await resolver
+                .ResolveAsync(destination, sessionEventArgs.CancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        if (candidates.Count == 0) return null;
+
+        // The plan is kept on the session so the connect path can advance past a candidate that fails
+        // to connect, ending with DIRECT, instead of letting the first unreachable proxy fail the request.
+        var state = new UpstreamFailoverState(candidates);
+        sessionEventArgs.Extras ??= new RoutingFeatureState();
+        sessionEventArgs.Extras.UpstreamFailover = state;
+
+        return state.Current.ToExternalProxy();
     }
 
     /// <summary>

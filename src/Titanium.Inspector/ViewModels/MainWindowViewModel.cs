@@ -477,6 +477,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             UpdateWsFramesVisibility();
             RefreshSelectedInspectors();
             RefreshStatisticsIfVisible();
+            RefreshAuthIfVisible(snapshot);
         }
     }
 
@@ -1062,7 +1063,16 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             return true;
 
         var presented = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        window.RequestAnimationFrame(_ => presented.TrySetResult(true));
+        try
+        {
+            window.RequestAnimationFrame(_ => presented.TrySetResult(true));
+        }
+        catch (InvalidOperationException)
+        {
+            // The window's dispatcher belongs to another thread, or the window was never realised, so no
+            // frame can be observed from here. A startup guard must report "not presented" instead of
+            // throwing; the timeout below is the same verdict.
+        }
 
         var finished = await Task.WhenAny(presented.Task, Task.Delay(timeout, CancellationToken.None))
             .ConfigureAwait(true);
@@ -3172,6 +3182,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             if (value is null)
             {
                 RefreshSelectedInspectors();
+                RefreshAuthInspectors();
             }
             else
             {
@@ -3210,6 +3221,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             }
 
             RefreshStatisticsIfVisible();
+            if (_selectedInspectTabIndex == (int)InspectTab.Auth)
+            {
+                RefreshAuthInspectors();
+            }
         }
     }
 
@@ -3346,6 +3361,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
                 {
                     _lastCoreInspectTab = value;
                     RefreshSelectedInspectors();
+                }
+                else if (value == (int)InspectTab.Auth)
+                {
+                    RefreshAuthInspectors();
                 }
 
                 RefreshStatisticsIfVisible();
@@ -3584,6 +3603,7 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         ApplyAlwaysOnTop();
         RefreshCustomSettings();
         ApplySavedTimeDisplay();
+        ApplyAuthSettings();
     }
 
     /// <summary>Applies <see cref="AlwaysOnTop"/> to the main window only. Dialogs are left alone.</summary>
@@ -3924,8 +3944,10 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         ShowProtobufTab = _selected?.IsGrpc == true ||
                           _selected?.IsTranscoded == true ||
                           !string.IsNullOrEmpty(_selected?.ProtobufDecodedText);
+        ShowAuthTab = AuthTabApplies(_selected);
         if ((!ShowWsFramesTab && SelectedInspectTabIndex == (int)InspectTab.WsFrames) ||
             (!ShowSseTab && SelectedInspectTabIndex == (int)InspectTab.Sse) ||
+            (!ShowAuthTab && SelectedInspectTabIndex == (int)InspectTab.Auth) ||
             (!ShowProtobufTab && SelectedInspectTabIndex == (int)InspectTab.Protobuf))
         {
             // Contextual tab went away: return to the core tab the user was last on, not always tab 0.
@@ -3933,6 +3955,30 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectedDetailTabIndex)));
         }
     }
+
+    /// <summary>
+    /// True when the Auth tab has something to show: an authentication header, a proxy diagnostic, or the
+    /// channel-binding suspicion the proxy raised for this session. A header-name scan is enough here; the
+    /// token bytes are decoded only when the tab actually renders.
+    /// </summary>
+    private static bool AuthTabApplies(SessionSnapshot? selected)
+    {
+        if (selected is null)
+        {
+            return false;
+        }
+
+        if (selected.SuspectedChannelBindingMismatch || selected.AuthDiagnostics is { Count: > 0 })
+        {
+            return true;
+        }
+
+        return HasAuthHeader(selected.RequestHeadersText) || HasAuthHeader(selected.ResponseHeadersText);
+    }
+
+    private static bool HasAuthHeader(string? headerText) =>
+        AuthTokenDecoder.EnumerateHeaders(headerText)
+            .Any(header => AuthTokenDecoder.IsAuthHeaderName(header.Name));
 
 
 
@@ -4005,6 +4051,9 @@ public sealed partial class MainWindowViewModel : INotifyPropertyChanged, INotif
         SelectedFrames = InspectorDisplayText.ForTextBox(BuildSelectedFramesText(_selected));
         SelectedSseEvents = InspectorDisplayText.ForTextBox(BuildSelectedSseText(_selected));
         SelectedProtobufDecoded = InspectorDisplayText.ForTextBox(BuildSelectedProtobufText(_selected));
+        // The Auth banner is cheap (structured diagnostics only) and must be right even when the Auth
+        // tab is not the one on screen, so it is rebuilt with the rest of the selection text.
+        UpdateAuthDiagnosticBanner(_selected);
     }
 
     private long _lastSelectedRefreshTicks;

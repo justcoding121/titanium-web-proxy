@@ -714,3 +714,426 @@ Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.get -> string?
 Titanium.Web.Proxy.Network.LiteAccessLogRecord.TraceId.init -> void
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.get -> Titanium.Web.Proxy.Network.ILiteAccessLogSink?
 Titanium.Web.Proxy.ProxyServer.LiteAccessLogSink.set -> void
+Titanium.Web.Proxy.Models.ExternalProxy.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.ExternalProxy.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.IExternalProxy.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.get -> string?
+Titanium.Web.Proxy.Models.WinAuthCredentials.TargetSpn.set -> void
+Titanium.Web.Proxy.Models.ExternalProxyType.Https = 3 -> Titanium.Web.Proxy.Models.ExternalProxyType
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.RemoteIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.RemoteIdentity.set -> void
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce.get -> bool
+Titanium.Web.Proxy.Models.ProxyAuthenticationContext.StaleNonce.set -> void
+static Titanium.Web.Proxy.Models.ProxyAuthenticationContext.NeedContinuation(string! continuation) -> Titanium.Web.Proxy.Models.ProxyAuthenticationContext!
+static Titanium.Web.Proxy.Models.ProxyAuthenticationContext.Succeeded(System.Security.Principal.IIdentity! identity) -> Titanium.Web.Proxy.Models.ProxyAuthenticationContext!
+Titanium.Web.Proxy.Models.ProxyDigestCredentials
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Algorithm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Ha1.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Ha1.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.HasSecret.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Password.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.Password.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestCredentials.ProxyDigestCredentials() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Algorithm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.NonceLifetime.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.NonceLifetime.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.ProxyDigestAuthenticationOptions() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Realm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.Realm.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.RechallengeStaleNonce.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions.RechallengeStaleNonce.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.MaxRounds.get -> int
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.MaxRounds.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.Package.get -> string!
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.Package.set -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.ProxyNegotiateAuthenticationOptions() -> void
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.RequiredImpersonationLevel.get -> System.Security.Principal.TokenImpersonationLevel
+Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions.RequiredImpersonationLevel.set -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Algorithm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Algorithm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Charset.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Charset.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Nonce.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Nonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Opaque.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Opaque.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.ProxyDigestChallenge() -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Qop.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Qop.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.RawParameters.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.RawParameters.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Realm.get -> string!
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Realm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Stale.get -> bool
+Titanium.Web.Proxy.Models.ProxyDigestChallenge.Stale.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Algorithm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ClientNonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Nonce.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.NonceCount.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Opaque.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ParsedNonceCount.get -> long?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.ProxyDigestAuthorization() -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Qop.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Realm.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Response.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.Uri.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserHash.init -> void
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName.get -> string?
+Titanium.Web.Proxy.Models.ProxyDigestAuthorization.UserName.init -> void
+Titanium.Web.Proxy.ProxyServer.ProxyBearerAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?, string!, System.Threading.Tasks.Task<bool>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyBearerAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?, string!, Titanium.Web.Proxy.Models.ProxyDigestAuthorization!, System.Threading.Tasks.Task<Titanium.Web.Proxy.Models.ProxyDigestCredentials?>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthentication.get -> Titanium.Web.Proxy.Models.ProxyDigestAuthenticationOptions!
+Titanium.Web.Proxy.ProxyServer.ProxyDigestAuthentication.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, System.Security.Principal.IIdentity!, System.Threading.Tasks.Task<bool>!>?
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.get -> Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions!
+Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.set -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.ChannelBindingMismatch = 0 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.DelegationDenied = 1 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.DelegationUnavailable = 2 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.Http11Required = 3 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.ChannelBindingUnavailable = 4 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Kind.get -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Host.get -> string?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Detail.get -> string!
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Scheme.get -> string?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Scheme.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.StatusCode.get -> int
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.StatusCode.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.NativeStatus.get -> int?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.NativeStatus.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Session.get -> Titanium.Web.Proxy.EventArguments.SessionEventArgs?
+override Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.ToString() -> string!
+Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.None = 0 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.ConstrainedDelegation = 1 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.ProtocolTransition = 2 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.UpstreamImpersonationContext() -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.TargetSpn.get -> string!
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.TargetSpn.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginHost.get -> string?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginHost.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginPort.get -> int
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginPort.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Scheme.get -> string!
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Scheme.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ChannelBinding.get -> System.Security.Authentication.ExtendedProtection.ChannelBinding?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ChannelBinding.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientIdentity.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientUpn.get -> string?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientUpn.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Mode.get -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Mode.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Session.get -> Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Session.init -> void
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.DelegateUpstreamImpersonationProvider(System.Func<Titanium.Web.Proxy.Models.UpstreamImpersonationContext!, byte[]?, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<string?>>! acquire, System.Func<bool>? isAvailable = null) -> void
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.WindowsKerberosDelegationProvider(System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, string?>? clientUpnResolver = null, Microsoft.Extensions.Logging.ILogger? logger = null) -> void
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.Dispose() -> void
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.SuspectedChannelBindingMismatch.get -> bool
+Titanium.Web.Proxy.ProxyServer.EnableWinAuthChannelBinding.get -> bool
+Titanium.Web.Proxy.ProxyServer.EnableWinAuthChannelBinding.set -> void
+Titanium.Web.Proxy.ProxyServer.WinAuthHosts.get -> System.Collections.Generic.IReadOnlyCollection<string!>!
+Titanium.Web.Proxy.ProxyServer.WinAuthHosts.set -> void
+Titanium.Web.Proxy.ProxyServer.DowngradeHttp2OnConnectionBoundAuth.get -> bool
+Titanium.Web.Proxy.ProxyServer.DowngradeHttp2OnConnectionBoundAuth.set -> void
+Titanium.Web.Proxy.ProxyServer.KerberosDelegationMode.get -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.ProxyServer.KerberosDelegationMode.set -> void
+Titanium.Web.Proxy.ProxyServer.UpstreamImpersonationProvider.get -> Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider?
+Titanium.Web.Proxy.ProxyServer.UpstreamImpersonationProvider.set -> void
+Titanium.Web.Proxy.ProxyServer.ClientUpnResolverFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, string?>?
+Titanium.Web.Proxy.ProxyServer.ClientUpnResolverFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.AuthDiagnostic -> System.EventHandler<Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs!>?
+const Titanium.Web.Proxy.Network.ProxyProtocolTlv.AlpnType = 1 -> byte
+const Titanium.Web.Proxy.Network.ProxyProtocolTlv.AuthorityType = 2 -> byte
+const Titanium.Web.Proxy.Network.ProxyProtocolTlv.NetNsType = 48 -> byte
+const Titanium.Web.Proxy.Network.ProxyProtocolTlv.SslType = 32 -> byte
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ip6tSoOriginalDst = 80 -> int
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpRecvOrigDstAddr = 20 -> int
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.IpTransparent = 19 -> int
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6RecvOrigDstAddr = 74 -> int
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.Ipv6Transparent = 75 -> int
+const Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.SoOriginalDst = 80 -> int
+const Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DirectionOut = 2 -> byte
+const Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.NatLookStructSize = 84 -> int
+const Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.PfDevicePath = "/dev/pf" -> string!
+const Titanium.Web.Proxy.Pac.LocalPacServer.ContentType = "application/x-ns-proxy-autoconfig" -> string!
+const Titanium.Web.Proxy.Pac.PacEntryPoints.Default = "FindProxyForURL" -> string!
+const Titanium.Web.Proxy.Pac.PacEntryPoints.Ipv6 = "FindProxyForURLEx" -> string!
+const Titanium.Web.Proxy.Pac.PacServerOptions.DefaultPacPath = "/proxy.pac" -> string!
+const Titanium.Web.Proxy.Pac.PacServerOptions.WpadPath = "/wpad.dat" -> string!
+const Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.WpadLabel = "wpad" -> string!
+override Titanium.Web.Proxy.Network.ProxyProtocolHeader.ToString() -> string!
+override Titanium.Web.Proxy.Network.ProxyProtocolTlv.ToString() -> string!
+override Titanium.Web.Proxy.Pac.PacDirective.ToString() -> string!
+override Titanium.Web.Proxy.Upstream.SystemProxyCandidate.ToString() -> string!
+static Titanium.Web.Proxy.Network.ProxyProtocolReader.ParseTlvs(System.ReadOnlySpan<byte> block) -> System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Network.ProxyProtocolTlv!>!
+static Titanium.Web.Proxy.Network.ProxyProtocolReader.TryParseHeader(System.ReadOnlySpan<byte> buffer, out Titanium.Web.Proxy.Network.ProxyProtocolHeader! header, out int consumed) -> bool
+static Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableReceiveOriginalDestination(System.Net.Sockets.Socket! socket) -> bool
+static Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.EnableTransparent(System.Net.Sockets.Socket! socket) -> bool
+static Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.HasUdpTransparentPrivilege() -> bool
+static Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ParseSockAddr(System.ReadOnlySpan<byte> sockAddr, bool expectIpv6) -> (string! hostName, int port)?
+static Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket! socket, System.Net.IPEndPoint? local, System.Net.IPEndPoint? remote) -> (string! hostName, int port)?
+static Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.BuildNatLookRequest(System.Net.IPAddress! sourceAddress, int sourcePort, System.Net.IPAddress! destinationAddress, int destinationPort, byte protocol) -> byte[]!
+static Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.DiocNatLook.get -> uint
+static Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.HasNatLookPrivilege() -> bool
+static Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ReadFromSocket(System.Net.Sockets.Socket! socket) -> (string! hostName, int port)?
+static Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.TryParseNatLookResult(System.ReadOnlySpan<byte> reply) -> (string! hostName, int port)?
+static Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.Create(Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform? platformOverride = null) -> Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver?
+static Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.Detect() -> Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform
+static Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.IsAvailable(Microsoft.Extensions.Logging.ILogger? logger = null, Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform? platformOverride = null) -> bool
+static Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.TryAssign(Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint! endPoint, Microsoft.Extensions.Logging.ILogger? logger = null, Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform? platformOverride = null) -> bool
+static Titanium.Web.Proxy.Pac.PacAddress.SortList(string? addresses) -> string!
+static Titanium.Web.Proxy.Pac.PacDirective.DefaultPort(Titanium.Web.Proxy.Pac.PacDirectiveKind kind) -> int
+static Titanium.Web.Proxy.Pac.PacDirective.Direct.get -> Titanium.Web.Proxy.Pac.PacDirective!
+static Titanium.Web.Proxy.Pac.PacDirective.ParseList(string? directives) -> System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Pac.PacDirective!>!
+static Titanium.Web.Proxy.Pac.PacDirective.TryParse(string? text, out Titanium.Web.Proxy.Pac.PacDirective! directive) -> bool
+static Titanium.Web.Proxy.Pac.PacFailoverPlan.FromDirectives(string? directives) -> Titanium.Web.Proxy.Pac.PacFailoverPlan!
+static Titanium.Web.Proxy.Pac.PacScriptEvaluator.LoadAsync(System.Uri! scriptUri, System.TimeSpan? timeout = null, string! entryPoint = "FindProxyForURL", Titanium.Web.Proxy.Pac.IPacHostEnvironment? environment = null, Titanium.Web.Proxy.Pac.PacScriptLimits? limits = null, System.TimeProvider? timeProvider = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Titanium.Web.Proxy.Pac.PacScriptEvaluator!>!
+static Titanium.Web.Proxy.Pac.PacScriptGenerator.EscapeJsString(string? value) -> string!
+static Titanium.Web.Proxy.Pac.PacScriptGenerator.Generate(string! proxyHost, int proxyPort, System.Collections.Generic.IEnumerable<string!>? bypassHosts = null) -> string!
+static Titanium.Web.Proxy.Pac.PacScriptLimits.Default.get -> Titanium.Web.Proxy.Pac.PacScriptLimits!
+static Titanium.Web.Proxy.Pac.SystemPacHostEnvironment.Shared.get -> Titanium.Web.Proxy.Pac.SystemPacHostEnvironment!
+static Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.Instance.get -> Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver!
+static Titanium.Web.Proxy.Upstream.SystemProxyCandidate.Create(string! hostName, int port, Titanium.Web.Proxy.Models.ExternalProxyType proxyType = Titanium.Web.Proxy.Models.ExternalProxyType.Http) -> Titanium.Web.Proxy.Upstream.SystemProxyCandidate!
+static Titanium.Web.Proxy.Upstream.SystemProxyCandidate.Direct.get -> Titanium.Web.Proxy.Upstream.SystemProxyCandidate!
+static Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Create(System.Func<System.Collections.Generic.IReadOnlyList<int>!>! ownPorts, Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform? platformOverride = null) -> Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver!
+static Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.CreateFromEnvironment(System.Func<System.Collections.Generic.IReadOnlyList<int>!>! ownPorts) -> Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver!
+static Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.Detect() -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+static Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.FormatTimestamp(System.DateTimeOffset instant) -> string!
+static Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.IsAllowedScriptUri(System.Uri? uri) -> bool
+static Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.IsMultiLabelPublicSuffix(string? suffix) -> bool
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.ClientProxyProtocolAlpn.get -> string?
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.ClientProxyProtocolAuthority.get -> string?
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.ClientProxyProtocolHeader.get -> Titanium.Web.Proxy.Network.ProxyProtocolHeader?
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.ClientProxyProtocolUsedTls.get -> bool
+Titanium.Web.Proxy.Models.PassthroughProxyProtocolMode.V1 = 2 -> Titanium.Web.Proxy.Models.PassthroughProxyProtocolMode
+Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.OriginalDestinationResolver.get -> Titanium.Web.Proxy.Network.Quic.IOriginalDestinationResolver?
+Titanium.Web.Proxy.Models.TransparentBaseProxyEndPoint.OriginalDestinationResolver.set -> void
+Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.IPv4 = 1 -> Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.IPv6 = 2 -> Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.Unix = 3 -> Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily.Unspecified = 0 -> Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolHeader
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Alpn.get -> string?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Authority.get -> string?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientCertificateValid.get -> bool
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.ClientUsedTls.get -> bool
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Destination.get -> System.Net.IPEndPoint?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Family.get -> Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.FindFirst(byte type) -> Titanium.Web.Proxy.Network.ProxyProtocolTlv?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsProxyCommand.get -> bool
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.IsVersion2.get -> bool
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.NetworkNamespace.get -> string?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.ProxyProtocolHeader(bool isVersion2, bool isProxyCommand, System.Net.IPEndPoint? source, System.Net.IPEndPoint? destination, Titanium.Web.Proxy.Network.ProxyProtocolAddressFamily family, Titanium.Web.Proxy.Network.ProxyProtocolTransport transport, System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Network.ProxyProtocolTlv!>? tlvs = null) -> void
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Source.get -> System.Net.IPEndPoint?
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.SslFlags.get -> Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Tlvs.get -> System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Network.ProxyProtocolTlv!>!
+Titanium.Web.Proxy.Network.ProxyProtocolHeader.Transport.get -> Titanium.Web.Proxy.Network.ProxyProtocolTransport
+Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.ClientCertConn = 2 -> Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.ClientCertSession = 4 -> Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.ClientSsl = 1 -> Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolSslFlags.None = 0 -> Titanium.Web.Proxy.Network.ProxyProtocolSslFlags
+Titanium.Web.Proxy.Network.ProxyProtocolTlv
+Titanium.Web.Proxy.Network.ProxyProtocolTlv.AsSslInfo() -> (Titanium.Web.Proxy.Network.ProxyProtocolSslFlags Flags, bool CertificateVerified, bool CertificateValid)
+Titanium.Web.Proxy.Network.ProxyProtocolTlv.AsText() -> string!
+Titanium.Web.Proxy.Network.ProxyProtocolTlv.ProxyProtocolTlv(byte type, byte[]! value) -> void
+Titanium.Web.Proxy.Network.ProxyProtocolTlv.Type.get -> byte
+Titanium.Web.Proxy.Network.ProxyProtocolTlv.Value.get -> byte[]!
+Titanium.Web.Proxy.Network.ProxyProtocolTransport
+Titanium.Web.Proxy.Network.ProxyProtocolTransport.Datagram = 2 -> Titanium.Web.Proxy.Network.ProxyProtocolTransport
+Titanium.Web.Proxy.Network.ProxyProtocolTransport.Stream = 1 -> Titanium.Web.Proxy.Network.ProxyProtocolTransport
+Titanium.Web.Proxy.Network.ProxyProtocolTransport.Unspecified = 0 -> Titanium.Web.Proxy.Network.ProxyProtocolTransport
+Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver
+Titanium.Web.Proxy.Network.Transparent.ISocketOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket! socket) -> (string! hostName, int port)?
+Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver
+Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.LinuxOriginalDestinationResolver() -> void
+Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint! localEndPoint, System.Net.IPEndPoint! remoteEndPoint, string? sniHostName, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<(string! hostName, int port)?>
+Titanium.Web.Proxy.Network.Transparent.LinuxOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket! socket) -> (string! hostName, int port)?
+Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver
+Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.MacOsPfOriginalDestinationResolver() -> void
+Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveAsync(System.Net.IPEndPoint! localEndPoint, System.Net.IPEndPoint! remoteEndPoint, string? sniHostName, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<(string! hostName, int port)?>
+Titanium.Web.Proxy.Network.Transparent.MacOsPfOriginalDestinationResolver.ResolveFromSocket(System.Net.Sockets.Socket! socket) -> (string! hostName, int port)?
+Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory
+Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform
+Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform.Linux = 1 -> Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform
+Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform.MacOs = 2 -> Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform
+Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform.Windows = 0 -> Titanium.Web.Proxy.Network.Transparent.OriginalDestinationResolverFactory.ResolverPlatform
+Titanium.Web.Proxy.Pac.IPacHostEnvironment
+Titanium.Web.Proxy.Pac.IPacHostEnvironment.LocalAddresses.get -> System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!
+Titanium.Web.Proxy.Pac.IPacHostEnvironment.Resolve(string! host) -> System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!
+Titanium.Web.Proxy.Pac.LocalPacServer
+Titanium.Web.Proxy.Pac.LocalPacServer.BuildScript(string! advertisedHost, int advertisedPort) -> string!
+Titanium.Web.Proxy.Pac.LocalPacServer.Dispose() -> void
+Titanium.Web.Proxy.Pac.LocalPacServer.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Titanium.Web.Proxy.Pac.LocalPacServer.Handle(string! method, string? path) -> Titanium.Web.Proxy.Pac.PacResponse!
+Titanium.Web.Proxy.Pac.LocalPacServer.IsRunning.get -> bool
+Titanium.Web.Proxy.Pac.LocalPacServer.LocalPacServer(Titanium.Web.Proxy.Pac.PacServerOptions! options, Microsoft.Extensions.Logging.ILogger? logger = null) -> void
+Titanium.Web.Proxy.Pac.LocalPacServer.Options.get -> Titanium.Web.Proxy.Pac.PacServerOptions!
+Titanium.Web.Proxy.Pac.LocalPacServer.PacUrl.get -> System.Uri?
+Titanium.Web.Proxy.Pac.LocalPacServer.Port.get -> int
+Titanium.Web.Proxy.Pac.LocalPacServer.Start(string? advertisingHost = null, int? advertisingPort = null) -> System.Uri!
+Titanium.Web.Proxy.Pac.LocalPacServer.StopAsync() -> System.Threading.Tasks.Task!
+Titanium.Web.Proxy.Pac.PacAddress
+Titanium.Web.Proxy.Pac.PacDirective
+Titanium.Web.Proxy.Pac.PacDirective.HostName.get -> string!
+Titanium.Web.Proxy.Pac.PacDirective.Kind.get -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirective.Port.get -> int
+Titanium.Web.Proxy.Pac.PacDirective.ToCandidate() -> Titanium.Web.Proxy.Upstream.SystemProxyCandidate!
+Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirectiveKind.Direct = 0 -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirectiveKind.Https = 2 -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirectiveKind.Proxy = 1 -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirectiveKind.Socks4 = 3 -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacDirectiveKind.Socks5 = 4 -> Titanium.Web.Proxy.Pac.PacDirectiveKind
+Titanium.Web.Proxy.Pac.PacEntryPoints
+Titanium.Web.Proxy.Pac.PacFailoverPlan
+Titanium.Web.Proxy.Pac.PacFailoverPlan.CandidateAt(int attempt) -> Titanium.Web.Proxy.Upstream.SystemProxyCandidate!
+Titanium.Web.Proxy.Pac.PacFailoverPlan.Candidates.get -> System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Upstream.SystemProxyCandidate!>!
+Titanium.Web.Proxy.Pac.PacFailoverPlan.Count.get -> int
+Titanium.Web.Proxy.Pac.PacFailoverPlan.HasNext(int attempt) -> bool
+Titanium.Web.Proxy.Pac.PacFailoverPlan.PacFailoverPlan(System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Upstream.SystemProxyCandidate!>! candidates) -> void
+Titanium.Web.Proxy.Pac.PacFailoverPlan.StartsDirect.get -> bool
+Titanium.Web.Proxy.Pac.PacResponse
+Titanium.Web.Proxy.Pac.PacResponse.Body.get -> byte[]!
+Titanium.Web.Proxy.Pac.PacResponse.ExtraHeaders.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Titanium.Web.Proxy.Pac.PacResponse.IsHeadOnly.get -> bool
+Titanium.Web.Proxy.Pac.PacResponse.IsScript.get -> bool
+Titanium.Web.Proxy.Pac.PacResponse.PacResponse(int statusCode, string! reason, string! body, bool isHeadOnly = false, System.Collections.Generic.IReadOnlyList<string!>? extraHeaders = null) -> void
+Titanium.Web.Proxy.Pac.PacResponse.Reason.get -> string!
+Titanium.Web.Proxy.Pac.PacResponse.StatusCode.get -> int
+Titanium.Web.Proxy.Pac.PacScriptEvaluator
+Titanium.Web.Proxy.Pac.PacScriptEvaluator.EntryPoint.get -> string!
+Titanium.Web.Proxy.Pac.PacScriptEvaluator.Evaluate(System.Uri! destination) -> System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Pac.PacDirective!>!
+Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluatePlan(System.Uri! destination) -> Titanium.Web.Proxy.Pac.PacFailoverPlan!
+Titanium.Web.Proxy.Pac.PacScriptEvaluator.EvaluateRaw(System.Uri! destination) -> string?
+Titanium.Web.Proxy.Pac.PacScriptEvaluator.PacScriptEvaluator(string! source, string! entryPoint = "FindProxyForURL", Titanium.Web.Proxy.Pac.IPacHostEnvironment? environment = null, Titanium.Web.Proxy.Pac.PacScriptLimits? limits = null, System.TimeProvider? timeProvider = null) -> void
+Titanium.Web.Proxy.Pac.PacScriptException
+Titanium.Web.Proxy.Pac.PacScriptException.PacScriptException(string! message, System.Exception! innerException) -> void
+Titanium.Web.Proxy.Pac.PacScriptException.PacScriptException(string! message) -> void
+Titanium.Web.Proxy.Pac.PacScriptGenerator
+Titanium.Web.Proxy.Pac.PacScriptLimits
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxDepth.get -> int
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxDepth.init -> void
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxScriptLength.get -> int
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxScriptLength.init -> void
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxSteps.get -> int
+Titanium.Web.Proxy.Pac.PacScriptLimits.MaxSteps.init -> void
+Titanium.Web.Proxy.Pac.PacScriptLimits.PacScriptLimits() -> void
+Titanium.Web.Proxy.Pac.PacScriptLimits.Validate() -> Titanium.Web.Proxy.Pac.PacScriptLimits!
+Titanium.Web.Proxy.Pac.PacServerOptions
+Titanium.Web.Proxy.Pac.PacServerOptions.AdvertisingHost.get -> string?
+Titanium.Web.Proxy.Pac.PacServerOptions.AdvertisingHost.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.AdvertisingPort.get -> int?
+Titanium.Web.Proxy.Pac.PacServerOptions.AdvertisingPort.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.BypassHosts.get -> System.Collections.Generic.IList<string!>!
+Titanium.Web.Proxy.Pac.PacServerOptions.ListenAddress.get -> System.Net.IPAddress!
+Titanium.Web.Proxy.Pac.PacServerOptions.ListenAddress.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.PacServerOptions() -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.PacUrl.get -> System.Uri?
+Titanium.Web.Proxy.Pac.PacServerOptions.Port.get -> int
+Titanium.Web.Proxy.Pac.PacServerOptions.Port.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.ServePacPath.get -> bool
+Titanium.Web.Proxy.Pac.PacServerOptions.ServePacPath.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.ServeWpadPath.get -> bool
+Titanium.Web.Proxy.Pac.PacServerOptions.ServeWpadPath.set -> void
+Titanium.Web.Proxy.Pac.PacServerOptions.Validate() -> void
+Titanium.Web.Proxy.Pac.SystemPacHostEnvironment
+Titanium.Web.Proxy.Pac.SystemPacHostEnvironment.LocalAddresses.get -> System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!
+Titanium.Web.Proxy.Pac.SystemPacHostEnvironment.Resolve(string! host) -> System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!
+Titanium.Web.Proxy.Pac.SystemPacHostEnvironment.SystemPacHostEnvironment() -> void
+Titanium.Web.Proxy.ProxyServer.EnablePacServer.get -> bool
+Titanium.Web.Proxy.ProxyServer.EnablePacServer.set -> void
+Titanium.Web.Proxy.ProxyServer.GetOwnListeningPorts() -> System.Collections.Generic.IReadOnlyList<int>!
+Titanium.Web.Proxy.ProxyServer.OwnsSystemUpstreamProxyResolver.get -> bool
+Titanium.Web.Proxy.ProxyServer.OwnsSystemUpstreamProxyResolver.set -> void
+Titanium.Web.Proxy.ProxyServer.PacServer.get -> Titanium.Web.Proxy.Pac.LocalPacServer?
+Titanium.Web.Proxy.ProxyServer.PacServerOptions.get -> Titanium.Web.Proxy.Pac.PacServerOptions!
+Titanium.Web.Proxy.ProxyServer.PacServerOptions.set -> void
+Titanium.Web.Proxy.ProxyServer.SystemUpstreamProxyResolver.get -> Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver?
+Titanium.Web.Proxy.ProxyServer.SystemUpstreamProxyResolver.set -> void
+Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver
+Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver.ResolveAsync(System.Uri! destination, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Upstream.SystemProxyCandidate!>!>
+Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver.Source.get -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.ISystemUpstreamProxyResolver.UsesScript.get -> bool
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.Dispose() -> void
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.NullSystemUpstreamProxyResolver() -> void
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.ResolveAsync(System.Uri! destination, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<Titanium.Web.Proxy.Upstream.SystemProxyCandidate!>!>
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.Source.get -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.NullSystemUpstreamProxyResolver.UsesScript.get -> bool
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate.HostName.get -> string!
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate.IsDirect.get -> bool
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate.Port.get -> int
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate.ProxyType.get -> Titanium.Web.Proxy.Models.ExternalProxyType
+Titanium.Web.Proxy.Upstream.SystemProxyCandidate.ToExternalProxy() -> Titanium.Web.Proxy.Models.IExternalProxy?
+Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.Environment = 6 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.Gnome = 4 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.Kde = 5 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.MacOs = 3 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.PacScript = 7 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.Unknown = 0 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.WindowsWinHttp = 2 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.WindowsWinInet = 1 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemProxySource.Wpad = 8 -> Titanium.Web.Proxy.Upstream.SystemProxySource
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.Environment = 4 -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.Linux = 3 -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.MacOs = 2 -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.None = 0 -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform.Windows = 1 -> Titanium.Web.Proxy.Upstream.SystemUpstreamProxyResolverFactory.UpstreamResolverPlatform
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.BuildCandidates(string? host) -> System.Collections.Generic.IReadOnlyList<string!>!
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.DescribeCandidates(string? host) -> string!
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.DiscoverAsync(string? host, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.Timeout.get -> System.TimeSpan
+Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.WpadDiscoveryClient(System.Func<string!, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!>>? dnsResolver = null, System.Func<System.Uri!, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<string?>>? fetcher = null, System.TimeSpan? timeout = null, int maxDepth = 8) -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage.get -> string?
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.set -> void

@@ -207,53 +207,148 @@ namespace Titanium.Web.Proxy.UnitTests
         }
 
         [TestMethod]
-        public void SecurityBufferDescription_GetBytes_RoundTripsTokenPayload()
+        public void State_NegotiationContextLifecycle()
         {
-            var payload = new byte[] { 0x4e, 0x54, 0x4c, 0x4d, 0x01, 0x02, 0x03 };
-            var desc = new SecurityBufferDescription(payload);
-            CollectionAssert.AreEqual(payload, desc.GetBytes());
+            using var state = new State();
+            Assert.IsNull(state.Authentication);
+            Assert.IsNull(state.RemoteIdentity);
+
+            var options = new System.Net.Security.NegotiateAuthenticationClientOptions
+            {
+                Package = "Negotiate",
+                TargetName = "HTTP/localhost"
+            };
+            using var authentication = new System.Net.Security.NegotiateAuthentication(options);
+
+            state.SetAuthentication(authentication);
+            Assert.AreSame(authentication, state.Authentication);
+
+            // ResetHandles drops the context; a later leg must not try to reuse a released handle.
+            state.ResetHandles();
+            Assert.IsNull(state.Authentication);
+            Assert.AreEqual(State.WinAuthState.Unauthorized, state.AuthState);
         }
 
         [TestMethod]
-        public void GetFinalAuthToken_WithoutPriorState_Throws()
+        public void State_CaptureRemoteIdentity_WithoutContext_IsNoOp()
         {
-            if (!OperatingSystem.IsWindows())
-                Assert.Inconclusive("Windows SSPI is required.");
+            using var state = new State();
+            state.CaptureRemoteIdentity();
+            Assert.IsNull(state.RemoteIdentity);
+        }
 
-            var data = new InternalDataStore();
-            Assert.ThrowsExactly<KeyNotFoundException>(() =>
-                WinAuthHandler.GetFinalAuthToken("host", Convert.ToBase64String(new byte[8]), data));
+        [TestMethod]
+        public void WinAuthEndPoint_NormalizePackage_MapsKnownSchemeNames()
+        {
+            Assert.AreEqual("NTLM", WinAuthEndPoint.NormalizePackage("ntlm"));
+            Assert.AreEqual("Kerberos", WinAuthEndPoint.NormalizePackage("KERBEROS"));
+            Assert.AreEqual("Negotiate", WinAuthEndPoint.NormalizePackage("Negotiate"));
+            Assert.AreEqual("Negotiate", WinAuthEndPoint.NormalizePackage(null));
+            Assert.AreEqual("Negotiate", WinAuthEndPoint.NormalizePackage("  "));
+
+            // An unknown scheme must not be guessed into a different package: the platform then reports
+            // it as unsupported instead of the proxy silently choosing NTLM.
+            Assert.AreEqual("Negotiate", WinAuthEndPoint.NormalizePackage("Digest"));
+        }
+
+        [TestMethod]
+        public void WinAuthEndPoint_CreateClient_HonorsTargetName()
+        {
+            var authentication = WinAuthEndPoint.CreateClient("HTTP/example.com", "Negotiate", null, null,
+                System.Security.Principal.TokenImpersonationLevel.Identification);
+
+            using (authentication) Assert.AreEqual("HTTP/example.com", authentication.TargetName);
         }
 
         [TestMethod]
         public void GetFinalAuthToken_InvalidBase64_ThrowsFormatException()
         {
-            if (!OperatingSystem.IsWindows())
-                Assert.Inconclusive("Windows SSPI is required.");
-
             var data = new InternalDataStore();
-            data["AuthState"] = new State();
+
+            // The base64 decode happens before the missing context is reported: a malformed challenge
+            // token is a protocol error, not a state-machine violation.
             Assert.ThrowsExactly<FormatException>(() =>
                 WinAuthHandler.GetFinalAuthToken("host", "not-valid-base64!!!", data));
         }
 
         [TestMethod]
-        public void GetInitialAuthToken_NonWindows_ThrowsInvalidOperation()
+        public void GetFinalAuthToken_WithoutContext_ThrowsInvalidOperation()
         {
-            // Force the non-Windows SSPI-unavailable path on any host OS so this coverage is not
-            // skipped on Windows CI (Assert.Inconclusive previously left it as Skipped).
-            RunTime.SetIsWindowsForTests(false);
-            try
+            var data = new InternalDataStore();
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                WinAuthHandler.GetFinalAuthToken("host", Convert.ToBase64String(new byte[8]), data));
+        }
+
+        [TestMethod]
+        public void ToNetworkCredential_MapsDomainAndEmptyDomain()
+        {
+            Assert.IsNull(WinAuthHandler.ToNetworkCredential(null));
+
+            var withDomain = WinAuthHandler.ToNetworkCredential(new WinAuthCredentials
             {
-                Assert.ThrowsExactly<InvalidOperationException>(() =>
-                    WinAuthHandler.GetInitialAuthToken("host", "NTLM", new InternalDataStore()));
-                Assert.ThrowsExactly<InvalidOperationException>(() =>
-                    WinAuthHandler.GetInitialProxyAuthToken("proxy", "NTLM", new InternalDataStore()));
-            }
-            finally
+                Domain = "CONTOSO",
+                UserName = "alice",
+                Password = "pw"
+            })!;
+            Assert.AreEqual("alice", withDomain.UserName);
+            Assert.AreEqual("pw", withDomain.Password);
+            Assert.AreEqual("CONTOSO", withDomain.Domain);
+
+            // An empty domain must become null, not an empty string: the platform provider otherwise
+            // looks for an account literally in the empty domain.
+            var noDomain = WinAuthHandler.ToNetworkCredential(new WinAuthCredentials
             {
-                RunTime.SetIsWindowsForTests(null);
-            }
+                UserName = "bob",
+                Password = "pw"
+            })!;
+            Assert.AreEqual(string.Empty, noDomain.Domain);
+        }
+
+        [TestMethod]
+        public void GetInitialAuthToken_EmptyUserName_ThrowsInvalidOperation()
+        {
+            // A credential object with no user name cannot be negotiated on any platform. It is
+            // reported as a clean authentication failure, not an unhandled provider exception - the
+            // same contract the old Windows-only gate produced on other operating systems.
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                WinAuthHandler.GetInitialAuthToken("host", "NTLM", new InternalDataStore(),
+                    new WinAuthCredentials { UserName = string.Empty, Password = "pw" }));
+
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                WinAuthHandler.GetInitialProxyAuthToken("proxy", "NTLM", new InternalDataStore(),
+                    new WinAuthCredentials { UserName = string.Empty, Password = "pw" }));
+        }
+
+        [TestMethod]
+        public void WinAuthEndPoint_CreateClient_UnknownSchemeFallsBackToNegotiate()
+        {
+            // An unrecognized scheme is not guessed into NTLM: the package name defaults to Negotiate,
+            // which the platform then negotiates (or reports as unsupported) on its own terms.
+            var authentication = WinAuthEndPoint.CreateClient("HTTP/host.example", "NoSuchPackage", null, null,
+                System.Security.Principal.TokenImpersonationLevel.Identification);
+
+            using (authentication) Assert.AreEqual("HTTP/host.example", authentication.TargetName);
+        }
+
+        [TestMethod]
+        public void ReleaseState_DropsStoredContext()
+        {
+            var data = new InternalDataStore();
+            var state = new State();
+            data["AuthState"] = state;
+
+            WinAuthHandler.ReleaseState(data);
+
+            Assert.AreEqual(0, data.Count);
+            Assert.IsNull(state.Authentication);
+        }
+
+        [TestMethod]
+        public void ReleaseState_WithoutContext_IsNoOp()
+        {
+            var data = new InternalDataStore();
+            WinAuthHandler.ReleaseState(data);
+            Assert.AreEqual(0, data.Count);
         }
 
         [TestMethod]

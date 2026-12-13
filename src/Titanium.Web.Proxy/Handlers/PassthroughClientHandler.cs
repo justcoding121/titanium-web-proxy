@@ -165,18 +165,34 @@ public partial class ProxyServer
             IdleTimeout = endPoint.PassthroughIdleTimeout,
             HalfCloseGrace = TimeSpan.Zero,
         };
-        if (endPoint.PassthroughProxyProtocol == PassthroughProxyProtocolMode.V2)
-        {
-            options.Preamble = ProxyProtocolWriter.BuildV2(
-                client.RemoteEndPoint as IPEndPoint, client.LocalEndPoint as IPEndPoint);
-        }
 
+        var preamble = BuildPreamble(endPoint.PassthroughProxyProtocol, client);
+        if (preamble.Length > 0) options.Preamble = preamble;
         return options;
     }
 
     /// <summary>
-    ///     A cluster's <c>sendProxyProtocol</c> replaces the listener's setting: <c>v2</c> writes the header,
-    ///     <c>none</c> suppresses it, and null keeps whatever the listener chose.
+    ///     Builds the listener's PROXY protocol preamble for one client socket.
+    /// </summary>
+    /// <param name="mode">The configured header format.</param>
+    /// <param name="client">The accepted client socket.</param>
+    /// <returns>The header bytes, or empty when nothing should be written.</returns>
+    private static ReadOnlyMemory<byte> BuildPreamble(PassthroughProxyProtocolMode mode, Socket client)
+    {
+        var source = client.RemoteEndPoint as IPEndPoint;
+        var destination = client.LocalEndPoint as IPEndPoint;
+
+        return mode switch
+        {
+            PassthroughProxyProtocolMode.V2 => ProxyProtocolWriter.BuildV2(source, destination),
+            PassthroughProxyProtocolMode.V1 => ProxyProtocolWriter.BuildV1(source, destination),
+            _ => ReadOnlyMemory<byte>.Empty,
+        };
+    }
+
+    /// <summary>
+    ///     A cluster's <c>sendProxyProtocol</c> replaces the listener's setting: <c>v1</c> or <c>v2</c>
+    ///     writes that header format, <c>none</c> suppresses it, and null keeps whatever the listener chose.
     /// </summary>
     private static void ApplyClusterProxyProtocol(Socket client, ClusterConfig cluster, TcpPassthroughOptions options)
     {
@@ -186,9 +202,13 @@ public partial class ProxyServer
             return;
         }
 
+        var source = client.RemoteEndPoint as IPEndPoint;
+        var destination = client.LocalEndPoint as IPEndPoint;
         options.Preamble = mode.Equals("v2", StringComparison.OrdinalIgnoreCase)
-            ? ProxyProtocolWriter.BuildV2(client.RemoteEndPoint as IPEndPoint, client.LocalEndPoint as IPEndPoint)
-            : ReadOnlyMemory<byte>.Empty;
+            ? ProxyProtocolWriter.BuildV2(source, destination)
+            : mode.Equals("v1", StringComparison.OrdinalIgnoreCase)
+                ? ProxyProtocolWriter.BuildV1(source, destination)
+                : ReadOnlyMemory<byte>.Empty;
     }
 
     /// <summary>

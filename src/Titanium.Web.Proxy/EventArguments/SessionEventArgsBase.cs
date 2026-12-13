@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
+using System.Security.Principal;
 using System.Threading;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy.Abstractions.Clusters;
@@ -10,6 +11,7 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
 using Titanium.Web.Proxy.StreamExtended.Network;
@@ -77,7 +79,11 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
                 ? new Lazy<int>(() => clientStream.Connection.GetProcessId(endPoint))
                 : UnknownClientProcessId);
         ProxyEndPoint = endPoint;
-        EnableWinAuth = server.EnableWinAuth && IsWindowsAuthenticationSupported;
+
+        // Negotiation is cross-platform (SSPI / GSSAPI / GSS.framework), so the server-wide flag now
+        // applies on every OS. A platform with no usable package fails the handshake with a reported
+        // authentication error rather than silently ignoring the operator's intent.
+        EnableWinAuth = server.EnableWinAuth;
         StampLiteAccess();
     }
 
@@ -89,8 +95,6 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
         if (Server.LiteAccessLogSink != null)
             LiteAccessStarted = Stopwatch.GetTimestamp();
     }
-
-    private static bool IsWindowsAuthenticationSupported => RunTime.IsWindows;
 
     internal TcpServerConnection ServerConnection => HttpClient.Connection;
 
@@ -171,19 +175,57 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     internal string? GrpcWebClientContentType { get; set; }
 
     /// <summary>
-    ///     Enable/disable Windows Authentication (NTLM/Kerberos) for the current session.
+    ///     Enable/disable NTLM/Negotiate/Kerberos authentication for the current session.
+    ///     <para>
+    ///         Negotiation runs on <see cref="System.Net.Security.NegotiateAuthentication" />, so it is
+    ///         supported wherever the platform provides a package: SSPI on Windows, GSSAPI on Linux, and
+    ///         GSS.framework on macOS. Enabling it on a host with no usable package or credential no
+    ///         longer throws here — the handshake itself fails and the session is reported as an
+    ///         authentication failure, which leaves the operator with a diagnosable error instead of an
+    ///         exception thrown from a property setter.
+    ///     </para>
     /// </summary>
     public bool EnableWinAuth
     {
         get => enableWinAuth;
-        set
-        {
-            if (value && !IsWindowsAuthenticationSupported)
-                throw new NotSupportedException("Windows Authentication is not supported");
-
-            enableWinAuth = value;
-        }
+        set => enableWinAuth = value;
     }
+
+    /// <summary>
+    ///     The identity the peer authenticated for this session, when one was negotiated
+    ///     (<see cref="EnableWinAuth" /> on an origin 401, or the downstream
+    ///     <c>Proxy-Authorization: Negotiate</c> acceptor). <see langword="null" /> until a handshake
+    ///     completes, and on platforms whose provider reports no identity.
+    ///     <para>
+    ///         This is the identity Phase 3 constrained delegation needs: it names who the client is,
+    ///         independently of the TLS client certificate.
+    ///     </para>
+    /// </summary>
+    public IIdentity? RemoteIdentity => remoteIdentity;
+
+    private IIdentity? remoteIdentity;
+
+    /// <summary>
+    ///     Records the identity produced by a completed negotiation. Only the transport/auth layers set
+    ///     this; the first non-null value wins, so a later leg cannot rewrite an established identity
+    ///     (a delegation decision must not be re-pointed by a second authenticator on the same session).
+    /// </summary>
+    internal void SetRemoteIdentity(IIdentity? identity)
+    {
+        if (identity != null && remoteIdentity == null) remoteIdentity = identity;
+    }
+
+    /// <summary>
+    ///     True when this exchange looks like a channel-binding (extended protection) failure: the client
+    ///     sent an <c>NTLM</c>/<c>Negotiate</c> token that is being relayed rather than terminated, and the
+    ///     HTTPS origin answered with a fresh <c>401</c> challenge instead of authenticating.
+    ///     <para>
+    ///         The proxy cannot fix this on the client's behalf — the token was minted against a different TLS
+    ///         endpoint — so it is surfaced as data (and through <see cref="ProxyServer.AuthDiagnostic" />)
+    ///         for an operator or policy to act on.
+    ///     </para>
+    /// </summary>
+    public bool SuspectedChannelBindingMismatch => HttpClient.SuspectedChannelBindingMismatch;
 
     /// <summary>
     ///     Does this session uses SSL?
@@ -218,6 +260,35 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     ///     IP address of <see cref="ServerRemoteEndPoint" />.
     /// </summary>
     public IPAddress? ServerIpAddress => ServerRemoteEndPoint?.Address;
+
+    /// <summary>
+    ///     The PROXY protocol preamble this connection arrived with, including its TLVs (<c>ALPN</c>,
+    ///     <c>AUTHORITY</c>, <c>SSL</c>, <c>NETNS</c>), or <see langword="null" /> when the listener did
+    ///     not accept one, the client sent none, or it carried addresses only.
+    ///     <para>
+    ///         A frontend that terminates TLS and forwards over a cleartext hop reports the negotiated
+    ///         protocol and the authority it observed here; reading them means a downstream hop does not
+    ///         have to re-derive either from the encrypted bytes it never sees.
+    ///     </para>
+    /// </summary>
+    public ProxyProtocolHeader? ClientProxyProtocolHeader => ClientConnection.ClientProxyProtocolHeader;
+
+    /// <summary>
+    ///     The <c>PP2_TYPE_AUTHORITY</c> value from the inbound PROXY protocol preamble, or
+    ///     <see langword="null" />.
+    /// </summary>
+    public string? ClientProxyProtocolAuthority => ClientProxyProtocolHeader?.Authority;
+
+    /// <summary>
+    ///     The <c>PP2_TYPE_ALPN</c> value from the inbound PROXY protocol preamble, or
+    ///     <see langword="null" />.
+    /// </summary>
+    public string? ClientProxyProtocolAlpn => ClientProxyProtocolHeader?.Alpn;
+
+    /// <summary>
+    ///     True when the inbound PROXY protocol preamble reports that the client hop used TLS.
+    /// </summary>
+    public bool ClientProxyProtocolUsedTls => ClientProxyProtocolHeader?.ClientUsedTls == true;
 
     /// <summary>
     ///     The web client used to communicate with server for this session.
@@ -362,6 +433,10 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
             // Releases requests waiting behind this fetch and returns any staging buffer, on every exit path.
             ResponseCache?.Dispose();
             ResponseCache = null;
+
+            // Release any in-flight NTLM/Negotiate context before the per-session data store is cleared;
+            // otherwise an abandoned handshake would leave a platform security-context handle alive.
+            Network.WinAuth.Security.WinAuthEndPoint.ResetAuthState(HttpClient.Data);
 
             HttpClient.FinishSession();
 

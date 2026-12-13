@@ -42,6 +42,12 @@ internal sealed class RoutingFeatureState
     public string? PolicySetCookie { get; set; }
     public string? HeldConnectionPolicy { get; set; }
 
+    /// <summary>
+    ///     Ordered upstream candidates a system/PAC resolver produced for this request, and how many have
+    ///     already been tried. Null unless system upstream discovery is in use.
+    /// </summary>
+    public Upstream.UpstreamFailoverState? UpstreamFailover { get; set; }
+
     /// <summary>Counters the held slots were taken from, so they go back to the same options instance after a reload.</summary>
     internal Routing.RoutePolicies.Runtime? HeldConnectionRuntime { get; set; }
     public string[] Tried { get; } = new string[8];

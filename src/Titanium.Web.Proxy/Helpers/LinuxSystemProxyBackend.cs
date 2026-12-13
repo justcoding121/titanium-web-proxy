@@ -22,6 +22,9 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
     private const string GnomeSystemProxySchema = "org.gnome.system.proxy";
     private const string GnomeSystemProxyHttpSchema = "org.gnome.system.proxy.http";
     private const string GnomeSystemProxyHttpsSchema = "org.gnome.system.proxy.https";
+    private const string GnomeSystemProxySocksSchema = "org.gnome.system.proxy.socks";
+    private const string GnomeSystemProxyFtpSchema = "org.gnome.system.proxy.ftp";
+    private const string GnomeAutoConfigUrlKey = "autoconfig-url";
     private const string KdeProxyTypeKey = "ProxyType";
     private const string GsettingsCommand = "gsettings";
     private const string GsettingsEnabledKey = "enabled";
@@ -659,13 +662,7 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
         {
             if (_gnome is not null && HasGnome())
             {
-                GsettingsSet(GnomeSystemProxySchema, "mode", QuoteGsettings(_gnome.Mode));
-                GsettingsSet(GnomeSystemProxyHttpSchema, "host", QuoteGsettings(_gnome.HttpHost));
-                GsettingsSet(GnomeSystemProxyHttpSchema, "port", _gnome.HttpPort.ToString());
-                GsettingsSet(GnomeSystemProxyHttpSchema, GsettingsEnabledKey, _gnome.HttpEnabled ? "true" : GsettingsDisabled);
-                GsettingsSet(GnomeSystemProxyHttpsSchema, "host", QuoteGsettings(_gnome.HttpsHost));
-                GsettingsSet(GnomeSystemProxyHttpsSchema, "port", _gnome.HttpsPort.ToString());
-                GsettingsSet(GnomeSystemProxySchema, GnomeIgnoreHostsKey, _gnome.IgnoreHosts);
+                ApplyGnomeSnapshot(_gnome);
             }
         }
         catch
@@ -811,7 +808,17 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
                 ParseGsettingsBool(GsettingsGet(GnomeSystemProxyHttpSchema, GsettingsEnabledKey)),
                 GsettingsGet(GnomeSystemProxyHttpsSchema, "host")?.Trim('\'', '"') ?? string.Empty,
                 ParseInt(GsettingsGet(GnomeSystemProxyHttpsSchema, "port")),
-                GsettingsGet(GnomeSystemProxySchema, GnomeIgnoreHostsKey) ?? "[]");
+                GsettingsGet(GnomeSystemProxySchema, GnomeIgnoreHostsKey) ?? "[]",
+                // A PAC URL and the SOCKS/FTP entries are part of the user's configuration too: leaving
+                // them out of the snapshot means a restore drops the auto-configuration script and the
+                // SOCKS/FTP proxy, not just the HTTP/HTTPS pair this proxy replaces.
+                TrimQuotes(GsettingsGet(GnomeSystemProxySchema, GnomeAutoConfigUrlKey)),
+                GsettingsGet(GnomeSystemProxySocksSchema, "host")?.Trim('\'', '"') ?? string.Empty,
+                ParseInt(GsettingsGet(GnomeSystemProxySocksSchema, "port")),
+                ParseGsettingsBool(GsettingsGet(GnomeSystemProxySocksSchema, GsettingsEnabledKey)),
+                GsettingsGet(GnomeSystemProxyFtpSchema, "host")?.Trim('\'', '"') ?? string.Empty,
+                ParseInt(GsettingsGet(GnomeSystemProxyFtpSchema, "port")),
+                ParseGsettingsBool(GsettingsGet(GnomeSystemProxyFtpSchema, GsettingsEnabledKey)));
         }
 
         if (HasKde())
@@ -866,9 +873,31 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
             GsettingsSet(GnomeSystemProxySchema, GnomeIgnoreHostsKey,
                 UnixProxyBypassMapper.ToGsettingsArray(proxyOverride));
 
+        // A leftover auto-configuration URL or SOCKS/FTP entry in the same schema would compete with the
+        // manual pair this call just wrote (GIO consults every enabled sub-schema in manual mode). Clear
+        // them here; the snapshot taken before this proxy touched the schema restores them on disable.
+        ClearGnomeAuxiliarySettings();
+
         // gsettings often exits 0 even when dconf cannot commit (e.g. DBUS_SESSION_BUS_ADDRESS=disabled:).
         // Verify so Inspector does not show System proxy on while Chrome still sees mode=none.
         VerifyGnomeApplied(hostname, port, protocolType);
+    }
+
+    /// <summary>
+    ///     Disables the GNOME SOCKS and FTP sub-schemas and clears the auto-configuration URL so they do
+    ///     not compete with the manual HTTP/HTTPS pair this proxy authors.
+    /// </summary>
+    private void ClearGnomeAuxiliarySettings()
+    {
+        GsettingsSet(GnomeSystemProxySchema, GnomeAutoConfigUrlKey, "''");
+
+        GsettingsSet(GnomeSystemProxySocksSchema, GsettingsEnabledKey, GsettingsDisabled);
+        GsettingsSet(GnomeSystemProxySocksSchema, "host", "''");
+        GsettingsSet(GnomeSystemProxySocksSchema, "port", "0");
+
+        GsettingsSet(GnomeSystemProxyFtpSchema, GsettingsEnabledKey, GsettingsDisabled);
+        GsettingsSet(GnomeSystemProxyFtpSchema, "host", "''");
+        GsettingsSet(GnomeSystemProxyFtpSchema, "port", "0");
     }
 
     private void VerifyGnomeApplied(string hostname, int port, ProxyProtocolType protocolType)
@@ -1417,13 +1446,7 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
     {
         if (_gnome is not null && HasGnome())
         {
-            GsettingsSet(GnomeSystemProxySchema, "mode", QuoteGsettings(_gnome.Mode));
-            GsettingsSet(GnomeSystemProxyHttpSchema, "host", QuoteGsettings(_gnome.HttpHost));
-            GsettingsSet(GnomeSystemProxyHttpSchema, "port", _gnome.HttpPort.ToString());
-            GsettingsSet(GnomeSystemProxyHttpSchema, GsettingsEnabledKey, _gnome.HttpEnabled ? "true" : GsettingsDisabled);
-            GsettingsSet(GnomeSystemProxyHttpsSchema, "host", QuoteGsettings(_gnome.HttpsHost));
-            GsettingsSet(GnomeSystemProxyHttpsSchema, "port", _gnome.HttpsPort.ToString());
-            GsettingsSet(GnomeSystemProxySchema, GnomeIgnoreHostsKey, _gnome.IgnoreHosts);
+            ApplyGnomeSnapshot(_gnome);
         }
 
         if (_kde is not null && HasKde())
@@ -1435,6 +1458,48 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
             KdeReload();
         }
     }
+
+    /// <summary>
+    ///     Writes every GNOME key this proxy may have changed back to its snapshotted value, including the
+    ///     auto-configuration URL and the SOCKS/FTP entries that are part of the user's configuration but
+    ///     not of what this proxy sets.
+    /// </summary>
+    /// <param name="snapshot">The snapshot to restore.</param>
+    private void ApplyGnomeSnapshot(GnomeSnapshot snapshot)
+    {
+        GsettingsSet(GnomeSystemProxySchema, "mode", QuoteGsettings(snapshot.Mode));
+        GsettingsSet(GnomeSystemProxyHttpSchema, "host", QuoteGsettings(snapshot.HttpHost));
+        GsettingsSet(GnomeSystemProxyHttpSchema, "port", snapshot.HttpPort.ToString());
+        GsettingsSet(GnomeSystemProxyHttpSchema, GsettingsEnabledKey,
+            snapshot.HttpEnabled ? "true" : GsettingsDisabled);
+        GsettingsSet(GnomeSystemProxyHttpsSchema, "host", QuoteGsettings(snapshot.HttpsHost));
+        GsettingsSet(GnomeSystemProxyHttpsSchema, "port", snapshot.HttpsPort.ToString());
+        GsettingsSet(GnomeSystemProxySchema, GnomeIgnoreHostsKey, snapshot.IgnoreHosts);
+        RestoreGnomeAuxiliary(snapshot);
+    }
+
+    /// <summary>
+    ///     Puts the GNOME keys this proxy does not author - the auto-configuration URL and the SOCKS/FTP
+    ///     entries - back to their snapshotted values.
+    /// </summary>
+    /// <param name="snapshot">The snapshot to restore.</param>
+    private void RestoreGnomeAuxiliary(GnomeSnapshot snapshot)
+    {
+        GsettingsSet(GnomeSystemProxySchema, GnomeAutoConfigUrlKey,
+            QuoteGsettings(snapshot.AutoConfigUrl ?? string.Empty));
+
+        GsettingsSet(GnomeSystemProxySocksSchema, "host", QuoteGsettings(snapshot.SocksHost));
+        GsettingsSet(GnomeSystemProxySocksSchema, "port", snapshot.SocksPort.ToString());
+        GsettingsSet(GnomeSystemProxySocksSchema, GsettingsEnabledKey,
+            snapshot.SocksEnabled ? "true" : GsettingsDisabled);
+
+        GsettingsSet(GnomeSystemProxyFtpSchema, "host", QuoteGsettings(snapshot.FtpHost));
+        GsettingsSet(GnomeSystemProxyFtpSchema, "port", snapshot.FtpPort.ToString());
+        GsettingsSet(GnomeSystemProxyFtpSchema, GsettingsEnabledKey,
+            snapshot.FtpEnabled ? "true" : GsettingsDisabled);
+    }
+
+    private static string TrimQuotes(string? value) => value?.Trim('\'', '"') ?? string.Empty;
 
     private bool GnomeOrKdePointsAtLoopback()
     {
@@ -1486,7 +1551,20 @@ internal sealed class LinuxSystemProxyBackend : ISystemProxyBackend
     }
 
     private sealed record GnomeSnapshot(
-        string Mode, string HttpHost, int HttpPort, bool HttpEnabled, string HttpsHost, int HttpsPort, string IgnoreHosts);
+        string Mode,
+        string HttpHost,
+        int HttpPort,
+        bool HttpEnabled,
+        string HttpsHost,
+        int HttpsPort,
+        string IgnoreHosts,
+        string? AutoConfigUrl = null,
+        string SocksHost = "",
+        int SocksPort = 0,
+        bool SocksEnabled = false,
+        string FtpHost = "",
+        int FtpPort = 0,
+        bool FtpEnabled = false);
 
     private sealed record KdeSnapshot(string ProxyType, string HttpProxy, string HttpsProxy, string NoProxyFor);
 }

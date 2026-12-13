@@ -481,6 +481,22 @@ internal static class RunCommand
                 return 1;
             }
 
+            // Opt-in OS registration runs after Start() so the listener's port is final. The backend keeps
+            // its own snapshot, so the original configuration returns on Stop()/process exit even if this
+            // process is killed with a signal it handles.
+            var systemProxyResult = ServerConfigApplier.TryRegisterSystemProxy(proxy,
+                loaded.Config.Server?.SystemProxy);
+            if (systemProxyResult is { } registration)
+            {
+                if (!registration.Succeeded)
+                {
+                    AsyncConsole.WriteError($"System proxy registration failed: {registration.Message}");
+                    return 1;
+                }
+
+                AsyncConsole.WriteLine(registration.Message);
+            }
+
             WarnInspectionRootExpiry(proxy);
 
             overloadHost.Apply(loaded.Config.Server?.Overload);
@@ -1834,7 +1850,105 @@ internal static class RunCommand
             ep.ForwardPort = listener.ForwardPort ?? 80;
         }
 
+        ApplySocksAuth(ep, listener);
+        ApplySocksProtocol(ep, listener);
         return ep;
+    }
+
+    /// <summary>
+    ///     Wires <c>listeners[].auth</c> into the SOCKS greeting. The RFC 1929 validator and the RFC 1961
+    ///     GSS-API opt-in are separate: a client may use either method the listener offers, and the presence
+    ///     of a validator is what stops the unauthenticated method from being offered at all.
+    /// </summary>
+    private static void ApplySocksAuth(SocksProxyEndPoint ep, ListenerConfig listener)
+    {
+        var auth = listener.Auth;
+        if (auth is null)
+        {
+            return;
+        }
+
+        var entries = new List<string>();
+        if (auth.Users is { Count: > 0 }) entries.AddRange(auth.Users);
+        if (!string.IsNullOrWhiteSpace(auth.UsersFile))
+        {
+            if (!File.Exists(auth.UsersFile))
+            {
+                throw new InvalidOperationException(
+                    $"Listener port {listener.Port}: auth.usersFile '{auth.UsersFile}' was not found.");
+            }
+
+            entries.AddRange(File.ReadAllLines(auth.UsersFile));
+        }
+
+        var table = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            var trimmed = entry.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+
+            var separator = trimmed.IndexOf(':', StringComparison.Ordinal);
+            if (separator <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"Listener port {listener.Port}: each auth.users entry must be 'username:password'.");
+            }
+
+            table[trimmed[..separator]] = trimmed[(separator + 1)..];
+        }
+
+        ep.EnableGssapiAuthentication = auth.Gssapi || (auth.GssapiPackage is not null);
+        if (!string.IsNullOrWhiteSpace(auth.GssapiPackage))
+        {
+            ep.GssapiPackage = auth.GssapiPackage;
+        }
+
+        if (table.Count == 0)
+        {
+            return;
+        }
+
+        ep.AuthenticateUserFunc = args =>
+            Task.FromResult(table.TryGetValue(args.UserName, out var expected) &&
+                             FixedTimeEquals(expected, args.Password));
+    }
+
+    /// <summary>Applies the <c>socks</c> protocol block, keeping the library defaults for null fields.</summary>
+    private static void ApplySocksProtocol(SocksProxyEndPoint ep, ListenerConfig listener)
+    {
+        var socks = listener.Socks;
+        if (socks is null)
+        {
+            return;
+        }
+
+        if (socks.HandshakeTimeoutSeconds is int handshake)
+        {
+            ep.HandshakeTimeout = TimeSpan.FromSeconds(handshake);
+        }
+
+        if (socks.BindTimeoutSeconds is int bind)
+        {
+            ep.BindTimeout = TimeSpan.FromSeconds(bind);
+        }
+
+        if (socks.BindRequiresExpectedAddress is bool requiresAddress)
+        {
+            ep.BindRequiresExpectedAddress = requiresAddress;
+        }
+
+        if (socks.VerifyConnectBeforeReply is bool verify)
+        {
+            ep.VerifyConnectBeforeReply = verify;
+        }
+    }
+
+    /// <summary>Constant-time comparison so a rejected SOCKS credential reveals nothing about its length.</summary>
+    private static bool FixedTimeEquals(string expected, string actual)
+    {
+        var a = System.Text.Encoding.UTF8.GetBytes(expected);
+        var b = System.Text.Encoding.UTF8.GetBytes(actual);
+        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static TransparentQuicProxyEndPoint CreateQuicEndPoint(IPAddress ip, ListenerConfig listener)

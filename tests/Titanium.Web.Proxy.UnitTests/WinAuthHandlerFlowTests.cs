@@ -202,6 +202,36 @@ public class WinAuthHandlerFlowTests
     }
 
     [TestMethod]
+    public async Task Handle407_RoundCap_WithEmptyChallengeBody_StillWritesFailurePage()
+    {
+        // A 407 challenge normally carries no body at all. Reading it used to throw
+        // BodyNotFoundException out of the failure-page rewrite, so the client received no
+        // response whatsoever instead of the authentication-failure page.
+        using var proxy = new ProxyServer(false, false, false);
+        proxy.UpstreamProxyWinAuthTokenGenerator = (_, scheme, _, _) => $" {scheme}-tok";
+
+        using var session = MakeSession(proxy);
+        using var serverConn = await CreateServerConnectionAsync(proxy,
+            new ExternalProxy { HostName = "up.proxy", Port = 8080, UseDefaultCredentials = true });
+        session.HttpClient.SetConnection(serverConn);
+
+        session.HttpClient.Request.Locked = true;
+        session.HttpClient.Response.StatusCode = 407;
+        session.HttpClient.Response.Headers.AddHeader("Proxy-Authenticate", "Negotiate");
+        session.HttpClient.Data["WinAuthRoundCount"] = 3;
+
+        Assert.IsFalse(session.HttpClient.Response.HasBody, "precondition: challenge without a body");
+
+        await InvokeHandle407(proxy, session);
+
+        Assert.IsFalse(session.ReRequest);
+        var body = Encoding.UTF8.GetString(session.HttpClient.Response.Body);
+        StringAssert.Contains(body, "<!DOCTYPE html");
+        StringAssert.Contains(body, "NTLM authentication through Titanium.Web.Proxy");
+        Assert.IsNull(session.HttpClient.Response.Headers.GetFirstHeader("Proxy-Authenticate"));
+    }
+
+    [TestMethod]
     public async Task Handle407_GeneratorToken_SetsProxyAuthorizationAndReRequest()
     {
         using var proxy = new ProxyServer(false, false, false);

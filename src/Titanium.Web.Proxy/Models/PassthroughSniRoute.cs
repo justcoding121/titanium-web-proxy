@@ -27,4 +27,10 @@ public enum PassthroughProxyProtocolMode
 
     /// <summary>Send a PROXY protocol v2 header carrying the client and listener addresses.</summary>
     V2 = 1,
+
+    /// <summary>
+    ///     Send a PROXY protocol v1 header (<c>PROXY TCP4 ...</c>), the form a cleartext TCP hop expects
+    ///     when the upstream predates v2 or its configuration names only the text format.
+    /// </summary>
+    V1 = 2,
 }

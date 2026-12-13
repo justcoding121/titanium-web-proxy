@@ -202,6 +202,15 @@ public sealed class ListenerConfig
     /// <summary>CONNECT-UDP limits for a <c>type: masque</c> listener. Null keeps the safe defaults.</summary>
     public MasqueListenerConfig? Masque { get; set; }
 
+    /// <summary>
+    ///     <c>type: socks</c> only. The SOCKS greeting credentials this listener accepts, plus whether it offers
+    ///     RFC 1961 GSS-API. Null leaves the listener unauthenticated.
+    /// </summary>
+    public ListenerAuthConfig? Auth { get; set; }
+
+    /// <summary><c>type: socks</c> only. Protocol knobs. Null keeps the defaults.</summary>
+    public SocksListenerConfig? Socks { get; set; }
+
     /// <summary>Pinned origin for a <c>type: webtransport</c> listener.</summary>
     public WebTransportListenerConfig? WebTransport { get; set; }
 
@@ -286,6 +295,47 @@ public sealed class MasqueListenerConfig
     public int? MaxDatagramsPerSecond { get; set; }
 
     public int? MaxBytesPerSecond { get; set; }
+}
+
+/// <summary>Credentials a <c>type: socks</c> listener accepts in the RFC 1928 greeting.</summary>
+public sealed class ListenerAuthConfig
+{
+    /// <summary>
+    ///     Static <c>username:password</c> pairs accepted through RFC 1929. Use <see cref="UsersFile" /> for a
+    ///     mounted secret instead of inline credentials in a committed config.
+    /// </summary>
+    public IList<string>? Users { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> pair per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>
+    ///     Offer RFC 1961 GSS-API (<c>0x01</c>) on the SOCKS greeting, so a client can authenticate with the
+    ///     platform Negotiate/Kerberos credential instead of a username and password.
+    /// </summary>
+    public bool Gssapi { get; set; }
+
+    /// <summary>Package the GSS-API acceptor offers. Null keeps <c>server.proxyAuth.negotiatePackage</c>.</summary>
+    public string? GssapiPackage { get; set; }
+}
+
+/// <summary>Protocol knobs for a <c>type: socks</c> listener. Null fields keep the defaults.</summary>
+public sealed class SocksListenerConfig
+{
+    /// <summary>Seconds a client has to finish the greeting, authentication, and request. Default 30.</summary>
+    public int? HandshakeTimeoutSeconds { get; set; }
+
+    /// <summary>Seconds a <c>BIND</c> waits for the expected peer. Default 60.</summary>
+    public int? BindTimeoutSeconds { get; set; }
+
+    /// <summary>Only accept a <c>BIND</c> peer from the address the client named. Default false.</summary>
+    public bool? BindRequiresExpectedAddress { get; set; }
+
+    /// <summary>
+    ///     Verify a <c>CONNECT</c> target with a real TCP connect before granting, so an unreachable target
+    ///     produces a SOCKS error code. Default false (the interception pipeline connects the target).
+    /// </summary>
+    public bool? VerifyConnectBeforeReply { get; set; }
 }
 
 /// <summary>Pinned HTTP origin for a WebTransport terminate listener. The client does not choose the host.</summary>

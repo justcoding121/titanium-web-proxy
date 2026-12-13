@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Upstream;
 
 namespace Titanium.Web.Proxy.Helpers;
 
@@ -20,22 +21,30 @@ internal class ProxyInfo
 
         if (proxyServer != null) Proxies = GetSystemProxyValues(proxyServer).ToDictionary(x => x.ProtocolType);
 
+        // Pseudo-entries are matched case-insensitively: WinINet itself compares them that way, and a
+        // hand-edited or group-policy-supplied override can spell them "<-Loopback>" or "<LOCAL>".
+        var overrides = new List<string>();
         if (proxyOverride != null)
         {
-            var overrides = proxyOverride.Split(';');
-            var overrides2 = new List<string>();
-            foreach (var overrideHost in overrides)
-                if (overrideHost == "<-loopback>")
+            foreach (var overrideHost in proxyOverride.Split(';'))
+            {
+                var entry = overrideHost.Trim();
+                if (entry.Equals("<-loopback>", StringComparison.OrdinalIgnoreCase))
                     BypassLoopback = true;
-                else if (overrideHost == "<local>")
+                else if (entry.Equals("<local>", StringComparison.OrdinalIgnoreCase))
                     BypassOnLocal = true;
-                else
-                    overrides2.Add(BypassStringEscape(overrideHost));
+                else if (entry.Length > 0)
+                    overrides.Add(BypassStringEscape(entry));
+            }
 
-            if (overrides2.Count > 0) BypassList = overrides2.ToArray();
-
-            Proxies = GetSystemProxyValues(proxyServer).ToDictionary(x => x.ProtocolType);
+            if (overrides.Count > 0) BypassList = overrides.ToArray();
         }
+
+        // The parsed bypass list, including the loopback and local-name pseudo-entries, is the single
+        // source of truth for the system-upstream resolver. The regex list above is retained for the
+        // legacy WebProxy fallback only.
+        Bypass = SystemProxyBypass.Parse(proxyOverride);
+        StaticProxies = ParseStaticProxies(proxyServer);
     }
 
     internal bool? AutoDetect { get; }
@@ -55,6 +64,15 @@ internal class ProxyInfo
     internal Dictionary<ProxyProtocolType, HttpSystemProxyValue>? Proxies { get; }
 
     internal string[]? BypassList { get; }
+
+    /// <summary>The bypass list with the loopback and local-name pseudo-entries applied.</summary>
+    internal SystemProxyBypass Bypass { get; }
+
+    /// <summary>
+    ///     The static entries with their wire protocol preserved, so a <c>socks=</c> or <c>https=</c>
+    ///     setting is not silently treated as a cleartext HTTP proxy.
+    /// </summary>
+    internal IReadOnlyList<(ProxyProtocolType Protocol, SystemProxyCandidate Candidate)> StaticProxies { get; }
 
     private static string BypassStringEscape(string rawString)
     {
@@ -137,6 +155,31 @@ internal class ProxyInfo
 
         foreach (var str in proxyServerValues.Split(';'))
             result.AddRange(ParseProxyValue(str));
+
+        return result;
+    }
+
+    /// <summary>
+    ///     Parses the static entries while keeping the wire protocol: a <c>socks=</c> entry becomes a
+    ///     SOCKS5 candidate and an <c>https=</c> entry keeps <see cref="ExternalProxyType.Http" /> (it is
+    ///     the CONNECT target scheme, not a TLS-wrapped proxy). The protocol key is the destination
+    ///     protocol the entry serves.
+    /// </summary>
+    /// <param name="proxyServerValues">The <c>ProxyServer</c> value.</param>
+    /// <returns>The parsed entries in declaration order; empty for a blank value.</returns>
+    internal static IReadOnlyList<(ProxyProtocolType Protocol, SystemProxyCandidate Candidate)>
+        ParseStaticProxies(string? proxyServerValues)
+    {
+        var result = new List<(ProxyProtocolType, SystemProxyCandidate)>();
+        if (string.IsNullOrWhiteSpace(proxyServerValues)) return result;
+
+        foreach (var (protocol, candidate) in SystemProxyConfiguration.ParseProxyList(proxyServerValues))
+        {
+            var mapped = protocol == ExternalProxyProtocol.Https ? ProxyProtocolType.Https : ProxyProtocolType.Http;
+            var existing = result.FindIndex(x => x.Item1 == mapped);
+            if (existing >= 0) result[existing] = (mapped, candidate);
+            else result.Add((mapped, candidate));
+        }
 
         return result;
     }

@@ -1,323 +1,225 @@
-﻿// http://pinvoke.net/default.aspx/secur32/InitializeSecurityContext.html
-
-using System;
-using System.Runtime.InteropServices;
+﻿using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Authentication.ExtendedProtection;
 using System.Security.Principal;
-using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Models;
 
 namespace Titanium.Web.Proxy.Network.WinAuth.Security;
 
-using static Common;
-
-internal class WinAuthEndPoint
+/// <summary>
+///     Outbound NTLM / Negotiate / Kerberos client negotiation.
+///     <para>
+///         Implemented on <see cref="NegotiateAuthentication" />, which binds to the platform provider:
+///         SSPI on Windows, GSSAPI on Linux, and GSS.framework on macOS. The previous implementation
+///         called <c>secur32.dll</c> directly and therefore only worked on Windows.
+///     </para>
+/// </summary>
+internal static class WinAuthEndPoint
 {
     private const string AuthStateKey = "AuthState";
-    private const int SecWinntAuthIdentityUnicode = 0x2;
+
+    /// <summary>The <c>Negotiate</c> package name accepted by <see cref="NegotiateAuthenticationClientOptions.Package" />.</summary>
+    internal const string NegotiatePackage = "Negotiate";
 
     /// <summary>
-    ///     Acquire the intial client token to send
+    ///     Acquire the initial client token to send.
     /// </summary>
-    /// <param name="hostname"></param>
-    /// <param name="authScheme"></param>
-    /// <param name="data"></param>
-    /// <returns></returns>
-    internal static byte[]? AcquireInitialSecurityToken(string hostname, string authScheme, InternalDataStore data,
-        int attributes, WinAuthCredentials? credentials = null, int maxTokenBytes = 0)
+    /// <param name="targetName">
+    ///     Service principal name of the peer, e.g. <c>HTTP/example.com</c>. Kerberos requires the
+    ///     service-class form; NTLM ignores it.
+    /// </param>
+    /// <param name="authScheme">Package named by the challenge: <c>Negotiate</c>, <c>NTLM</c>, or <c>Kerberos</c>.</param>
+    /// <param name="data">Per-session data store that keeps the negotiated context between legs.</param>
+    /// <param name="credential">Optional explicit credentials; null uses the process/logon identity.</param>
+    /// <param name="channelBinding">
+    ///     Optional RFC 5929 channel binding, needed for extended protection (EPA/CBT) on a TLS hop.
+    /// </param>
+    /// <param name="allowedImpersonationLevel">Impersonation level requested from the peer.</param>
+    internal static byte[]? AcquireInitialSecurityToken(string targetName, string authScheme,
+        InternalDataStore data, NetworkCredential? credential = null, ChannelBinding? channelBinding = null,
+        TokenImpersonationLevel allowedImpersonationLevel = TokenImpersonationLevel.Identification)
     {
-        if (!RunTime.IsWindows) return null;
+        // A credential object without a user name cannot be negotiated (the platform providers reject
+        // it with an unhelpful null dereference). Treat it as unavailable, which the caller reports as
+        // a clean authentication failure.
+        if (credential is { UserName.Length: 0 }) return null;
 
-        byte[]? token;
+        // A previous context cannot be resumed for a fresh challenge; releasing it here is what keeps
+        // a re-challenged connection (or an abandoned handshake) from leaking a negotiation handle.
+        ResetAuthState(data);
 
-        // null for initial call
-        var serverToken = new SecurityBufferDescription();
-
-        var clientToken = new SecurityBufferDescription(maxTokenBytes > 0 ? maxTokenBytes : MaximumTokenSize);
-        MarshaledAuthIdentity? authIdentity = null;
         var state = new State();
-        var stateStored = false;
 
         try
         {
-            if (credentials != null)
-                authIdentity = MarshaledAuthIdentity.Create(credentials);
+            var authentication = CreateClient(targetName, authScheme, credential, channelBinding,
+                allowedImpersonationLevel);
 
-            var lifetime = new SecurityInteger(0);
+            state.SetAuthentication(authentication);
 
-            var result = AcquireCredentialsHandle(
-                credentials == null ? WindowsIdentity.GetCurrent().Name : null!,
-                authScheme,
-                SecurityCredentialsOutbound,
-                IntPtr.Zero,
-                authIdentity?.StructPtr ?? IntPtr.Zero,
-                0,
-                IntPtr.Zero,
-                ref state.Credentials.RawHandle,
-                ref lifetime);
+            var token = authentication.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out var statusCode);
+            if (!IsUsableStatus(authentication, statusCode) || token == null || token.Length == 0)
+            {
+                state.Dispose();
+                return null;
+            }
 
-            if (result != SuccessfulResult) return null;
-
-            result = InitializeSecurityContext(ref state.Credentials.RawHandle,
-                IntPtr.Zero,
-                hostname,
-                attributes,
-                0,
-                SecurityNativeDataRepresentation,
-                ref serverToken,
-                0,
-                out state.Context.RawHandle,
-                out clientToken,
-                out _,
-                out lifetime);
-
-            if (result != IntermediateResult && result != SuccessfulResult) return null;
-
-            state.AuthState = result == SuccessfulResult
+            state.AuthState = authentication.IsAuthenticated
                 ? State.WinAuthState.FinalToken
                 : State.WinAuthState.InitialToken;
-            token = clientToken.GetBytes();
-            data.Add(AuthStateKey, state);
-            stateStored = true;
+            state.UpdatePresence();
+            data[AuthStateKey] = state;
+
+            return token;
         }
-        finally
+        catch (Exception ex) when (IsUnavailable(ex))
         {
-            // Only the caller that failed to store `state` still owns it; once stored under
-            // AuthStateKey, AcquireFinalSecurityToken (or an abandoned negotiation's finalizer) owns
-            // its disposal instead.
-            if (!stateStored) state.Dispose();
-            authIdentity?.Dispose();
-            DisposeToken(clientToken);
-            DisposeToken(serverToken);
-        }
-
-        return token;
-    }
-
-    /// <summary>
-    ///     Manually marshals a <c>SEC_WINNT_AUTH_IDENTITY</c> so the plaintext password's unmanaged
-    ///     buffer is one this code owns directly and can zero before freeing.
-    ///     <para>
-    ///         The straightforward alternative — a <see cref="Marshal.StructureToPtr{T}" /> struct with
-    ///         <see langword="string" /> fields — has the CLR marshaler allocate a hidden unmanaged
-    ///         buffer per string that native code never exposes a pointer to, so it can never be zeroed
-    ///         before <see cref="Marshal.DestroyStructure{T}" />/<see cref="Marshal.FreeHGlobal" /> frees
-    ///         it: the plaintext password would sit in freed-but-unzeroed heap memory indefinitely.
-    ///     </para>
-    /// </summary>
-    private sealed class MarshaledAuthIdentity : IDisposable
-    {
-        private IntPtr userPtr;
-        private IntPtr domainPtr;
-        private IntPtr passwordPtr;
-        private int passwordLength;
-
-        internal IntPtr StructPtr { get; private set; }
-
-        internal static MarshaledAuthIdentity Create(WinAuthCredentials credentials)
-        {
-            var result = new MarshaledAuthIdentity();
-            try
-            {
-                var user = credentials.UserName ?? string.Empty;
-                var domain = credentials.Domain ?? string.Empty;
-                var password = credentials.Password ?? string.Empty;
-
-                result.userPtr = Marshal.StringToHGlobalUni(user);
-                result.domainPtr = Marshal.StringToHGlobalUni(domain);
-                result.passwordPtr = Marshal.StringToHGlobalUni(password);
-                result.passwordLength = password.Length;
-
-                var identity = new SecWinntAuthIdentity
-                {
-                    User = result.userPtr,
-                    UserLength = user.Length,
-                    Domain = result.domainPtr,
-                    DomainLength = domain.Length,
-                    Password = result.passwordPtr,
-                    PasswordLength = password.Length,
-                    Flags = SecWinntAuthIdentityUnicode
-                };
-
-                result.StructPtr = Marshal.AllocHGlobal(Marshal.SizeOf<SecWinntAuthIdentity>());
-                Marshal.StructureToPtr(identity, result.StructPtr, false);
-                return result;
-            }
-            catch
-            {
-                result.Dispose();
-                throw;
-            }
-        }
-
-        public void Dispose()
-        {
-            // Password first and most carefully: it is the actual credential secret. User/Domain are
-            // identifiers rather than secrets, but zeroing them too costs nothing and keeps the
-            // "no plaintext credential material left in freed heap memory" guarantee uniform.
-            ZeroAndFreeUniString(ref passwordPtr, passwordLength);
-            ZeroAndFreeUniString(ref userPtr, -1); // length not tracked separately - scan for the terminator
-            ZeroAndFreeUniString(ref domainPtr, -1);
-
-            if (StructPtr != IntPtr.Zero)
-            {
-                // Zero the struct itself too — it only holds pointers/lengths/flags, but leaving stale
-                // pointers to (now-freed) buffers around is its own minor hygiene issue.
-                var size = Marshal.SizeOf<SecWinntAuthIdentity>();
-                for (var i = 0; i < size; i++) Marshal.WriteByte(StructPtr, i, 0);
-                Marshal.FreeHGlobal(StructPtr);
-                StructPtr = IntPtr.Zero;
-            }
-        }
-
-        /// <summary>
-        ///     Zeroes a <see cref="Marshal.StringToHGlobalUni" />-allocated buffer before freeing it.
-        ///     <paramref name="knownCharLength" /> of -1 means "unknown" - the null terminator is
-        ///     located by scanning, since <see cref="Marshal.StringToHGlobalUni" /> always produces a
-        ///     null-terminated buffer.
-        /// </summary>
-        private static void ZeroAndFreeUniString(ref IntPtr ptr, int knownCharLength)
-        {
-            if (ptr == IntPtr.Zero) return;
-
-            var charLength = knownCharLength;
-            if (charLength < 0)
-            {
-                charLength = 0;
-                while (Marshal.ReadInt16(ptr, charLength * 2) != 0) charLength++;
-            }
-
-            // +1 to also clear the null terminator.
-            for (var i = 0; i <= charLength; i++) Marshal.WriteInt16(ptr, i * 2, 0);
-
-            Marshal.FreeHGlobal(ptr);
-            ptr = IntPtr.Zero;
+            // No usable provider, package, or credential on this platform. The caller turns a null
+            // token into a clear authentication failure instead of an unhandled exception.
+            state.Dispose();
+            return null;
         }
     }
 
     /// <summary>
-    ///     Acquire the final token to send
+    ///     Acquire the next token from a peer challenge, continuing the stored context.
     /// </summary>
-    /// <param name="hostname"></param>
-    /// <param name="serverChallenge"></param>
-    /// <param name="data"></param>
-    /// <returns></returns>
-    internal static byte[]? AcquireFinalSecurityToken(string hostname, byte[] serverChallenge, InternalDataStore data,
-        int attributes, int maxTokenBytes = 0)
+    internal static byte[]? AcquireFinalSecurityToken(byte[] serverChallenge, InternalDataStore data)
     {
-        if (!RunTime.IsWindows) return null;
+        if (!data.TryGetValueAs(AuthStateKey, out State? state))
+            throw new InvalidOperationException(
+                "No authentication context is stored for this session.");
 
-        byte[]? token;
-
-        // user server challenge
-        var serverToken = new SecurityBufferDescription(serverChallenge);
-
-        var clientToken = new SecurityBufferDescription(maxTokenBytes > 0 ? maxTokenBytes : MaximumTokenSize);
-        var state = data.GetAs<State>(AuthStateKey);
-        var shouldDisposeState = false;
+        var authentication = state!.Authentication
+                             ?? throw new InvalidOperationException(
+                                 "No authentication context is stored for this session.");
 
         try
         {
             state.UpdatePresence();
 
-            var result = InitializeSecurityContext(ref state.Credentials.RawHandle,
-                ref state.Context.RawHandle,
-                hostname,
-                attributes,
-                0,
-                SecurityNativeDataRepresentation,
-                ref serverToken,
-                0,
-                out state.Context.RawHandle,
-                out clientToken,
-                out _,
-                out _);
+            var token = authentication.GetOutgoingBlob(serverChallenge, out var statusCode);
 
-            // SuccessfulResult => authentication complete.
-            // IntermediateResult => another leg is required (multi-round Negotiate).
-            if (result != SuccessfulResult && result != IntermediateResult)
+            // Completed means the peer accepted the last token; ContinueNeeded means a multi-leg
+            // Negotiate handshake wants another round. Anything else is a failed negotiation.
+            if (!IsUsableStatus(authentication, statusCode))
             {
-                // Negotiation failed outright: neither handle will be used again.
-                shouldDisposeState = true;
+                state.Dispose();
                 return null;
             }
 
-            state.AuthState = result == SuccessfulResult
+            state.AuthState = authentication.IsAuthenticated
                 ? State.WinAuthState.Authorized
                 : State.WinAuthState.FinalToken;
-            token = clientToken.GetBytes();
 
-            // Authorized is terminal for this flow — WinAuthHandler never calls back in for another
-            // round once the peer accepts the final token — so the SSPI handles can be released now
-            // rather than waiting for the owning InternalDataStore (and this State) to be collected.
-            shouldDisposeState = state.AuthState == State.WinAuthState.Authorized;
-        }
-        finally
-        {
-            if (shouldDisposeState) state.Dispose();
-            DisposeToken(clientToken);
-            DisposeToken(serverToken);
-        }
-
-        return token;
-    }
-
-    private static void DisposeToken(SecurityBufferDescription clientToken)
-    {
-        if (clientToken.pBuffers != IntPtr.Zero)
-        {
-            if (clientToken.cBuffers == 1)
+            if (state.AuthState == State.WinAuthState.Authorized)
             {
-                var thisSecBuffer = Marshal.PtrToStructure<SecurityBuffer>(clientToken.pBuffers);
-                DisposeSecBuffer(thisSecBuffer);
-            }
-            else
-            {
-                for (var index = 0; index < clientToken.cBuffers; index++)
-                {
-                    // SecurityBuffer layout in memory: cbBuffer, BufferType, pvBuffer.
-                    // Release each native pvBuffer allocated by the individual SecBuffer entries.
-                    var currentOffset = index * Marshal.SizeOf<SecurityBuffer>();
-                    var cbBuffer = Marshal.ReadInt32(clientToken.pBuffers, currentOffset);
-                    var secBufferpvBuffer = Marshal.ReadIntPtr(clientToken.pBuffers,
-                        currentOffset + Marshal.SizeOf<int>() + Marshal.SizeOf<int>());
-                    ZeroBuffer(secBufferpvBuffer, cbBuffer);
-                    Marshal.FreeHGlobal(secBufferpvBuffer);
-                }
+                // Authorized is terminal for this flow, so record the identity and release the context
+                // now rather than waiting for the session to be collected.
+                state.CaptureRemoteIdentity();
+                state.Dispose();
             }
 
-            ZeroBuffer(clientToken.pBuffers, clientToken.cBuffers * Marshal.SizeOf<SecurityBuffer>());
-            Marshal.FreeHGlobal(clientToken.pBuffers);
-            clientToken.pBuffers = IntPtr.Zero;
+            return token;
         }
-    }
-
-    /// <summary>Overwrites an unmanaged buffer with zeros before it is freed (best-effort defense in
-    /// depth for the NTLM/Kerberos token bytes these buffers carry - see <see cref="MarshaledAuthIdentity"/>
-    /// for the analogous, more critical case of the plaintext password).</summary>
-    private static void ZeroBuffer(IntPtr ptr, int length)
-    {
-        if (ptr == IntPtr.Zero || length <= 0) return;
-        for (var i = 0; i < length; i++) Marshal.WriteByte(ptr, i, 0);
-    }
-
-    private static void DisposeSecBuffer(SecurityBuffer thisSecBuffer)
-    {
-        if (thisSecBuffer.pvBuffer != IntPtr.Zero)
+        catch (Exception ex) when (IsUnavailable(ex))
         {
-            ZeroBuffer(thisSecBuffer.pvBuffer, thisSecBuffer.cbBuffer);
-            Marshal.FreeHGlobal(thisSecBuffer.pvBuffer);
-            thisSecBuffer.pvBuffer = IntPtr.Zero;
+            state.Dispose();
+            return null;
         }
     }
 
     /// <summary>
-    ///     Validates that the current WinAuth state of the connection matches the
-    ///     expectation, used to detect failed authentication
+    ///     Creates the client negotiation object. Separated out so tests can assert the resulting
+    ///     <see cref="NegotiateAuthentication" /> shape without starting a handshake.
     /// </summary>
-    /// <param name="data"></param>
-    /// <param name="expectedAuthState"></param>
-    /// <returns></returns>
+    internal static NegotiateAuthentication CreateClient(string targetName, string authScheme,
+        NetworkCredential? credential, ChannelBinding? channelBinding,
+        TokenImpersonationLevel allowedImpersonationLevel)
+    {
+        return new NegotiateAuthentication(CreateClientOptions(targetName, authScheme, credential, channelBinding,
+            allowedImpersonationLevel));
+    }
+
+    /// <summary>
+    ///     Builds the client options for one negotiation leg. Separated from
+    ///     <see cref="CreateClient" /> so the extended-protection binding (and every other option) can be
+    ///     asserted directly, which <see cref="NegotiateAuthentication" /> itself does not expose.
+    /// </summary>
+    internal static NegotiateAuthenticationClientOptions CreateClientOptions(string targetName, string authScheme,
+        NetworkCredential? credential, ChannelBinding? channelBinding,
+        TokenImpersonationLevel allowedImpersonationLevel)
+    {
+        var options = new NegotiateAuthenticationClientOptions
+        {
+            Package = NormalizePackage(authScheme),
+            TargetName = targetName,
+            AllowedImpersonationLevel = allowedImpersonationLevel
+        };
+
+        // Null means "use the process/logon identity", which is the platform default; assigning only
+        // when a credential was supplied keeps the annotation honest without an allocation.
+        if (credential != null) options.Credential = credential;
+
+        if (channelBinding != null) options.Binding = channelBinding;
+
+        return options;
+    }
+
+    /// <summary>
+    ///     Maps a challenge scheme to a <see cref="NegotiateAuthenticationClientOptions.Package" /> name.
+    ///     An unknown scheme falls back to <c>Negotiate</c>; <see cref="NegotiateAuthentication" /> then
+    ///     reports the package as unsupported instead of the proxy guessing a package.
+    /// </summary>
+    internal static string NormalizePackage(string? authScheme)
+    {
+        if (string.IsNullOrWhiteSpace(authScheme)) return NegotiatePackage;
+
+        var trimmed = authScheme.Trim();
+        if (trimmed.Equals("NTLM", StringComparison.OrdinalIgnoreCase)) return "NTLM";
+        if (trimmed.Equals("Kerberos", StringComparison.OrdinalIgnoreCase)) return "Kerberos";
+        if (trimmed.Equals(NegotiatePackage, StringComparison.OrdinalIgnoreCase)) return NegotiatePackage;
+
+        return NegotiatePackage;
+    }
+
+    /// <summary>
+    ///     True when the returned status still leaves the negotiation alive. A completed or continued
+    ///     exchange both carry a usable token; a terminal failure status never does.
+    ///     <para>
+    ///         <see cref="NegotiateAuthenticationStatusCode.UnknownCredentials" /> is deliberately accepted:
+    ///         several platform providers report it alongside <see cref="NegotiateAuthentication.IsAuthenticated" />
+    ///         being true once a token has been accepted, so the authoritative signal is that property,
+    ///         not the status alone.
+    ///     </para>
+    /// </summary>
+    private static bool IsUsableStatus(NegotiateAuthentication authentication,
+        NegotiateAuthenticationStatusCode statusCode)
+    {
+        return statusCode is NegotiateAuthenticationStatusCode.Completed
+                or NegotiateAuthenticationStatusCode.ContinueNeeded
+            || authentication.IsAuthenticated;
+    }
+
+    /// <summary>
+    ///     True for the failure modes that mean "this platform/credential cannot negotiate" rather than
+    ///     a protocol defect: an absent provider, a package the provider does not implement, or
+    ///     credentials the local logon cannot supply.
+    /// </summary>
+    private static bool IsUnavailable(Exception ex)
+    {
+        return ex is PlatformNotSupportedException
+            or System.Security.Authentication.AuthenticationException
+            or System.ComponentModel.Win32Exception
+            or NotSupportedException;
+    }
+
+    /// <summary>
+    ///     Validates that the current WinAuth state of the connection matches the expectation, used to
+    ///     detect failed authentication.
+    /// </summary>
     internal static bool ValidateWinAuthState(InternalDataStore data, State.WinAuthState expectedAuthState)
     {
         var stateExists = data.TryGetValueAs(AuthStateKey, out State? state);
@@ -343,76 +245,52 @@ internal class WinAuthEndPoint
     }
 
     /// <summary>
-    ///     Set the AuthState to authorized and update the connection state lifetime
+    ///     Validates the stored WinAuth state for a subsequent challenge leg (the <c>&gt;2</c> round
+    ///     Negotiate continuation). Unlike <see cref="ValidateWinAuthState" />'s
+    ///     <see cref="State.WinAuthState.InitialToken" /> expectation this also accepts
+    ///     <see cref="State.WinAuthState.FinalToken" />, which is exactly the state a multi-leg
+    ///     Negotiate leaves behind after its second round: the next challenge is a further
+    ///     continuation of the same context, not a fresh start.
     /// </summary>
-    /// <param name="data"></param>
-    internal static void AuthenticatedResponse(InternalDataStore data)
+    internal static bool ValidateContinuationState(InternalDataStore data, State.WinAuthState expectedAuthState)
     {
-        if (data.TryGetValueAs(AuthStateKey, out State? state))
-        {
-            state!.AuthState = State.WinAuthState.Authorized;
-            state.UpdatePresence();
-        }
+        if (ValidateWinAuthState(data, expectedAuthState)) return true;
+
+        if (expectedAuthState != State.WinAuthState.InitialToken) return false;
+
+        return data.TryGetValueAs(AuthStateKey, out State? state) &&
+               state!.AuthState == State.WinAuthState.FinalToken;
     }
-
-    #region Native calls to secur32.dll
-
-    [DllImport("secur32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern int InitializeSecurityContext(ref SecurityHandle phCredential, // NOSONAR SYSLIB1054 -- Legacy SSPI marshalling is required by this existing interop signature.
-        IntPtr phContext, // PCtxtHandle
-        [MarshalAs(UnmanagedType.LPWStr)] string pszTargetName,
-        int fContextReq,
-        int reserved1,
-        int targetDataRep,
-        ref SecurityBufferDescription pInput, // PSecBufferDesc SecBufferDesc
-        int reserved2,
-        out SecurityHandle phNewContext, // PCtxtHandle
-        out SecurityBufferDescription pOutput, // PSecBufferDesc SecBufferDesc
-        out uint pfContextAttr, // managed ulong == 64 bits!!!
-        out SecurityInteger ptsExpiry); // PTimeStamp
-
-    [DllImport("secur32", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern int InitializeSecurityContext(ref SecurityHandle phCredential, // NOSONAR SYSLIB1054 -- Legacy SSPI marshalling is required by this existing interop signature.
-        ref SecurityHandle phContext, // PCtxtHandle
-        [MarshalAs(UnmanagedType.LPWStr)] string pszTargetName,
-        int fContextReq,
-        int reserved1,
-        int targetDataRep,
-        ref SecurityBufferDescription secBufferDesc, // PSecBufferDesc SecBufferDesc
-        int reserved2,
-        out SecurityHandle phNewContext, // PCtxtHandle
-        out SecurityBufferDescription pOutput, // PSecBufferDesc SecBufferDesc
-        out uint pfContextAttr, // managed ulong == 64 bits!!!
-        out SecurityInteger ptsExpiry); // PTimeStamp
-
-    [DllImport("secur32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
-    private static extern int AcquireCredentialsHandle( // NOSONAR SYSLIB1054 -- Legacy SSPI marshalling is required by this existing interop signature.
-        [MarshalAs(UnmanagedType.LPWStr)] string? pszPrincipal, // SEC_CHAR*
-        [MarshalAs(UnmanagedType.LPWStr)] string pszPackage, // SEC_CHAR* // "Kerberos","NTLM","Negotiative"
-        int fCredentialUse,
-        IntPtr pAuthenticationId, // _LUID AuthenticationID,//pvLogonID, // PLUID
-        IntPtr pAuthData, // PVOID
-        int pGetKeyFn, // SEC_GET_KEY_FN
-        IntPtr pvGetKeyArgument, // PVOID
-        ref SecurityHandle phCredential, // SecHandle // PCtxtHandle ref
-        ref SecurityInteger ptsExpiry); // PTimeStamp // TimeStamp ref
 
     /// <summary>
-    ///     Field types are deliberately <see cref="IntPtr" /> rather than <see langword="string" />: see
-    ///     <see cref="MarshaledAuthIdentity" /> for why automatic string marshaling cannot satisfy the
-    ///     "zero the plaintext password before freeing it" requirement.
+    ///     Discards the stored negotiation state so the next challenge leg starts a fresh initial-token
+    ///     exchange, releasing the outstanding context. Used when the socket a context was negotiated on
+    ///     is gone (for example an upstream proxy answered 407 with <c>Connection: close</c>): that
+    ///     context can never complete, and reusing it on the replacement socket would fail the handshake.
     /// </summary>
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecWinntAuthIdentity
+    internal static void ResetAuthState(InternalDataStore data)
     {
-        public IntPtr User;
-        public int UserLength;
-        public IntPtr Domain;
-        public int DomainLength;
-        public IntPtr Password;
-        public int PasswordLength;
-        public int Flags;
+        if (!data.TryGetValueAs(AuthStateKey, out State? state)) return;
+
+        state!.Dispose();
+        data.Remove(AuthStateKey);
     }
 
-    #endregion
+    /// <summary>
+    ///     Set the AuthState to authorized and update the connection state lifetime.
+    /// </summary>
+    internal static void AuthenticatedResponse(InternalDataStore data)
+    {
+        if (!data.TryGetValueAs(AuthStateKey, out State? state)) return;
+
+        state!.AuthState = State.WinAuthState.Authorized;
+        state.CaptureRemoteIdentity();
+        state.UpdatePresence();
+    }
+
+    /// <summary>The identity the peer authenticated for this session, when one was reported.</summary>
+    internal static IIdentity? GetRemoteIdentity(InternalDataStore data)
+    {
+        return data.TryGetValueAs(AuthStateKey, out State? state) ? state!.RemoteIdentity : null;
+    }
 }

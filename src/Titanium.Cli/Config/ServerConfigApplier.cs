@@ -8,6 +8,8 @@ using Titanium.Web.Proxy.Configuration.Models;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.Pac;
+using Titanium.Web.Proxy.Upstream;
 
 namespace Titanium.Cli.Config;
 
@@ -37,11 +39,17 @@ internal static class ServerConfigApplier
         ApplyPolicyModes(proxy, server.PolicyModes);
         ApplyTls(proxy, server.Tls);
         ApplyUpstream(proxy, server.Upstream);
+        ApplyPacServer(proxy, server.PacServer);
         ApplyCertificateManager(proxy, server.CertificateManager);
         ApplyDecryptExclusions(proxy, server);
         ApplyDecryptFailureBypass(proxy, server);
         if (!string.IsNullOrWhiteSpace(server.ProxyAuthenticationRealm))
             proxy.ProxyAuthenticationRealm = server.ProxyAuthenticationRealm;
+
+        // Applied after the realm so a digest config that omits its own realm hashes against the
+        // configured one rather than the library default.
+        ProxyAuthConfigApplier.Apply(proxy, server.ProxyAuth);
+
         if (server.RequestId is { Enabled: true } requestId)
             proxy.RequestIdHeader = string.IsNullOrWhiteSpace(requestId.Header) ? "X-Request-Id" : requestId.Header;
         if (server.Tracing is { Enabled: true } tracing)
@@ -529,6 +537,8 @@ internal static class ServerConfigApplier
             proxy.ForwardToUpstreamGateway = forward;
         }
 
+        ApplySystemDiscovery(proxy, upstream.SystemDiscovery);
+
         if (!string.IsNullOrWhiteSpace(upstream.UpstreamProxyConfigurationScript) &&
             Uri.TryCreate(upstream.UpstreamProxyConfigurationScript, UriKind.Absolute, out var pac))
         {
@@ -564,6 +574,130 @@ internal static class ServerConfigApplier
         }
     }
 
+    /// <summary>
+    ///     Applies <c>server.upstream.systemDiscovery</c>: the platform resolver, environment-only, or none.
+    /// </summary>
+    /// <param name="proxy">The proxy instance.</param>
+    /// <param name="value">The configured value.</param>
+    private static void ApplySystemDiscovery(ProxyServer proxy, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        switch (value.Trim().ToLowerInvariant())
+        {
+            case "platform":
+            case "auto":
+                // Explicit platform default; leaves SystemUpstreamProxyResolver null so Start() builds one.
+                return;
+            case "environment":
+            case "env":
+                proxy.SystemUpstreamProxyResolver =
+                    SystemUpstreamProxyResolverFactory.CreateFromEnvironment(proxy.GetOwnListeningPorts);
+                return;
+            case "none":
+            case "off":
+            case "disabled":
+                proxy.ForwardToUpstreamGateway = false;
+                proxy.SystemUpstreamProxyResolver = NullSystemUpstreamProxyResolver.Instance;
+                proxy.OwnsSystemUpstreamProxyResolver = false;
+                return;
+            default:
+                throw new InvalidOperationException(
+                    $"server.upstream.systemDiscovery must be 'platform', 'environment', or 'none' " +
+                    $"(got '{value}').");
+        }
+    }
+
+    /// <summary>
+    ///     Applies <c>server.pacServer</c> to the proxy's PAC endpoint settings.
+    /// </summary>
+    /// <param name="proxy">The proxy instance.</param>
+    /// <param name="config">The configured section, or <see langword="null" />.</param>
+    public static void ApplyPacServer(ProxyServer proxy, PacServerConfig? config)
+    {
+        ArgumentNullException.ThrowIfNull(proxy);
+        if (config is null || !config.Enabled)
+        {
+            proxy.EnablePacServer = false;
+            return;
+        }
+
+        var options = new Titanium.Web.Proxy.Pac.PacServerOptions
+        {
+            Port = config.Port ?? 0,
+            AdvertisingHost = config.AdvertisingHost,
+            AdvertisingPort = config.AdvertisingPort,
+            ServePacPath = config.ServePacPath ?? true,
+            ServeWpadPath = config.ServeWpadPath ?? true,
+        };
+
+        if (!string.IsNullOrWhiteSpace(config.ListenAddress))
+        {
+            if (!System.Net.IPAddress.TryParse(config.ListenAddress, out var address))
+                throw new InvalidOperationException(
+                    $"server.pacServer.listenAddress must be an IP address (got '{config.ListenAddress}').");
+            options.ListenAddress = address;
+        }
+
+        foreach (var host in config.BypassHosts ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(host)) options.BypassHosts.Add(host);
+        }
+
+        options.Validate();
+        proxy.PacServerOptions = options;
+        proxy.EnablePacServer = true;
+    }
+
+    /// <summary>
+    ///     Applies <c>server.systemProxy</c>: registers the first explicit listener as the OS proxy. Call
+    ///     after the listeners are bound so the port is final. Restoring the original configuration is
+    ///     the backend's responsibility on <c>RestoreOriginalProxySettings</c>/process exit.
+    /// </summary>
+    /// <param name="proxy">The proxy instance.</param>
+    /// <param name="config">The configured section, or <see langword="null" />.</param>
+    /// <returns>The change result, or <see langword="null" /> when registration is off.</returns>
+    public static SystemProxyChangeResult? TryRegisterSystemProxy(ProxyServer proxy,
+        SystemProxyRegistrationConfig? config)
+    {
+        ArgumentNullException.ThrowIfNull(proxy);
+        if (config is null || !config.Enabled) return null;
+
+        var endPoint = proxy.ProxyEndPoints.OfType<ExplicitProxyEndPoint>().FirstOrDefault();
+        if (endPoint is null)
+        {
+            return SystemProxyChangeResult.Fail(
+                "server.systemProxy.enabled requires at least one explicit listener to register.");
+        }
+
+        var protocolType = ParseRegistrationProtocols(config.Protocols);
+
+        var settings = config.BypassHosts is { Count: > 0 } bypass
+            ? MitmExclusionDefaults.CreateSystemProxySettings(proxyLoopback: true, bypass, MitmExclusionMode.Replace)
+            : CreateSystemProxySettings(null);
+
+        return proxy.TrySetAsSystemProxy(endPoint, protocolType, settings);
+    }
+
+    /// <summary>
+    ///     Maps <c>server.systemProxy.protocols</c> onto a <see cref="ProxyProtocolType" />.
+    /// </summary>
+    /// <param name="protocols">The configured value; null keeps the default (both HTTP and HTTPS).</param>
+    /// <returns>The protocol flags to register.</returns>
+    /// <exception cref="InvalidOperationException">The value is not one of the accepted names.</exception>
+    internal static ProxyProtocolType ParseRegistrationProtocols(string? protocols) =>
+        (protocols ?? "httpAndHttps").Trim().ToLowerInvariant() switch
+        {
+            "http" => ProxyProtocolType.Http,
+            "https" => ProxyProtocolType.Https,
+            "httpandhttps" or "all" or "allhttp" => ProxyProtocolType.AllHttp,
+            var other => throw new InvalidOperationException(
+                $"server.systemProxy.protocols must be 'http', 'https', or 'httpAndHttps' (got '{other}')."),
+        };
+
     private static ExternalProxy? ToExternalProxy(ExternalProxyConfig config)
     {
         if (string.IsNullOrWhiteSpace(config.HostName) || config.Port is < 1 or > 65535)
@@ -571,13 +705,21 @@ internal static class ServerConfigApplier
             return null;
         }
 
+        var hasExplicitCredentials = !string.IsNullOrEmpty(config.UserName);
+
         var proxy = new ExternalProxy(config.HostName, config.Port)
         {
             UserName = config.UserName,
             Password = config.Password,
-            UseDefaultCredentials = config.UseDefaultCredentials,
+
+            // Explicit credentials win. UseDefaultCredentials is an alternative source, not an overlay:
+            // setting it while UserName/Password are present silently replaced the configured identity
+            // with the process identity, which then failed or authenticated as the wrong account.
+            UseDefaultCredentials = config.UseDefaultCredentials && !hasExplicitCredentials,
+
             BypassLocalhost = config.BypassLocalhost,
             ProxyDnsRequests = config.ProxyDnsRequests,
+            TargetSpn = config.TargetSpn,
         };
 
         if (Enum.TryParse<ExternalProxyType>(config.ProxyType, ignoreCase: true, out var type))

@@ -50,6 +50,12 @@ public class ExternalProxy : IExternalProxy
 
     /// <summary>
     ///     Use default windows credentials?
+    ///     <para>
+    ///         This is an alternative credential source, not an overlay on
+    ///         <see cref="UserName" />/<see cref="Password" />: setting it explicitly always wins, and
+    ///         supplying an explicit user name or password turns it off again, so the result never
+    ///         depends on the order the properties were assigned in.
+    ///     </para>
     /// </summary>
     public bool UseDefaultCredentials { get; set; }
 
@@ -63,7 +69,8 @@ public class ExternalProxy : IExternalProxy
     public bool ProxyDnsRequests { get; set; }
 
     /// <summary>
-    ///     Username.
+    ///     Username. Falls back to the process identity only while
+    ///     <see cref="UseDefaultCredentials" /> is on.
     /// </summary>
     public string? UserName
     {
@@ -72,12 +79,15 @@ public class ExternalProxy : IExternalProxy
         {
             userName = value;
 
-            if (defaultCredentials.Value.UserName != userName) UseDefaultCredentials = false;
+            // An explicit user name means the caller wants that identity, so it disables the
+            // default-credentials shortcut instead of being masked by it.
+            if (!string.IsNullOrEmpty(value)) UseDefaultCredentials = false;
         }
     }
 
     /// <summary>
-    ///     Password.
+    ///     Password. Falls back to the process identity's credential only while
+    ///     <see cref="UseDefaultCredentials" /> is on.
     /// </summary>
     public string? Password
     {
@@ -86,7 +96,7 @@ public class ExternalProxy : IExternalProxy
         {
             password = value;
 
-            if (defaultCredentials.Value.Password != password) UseDefaultCredentials = false;
+            if (value != null) UseDefaultCredentials = false;
         }
     }
 
@@ -101,7 +111,13 @@ public class ExternalProxy : IExternalProxy
     public int Port { get; set; }
 
     /// <summary>
-    ///     Optional next hop for an ordered two-hop HTTP upstream chain.
+    ///     Optional service principal name used for Negotiate/Kerberos when authenticating to this
+    ///     upstream proxy. When unset, <c>HTTP/{HostName}</c> is used.
+    /// </summary>
+    public string? TargetSpn { get; set; }
+
+    /// <summary>
+    ///     Optional next hop for an ordered two-hop upstream chain.
     ///     See <see cref="IExternalProxy.NextHop" />.
     /// </summary>
     public IExternalProxy? NextHop { get; set; }
@@ -118,12 +134,19 @@ public class ExternalProxy : IExternalProxy
 
 public enum ExternalProxyType
 {
-    /// <summary>A HTTP/HTTPS proxy server.</summary>
+    /// <summary>A plaintext HTTP proxy server.</summary>
     Http,
 
     /// <summary>A SOCKS4[A] proxy server.</summary>
     Socks4,
 
     /// <summary>A SOCKS5 proxy server.</summary>
-    Socks5
+    Socks5,
+
+    /// <summary>
+    ///     An HTTP proxy reached over TLS. Titanium completes the TLS handshake with the proxy (validating
+    ///     its certificate like any origin) before sending <c>Proxy-Authorization</c>, <c>CONNECT</c>, or a
+    ///     plain HTTP request, so the proxy credentials and request never travel in the clear.
+    /// </summary>
+    Https
 }

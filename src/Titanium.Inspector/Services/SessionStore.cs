@@ -947,6 +947,8 @@ public sealed class SessionStore : IDisposable
             GrpcFrames = snap.GrpcFrames,
             MultipartParts = snap.MultipartParts,
             ProtobufDecodedText = snap.ProtobufDecodedText,
+            AuthDiagnostics = snap.AuthDiagnostics is { Count: > 0 } diagnostics ? diagnostics.ToArray() : null,
+            SuspectedChannelBindingMismatch = snap.SuspectedChannelBindingMismatch,
             StatusCode = snap.StatusCode,
             RequestHeadersText = snap.RequestHeadersText,
             ResponseHeadersText = snap.ResponseHeadersText,
