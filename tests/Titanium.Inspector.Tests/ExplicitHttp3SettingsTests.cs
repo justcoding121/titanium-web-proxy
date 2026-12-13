@@ -304,6 +304,197 @@ public class ExplicitHttp3SettingsTests
         }
     }
 
+    [TestMethod]
+    public async Task NetworkSettings_RestartCapture_FollowsStackExplicitAndUpstreamWhileCapturing()
+    {
+        await UseNetworkWindowAsync(captureRunning: true, settings =>
+        {
+            settings.UpstreamProxyEnabled = false;
+            settings.UpstreamProxyHost = string.Empty;
+            settings.UpstreamProxyPort = InspectorNetworkSettings.DefaultUpstreamPort;
+            settings.UseManagedStack = true;
+            settings.EnableExplicitHttp3 = false;
+        }, window =>
+        {
+            Assert.IsFalse(window.RestartCapture);
+            Assert.IsTrue(window.ManagedStackRadio.IsEnabled, "Stack choice must be editable in this test.");
+            Assert.IsTrue(window.ManagedStackRadio.IsChecked == true);
+
+            window.PortBox.Text = "0";
+            Assert.IsFalse(window.RestartCapture);
+            window.PortBox.Text = "zz";
+            Assert.IsFalse(window.RestartCapture);
+            window.PortBox.Text = "9090";
+            Assert.IsTrue(window.RestartCapture);
+            window.PortBox.Text = InspectorNetworkSettings.DefaultUpstreamPort.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            Assert.IsFalse(window.RestartCapture);
+
+            window.HostBox.Text = "10.0.0.8";
+            Assert.IsTrue(window.RestartCapture);
+            window.HostBox.Text = string.Empty;
+            Assert.IsFalse(window.RestartCapture);
+
+            window.ProxyRadio.IsChecked = true;
+            Assert.IsTrue(window.RestartCapture);
+            window.NoneRadio.IsChecked = true;
+            Assert.IsFalse(window.RestartCapture);
+
+            EnsureExplicitHttp3Editable(window);
+            window.ExplicitHttp3Check.IsChecked = true;
+            Assert.IsTrue(window.RestartCapture);
+            window.ExplicitHttp3Check.IsChecked = false;
+            Assert.IsFalse(window.RestartCapture);
+
+            window.PlatformStackRadio.IsChecked = true;
+            Assert.IsTrue(window.RestartCapture);
+            window.ManagedStackRadio.IsChecked = true;
+            Assert.IsFalse(window.RestartCapture);
+        });
+
+        await UseNetworkWindowAsync(captureRunning: true, settings =>
+        {
+            settings.UpstreamProxyEnabled = true;
+            settings.UpstreamProxyHost = "10.0.0.8";
+            settings.UpstreamProxyPort = 8080;
+            settings.UseManagedStack = true;
+            settings.EnableExplicitHttp3 = false;
+        }, window =>
+        {
+            window.HostBox.Text = "10.0.0.9";
+            Assert.IsTrue(window.RestartCapture);
+            window.HostBox.Text = "10.0.0.8";
+            Assert.IsFalse(window.RestartCapture);
+
+            window.PortBox.Text = "8888";
+            Assert.IsTrue(window.RestartCapture);
+            window.PortBox.Text = "nope";
+            Assert.IsTrue(window.RestartCapture);
+            window.PortBox.Text = "8080";
+            Assert.IsFalse(window.RestartCapture);
+
+            window.NoneRadio.IsChecked = true;
+            Assert.IsTrue(window.RestartCapture);
+        });
+
+        await UseNetworkWindowAsync(captureRunning: false, _ => { }, window =>
+        {
+            window.PlatformStackRadio.IsChecked = true;
+            window.ProxyRadio.IsChecked = true;
+            window.HostBox.Text = "127.0.0.1";
+            window.PortBox.Text = "8888";
+            EnsureExplicitHttp3Editable(window);
+            window.ExplicitHttp3Check.IsChecked = true;
+            Assert.IsFalse(window.RestartCapture);
+        });
+    }
+
+    [TestMethod]
+    public async Task NetworkSettings_RestartCapture_StaysOffForLiveProtocolToggles()
+    {
+        await UseNetworkWindowAsync(captureRunning: true, settings =>
+        {
+            settings.EnableHttp2 = true;
+            settings.EnableHttp3 = true;
+            settings.UseManagedStack = true;
+            settings.EnableExplicitHttp3 = false;
+        }, window =>
+        {
+            Assert.IsFalse(window.RestartCapture);
+            window.Http2Check.IsChecked = false;
+            Assert.IsFalse(window.RestartCapture);
+            window.Http3Check.IsChecked = false;
+            Assert.IsFalse(window.RestartCapture);
+            window.Http2Check.IsChecked = true;
+            window.Http3Check.IsChecked = true;
+            Assert.IsFalse(window.RestartCapture);
+        });
+    }
+
+    [TestMethod]
+    public async Task NetworkSettings_RestartCapture_ManualUncheckSticksUntilReset()
+    {
+        await UseNetworkWindowAsync(captureRunning: true, settings =>
+        {
+            settings.UseManagedStack = true;
+            settings.EnableExplicitHttp3 = false;
+            settings.UpstreamProxyEnabled = false;
+        }, window =>
+        {
+            window.ProxyRadio.IsChecked = true;
+            window.HostBox.Text = "127.0.0.1";
+            window.PortBox.Text = "8888";
+            Assert.IsTrue(window.RestartCapture);
+
+            window.RestartCheck.IsChecked = false;
+            Assert.IsFalse(window.RestartCapture);
+
+            window.HostBox.Text = "10.0.0.2";
+            window.PortBox.Text = "7777";
+            window.PlatformStackRadio.IsChecked = true;
+            EnsureExplicitHttp3Editable(window);
+            window.ExplicitHttp3Check.IsChecked = true;
+            Assert.IsFalse(window.RestartCapture);
+
+            window.ResetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.IsTrue(window.PlatformStackRadio.IsChecked == true);
+            Assert.IsTrue(window.RestartCapture);
+        });
+    }
+
+    private static void EnsureExplicitHttp3Editable(NetworkSettingsWindow window)
+    {
+        if (!window.ExplicitHttp3Check.IsEnabled)
+        {
+            window.ExplicitHttp3Check.IsEnabled = true;
+        }
+    }
+
+    private static async Task UseNetworkWindowAsync(
+        bool captureRunning,
+        Action<InspectorSettings> arrange,
+        Action<NetworkSettingsWindow> act)
+    {
+        string? previousStack = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        Func<bool> savedFips = InterceptionService.FipsEnabled;
+        using var session = HeadlessSession.Start(typeof(StatusThemeSwitchTests));
+        var dir = Path.Combine(Path.GetTempPath(), "ti-net-restart-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", null);
+            InterceptionService.FipsEnabled = static () => false;
+            var settings = new SettingsService(Path.Combine(dir, "settings.json"));
+            arrange(settings.Current);
+            await session.Dispatch(() =>
+            {
+                var window = new NetworkSettingsWindow(settings, "127.0.0.1", 8866, captureRunning);
+                window.Show();
+                try
+                {
+                    act(window);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            InterceptionService.FipsEnabled = savedFips;
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", previousStack);
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Temp cleanup is best-effort.
+            }
+        }
+    }
+
     private static (Titanium.Web.Proxy.ProxyServer Proxy, ExplicitProxyEndPoint Endpoint) ListenerOf(
         InterceptionService interception)
     {
