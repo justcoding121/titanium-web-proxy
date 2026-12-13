@@ -14,13 +14,16 @@ internal sealed class Http2NegotiationResult
 {
     internal Http2NegotiationResult(bool originSupportsHttp2, Task<TcpServerConnection?>? retainedConnectionTask,
         bool requiresHttp11Bridge = false, bool requiresH2OriginBridge = false,
-        bool learnableOriginTlsFailure = false)
+        bool learnableOriginTlsFailure = false,
+        Models.DecryptFailureBypassReason? learnableOriginTlsFailureReason = null)
     {
         OriginSupportsHttp2 = originSupportsHttp2;
         RetainedConnectionTask = retainedConnectionTask;
         RequiresHttp11Bridge = requiresHttp11Bridge;
         RequiresH2OriginBridge = requiresH2OriginBridge;
-        LearnableOriginTlsFailure = learnableOriginTlsFailure;
+        LearnableOriginTlsFailure = learnableOriginTlsFailure || learnableOriginTlsFailureReason is not null;
+        LearnableOriginTlsFailureReason = learnableOriginTlsFailureReason
+            ?? (learnableOriginTlsFailure ? Models.DecryptFailureBypassReason.OriginTlsFailure : null);
     }
 
     /// <summary>
@@ -34,6 +37,12 @@ internal sealed class Http2NegotiationResult
     ///     (non-ALPN authentication failure). Callers may same-CONNECT opaque-fallback without MITM.
     /// </summary>
     internal bool LearnableOriginTlsFailure { get; }
+
+    /// <summary>
+    ///     Why the probe failure is learnable, so the learned-bypass entry records a distinct reason.
+    ///     Null when <see cref="LearnableOriginTlsFailure" /> is false.
+    /// </summary>
+    internal Models.DecryptFailureBypassReason? LearnableOriginTlsFailureReason { get; }
 
     /// <summary>
     ///     A not-yet-consumed origin connection opened while negotiating, if any. Its application-protocol

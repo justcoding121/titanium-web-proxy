@@ -267,7 +267,8 @@ public partial class ProxyServer : IDisposable
     ///     Browsers open many parallel CONNECTs to the same host; without coalescing, each cold tunnel
     ///     blocked browser <c>AuthenticateAsServer</c> on its own origin probe and Chrome aborted with EOF.
     /// </summary>
-    private readonly ConcurrentDictionary<string, Task<(bool Supported, bool LearnableFailure)>>
+    private readonly ConcurrentDictionary<string, Task<(bool Supported, bool LearnableFailure,
+            DecryptFailureBypassReason? LearnableReason)>>
         pendingHttp2CapabilityProbes = new();
 
     /// <summary>
@@ -468,11 +469,10 @@ public partial class ProxyServer : IDisposable
         if (!ClientHandshakeRejects.RecordFailure(host, DateTime.UtcNow))
             return false;
 
-        // Mark under the cache write gate, then re-check through IsBypassActive (also gated) so a
-        // concurrent trim/evict cannot leave the caller with "tripped" but "not bypassing".
-        var becameActive = DecryptFailureBypassCache.MarkBypassed(host);
-        if (!DecryptFailureBypassCache.IsBypassActive(host))
-            becameActive = DecryptFailureBypassCache.MarkBypassed(host) || becameActive;
+        // Mark under the cache write gate. MarkBypassed protects its own key from the eviction it
+        // performs, so this call cannot drop the entry it just wrote.
+        var becameActive = DecryptFailureBypassCache.MarkBypassed(host,
+            DecryptFailureBypassReason.CertificateRejected, out _);
 
         if (becameActive)
         {
@@ -516,34 +516,95 @@ public partial class ProxyServer : IDisposable
     /// <summary>
     ///     Records a learnable origin TLS failure when the feature is enabled. Returns whether bypass is active.
     /// </summary>
-    internal bool TryRecordDecryptFailure(string? host, Exception? error, bool forceBypass = false)
+    internal bool TryRecordDecryptFailure(string? host, Exception? error, bool forceBypass = false) =>
+        TryRecordDecryptFailure(host, error, forceBypass, reason: null);
+
+    /// <summary>
+    ///     Records a learnable origin TLS failure when the feature is enabled, recording
+    ///     <paramref name="reason" /> on the entry (or the classified reason from <paramref name="error" />).
+    ///     A local non-certificate alert sent by the managed TLS stack classifies as unlearnable, so a bug in
+    ///     the local engine does not silently become a permanent host bypass.
+    /// </summary>
+    /// <returns>Whether bypass is active after this call.</returns>
+    internal bool TryRecordDecryptFailure(string? host, Exception? error, bool forceBypass,
+        DecryptFailureBypassReason? reason)
     {
         if (!EnableDecryptFailureBypass || string.IsNullOrWhiteSpace(host))
             return false;
 
-        if (!forceBypass && !Network.Tcp.DecryptFailureLearning.IsLearnableOriginTlsFailure(error))
-            return false;
+        DecryptFailureBypassReason effectiveReason;
+        if (reason is { } explicitReason)
+        {
+            // Caller already classified the failure (for example a probe result), so a forced
+            // learn keeps the specific reason instead of the generic one.
+            effectiveReason = explicitReason;
+        }
+        else if (!forceBypass)
+        {
+            var classified = Network.Tcp.DecryptFailureLearning.ClassifyOriginTlsFailure(error);
+            if (classified is null)
+                return false;
+            effectiveReason = classified.Value;
+        }
+        else
+        {
+            // Forced learn with no reason: classify when an error came along, so a local
+            // non-certificate alert still refuses to become a permanent bypass. A bare forced
+            // learn (test/tooling) has no error and records Unknown.
+            effectiveReason = DecryptFailureBypassReason.Unknown;
+            if (error is not null)
+            {
+                var classified = Network.Tcp.DecryptFailureLearning.ClassifyOriginTlsFailure(error);
+                if (classified is null)
+                    return false;
+                effectiveReason = classified.Value;
+            }
+        }
 
         bool isActive;
         bool becameActive;
         if (forceBypass)
         {
-            becameActive = DecryptFailureBypassCache.MarkBypassed(host);
+            becameActive = DecryptFailureBypassCache.MarkBypassed(host, effectiveReason, out _);
             isActive = true;
         }
         else
         {
-            isActive = DecryptFailureBypassCache.RecordFailure(host, out becameActive);
+            isActive = DecryptFailureBypassCache.RecordFailure(host, effectiveReason, out becameActive);
         }
 
         if (becameActive)
         {
             ProxyLog.DecryptFailureBypassLearned(logger, host,
-                forceBypass ? "forced after a failed MITM handshake" : "origin TLS failure");
+                forceBypass
+                    ? "forced after a failed MITM handshake"
+                    : DescribeReason(effectiveReason));
             RaiseDecryptFailureBypassChanged(host);
         }
 
         return isActive;
+    }
+
+    private static string DescribeReason(DecryptFailureBypassReason reason) => reason switch
+    {
+        DecryptFailureBypassReason.CertificateRejected => "certificate rejected",
+        DecryptFailureBypassReason.Http403Block => "HTTP 403 block",
+        DecryptFailureBypassReason.Http429Block => "HTTP 429 block",
+        _ => "origin TLS failure"
+    };
+
+    /// <summary>
+    ///     Records a same-CONNECT forced learn for an HTTP/2 capability probe that failed with a learnable
+    ///     origin TLS error, keeping the probe's classified reason on the learned entry.
+    /// </summary>
+    /// <returns>True when bypass is active for <paramref name="host"/> after this call.</returns>
+    internal bool TryRecordLearnedProbeFailure(string? host, Http2NegotiationResult negotiation)
+    {
+        if (!EnableDecryptFailureBypass || !negotiation.LearnableOriginTlsFailure)
+            return false;
+
+        return TryRecordDecryptFailure(host, error: null, forceBypass: true,
+            reason: negotiation.LearnableOriginTlsFailureReason);
     }
 
     /// <summary>
@@ -562,16 +623,20 @@ public partial class ProxyServer : IDisposable
         if (statusCode is not (403 or 429))
             return false;
 
+        var reason = statusCode == 403
+            ? DecryptFailureBypassReason.Http403Block
+            : DecryptFailureBypassReason.Http429Block;
+
         bool isActive;
         bool becameActive;
         if (forceImmediate)
         {
-            becameActive = DecryptFailureBypassCache.MarkBypassed(host);
+            becameActive = DecryptFailureBypassCache.MarkBypassed(host, reason, out _);
             isActive = true;
         }
         else
         {
-            isActive = DecryptFailureBypassCache.RecordFailure(host, out becameActive);
+            isActive = DecryptFailureBypassCache.RecordFailure(host, reason, out becameActive);
         }
 
         if (becameActive)

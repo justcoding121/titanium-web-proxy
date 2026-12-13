@@ -26,6 +26,7 @@ internal enum ExtensionKind
     Versions,
     SignatureAlgorithms,
     KeyShare,
+    QuicTransportParameters,
     EncryptedClientHelloGrease,
     GreaseEmpty,
     GreaseOneByte,
@@ -97,6 +98,12 @@ internal sealed class ClientHelloTemplate
     internal int SessionIdLength { get; set; } = 32;
 
     internal bool SplitAcrossRecords { get; set; }
+
+    /// <summary>
+    /// True when the hello travels in a QUIC Initial packet (RFC 9001 section 4). A datagram hello is one
+    /// raw handshake message with no TLS record framing, and it carries <c>quic_transport_parameters</c>.
+    /// </summary>
+    internal bool DatagramTransport { get; set; }
 
     internal ExtensionOrderPolicy Order { get; set; }
 
@@ -178,7 +185,7 @@ internal static class EngineCapabilities
 
     internal static bool Extension(ushort value)
     {
-        return value is 0 or 10 or 11 or 13 or 16 or 21 or 23 or 27 or 35 or 41 or 43 or 45 or 51 or 0xFF01;
+        return value is 0 or 10 or 11 or 13 or 16 or 21 or 23 or 27 or 35 or 41 or 43 or 45 or 51 or 57 or 0xFF01;
     }
 
     internal static bool Signature(ushort value)

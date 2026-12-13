@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 
 namespace Titanium.Tls;
 
@@ -60,7 +61,70 @@ public sealed class ChromeFingerprintProfile : TlsFingerprintProfile
     /// <inheritdoc />
     public override void BuildClientHello(ClientHelloContext context, IBufferWriter<byte> destination)
     {
-        ClientHelloBuilder.Write(Create(Fidelity), context, _entropy, destination);
+        ClientHelloBuilder.Write(context.QuicTransportParameters is not null ? CreateQuic(Fidelity) : Create(Fidelity), context, _entropy, destination);
+    }
+
+    /// <summary>
+    /// The same captured shape, adapted to a QUIC Initial packet (RFC 9001 section 8). The legacy session id
+    /// is empty, only TLS 1.3 versions and suites are offered, the ALPN list is the caller's (h3), ALPS is
+    /// dropped because HTTP/3 carries its own settings, and <c>quic_transport_parameters</c> is added.
+    /// ECH GREASE and <c>compress_certificate</c> stay, because the transport does not change how the
+    /// server answers them.
+    /// </summary>
+    private static ClientHelloTemplate CreateQuic(TlsFingerprintFidelity fidelity)
+    {
+        ClientHelloTemplate template = Create(fidelity);
+        template.DatagramTransport = true;
+        template.SessionIdLength = 0;
+        template.ApplicationProtocols = ["h3"];
+        template.Ciphers =
+        [
+            new AdvertisedCode(0, grease: true),
+            new AdvertisedCode(0x1301, implemented: true),
+            new AdvertisedCode(0x1302, implemented: true),
+            new AdvertisedCode(0x1303, implemented: true),
+        ];
+        template.Versions =
+        [
+            new AdvertisedCode(0, grease: true),
+            new AdvertisedCode(0x0304, implemented: true),
+        ];
+        // A QUIC ClientHello answers a HelloRetryRequest for X25519 or P-256 only (RFC 9001 keeps the
+        // handshake to one round trip), so P-384 is not advertised over this transport.
+        template.Groups =
+        [
+            new AdvertisedCode(0, grease: true),
+            new AdvertisedCode(0x11EC, implemented: true),
+            new AdvertisedCode(0x001D, implemented: true),
+            new AdvertisedCode(0x0017, implemented: true),
+        ];
+        template.Extensions = QuicExtensions(template.Extensions);
+        return template;
+    }
+
+    private static ExtensionSpec[] QuicExtensions(ExtensionSpec[] streamExtensions)
+    {
+        var extensions = new List<ExtensionSpec>(streamExtensions.Length);
+        foreach (ExtensionSpec extension in streamExtensions)
+        {
+            // ALPS is an HTTP/2 settings exchange. HTTP/3 puts its settings on a control stream, so the
+            // captured stream hello's application_settings extension is dropped.
+            if (extension.Type == ExtensionType.ApplicationSettings)
+            {
+                continue;
+            }
+
+            if (extension.Kind == ExtensionKind.GreaseOneByte)
+            {
+                // quic_transport_parameters goes before the trailing GREASE so the captured first/last
+                // GREASE positions are unchanged.
+                extensions.Add(new ExtensionSpec { Type = ExtensionType.QuicTransportParameters, Kind = ExtensionKind.QuicTransportParameters, Implemented = true });
+            }
+
+            extensions.Add(extension);
+        }
+
+        return extensions.ToArray();
     }
 
     private static ClientHelloTemplate Create(TlsFingerprintFidelity fidelity)

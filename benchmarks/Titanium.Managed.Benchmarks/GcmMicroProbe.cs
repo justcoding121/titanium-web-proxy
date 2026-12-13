@@ -37,7 +37,7 @@ internal static class GcmMicroProbe
 
         byte[] secret = new byte[32];
         new Random(5).NextBytes(secret);
-        using (QuicPacketProtector fresh = QuicPacketProtector.FromSecret(secret))
+        using (QuicPacketProtector fresh = QuicPacketProtector.FromSecret(secret, QuicProtection.Initial))
         {
             Console.WriteLine($"gcm-micro policy fresh-protector-cipher={(fresh.UsesManagedAead ? "ManagedAesGcm" : "System.Security.Cryptography.AesGcm")} policy-enabled={ManagedAesGcm.Enabled}");
         }

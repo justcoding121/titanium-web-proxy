@@ -267,9 +267,17 @@ public partial class ProxyServer
         return new TlsStreamOptions
         {
             AllowManagedStackUnderFips = _allowManagedStackUnderFips,
-            FingerprintProfile = _useChromeFingerprintForManagedTls ? TlsFingerprintProfiles.Chrome : null,
+            FingerprintProfile = ManagedFingerprintProfile(),
         };
     }
+
+    /// <summary>
+    ///     The ClientHello profile outbound managed handshakes use, over TCP and over QUIC alike.
+    ///     Null keeps the built-in hello. FIPS mode reduces the profile's fidelity inside the engine rather
+    ///     than dropping it here, so a FIPS override still sends the captured shape.
+    /// </summary>
+    internal TlsFingerprintProfile? ManagedFingerprintProfile() =>
+        _useChromeFingerprintForManagedTls ? TlsFingerprintProfiles.Chrome : null;
 
     private void EnsureManagedStackAllowedUnderFips()
     {

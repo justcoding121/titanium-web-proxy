@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -318,10 +318,10 @@ public sealed class QuicManagedAesGcmTests
         new Random(6).NextBytes(payload);
 
         QuicManagedAesGcm.UseForTest(true);
-        using QuicPacketProtector managed = QuicPacketProtector.FromSecret(secret);
+        using QuicPacketProtector managed = QuicPacketProtector.FromSecret(secret, QuicProtection.Initial);
         Assert.IsTrue(managed.UsesManagedAead);
         QuicManagedAesGcm.UseForTest(false);
-        using QuicPacketProtector platform = QuicPacketProtector.FromSecret(secret);
+        using QuicPacketProtector platform = QuicPacketProtector.FromSecret(secret, QuicProtection.Initial);
         Assert.IsFalse(platform.UsesManagedAead, "a policy that says no (the switch not explicitly on, no instructions, or FIPS) builds the platform cipher");
 
         // The real, unforced policy is per platform with the switch as a two-way override: unset (or unrecognised) is managed on Linux and macOS and
@@ -335,7 +335,7 @@ public sealed class QuicManagedAesGcmTests
         bool platformDefault = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
         bool wantsManaged = switchOn || (!switchOff && platformDefault);
         bool expectManaged = wantsManaged && QuicManagedAesGcm.IsSupported && !Titanium.Tls.FipsEnvironment.IsEnabled();
-        using QuicPacketProtector real = QuicPacketProtector.FromSecret(secret);
+        using QuicPacketProtector real = QuicPacketProtector.FromSecret(secret, QuicProtection.Initial);
         Assert.AreEqual(expectManaged, real.UsesManagedAead, $"unforced policy with TITANIUM_MANAGED_AESGCM={(switchValue ?? "(unset)")} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}");
         Assert.AreEqual(QuicManagedAesGcm.ManagedByDefault, platformDefault, "the one place that computes the platform default is Linux and macOS");
 
@@ -397,3 +397,4 @@ public sealed class QuicManagedAesGcmTests
         throw new FileNotFoundException(name);
     }
 }
+

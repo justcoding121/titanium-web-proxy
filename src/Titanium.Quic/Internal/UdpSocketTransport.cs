@@ -136,12 +136,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
-    /// <param name="local">The endpoint to bind. Loopback on an ephemeral port when null.</param>
+    /// <param name="local">The endpoint to bind, or null for IPv4 loopback on an ephemeral port.</param>
     /// <param name="receiveBufferBytes">A receive buffer size to ask for, or zero to keep the operating system default. The host may grant less.</param>
     internal UdpSocketTransport(IPEndPoint? local = null, int receiveBufferBytes = 0)
     {
-        local ??= new IPEndPoint(IPAddress.Loopback, 0);
-        _socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+        // A transport without an endpoint is only ever a local test socket, so the fallback is named here
+        // once and every use below reads a non-null endpoint. A connection that has a remote endpoint always
+        // passes one, which is what keeps a non-loopback client off this default.
+        IPEndPoint bind = local ?? LoopbackEphemeral();
+        _socket = new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         // Linux reports a readable datagram by queueing a thread-pool item, and the awaited receive then queues another
         // before the datagram is handled. A 64 KiB cell posted about twelve of those receives and finished about sixteen
         // items above the platform. Completing on the poll thread removes both hops for this socket only; every other
@@ -158,10 +161,10 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             TrySetSocketBuffer(() => _socket.SendBufferSize = receiveBufferBytes);
         }
         bool dontFragment = QuicDatagramSocket.TryEnableDontFragment(_socket);
-        _socket.Bind(local);
+        _socket.Bind(bind);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
-        MaximumDatagramSize = local.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
-        _family = local.AddressFamily;
+        MaximumDatagramSize = bind.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
+        _family = bind.AddressFamily;
         _syncSend = false;
         _syncReceive = false;
         _windowsSend = false;
@@ -189,8 +192,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
         // macOS sends one datagram with sendto(MSG_DONTWAIT). The search still needs the don't-fragment flag on this socket, so a probe above the interface MTU is
         // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
-        _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, local.AddressFamily);
+        _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, bind.AddressFamily);
     }
+
+    /// <summary>The bind endpoint a transport without one uses: IPv4 loopback on an ephemeral port.</summary>
+    private static IPEndPoint LoopbackEphemeral() => new(IPAddress.Loopback, 0);
 
     // The socket's family. IPv4 and IPv6 take the same offload paths; only the header overhead, the address layout, and the MTU ceiling differ.
     private readonly AddressFamily _family;

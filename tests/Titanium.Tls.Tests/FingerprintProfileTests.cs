@@ -403,8 +403,9 @@ public sealed class CertificateCompressionTests
         Assert.IsTrue(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed, plain.Length, 131072, output, out int decoded, out _));
         Assert.AreEqual(plain.Length, decoded);
         CollectionAssert.AreEqual(plain, output);
+        // RFC 8879 section 4: a decompressed length that disagrees with uncompressed_length is bad_certificate.
         Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed, plain.Length + 1, 131072, new byte[plain.Length + 1], out _, out HandshakeAlert mismatch));
-        Assert.AreEqual(HandshakeAlert.DecodeError, mismatch);
+        Assert.AreEqual(HandshakeAlert.BadCertificate, mismatch);
         Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed, plain.Length, plain.Length - 1, output, out _, out _));
         Assert.IsFalse(CertificateCompression.TryDecompress(CertificateCompression.Brotli, compressed.AsSpan(0, compressed.Length - 1), plain.Length, 131072, output, out _, out _));
     }

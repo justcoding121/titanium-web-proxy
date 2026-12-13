@@ -112,7 +112,8 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
                     (ulong)options.MaxDatagramFrameSize),
                 default,
                 serverName,
-                QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols));
+                QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
+                options.FingerprintProfile);
             session.StartClientLoop();
             var connection = new ManagedQuicConnection(session);
             using var timeout = new CancellationTokenSource(budget);
@@ -166,11 +167,29 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
         }
     }
 
-    private static IPEndPoint ClientLocalEndpoint(ManagedQuicClientConnectionOptions options, IPEndPoint remote)
+    internal static IPEndPoint ClientLocalEndpoint(ManagedQuicClientConnectionOptions options, IPEndPoint remote)
     {
-        return options.LocalEndPoint ?? new IPEndPoint(
-            remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback,
-            0);
+        if (options.LocalEndPoint is { } bound)
+        {
+            return bound;
+        }
+
+        // The socket family follows the remote address family, so the bind address must match it.
+        // Loopback stays on loopback: an any-address bind would leave the source interface to the
+        // routing table, and a loopback peer only answers on the loopback interface. A non-loopback
+        // remote binds the family's wildcard address so the kernel picks the interface that reaches it.
+        bool ipv6 = remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        IPAddress address;
+        if (IPAddress.IsLoopback(remote.Address))
+        {
+            address = ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        }
+        else
+        {
+            address = ipv6 ? IPAddress.IPv6Any : IPAddress.Any;
+        }
+
+        return new IPEndPoint(address, 0);
     }
 
     private static string ClientServerName(ManagedQuicClientConnectionOptions options)

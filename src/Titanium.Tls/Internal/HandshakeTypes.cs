@@ -26,6 +26,7 @@ internal enum HandshakeType : byte
 internal enum HandshakeAlert
 {
     UnexpectedMessage = 10,
+    BadCertificate = 42,
     IllegalParameter = 47,
     DecodeError = 50,
     UnsupportedExtension = 110,

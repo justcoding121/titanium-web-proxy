@@ -38,6 +38,14 @@ internal static class ClientHelloBuilder
             context.HelloRetryState = WithPins(context.HelloRetryState!, pins);
         }
 
+        if (template.DatagramTransport)
+        {
+            // RFC 9001 section 4: a ClientHello in a QUIC Initial is the raw handshake message. The
+            // packet layer supplies CRYPTO framing, so no TLS record header is written.
+            destination.Write(handshake);
+            return;
+        }
+
         if (template.SplitAcrossRecords && handshake.Length >= 2)
         {
             int mid = handshake.Length / 2;
@@ -245,6 +253,7 @@ internal static class ClientHelloBuilder
             ExtensionKind.Versions => VersionList(template.Versions, grease.Version),
             ExtensionKind.SignatureAlgorithms => Codes(template.SignatureAlgorithms, grease.Signature, template.Fidelity),
             ExtensionKind.KeyShare => KeyShares(template, context, entropy, grease),
+            ExtensionKind.QuicTransportParameters => context.QuicTransportParameters?.ToArray(),
             ExtensionKind.EncryptedClientHelloGrease => pins.EncryptedClientHello ??= Ech(template, entropy),
             ExtensionKind.Padding => [],
             _ => throw new InvalidOperationException("The template has an unknown extension generator."),
@@ -526,8 +535,10 @@ internal static class ClientHelloBuilder
 
     private static int PaddingLength(ClientHelloTemplate template, ClientHelloContext context, List<RenderedExtension> rendered)
     {
-        if (template.Padding == PaddingPolicy.None)
+        if (template.Padding == PaddingPolicy.None || template.DatagramTransport)
         {
+            // A datagram hello has no record framing to pad to a target, and the QUIC packet layer pads
+            // the datagram to the RFC 9000 section 14.1 minimum instead.
             return -1;
         }
 

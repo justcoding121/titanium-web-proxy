@@ -31,6 +31,14 @@ public sealed class ClientHelloContext
     public byte[]? HelloRetryState { get; set; }
 
     /// <summary>
+    /// The encoded QUIC transport parameters for a ClientHello carried in a QUIC Initial packet
+    /// (RFC 9001 section 8.2). When set, the profile writes <c>quic_transport_parameters</c> (57) as a fixed
+    /// extension and adapts its shape to the datagram transport: an empty legacy session id, TLS 1.3 only,
+    /// and no application settings. A null value keeps the stream-transport hello unchanged.
+    /// </summary>
+    public ReadOnlyMemory<byte>? QuicTransportParameters { get; set; }
+
+    /// <summary>
     /// True for the ClientHello that answers a HelloRetryRequest. The key_share extension then carries
     /// exactly the entries in <see cref="KeyShares"/>, because the server named the one group it wants.
     /// </summary>
