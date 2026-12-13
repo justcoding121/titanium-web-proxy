@@ -109,7 +109,8 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
                     (ulong)options.MaxDatagramFrameSize),
                 default,
                 serverName,
-                QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols));
+                QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
+                options.FingerprintProfile);
             session.StartClientLoop();
             var connection = new ManagedQuicConnection(session);
             using var timeout = new CancellationTokenSource(budget);

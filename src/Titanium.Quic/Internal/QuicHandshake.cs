@@ -91,7 +91,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     private byte[] _initialToken = [];
 
-    private byte[]? _initialFlight;
+    private byte[]? _clientHelloCrypto;
 
     private byte[]? _expectedRetryToken;
 
@@ -274,7 +274,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
     internal bool EarlyDataLacksForwardSecrecy => _engine?.EarlyDataLacksForwardSecrecy == true;
 
-    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null)
+    internal void StartClient(in PathInfo path, ReadOnlySpan<byte> localId, ReadOnlySpan<byte> remoteId, ReadOnlySpan<byte> transportParameters, ReadOnlySpan<byte> token = default, string? serverName = null, string[]? applicationProtocols = null, TlsFingerprintProfile? fingerprintProfile = null)
     {
         _client = true;
         _limitAmplification = false;
@@ -288,14 +288,16 @@ internal sealed partial class QuicConnectionCore : IDisposable
         AddReceived(path, 0);
         InstallInitial(remoteId, clientSend: true);
         RememberLocalLimits(transportParameters, fromServer: false);
+        bool offerEarly = _zeroRtt && fingerprintProfile is null;
         _engine = new TlsEngine(TlsRole.Client, serverName: string.IsNullOrEmpty(serverName) ? "localhost" : serverName, cache: _zeroRtt ? _sessionCache : null)
         {
             DatagramTransport = true,
             LocalTransportParameters = transportParameters.ToArray(),
             ApplicationProtocols = applicationProtocols,
-            EnableEarlyData = _zeroRtt,
-            EarlyDataReplay = _zeroRtt ? _earlyReplay : null,
-            EarlyApplicationData = _zeroRtt ? _earlyPayload : null,
+            FingerprintProfile = fingerprintProfile,
+            EnableEarlyData = offerEarly,
+            EarlyDataReplay = offerEarly ? _earlyReplay : null,
+            EarlyApplicationData = offerEarly ? _earlyPayload : null,
             RevocationMode = _revocationMode,
         };
         var output = new TlsOutput();
@@ -1745,20 +1747,101 @@ internal sealed partial class QuicConnectionCore : IDisposable
             return;
         }
 
-        byte[] frame = ArrayPool<byte>.Shared.Rent(handshake.Length + 32);
+        // A profile ClientHello with ECH GREASE, compress_certificate, and transport parameters is larger than
+        // one Initial datagram (RFC 9000 section 14.1 keeps an Initial at or below the 1200-byte path ceiling
+        // until a probe confirms more). A TLS handshake message is a byte stream on the CRYPTO stream, so it is
+        // split across packets: each chunk carries its own stream offset (RFC 9000 section 19.6).
+        int budget = CryptoPayloadBudget(kind);
+        if (kind == QuicPacketKind.Initial && _client && cursor == 0)
+        {
+            // A Retry discards the Initial flight and asks for the whole ClientHello again, so the bytes are
+            // kept here and re-staged across packets once the token arrives.
+            _clientHelloCrypto = handshake.ToArray();
+        }
+
+        int offset = cursor;
+        for (int sent = 0; sent < handshake.Length;)
+        {
+            int chunk = CryptoChunkLength(offset, handshake.Length - sent, budget);
+            if (chunk <= 0)
+            {
+                return;
+            }
+
+            bool last = sent + chunk == handshake.Length;
+            bool first = sent == 0;
+            if (!StageCryptoChunk(kind, protector, offset, handshake.Slice(sent, chunk), first ? minimumDatagram : 0, corrupt && last))
+            {
+                return;
+            }
+
+            sent += chunk;
+            offset += chunk;
+            cursor = offset;
+        }
+    }
+
+    /// <summary>
+    /// The plaintext a CRYPTO frame may occupy in one packet of <paramref name="kind"/> without the sealed
+    /// datagram passing the confirmed path ceiling. The header, the packet number, and the AEAD tag are
+    /// deducted, so what is left is room for the frame.
+    /// </summary>
+    private int CryptoPayloadBudget(QuicPacketKind kind)
+    {
+        if (kind == QuicPacketKind.OneRtt)
+        {
+            return Math.Max(0, _mtu.Ceiling - ShortPacketOverhead(DestinationId().Length));
+        }
+
+        // The long header is the first byte, the version, the two length-prefixed connection ids, the Initial
+        // token (Initial only), the length field, the two-byte packet number, and the 16-byte AEAD tag. The
+        // length field is taken at its widest so a chunk that fills the budget cannot grow the header past
+        // the ceiling.
+        int header = 7 + DestinationId().Length + _localId.Length + 2 + 2 + 16;
+        if (kind == QuicPacketKind.Initial)
+        {
+            header += VarIntSize((ulong)_initialToken.Length) + _initialToken.Length;
+        }
+
+        int budget = _mtu.Ceiling - header;
+        return budget > 2 ? budget : 0;
+    }
+
+    // The largest CRYPTO payload at this stream offset whose frame (type, offset, length, and data) fits the budget.
+    private static int CryptoChunkLength(int offset, int remaining, int budget)
+    {
+        int chunk = Math.Min(remaining, budget - 1 - 1);
+        while (chunk > 0)
+        {
+            int framed = 1 + VarIntSize((ulong)offset) + VarIntSize((ulong)chunk) + chunk;
+            if (framed <= budget)
+            {
+                return chunk;
+            }
+
+            int shrink = framed - budget;
+            chunk = Math.Min(chunk - shrink, chunk - 1);
+        }
+
+        return 0;
+    }
+
+    private bool StageCryptoChunk(QuicPacketKind kind, QuicPacketProtector protector, int offset, ReadOnlySpan<byte> data, int minimumDatagram, bool corrupt)
+    {
+        byte[] frame = ArrayPool<byte>.Shared.Rent(data.Length + 32);
         int used = 0;
         try
         {
             var crypto = new QuicFrame
             {
                 Kind = QuicFrameKind.Crypto,
-                Offset = (ulong)cursor,
-                Data = handshake,
+                Offset = (ulong)offset,
+                Data = data,
             };
             int written = QuicFrameWriter.Write(in crypto, default, frame);
             if (written == 0)
             {
-                return;
+                return false;
             }
 
             used = written;
@@ -1769,10 +1852,7 @@ internal sealed partial class QuicConnectionCore : IDisposable
                 CorruptNextHandshakePayload = false;
             }
 
-            if (SealAndStage(kind, protector, payload, minimumDatagram) > 0)
-            {
-                cursor += handshake.Length;
-            }
+            return SealAndStage(kind, protector, payload, minimumDatagram) > 0;
         }
         finally
         {
@@ -2067,11 +2147,6 @@ internal sealed partial class QuicConnectionCore : IDisposable
 
         // The staged packet owns the sealed buffer from here.
         buffer = new SealBuffer(null, buffer.Shared, buffer.FlightAt);
-        if (_client && kind == QuicPacketKind.Initial && _initialFlight is null)
-        {
-            _initialFlight = copy;
-        }
-
         return true;
     }
 
@@ -3648,9 +3723,11 @@ internal sealed partial class QuicConnectionCore : IDisposable
         _replayInitial.Reset();
         _pnInitial = 0;
         _loss.DiscardInitial();
-        if (_initialFlight is not null && _initialSend is not null)
+        // The flight is staged again under the new keys, in as many Initial packets as the hello needs.
+        if (_clientHelloCrypto is { Length: > 0 } hello && _initialSend is not null)
         {
-            SealAndStage(QuicPacketKind.Initial, _initialSend, _initialFlight, 1200, new SealExtras(probe: true));
+            _sentInitial = 0;
+            StageCrypto(QuicPacketKind.Initial, _initialSend, ref _sentInitial, hello, 1200, corrupt: false);
         }
     }
 

@@ -191,8 +191,7 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
             MaxInboundBidirectionalStreams = clientOptions.MaxInboundBidirectionalStreams,
             MaxInboundUnidirectionalStreams = clientOptions.MaxInboundUnidirectionalStreams,
         };
-        ManagedQuicClientConnectionOptions managedOptions = QuicClientOptionsAdapter.ToManaged(translated);
-        managedOptions.UseIoUring = _proxyServer.ResolveQuicUseIoUring();
+        ManagedQuicClientConnectionOptions managedOptions = ManagedOptions(translated);
         if (_proxyServer.AllowManagedStackUnderFips)
         {
             managedOptions.AllowManagedStackUnderFips = true;
@@ -212,6 +211,22 @@ internal sealed class QuicConnectionFactory : IQuicConnectionFactory
         }
 
         return serverConnection;
+    }
+
+    /// <summary>
+    ///     The managed client options for one dial. The adapter copies the platform settings, and the proxy's
+    ///     configured ClientHello profile and Linux transport switch are applied on top, because
+    ///     <see cref="QuicClientConnectionOptions" /> has no place for either.
+    /// </summary>
+    /// <param name="platformOptions">The platform options the dial was built with.</param>
+    /// <returns>The managed options for <see cref="ManagedQuicConnection.ConnectAsync" />.</returns>
+    internal ManagedQuicClientConnectionOptions ManagedOptions(QuicClientConnectionOptions platformOptions)
+    {
+        ArgumentNullException.ThrowIfNull(platformOptions);
+        ManagedQuicClientConnectionOptions managed = QuicClientOptionsAdapter.ToManaged(platformOptions);
+        managed.FingerprintProfile = _proxyServer.ManagedFingerprintProfile();
+        managed.UseIoUring = _proxyServer.ResolveQuicUseIoUring();
+        return managed;
     }
 
     /// <summary>

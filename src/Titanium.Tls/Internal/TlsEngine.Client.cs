@@ -147,7 +147,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (FingerprintProfile is not null && !DatagramTransport)
+        if (FingerprintProfile is not null)
         {
             WriteProfileHello(output);
             return;
@@ -1132,6 +1132,11 @@ internal sealed partial class TlsEngine
         TlsFingerprintProfile profile = FingerprintProfile!;
         var shares = new Dictionary<ushort, byte[]>();
         AddProfileShares(shares, profile.Fidelity);
+        // A byte[] converts to a non-null ReadOnlyMemory<byte> even when it is null, so the null case is
+        // written as an explicit nullable rather than an implicit conversion of a conditional.
+        ReadOnlyMemory<byte>? transportParameters = DatagramTransport && LocalTransportParameters is { Length: > 0 } encoded
+            ? encoded
+            : (ReadOnlyMemory<byte>?)null;
         var context = new ClientHelloContext
         {
             ServerName = _serverName,
@@ -1139,6 +1144,7 @@ internal sealed partial class TlsEngine
             KeyShares = shares,
             HelloRetryState = _profileRetry,
             AnswersHelloRetry = _hrrSeen,
+            QuicTransportParameters = transportParameters,
         };
         PooledBufferWriter flight = _flightWriter ??= new PooledBufferWriter();
         flight.Clear();
@@ -1160,6 +1166,13 @@ internal sealed partial class TlsEngine
         }
 
         _transcript!.Append(handshake);
+        if (DatagramTransport)
+        {
+            // RFC 9001 section 4: the CRYPTO stream carries the raw handshake message, with no TLS record header.
+            output.AddDatagram(0, handshake);
+            return;
+        }
+
         output.AddBytes(flight.WrittenSpan);
     }
 
@@ -1208,13 +1221,29 @@ internal sealed partial class TlsEngine
     private bool TryJoinHandshake(ReadOnlySpan<byte> flight, out byte[] handshake)
     {
         handshake = [];
-        PooledBufferWriter joined = _joinWriter ??= new PooledBufferWriter();
-        joined.Clear();
-        int offset = 0;
         if (flight.IsEmpty)
         {
             return false;
         }
+
+        if (DatagramTransport)
+        {
+            // A datagram hello is one raw handshake message. RFC 9001 section 4 puts no TLS record around it.
+            int length = (flight[0] == (byte)HandshakeType.ClientHello && flight.Length >= 4)
+                ? (flight[1] << 16) | (flight[2] << 8) | flight[3]
+                : -1;
+            if (length < 4 || flight.Length != 4 + length)
+            {
+                return false;
+            }
+
+            handshake = flight.ToArray();
+            return true;
+        }
+
+        PooledBufferWriter joined = _joinWriter ??= new PooledBufferWriter();
+        joined.Clear();
+        int offset = 0;
 
         while (offset < flight.Length)
         {
@@ -1246,12 +1275,23 @@ internal sealed partial class TlsEngine
 
         handshake.Slice(6, 32).CopyTo(_clientRandom);
         int sessionLength = handshake[38];
-        if (sessionLength != _legacySessionId.Length || handshake.Length < 39 + sessionLength + 2)
+        if (DatagramTransport)
+        {
+            // RFC 9001 section 8.4: a QUIC ClientHello has an empty legacy session id, because QUIC
+            // carries resumption in 0-RTT and there is no middlebox compatibility mode to satisfy.
+            if (sessionLength != 0)
+            {
+                return false;
+            }
+        }
+        else if (sessionLength != _legacySessionId.Length || handshake.Length < 39 + sessionLength + 2)
         {
             return false;
         }
-
-        handshake.Slice(39, sessionLength).CopyTo(_legacySessionId);
+        else
+        {
+            handshake.Slice(39, sessionLength).CopyTo(_legacySessionId);
+        }
         int pos = 39 + sessionLength;
         if (!TryReadU16(handshake, pos, out int cipherBytes)
             || cipherBytes < 2
@@ -1673,10 +1713,13 @@ internal sealed partial class TlsEngine
             return group is (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.Secp384r1;
         }
 
-        if (FingerprintProfile is not null && !DatagramTransport)
+        if (FingerprintProfile is not null)
         {
-            // A profile advertises P-384 as well, so a server may name it in a HelloRetryRequest.
-            return group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.Secp384r1;
+            // A profile advertises P-384 as well over a stream, so a server may name it in a HelloRetryRequest.
+            // A datagram hello does not advertise it, and the engine would refuse a group it never offered.
+            return DatagramTransport
+                ? group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.X25519MlKem768
+                : group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1 or (ushort)NamedGroup.Secp384r1;
         }
 
         return group is (ushort)NamedGroup.X25519 or (ushort)NamedGroup.Secp256r1;

@@ -20,6 +20,8 @@ Titanium.Tls.ClientHelloContext.KeyShares.get -> System.Collections.Generic.IRea
 Titanium.Tls.ClientHelloContext.KeyShares.set -> void
 Titanium.Tls.ClientHelloContext.PskBinder.get -> byte[]?
 Titanium.Tls.ClientHelloContext.PskBinder.set -> void
+Titanium.Tls.ClientHelloContext.QuicTransportParameters.get -> System.ReadOnlyMemory<byte>?
+Titanium.Tls.ClientHelloContext.QuicTransportParameters.set -> void
 Titanium.Tls.ClientHelloContext.ServerName.get -> string?
 Titanium.Tls.ClientHelloContext.ServerName.set -> void
 Titanium.Tls.ClientHelloContext.SessionTicket.get -> byte[]?

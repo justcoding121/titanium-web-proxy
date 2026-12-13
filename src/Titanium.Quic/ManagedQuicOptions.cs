@@ -97,7 +97,10 @@ public sealed class ManagedQuicClientConnectionOptions
     internal bool UseIoUring { get; set; }
 
     /// <summary>
-    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A profile keeps the default acknowledgement policy.
+    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake
+    /// sends that profile's shape as the QUIC ClientHello: an empty legacy session id, TLS 1.3 versions and
+    /// suites only, the caller's ALPN, <c>quic_transport_parameters</c>, and no ALPS. A profile keeps the
+    /// default acknowledgement policy and suppresses 0-RTT.
     /// </summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
@@ -186,7 +189,9 @@ public sealed class ManagedQuicServerConnectionOptions
     public bool AllowManagedStackUnderFips { get; set; }
 
     /// <summary>
-    /// Gets or sets the browser ClientHello profile this connection is meant to look like. The handshake does not use it yet. A profile keeps the default acknowledgement policy.
+    /// Gets or sets the browser ClientHello profile the accepted connection is meant to look like. A profile
+    /// keeps the default acknowledgement policy and suppresses 0-RTT. The hello itself is the client's, so
+    /// the server side of the handshake does not build one.
     /// </summary>
     public TlsFingerprintProfile? FingerprintProfile { get; set; }
 
