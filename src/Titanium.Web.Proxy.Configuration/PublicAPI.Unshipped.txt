@@ -900,3 +900,29 @@ Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Enabled.se
 Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Protocols.get -> string?
 Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.Protocols.set -> void
 Titanium.Web.Proxy.Configuration.Models.SystemProxyRegistrationConfig.SystemProxyRegistrationConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.Auth.get -> Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig?
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.Auth.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.Socks.get -> Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig?
+Titanium.Web.Proxy.Configuration.Models.ListenerConfig.Socks.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.ListenerAuthConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.Users.get -> System.Collections.Generic.IList<string!>?
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.Users.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.UsersFile.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.UsersFile.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.Gssapi.get -> bool
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.Gssapi.set -> void
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.GssapiPackage.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ListenerAuthConfig.GssapiPackage.set -> void
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.SocksListenerConfig() -> void
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.HandshakeTimeoutSeconds.get -> int?
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.HandshakeTimeoutSeconds.set -> void
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.BindTimeoutSeconds.get -> int?
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.BindTimeoutSeconds.set -> void
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.BindRequiresExpectedAddress.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.BindRequiresExpectedAddress.set -> void
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.VerifyConnectBeforeReply.get -> bool?
+Titanium.Web.Proxy.Configuration.Models.SocksListenerConfig.VerifyConnectBeforeReply.set -> void
+Titanium.Web.Proxy.Configuration.Models.ExternalProxyConfig.TargetSpn.get -> string?
+Titanium.Web.Proxy.Configuration.Models.ExternalProxyConfig.TargetSpn.set -> void

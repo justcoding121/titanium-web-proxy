@@ -611,6 +611,12 @@ public sealed class ExternalProxyConfig
 
     public bool ProxyDnsRequests { get; set; }
 
+    /// <summary>
+    ///     Service principal name used for Negotiate/Kerberos to this upstream proxy. Null keeps
+    ///     <c>HTTP/&lt;host&gt;</c> for an HTTP hop and <c>rcmd/&lt;host&gt;</c> for a SOCKS5 hop.
+    /// </summary>
+    public string? TargetSpn { get; set; }
+
     public ExternalProxyConfig? NextHop { get; set; }
 }
 

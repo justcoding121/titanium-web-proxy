@@ -147,6 +147,12 @@ internal class TcpClientConnection : IDisposable
     /// </summary>
     internal Auth.ProxyNegotiateAcceptor? DownstreamNegotiate { get; set; }
 
+    /// <summary>
+    ///     Identity proved by a completed RFC 1961 SOCKS5 GSS-API greeting on this connection. Null when the
+    ///     client authenticated another way, or when the platform provider reported no identity.
+    /// </summary>
+    internal System.Security.Principal.IIdentity? SocksGssapiIdentity { get; set; }
+
     public void Dispose()
     {
         Dispose(true);

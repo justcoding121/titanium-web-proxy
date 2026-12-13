@@ -48,10 +48,25 @@ internal sealed class Socks5Handler : SocksHandler
 
     private const byte MethodNoAuthentication = 0x00;
 
+    private const byte MethodGssapi = 0x01;
+
     private const byte MethodUsernamePassword = 0x02;
 
     /// <summary>RFC 1928 §4 encodes a domain-name target length in a single octet.</summary>
     private const int MaxDomainLength = 255;
+
+    /// <summary>
+    ///     Provider package for RFC 1961 GSS-API authentication, or null when that method is not offered.
+    ///     The caller sets it (through <see cref="ProxySocket.GssapiPackage" />) only when the upstream
+    ///     proxy is configured for default credentials on SOCKS5.
+    /// </summary>
+    private readonly string? gssapiPackage;
+
+    /// <summary>Service principal name for RFC 1961, or null to derive <c>rcmd/&lt;proxy host&gt;</c>.</summary>
+    private readonly string? gssapiTargetName;
+
+    /// <summary>Address of the SOCKS server, used to derive the RFC 1961 service principal name.</summary>
+    private string proxyHost = "localhost";
 
     /// <summary>
     ///     The length of the connect request.
@@ -76,6 +91,12 @@ internal sealed class Socks5Handler : SocksHandler
     ///     selection then advertises only the username/password method (0x02).
     /// </summary>
     private bool HasCredentials => Username.Length > 0 || Password.Length > 0;
+
+    /// <summary>
+    ///     True when the caller asked for RFC 1961 GSS-API authentication (method 0x01). Credentials win
+    ///     when both are configured, because the RFC 1929 subnegotiation is the caller's explicit choice.
+    /// </summary>
+    private bool HasGssapi => !HasCredentials && gssapiPackage is not null;
 
     // private variables
     /// <summary>Holds the value of the Password property.</summary>
@@ -110,6 +131,22 @@ internal sealed class Socks5Handler : SocksHandler
     public Socks5Handler(Socket server, string user, string pass) : base(server, user)
     {
         Password = pass;
+    }
+
+    /// <summary>
+    ///     Initializes a new Socks5Handler that offers RFC 1961 GSS-API authentication.
+    /// </summary>
+    /// <param name="server">The socket connection with the proxy server.</param>
+    /// <param name="user">The username to use.</param>
+    /// <param name="pass">The password to use.</param>
+    /// <param name="gssapiPackage">Provider package for RFC 1961, or null to keep that method off.</param>
+    /// <param name="gssapiTargetName">Service principal name, or null to derive <c>rcmd/&lt;host&gt;</c>.</param>
+    public Socks5Handler(Socket server, string user, string pass, string? gssapiPackage, string? gssapiTargetName)
+        : base(server, user)
+    {
+        Password = pass;
+        this.gssapiPackage = string.IsNullOrWhiteSpace(gssapiPackage) ? null : gssapiPackage;
+        this.gssapiTargetName = gssapiTargetName;
     }
 
     /// <summary>
@@ -211,6 +248,10 @@ internal sealed class Socks5Handler : SocksHandler
     {
         ProtocolComplete = callback;
 
+        // The RFC 1961 service principal name defaults to rcmd/<proxy host>, so remember which server this
+        // negotiation is aimed at before the socket connects.
+        proxyHost = proxyEndPoint.Address.ToString();
+
         // The CONNECT request is written at ConnectOffset and is 7 + host.Length bytes long (VER CMD
         // RSV ATYP LEN host port), so the buffer must hold ConnectOffset + that, plus the largest
         // reply this handler reads back (ATYP=domain, 1-byte length + 255-byte name + port).
@@ -237,6 +278,10 @@ internal sealed class Socks5Handler : SocksHandler
         IPEndPoint proxyEndPoint, AsyncProxyResult asyncResult)
     {
         ProtocolComplete = callback;
+
+        // The RFC 1961 service principal name defaults to rcmd/<proxy host>, so remember which server this
+        // negotiation is aimed at before the socket connects.
+        proxyHost = proxyEndPoint.Address.ToString();
 
         // Longest CONNECT request is the IPv6 form (VER CMD RSV ATYP + 16-byte address + port = 22
         // bytes) at ConnectOffset; the reply read needs room for a 255-byte domain name.
@@ -275,7 +320,9 @@ internal sealed class Socks5Handler : SocksHandler
             // 0x00 and skip authentication entirely; advertising only the username/password
             // method forces the RFC 1929 subnegotiation (and fails cleanly when unconfigured
             // credentials are what the server demands).
-            offeredMethod = HasCredentials ? MethodUsernamePassword : MethodNoAuthentication;
+            offeredMethod = HasCredentials ? MethodUsernamePassword
+                : HasGssapi ? MethodGssapi
+                : MethodNoAuthentication;
             Buffer[0] = Version5;
             Buffer[1] = 1;
             Buffer[2] = offeredMethod;
@@ -360,7 +407,12 @@ internal sealed class Socks5Handler : SocksHandler
 
                 AuthMethod authenticate = selected == MethodUsernamePassword
                     ? new AuthUserPass(Server, Username, Password)
-                    : new AuthNone(Server);
+                    : selected == MethodGssapi
+                        ? new AuthGssapi(Server, gssapiPackage ?? "Negotiate",
+                            string.IsNullOrWhiteSpace(gssapiTargetName)
+                                ? AuthGssapi.DefaultTargetName(proxyHost)
+                                : gssapiTargetName!)
+                        : new AuthNone(Server);
 
                 authenticate.BeginAuthenticate(OnAuthenticated);
             }

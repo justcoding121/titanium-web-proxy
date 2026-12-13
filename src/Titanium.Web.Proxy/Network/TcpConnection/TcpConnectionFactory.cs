@@ -25,6 +25,7 @@ using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Upstream;
 using Titanium.Web.Proxy.Network.Auth;
+using Titanium.Web.Proxy.Network.Socks;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.ProxySocket;
 
@@ -1227,6 +1228,14 @@ internal partial class TcpConnectionFactory : IDisposable
                         if (proxyPassword != null) proxySocket.ProxyPass = proxyPassword;
                     }
 
+                    // SOCKS5 with default credentials means RFC 1961 GSS-API: the platform provider
+                    // authenticates with the process identity, the SOCKS equivalent of Negotiate.
+                    if (externalProxy.ProxyType == ExternalProxyType.Socks5 && externalProxy.UseDefaultCredentials)
+                    {
+                        proxySocket.GssapiPackage = "Negotiate";
+                        proxySocket.GssapiTargetName = externalProxy.TargetSpn;
+                    }
+
                     attemptSocket = proxySocket;
                 }
                 else
@@ -1251,23 +1260,42 @@ internal partial class TcpConnectionFactory : IDisposable
 
                     if (socks)
                     {
-                        Task connectTask = externalProxy!.ProxyDnsRequests
+                        // An ordered chain whose first hop is SOCKS tunnels the next hop: hop 1 is asked
+                        // to reach the next proxy, and the origin request is negotiated through that
+                        // tunnel below (see the NextHop stages after the stream is created). A chained
+                        // hop is always named, never pre-resolved here, so the proxy resolves it itself.
+                        var nextHop = externalProxy!.NextHop;
+                        var socksTargetHost = nextHop?.HostName ?? connectHostName;
+                        var socksTargetPort = nextHop?.Port ?? connectPortNumber;
+
+                        Task connectTask = externalProxy.ProxyDnsRequests || nextHop != null
                             ? ProxySocketConnectionTaskFactory.CreateTask((ProxySocket.ProxySocket)attemptSocket,
-                                connectHostName, connectPortNumber)
+                                socksTargetHost, socksTargetPort)
                             : ProxySocketConnectionTaskFactory.CreateTask((ProxySocket.ProxySocket)attemptSocket,
-                                socksRemoteIpAddresses![0], connectPortNumber);
+                                socksRemoteIpAddresses![0], socksTargetPort);
 
                         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(attemptToken);
                         timeoutCts.CancelAfter(connectTimeoutMs);
-                        await Task.WhenAny(connectTask, Task.Delay(Timeout.Infinite, timeoutCts.Token));
+                        var connected = await Task.WhenAny(connectTask,
+                            Task.Delay(Timeout.Infinite, timeoutCts.Token)).ConfigureAwait(false);
 
-                        if (!connectTask.IsCompleted || !attemptSocket.Connected)
+                        if (connected != connectTask || !attemptSocket.Connected)
                         {
-                            try { connectTask.Dispose(); } catch { /* ignore */ }
+                            // Cancelling the APM connect is not possible, but closing its socket is: the
+                            // pending Begin/EndConnect then completes with ObjectDisposedException instead of
+                            // being abandoned for the OS connect timeout with its callback still armed.
+                            attemptSocket.Dispose();
+                            try
+                            {
+                                await connectTask.ConfigureAwait(false);
+                            }
+                            catch (Exception)
+                            {
+                                // The observed failure is reported below as a timeout or cancellation.
+                            }
 
                             if (attemptToken.IsCancellationRequested)
                             {
-                                attemptSocket.Dispose();
                                 return (false, null, null, new OperationCanceledException(attemptToken),
                                     ipAddress);
                             }
@@ -1499,6 +1527,42 @@ internal partial class TcpConnectionFactory : IDisposable
                 transportStream = await EstablishUpstreamProxyTlsAsync(proxyServer, networkStream, externalProxy,
                     sessionArgs, cancellationToken);
 
+            // Ordered chain whose first hop is SOCKS: the tunnel above already terminates at the next hop,
+            // so the origin hop is negotiated through it. A SOCKS next hop speaks RFC 1928 inside the first
+            // tunnel; an HTTP/HTTPS next hop speaks CONNECT. Either way the origin request then rides the
+            // resulting stream exactly as it would after a single hop.
+            var chainedHop = externalProxy != null && !IsHttpUpstreamHop(externalProxy.ProxyType)
+                ? externalProxy.NextHop
+                : null;
+            if (chainedHop != null)
+            {
+                // The first tunnel is a bare socket stream here, so give SOCKS/HTTP framing one buffered
+                // layer and keep it as the stream the origin TLS then stacks on.
+                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool,
+                    cancellationToken);
+                if (IsHttpUpstreamHop(chainedHop.ProxyType))
+                {
+                    if (chainedHop.ProxyType == ExternalProxyType.Https)
+                    {
+                        var nextHopTls = await EstablishUpstreamProxyTlsAsync(proxyServer, stream, chainedHop,
+                            sessionArgs, cancellationToken);
+                        stream = new HttpServerStream(proxyServer, nextHopTls, proxyServer.BufferPool,
+                            cancellationToken);
+                    }
+
+                    upstreamProxyWinAuthenticated = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
+                        chainedHop, $"{connectHostName}:{connectPortNumber}", isHttps, httpVersion,
+                        cancellationToken);
+                }
+                else
+                {
+                    await SocksUpstreamClient.ConnectAsync(stream, chainedHop, connectHostName, connectPortNumber,
+                        cancellationToken);
+                }
+
+                timing?.MarkUpstreamProxyConnected();
+            }
+
             // Direct HTTPS (no HTTP CONNECT hop): SslStream must wrap NetworkStream, not an
             // intermediate HttpServerStream. Nesting HttpServerStream→SslStream→HttpServerStream
             // (previous layout) forced 8 KiB inner reads that split TLS records and added a copy
@@ -1508,21 +1572,39 @@ internal partial class TcpConnectionFactory : IDisposable
                 stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool,
                     cancellationToken);
 
-                // Ordered two-hop chain (issue #909): CONNECT to NextHop through the first proxy,
-                // then CONNECT to the origin through that tunnel. Only HTTP hops are supported.
+                // Ordered two-hop chain (issue #909): CONNECT to NextHop through the first proxy, then
+                // negotiate the origin through that tunnel. The second hop speaks either HTTP CONNECT or
+                // RFC 1928, so a SOCKS second hop no longer has to be rejected.
                 if (externalProxy.NextHop != null)
                 {
-                    if (!IsHttpUpstreamHop(externalProxy.NextHop.ProxyType))
-                        throw new NotSupportedException(
-                            "Upstream proxy chaining currently supports HTTP hops only (SOCKS NextHop is not implemented).");
-
-                    var nextAuthority = $"{externalProxy.NextHop.HostName}:{externalProxy.NextHop.Port}";
+                    var nextHop = externalProxy.NextHop;
+                    var nextAuthority = $"{nextHop.HostName}:{nextHop.Port}";
                     var hop1WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, externalProxy,
                         nextAuthority, isHttps, httpVersion, cancellationToken);
-                    var originAuthority = $"{connectHostName}:{connectPortNumber}";
-                    var hop2WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
-                        externalProxy.NextHop, originAuthority, isHttps, httpVersion, cancellationToken);
-                    upstreamProxyWinAuthenticated = hop1WinAuth || hop2WinAuth;
+                    upstreamProxyWinAuthenticated = hop1WinAuth;
+
+                    if (IsHttpUpstreamHop(nextHop.ProxyType))
+                    {
+                        if (nextHop.ProxyType == ExternalProxyType.Https)
+                        {
+                            var nextHopTls = await EstablishUpstreamProxyTlsAsync(proxyServer, stream, nextHop,
+                                sessionArgs, cancellationToken);
+                            stream = new HttpServerStream(proxyServer, nextHopTls, proxyServer.BufferPool,
+                                cancellationToken);
+                        }
+
+                        var originAuthority = $"{connectHostName}:{connectPortNumber}";
+                        var hop2WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, nextHop,
+                            originAuthority, isHttps, httpVersion, cancellationToken);
+                        upstreamProxyWinAuthenticated = hop1WinAuth || hop2WinAuth;
+                    }
+                    else
+                    {
+                        // The tunnel to the second hop is now open; RFC 1928 runs inside it, and the stream
+                        // it returns carries origin bytes exactly like a single SOCKS hop would.
+                        await SocksUpstreamClient.ConnectAsync(stream, nextHop, connectHostName, connectPortNumber,
+                            cancellationToken);
+                    }
                 }
                 else
                 {
@@ -1607,11 +1689,15 @@ internal partial class TcpConnectionFactory : IDisposable
             else if (isHttps)
             {
                 proxyServer.RejectUpstreamFingerprint(sessionArgs?.UpstreamHttpClient);
+
+                // A chained hop already produced a tunnelled stream to the origin; origin TLS stacks on it
+                // exactly as it would on the direct socket stream.
+                var originTransport = stream as Stream ?? networkStream;
                 if (UseManagedOriginTls(proxyServer, remoteHostName, legacyCipherFallback))
                 {
                     try
                     {
-                        var managed = proxyServer.CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
+                        var managed = proxyServer.CreateManagedTlsStream(originTransport, leaveInnerStreamOpen: false);
                         stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
                         (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
                             proxyServer, managed, sessionArgs,
@@ -1639,7 +1725,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 }
                 else
                 {
-                var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false,
+                var sslStream = new SslStream(originTransport, leaveInnerStreamOpen: false,
                     (sender, certificate, chain, sslPolicyErrors) =>
                         proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
                             sslPolicyErrors),
@@ -1672,7 +1758,9 @@ internal partial class TcpConnectionFactory : IDisposable
             }
             else
             {
-                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool, cancellationToken);
+                // A chained hop already wrapped the tunnelled stream; wrapping again would insert a
+                // second buffered layer over the same tunnel.
+                stream ??= new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool, cancellationToken);
             }
         }
 #pragma warning disable SYSLIB0039 // TLS 1.0/1.1 are intentionally retained for legacy upstream compatibility fallback.

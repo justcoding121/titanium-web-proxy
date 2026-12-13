@@ -418,6 +418,27 @@
               }
             }
           },
+          "auth": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "gssapi": {
+                "type": "boolean"
+              },
+              "gssapiPackage": {
+                "type": "string"
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "usersFile": {
+                "type": "string"
+              }
+            }
+          },
           "clientCertificateCaPath": {
             "type": "string"
           },
@@ -593,6 +614,24 @@
                 "serverName": {
                   "type": "string"
                 }
+              }
+            }
+          },
+          "socks": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "bindRequiresExpectedAddress": {
+                "type": "boolean"
+              },
+              "bindTimeoutSeconds": {
+                "type": "integer"
+              },
+              "handshakeTimeoutSeconds": {
+                "type": "integer"
+              },
+              "verifyConnectBeforeReply": {
+                "type": "boolean"
               }
             }
           },
@@ -2394,6 +2433,9 @@
                 "proxyType": {
                   "type": "string"
                 },
+                "targetSpn": {
+                  "type": "string"
+                },
                 "useDefaultCredentials": {
                   "type": "boolean"
                 },
@@ -2425,6 +2467,9 @@
                   "type": "boolean"
                 },
                 "proxyType": {
+                  "type": "string"
+                },
+                "targetSpn": {
                   "type": "string"
                 },
                 "useDefaultCredentials": {

@@ -227,12 +227,14 @@ public partial class ProxyServer
         }
     }
 
-    internal ProxyNegotiateAcceptor CreateDownstreamNegotiateAcceptor()
+    internal ProxyNegotiateAcceptor CreateDownstreamNegotiateAcceptor(string? package = null)
     {
         var options = ProxyNegotiateAuthentication;
         var serverOptions = new NegotiateAuthenticationServerOptions
         {
-            Package = string.IsNullOrWhiteSpace(options.Package) ? "Negotiate" : options.Package,
+            Package = !string.IsNullOrWhiteSpace(package)
+                ? package
+                : string.IsNullOrWhiteSpace(options.Package) ? "Negotiate" : options.Package,
             RequiredImpersonationLevel = options.RequiredImpersonationLevel
         };
 

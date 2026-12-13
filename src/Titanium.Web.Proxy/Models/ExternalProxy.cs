@@ -117,7 +117,7 @@ public class ExternalProxy : IExternalProxy
     public string? TargetSpn { get; set; }
 
     /// <summary>
-    ///     Optional next hop for an ordered two-hop HTTP upstream chain.
+    ///     Optional next hop for an ordered two-hop upstream chain.
     ///     See <see cref="IExternalProxy.NextHop" />.
     /// </summary>
     public IExternalProxy? NextHop { get; set; }

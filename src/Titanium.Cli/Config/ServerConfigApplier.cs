@@ -719,6 +719,7 @@ internal static class ServerConfigApplier
 
             BypassLocalhost = config.BypassLocalhost,
             ProxyDnsRequests = config.ProxyDnsRequests,
+            TargetSpn = config.TargetSpn,
         };
 
         if (Enum.TryParse<ExternalProxyType>(config.ProxyType, ignoreCase: true, out var type))

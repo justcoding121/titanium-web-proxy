@@ -1125,3 +1125,15 @@ Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.DescribeCandidates(string? host)
 Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.DiscoverAsync(string? host, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
 Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.Timeout.get -> System.TimeSpan
 Titanium.Web.Proxy.Upstream.WpadDiscoveryClient.WpadDiscoveryClient(System.Func<string!, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<System.Net.IPAddress!>!>>? dnsResolver = null, System.Func<System.Uri!, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<string?>>? fetcher = null, System.TimeSpan? timeout = null, int maxDepth = 8) -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.EnableGssapiAuthentication.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage.get -> string?
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.GssapiPackage.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.HandshakeTimeout.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout.get -> System.TimeSpan
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindTimeout.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.BindRequiresExpectedAddress.set -> void
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.get -> bool
+Titanium.Web.Proxy.Models.SocksProxyEndPoint.VerifyConnectBeforeReply.set -> void
