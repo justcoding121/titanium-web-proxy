@@ -115,7 +115,13 @@ internal static class ExtensionRules
                 ExtensionType.SessionTicket or
                 ExtensionType.SupportedVersions or
                 ExtensionType.RenegotiationInfo,
-            HandshakeMessageKind.HelloRetryRequest => type is ExtensionType.SupportedVersions or ExtensionType.Cookie or ExtensionType.KeyShare,
+            HandshakeMessageKind.HelloRetryRequest => type is
+                ExtensionType.SupportedVersions or
+                ExtensionType.Cookie or
+                ExtensionType.KeyShare or
+                // RFC 9849 section 6.2.1: the server may answer with an "encrypted_client_hello" here, and the
+                // client checks it syntactically. Offering ECH as GREASE must not turn that answer into illegal_parameter.
+                ExtensionType.EncryptedClientHello,
             HandshakeMessageKind.EncryptedExtensions => type is
                 ExtensionType.ServerName or
                 ExtensionType.MaxFragmentLength or
@@ -127,7 +133,10 @@ internal static class ExtensionRules
                 ExtensionType.EarlyData or
                 ExtensionType.QuicTransportParameters or
                 ExtensionType.ApplicationSettingsLegacy or
-                ExtensionType.ApplicationSettings,
+                ExtensionType.ApplicationSettings or
+                // RFC 9849 section 5: a server that used ClientHelloOuter answers a client offer with
+                // retry_configs here. Offering ECH as GREASE must not turn that answer into illegal_parameter.
+                ExtensionType.EncryptedClientHello,
             HandshakeMessageKind.Certificate => type is ExtensionType.StatusRequest or ExtensionType.SignedCertificateTimestamp,
             HandshakeMessageKind.CertificateRequest => type is
                 ExtensionType.StatusRequest or

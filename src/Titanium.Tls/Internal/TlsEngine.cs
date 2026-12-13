@@ -1055,8 +1055,12 @@ internal sealed partial class TlsEngine : IDisposable
             {
                 TlsEngineState.WaitServerHelloOrHrr => type == HandshakeType.ServerHello,
                 TlsEngineState.WaitEncryptedExtensions => type == HandshakeType.EncryptedExtensions,
-                TlsEngineState.WaitCertificateRequestOrCertificate => type is HandshakeType.CertificateRequest or HandshakeType.Certificate,
-                TlsEngineState.WaitCertificate => type == HandshakeType.Certificate,
+                // A CompressedCertificate is admitted in both certificate states and decided in the handler, which
+                // knows whether this client offered compress_certificate and with which algorithms. That keeps the
+                // "not offered" answer (unexpected_message) and the "unlisted algorithm" answer (illegal_parameter)
+                // distinguishable instead of both collapsing into the state check.
+                TlsEngineState.WaitCertificateRequestOrCertificate => type is HandshakeType.CertificateRequest or HandshakeType.Certificate or HandshakeType.CompressedCertificate,
+                TlsEngineState.WaitCertificate => type is HandshakeType.Certificate or HandshakeType.CompressedCertificate,
                 TlsEngineState.WaitCertificateVerify => type == HandshakeType.CertificateVerify,
                 TlsEngineState.WaitFinished => type == HandshakeType.Finished,
                 TlsEngineState.WaitTls12Certificate => type == HandshakeType.Certificate,

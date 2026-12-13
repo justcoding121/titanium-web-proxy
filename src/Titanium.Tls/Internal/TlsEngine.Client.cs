@@ -17,6 +17,10 @@ internal sealed partial class TlsEngine
     private const int MaxTicketsStored = 8;
     private const int MaxStoredTicketBytes = 2048;
 
+    // RFC 9849 section 5: both the ECHHelloRetryRequest confirmation and the random value a server
+    // sends when it did not decrypt the outer hello are exactly eight bytes.
+    private const int EchHelloRetryConfirmationLength = 8;
+
     private static readonly byte[] EmptyCertificate = [11, 0, 0, 4, 0, 0, 0, 0];
     private static readonly byte[] EndOfEarlyDataMessage = [5, 0, 0, 0];
     private const string ProfileName = "tls";
@@ -72,6 +76,14 @@ internal sealed partial class TlsEngine
     private byte[]? _cookie;
     private byte[]? _psk;
     private byte[]? _ticketIdentity;
+
+    /// <summary>
+    /// The RFC 8879 algorithms this client's ClientHello offered. Empty when it did not offer
+    /// <c>compress_certificate</c>, which makes a <c>CompressedCertificate</c> unsolicited.
+    /// The vector length is one byte, so 128 entries hold any list that vector can carry.
+    /// </summary>
+    private readonly ushort[] _compressionAlgorithms = new ushort[128];
+    private int _compressionAlgorithmCount;
     private int _ticketsStored;
     private uint _ticketAgeAdd;
     private long _ticketIssued;
@@ -278,6 +290,13 @@ internal sealed partial class TlsEngine
         if (type == HandshakeType.Certificate)
         {
             OnCertificate(bodyLength, output);
+            // Stryker disable once statement: the following handshake type does not match
+            return;
+        }
+
+        if (type == HandshakeType.CompressedCertificate)
+        {
+            OnCompressedCertificate(bodyLength, output);
             // Stryker disable once statement: the following handshake type does not match
             return;
         }
@@ -500,6 +519,16 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        if (TryExtension(hello.Extensions, ExtensionType.EncryptedClientHello, out ReadOnlySpan<byte> confirmation)
+            && confirmation.Length != EchHelloRetryConfirmationLength)
+        {
+            // RFC 9849 section 6.2.1: an "encrypted_client_hello" in a HelloRetryRequest is either the
+            // ECHHelloRetryRequest confirmation or eight random bytes from a server that did not decrypt.
+            // Both are eight bytes, so any other length is a message the client must refuse with decode_error.
+            Fail(output, (byte)HandshakeAlert.DecodeError);
+            return;
+        }
+
         _hrrSeen = true;
         _selectedCipher = hello.CipherSuite;
         if (hasGroup)
@@ -576,6 +605,79 @@ internal sealed partial class TlsEngine
             return;
         }
 
+        AcceptServerCertificate(certificate, message, output);
+    }
+
+    /// <summary>
+    /// RFC 8879 <c>CompressedCertificate</c>. The decompressed bytes are parsed as the TLS 1.3 <c>Certificate</c>
+    /// body and validated exactly as an uncompressed message would be. The handshake transcript keeps the
+    /// <c>CompressedCertificate</c> bytes that went over the wire, never a synthesized <c>Certificate</c>.
+    /// </summary>
+    private void OnCompressedCertificate(int bodyLength, TlsOutput output)
+    {
+        if (!Offered(ExtensionType.CompressCertificate))
+        {
+            // RFC 8879 section 4 only replaces the Certificate message when the peer offered
+            // compress_certificate. Without that offer the expected message was Certificate, so this
+            // is unexpected_message whatever the body holds.
+            Fail(output, AlertUnexpectedMessage);
+            return;
+        }
+
+        byte[] message = Message(HandshakeType.CompressedCertificate, bodyLength);
+        if (!HandshakeMessages.TryReadCompressedCertificate(message, out ushort algorithm, out int uncompressedLength, out ReadOnlySpan<byte> compressed, out HandshakeAlert alert))
+        {
+            Fail(output, (byte)alert);
+            return;
+        }
+
+        if (!OfferedCompressionAlgorithm(algorithm))
+        {
+            // RFC 8879 section 4: "The algorithm MUST be one of the algorithms listed in the peer's
+            // compress_certificate extension."
+            Fail(output, AlertIllegalParameter);
+            return;
+        }
+
+        // RFC 8879 section 5 asks for the same size limit as an uncompressed message. The advertised
+        // uncompressed_length is checked before anything is allocated, which is why it is on the wire.
+        if (uncompressedLength > _maxHandshakeMessage)
+        {
+            Fail(output, (byte)HandshakeAlert.BadCertificate);
+            return;
+        }
+
+        byte[] decoded = ArrayPool<byte>.Shared.Rent(uncompressedLength);
+        try
+        {
+            if (!CertificateCompression.TryDecompress(algorithm, compressed, uncompressedLength, _maxHandshakeMessage, decoded, out _, out HandshakeAlert decompressAlert))
+            {
+                Fail(output, (byte)decompressAlert);
+                return;
+            }
+
+            if (!HandshakeMessages.TryReadCertificateBody(decoded.AsSpan(0, uncompressedLength), out CertificateView certificate, out HandshakeAlert bodyAlert))
+            {
+                Fail(output, (byte)bodyAlert);
+                return;
+            }
+
+            AcceptServerCertificate(certificate, message, output);
+        }
+        finally
+        {
+            // The chain validator and the leaf copy both own their bytes, so the plaintext goes now.
+            CryptographicOperations.ZeroMemory(decoded.AsSpan(0, uncompressedLength));
+            ArrayPool<byte>.Shared.Return(decoded, clearArray: true);
+        }
+    }
+
+    /// <summary>
+    /// The certificate checks shared by <c>Certificate</c> and <c>CompressedCertificate</c>, followed by the
+    /// same chain evaluation. <paramref name="transcriptMessage"/> is the exact message that arrived, header included.
+    /// </summary>
+    private void AcceptServerCertificate(CertificateView certificate, byte[] transcriptMessage, TlsOutput output)
+    {
         if (!certificate.RequestContext.IsEmpty)
         {
             Fail(output, AlertIllegalParameter);
@@ -600,7 +702,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        _transcript!.Append(message);
+        _transcript!.Append(transcriptMessage);
         _serverCheck?.Dispose();
         _serverCheck = TlsChainValidator.Evaluate(certificate.CertificateList, _serverName, TrustAnchors, serverCertificate: true, RevocationMode);
         ServerCertificateErrors = _serverCheck.Errors;
@@ -610,6 +712,19 @@ internal sealed partial class TlsEngine
         State = TlsEngineState.WaitCertificateDecision;
         _paused = true;
         output.AddEvent(TlsEventKind.ServerCertificateReceived);
+    }
+
+    private bool OfferedCompressionAlgorithm(ushort algorithm)
+    {
+        for (int i = 0; i < _compressionAlgorithmCount; i++)
+        {
+            if (_compressionAlgorithms[i] == algorithm)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void OnCertificateVerify(int bodyLength, TlsOutput output)
@@ -1181,6 +1296,7 @@ internal sealed partial class TlsEngine
     private bool RememberOfferedTypes(ReadOnlySpan<byte> handshake, int pos, int end)
     {
         _offeredCount = 0;
+        _compressionAlgorithmCount = 0;
         while (pos < end)
         {
             if (!TryReadU16(handshake, pos, out int type) || !TryReadU16(handshake, pos + 2, out int body))
@@ -1194,6 +1310,16 @@ internal sealed partial class TlsEngine
             }
 
             _offered[_offeredCount++] = (ushort)type;
+            // A body that runs past the extension block is refused by the pos == end check below, and the
+            // slice is bounded so a malformed hello never throws out of the handshake.
+            if (type == ExtensionType.CompressCertificate && pos + 4 + body <= end)
+            {
+                // A body the engine cannot read yields no algorithms, so the client still offered
+                // compress_certificate but any compressed answer is refused rather than decoded with an
+                // algorithm that was never listed.
+                HandshakeMessages.TryReadCompressionAlgorithms(handshake.Slice(pos + 4, body), _compressionAlgorithms, out _compressionAlgorithmCount);
+            }
+
             pos += 4 + body;
         }
 
@@ -1685,6 +1811,15 @@ internal sealed partial class TlsEngine
         else if (DatagramTransport)
         {
             Fail(output, AlertMissingExtension);
+            return;
+        }
+
+        if (TryExtension(extensions, ExtensionType.EncryptedClientHello, out ReadOnlySpan<byte> retryConfigs)
+            && !HandshakeMessages.TryValidateEchConfigList(retryConfigs))
+        {
+            // RFC 9849 section 6.2.2: a client that offered ECH as GREASE checks the syntax and ignores the
+            // value. It reports decode_error when the retry_configs do not parse, and never stores them.
+            Fail(output, (byte)HandshakeAlert.DecodeError);
             return;
         }
 

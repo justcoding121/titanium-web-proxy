@@ -608,6 +608,16 @@ internal static class HandshakeMessages
             return false;
         }
 
+        return TryReadCertificateBody(body, out view, out alert);
+    }
+
+    /// <summary>
+    /// Parses a TLS 1.3 <c>Certificate</c> body: <c>request_context</c> and <c>certificate_list</c>.
+    /// RFC 8879 decompresses a <c>CompressedCertificate</c> into exactly this body, so both paths share it.
+    /// </summary>
+    internal static bool TryReadCertificateBody(ReadOnlySpan<byte> body, out CertificateView view, out HandshakeAlert alert)
+    {
+        view = default;
         TlsReader reader = new(body);
         if (!reader.TryReadVector8(out ReadOnlySpan<byte> context) || !reader.TryReadVector24(out ReadOnlySpan<byte> list) || reader.Remaining != 0)
         {
@@ -621,6 +631,98 @@ internal static class HandshakeMessages
         }
 
         view = new CertificateView(context, list);
+        return true;
+    }
+
+    /// <summary>
+    /// Parses a <c>compress_certificate</c> extension body (RFC 8879 section 3):
+    /// <c>CertificateCompressionAlgorithm algorithms&lt;2..2^8-2&gt;</c>. The vector length is one byte.
+    /// <paramref name="count"/> is zero unless the method returns true, so a caller can record the
+    /// result of a body it could not read and still refuse every compressed answer.
+    /// </summary>
+    internal static bool TryReadCompressionAlgorithms(ReadOnlySpan<byte> body, Span<ushort> destination, out int count)
+    {
+        count = 0;
+        TlsReader reader = new(body);
+        if (!reader.TryReadVector8(out ReadOnlySpan<byte> list) || reader.Remaining != 0 || list.IsEmpty || (list.Length & 1) != 0)
+        {
+            return false;
+        }
+
+        int entries = list.Length / 2;
+        if (entries > destination.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < entries; i++)
+        {
+            destination[i] = (ushort)((list[i * 2] << 8) | list[(i * 2) + 1]);
+        }
+
+        count = entries;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates a <c>retry_configs</c> payload: an <c>ECHConfigList</c> as defined in RFC 9849 section 4.
+    /// RFC 9849 section 6.2.2 requires a client that only offered ECH as GREASE to check the syntax and
+    /// ignore the value, aborting with <c>decode_error</c> when it does not parse.
+    /// </summary>
+    internal static bool TryValidateEchConfigList(ReadOnlySpan<byte> body)
+    {
+        TlsReader reader = new(body);
+        if (!reader.TryReadVector16(out ReadOnlySpan<byte> list) || reader.Remaining != 0 || list.IsEmpty)
+        {
+            return false;
+        }
+
+        TlsReader configs = new(list);
+        int entries = 0;
+        while (configs.Remaining > 0)
+        {
+            if (!configs.TryReadUInt16(out ushort version) || !configs.TryReadVector16(out ReadOnlySpan<byte> contents))
+            {
+                return false;
+            }
+
+            // An entry for a version this stack does not implement is skipped by its length, which is
+            // what lets a server rotate to a newer ECH version without breaking an older client.
+            if (version == ExtensionType.EncryptedClientHello && !TryValidateEchConfigContents(contents))
+            {
+                return false;
+            }
+
+            entries++;
+        }
+
+        return entries > 0;
+    }
+
+    private static bool TryValidateEchConfigContents(ReadOnlySpan<byte> contents)
+    {
+        TlsReader reader = new(contents);
+        if (!reader.TryReadUInt8(out _)                      // config_id
+            || !reader.TryReadUInt16(out _)                  // kem_id
+            || !reader.TryReadVector16(out ReadOnlySpan<byte> publicKey) || publicKey.IsEmpty
+            || !reader.TryReadVector16(out ReadOnlySpan<byte> suites) || suites.Length < 4 || (suites.Length & 3) != 0
+            || !reader.TryReadUInt8(out _)                   // maximum_name_length
+            || !reader.TryReadVector8(out ReadOnlySpan<byte> publicName) || publicName.IsEmpty
+            || !reader.TryReadVector16(out ReadOnlySpan<byte> extensions)
+            || reader.Remaining != 0)
+        {
+            return false;
+        }
+
+        TlsReader items = new(extensions);
+        while (items.Remaining > 0)
+        {
+            if (!items.TryReadUInt16(out _) || !items.TryReadVector16(out _))
+            {
+                return false;
+            }
+        }
+
         return true;
     }
 

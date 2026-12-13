@@ -1,4 +1,5 @@
 using System;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -859,6 +860,7 @@ internal sealed class ScriptedServer : IDisposable
     private readonly byte[] _clientHello;
     private readonly byte[] _serverHelloMessage;
     private readonly byte[] _serverHandshake;
+    private byte[] _extensionsMessage = [8, 0, 0, 2, 0, 0];
     private bool _disposed;
 
     private ScriptedServer(
@@ -889,7 +891,7 @@ internal sealed class ScriptedServer : IDisposable
         _serverHandshake = serverHandshake;
     }
 
-    internal static ScriptedServer Accept(byte[] clientRecord, bool applicationSettings = false, bool settingsOnly = false)
+    internal static ScriptedServer Accept(byte[] clientRecord, bool applicationSettings = false, bool settingsOnly = false, ushort? compressCertificateWith = null, byte[]? encryptedExtensions = null, bool transcriptUsesDecompressedCertificate = false)
     {
         byte[] handshake = clientRecord.AsSpan(5, ((clientRecord[3] << 8) | clientRecord[4])).ToArray();
         Assert.IsTrue(HandshakeMessages.TryReadClientHello(handshake, out ClientHelloView hello, out _));
@@ -916,14 +918,24 @@ internal sealed class ScriptedServer : IDisposable
         var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256)!;
         var request = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
         X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        byte[] ee = applicationSettings
-            ? [8, 0, 0, 15, 0, 13, 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x32, 0x44, 0xCD, 0x00, 0x00]
-            : settingsOnly
-                ? [8, 0, 0, 6, 0, 4, 0x44, 0xCD, 0x00, 0x00]
-                : [8, 0, 0, 2, 0, 0];
-        byte[] certificateMessage = CertificateMessage(certificate.RawData);
+        byte[] ee = encryptedExtensions
+            ?? (applicationSettings
+                ? [8, 0, 0, 15, 0, 13, 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x32, 0x44, 0xCD, 0x00, 0x00]
+                : settingsOnly
+                    ? [8, 0, 0, 6, 0, 4, 0x44, 0xCD, 0x00, 0x00]
+                    : [8, 0, 0, 2, 0, 0]);
+
+        // RFC 8879 section 4: the compressed payload is the Certificate body, and the transcript keeps the
+        // CompressedCertificate message that went over the wire. transcriptUsesDecompressedCertificate lets a
+        // negative test substitute a synthetic Certificate, which is exactly the mistake RFC 8879 forbids.
+        byte[] certificateMessage = compressCertificateWith is { } algorithm
+            ? CompressedCertificateMessage(algorithm, CertificateBody(certificate.RawData))
+            : CertificateMessage(certificate.RawData);
+        byte[] transcriptCertificate = transcriptUsesDecompressedCertificate
+            ? CertificateMessage(certificate.RawData)
+            : certificateMessage;
         transcript.Append(ee);
-        transcript.Append(certificateMessage);
+        transcript.Append(transcriptCertificate);
         transcript.CurrentHash(hash);
         byte[] verify = CertificateVerify(ecdsa, hash);
         transcript.Append(verify);
@@ -962,7 +974,11 @@ internal sealed class ScriptedServer : IDisposable
         serverHelloRecord[3] = (byte)(serverHello.Length >> 8);
         serverHelloRecord[4] = (byte)serverHello.Length;
         serverHello.CopyTo(serverHelloRecord, 5);
-        var server = new ScriptedServer(ecdsa, certificate, protector, application, serverHelloRecord, payload, verify, finished, handshake, serverHello, serverHs, serverApplication);
+        var server = new ScriptedServer(ecdsa, certificate, protector, application, serverHelloRecord, payload, verify, finished, handshake, serverHello, serverHs, serverApplication)
+        {
+            CertificateWireMessage = certificateMessage,
+        };
+        server._extensionsMessage = ee;
         server._transcript.Dispose();
         transcript.CurrentHash(hash);
         server._transcript.Dispose();
@@ -991,9 +1007,12 @@ internal sealed class ScriptedServer : IDisposable
         return flight;
     }
 
-    internal byte[] EncryptedExtensionsMessage() => Encrypted([8, 0, 0, 2, 0, 0]);
+    internal byte[] EncryptedExtensionsMessage() => Encrypted(_extensionsMessage);
 
     internal byte[] EncryptedCertificateRequestMessage() => Encrypted(CertificateRequestMessageBytes);
+
+    // The Certificate or CompressedCertificate this server sent, so a test can frame the same message again.
+    internal byte[] CertificateWireMessage { get; private init; } = [];
 
     private static readonly byte[] CertificateRequestMessageBytes =
     [
@@ -1115,6 +1134,9 @@ internal sealed class ScriptedServer : IDisposable
         return encrypted.AsSpan(0, written).ToArray();
     }
 
+    /// <summary>Seals one handshake message under the handshake keys, for a test that sends a hand-built message.</summary>
+    internal byte[] EncryptHandshake(byte[] handshake) => Encrypted(handshake);
+
     internal void VerifyClientFinished(byte[] records)
     {
         int offset = records[0] == 20 ? 6 : 0;
@@ -1171,10 +1193,28 @@ internal sealed class ScriptedServer : IDisposable
         TlsReader reader = new(extensions);
         while (reader.TryReadUInt16(out ushort type) && reader.TryReadVector16(out ReadOnlySpan<byte> body))
         {
-            if (type == ExtensionType.KeyShare)
+            if (type != ExtensionType.KeyShare)
             {
-                return body.Slice(6, 32).ToArray();
+                continue;
             }
+
+            TlsReader shares = new(body);
+            if (!shares.TryReadVector16(out ReadOnlySpan<byte> list))
+            {
+                break;
+            }
+
+            TlsReader entries = new(list);
+            while (entries.TryReadUInt16(out ushort group) && entries.TryReadVector16(out ReadOnlySpan<byte> key))
+            {
+                // A browser profile sends GREASE and hybrid shares first, so the X25519 entry is named explicitly.
+                if (group == 0x001D && key.Length == 32)
+                {
+                    return key.ToArray();
+                }
+            }
+
+            break;
         }
 
         throw new InvalidOperationException("The ClientHello has no X25519 share.");
@@ -1209,21 +1249,56 @@ internal sealed class ScriptedServer : IDisposable
 
     private static byte[] CertificateMessage(byte[] der)
     {
+        byte[] body = CertificateBody(der);
+        var message = new byte[4 + body.Length];
+        message[0] = 11;
+        message[1] = (byte)(body.Length >> 16);
+        message[2] = (byte)(body.Length >> 8);
+        message[3] = (byte)body.Length;
+        body.CopyTo(message, 4);
+        return message;
+    }
+
+    /// <summary>The TLS 1.3 Certificate body: an empty request_context and one entry with no extensions.</summary>
+    private static byte[] CertificateBody(byte[] der)
+    {
         var entry = new byte[3 + der.Length + 2];
         entry[0] = (byte)(der.Length >> 16);
         entry[1] = (byte)(der.Length >> 8);
         entry[2] = (byte)der.Length;
         der.CopyTo(entry, 3);
-        var message = new byte[4 + 1 + 3 + entry.Length];
-        message[0] = 11;
-        int body = 1 + 3 + entry.Length;
-        message[1] = (byte)(body >> 16);
-        message[2] = (byte)(body >> 8);
-        message[3] = (byte)body;
-        message[5] = (byte)(entry.Length >> 16);
-        message[6] = (byte)(entry.Length >> 8);
-        message[7] = (byte)entry.Length;
-        entry.CopyTo(message, 8);
+        var body = new byte[1 + 3 + entry.Length];
+        body[1] = (byte)(entry.Length >> 16);
+        body[2] = (byte)(entry.Length >> 8);
+        body[3] = (byte)entry.Length;
+        entry.CopyTo(body, 4);
+        return body;
+    }
+
+    /// <summary>
+    /// RFC 8879 section 4: <c>algorithm</c>, <c>uncompressed_length</c>, and the compressed Certificate body.
+    /// The compressed field holds the body only, without the four-byte handshake header.
+    /// </summary>
+    internal static byte[] CompressedCertificateMessage(ushort algorithm, byte[] certificateBody)
+    {
+        var compressed = new byte[certificateBody.Length + 64];
+        Assert.IsTrue(BrotliEncoder.TryCompress(certificateBody, compressed, out int compressedLength));
+        var body = new byte[2 + 3 + 3 + compressedLength];
+        body[0] = (byte)(algorithm >> 8);
+        body[1] = (byte)algorithm;
+        body[2] = (byte)(certificateBody.Length >> 16);
+        body[3] = (byte)(certificateBody.Length >> 8);
+        body[4] = (byte)certificateBody.Length;
+        body[5] = (byte)(compressedLength >> 16);
+        body[6] = (byte)(compressedLength >> 8);
+        body[7] = (byte)compressedLength;
+        compressed.AsSpan(0, compressedLength).CopyTo(body.AsSpan(8));
+        var message = new byte[4 + body.Length];
+        message[0] = 25;
+        message[1] = (byte)(body.Length >> 16);
+        message[2] = (byte)(body.Length >> 8);
+        message[3] = (byte)body.Length;
+        body.CopyTo(message, 4);
         return message;
     }
 
