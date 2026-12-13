@@ -104,6 +104,12 @@ def main() -> None:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--prior-sha", default="", help="SHA of rows this run does not re-measure")
     parser.add_argument(
+        "--exotic-run",
+        type=int,
+        default=0,
+        help="Exotic-tier compare-editions run id. Its rows are one repeat at c=64 and are marked \u2020.",
+    )
+    parser.add_argument(
         "--platform-spotcheck",
         default="",
         help="JSON of Platform/Managed ratios. Omit to leave the table unchanged.",
@@ -133,13 +139,23 @@ def main() -> None:
         "|---|---:|---:|---|" + ("---:|" if platform else ""),
     ]
     updated = 0
+    exotic_rows = 0
     for label, num, den in ROWS:
         lin_num, lin_den = pair_from_csv(ph, args.run, "ubuntu-26.04", num, den)
         have_lin = bool(lin_num and lin_den)
+        exotic = False
+        if not have_lin and args.exotic_run:
+            # Long-tail rows live in the exotic tier: one repeat at c=64 only.
+            lin_num, lin_den = pair_from_csv(ph, args.exotic_run, "ubuntu-26.04", num, den)
+            have_lin = bool(lin_num and lin_den)
+            exotic = have_lin
         existing = existing_rows.get(label)
         if have_lin:
             lin_cell, lin_ratio = ph.fmt_cell(lin_num), ratio(lin_num, lin_den)
             updated += 1
+            if exotic:
+                exotic_rows += 1
+                label = f"{label} \u2020"
         else:
             lin_cell, lin_ratio = linux_cells(existing)
         extra = ""
@@ -151,17 +167,28 @@ def main() -> None:
     table = "\n".join(lines)
 
     prior_sha = args.prior_sha
-    if updated == len(ROWS):
-        coverage = f"Every edition row in the table was re-measured in that run."
+    if updated == len(ROWS) and exotic_rows:
+        coverage = (
+            f"{len(ROWS) - exotic_rows} rows are tier `core` (median of 3); "
+            f"{exotic_rows} rows marked \u2020 are tier `exotic` (one repeat at c=64)."
+        )
+    elif updated == len(ROWS):
+        coverage = "Every edition row in the table was re-measured in that run."
     elif prior_sha:
         coverage = f"Other edition rows stay @ `{prior_sha}`."
     else:
         coverage = "Rows this run does not cover keep their prior Linux cells."
     header = (
         f"Median of **3** repeats on `ubuntu-26.04`. Linux rows in this paste were re-measured @ `{args.head_sha}` "
-        f"(Actions [{args.run}](https://github.com/justcoding121/titanium-web-proxy/actions/runs/{args.run})). "
+        f"(Actions [{args.run}](https://github.com/justcoding121/titanium-web-proxy/actions/runs/{args.run})"
+        + (
+            f" and [{args.exotic_run}](https://github.com/justcoding121/titanium-web-proxy/actions/runs/{args.exotic_run})"
+            if exotic_rows and args.exotic_run
+            else ""
+        )
+        + "). "
         f"{coverage} "
-        f"Warmup 2s / measure 8s; concurrency 8–64; sustain = median peak RPS among SLO-pass steps @ **c=64**. "
+        f"Warmup 2s / measure 8s; sustain = median peak RPS among SLO-pass steps @ **c=64**. "
         f"**RPS cells** show sustain; `<sub>` holds peak (when higher) plus `(MiB / CPU%)`. "
         f"The Gate column is that script's floor."
     )

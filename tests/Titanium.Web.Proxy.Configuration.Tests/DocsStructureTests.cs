@@ -144,7 +144,12 @@ public partial class DocsStructureTests
         StringAssert.Contains(text, "The Linux tiny-GET chart is below");
         StringAssert.Contains(text, "<HomeQuickStart />");
         StringAssert.Contains(text, "A high performing HTTP(S) proxy server.");
-        StringAssert.Contains(text, "50,027");
+        // The published throughput point is refreshed from the RPS suite; assert that one is
+        // stated here rather than pinning a number that goes stale on the next suite run.
+        // PublishedThroughputFigure_IsTheSameOnEverySurface checks the surfaces agree.
+        Assert.IsTrue(
+            MarkdownRpsFigureRegex().IsMatch(text),
+            "website/index.md must state the published '**N,NNN** requests per second' figure.");
         StringAssert.Contains(text, "non-commercial use only");
         Assert.IsFalse(text.Contains("Commercial use needs a separate arrangement", StringComparison.Ordinal));
     }
@@ -181,7 +186,46 @@ public partial class DocsStructureTests
             "HomeHeroDemo.vue"));
         StringAssert.Contains(vue, "The first run installs a root certificate");
         StringAssert.Contains(vue, "/docs/security");
-        StringAssert.Contains(vue, "50,027");
+        Assert.IsTrue(
+            VueRpsFigureRegex().IsMatch(vue),
+            "HomeHeroDemo.vue must state the published '<strong>N,NNN</strong> requests/second' figure.");
+    }
+
+    /// <summary>
+    ///     The homepage number is a published benchmark claim, so every surface that states it has to
+    ///     state the same one. Pinning a literal here only moves the staleness into the test, which is
+    ///     what happened when the suite was re-measured; comparing the surfaces catches a half-finished
+    ///     refresh instead.
+    /// </summary>
+    [TestMethod]
+    public void PublishedThroughputFigure_IsTheSameOnEverySurface()
+    {
+        var index = File.ReadAllText(Path.Combine(DocsRepository.Root, "website", "index.md"));
+        var readme = File.ReadAllText(Path.Combine(DocsRepository.Root, "README.md"));
+        var performance = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", "docs", "performance.md"));
+        var hero = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", ".vitepress", "theme", "components", "HomeHeroDemo.vue"));
+
+        static string Require(Match match, string surface) =>
+            match.Success
+                ? match.Groups[1].Value
+                : throw new AssertFailedException($"{surface} does not state the throughput figure.");
+
+        var figures = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["website/index.md"] = Require(MarkdownRpsFigureRegex().Match(index), "website/index.md"),
+            ["README.md"] = Require(MarkdownRpsFigureRegex().Match(readme), "README.md"),
+            ["website/docs/performance.md"] = Require(MarkdownRpsFigureRegex().Match(performance), "website/docs/performance.md"),
+            ["HomeHeroDemo.vue"] = Require(VueRpsFigureRegex().Match(hero), "HomeHeroDemo.vue"),
+        };
+
+        var distinct = figures.Values.Distinct(StringComparer.Ordinal).ToList();
+        Assert.AreEqual(
+            1,
+            distinct.Count,
+            "Published throughput figures disagree: "
+                + string.Join(", ", figures.Select(f => $"{f.Key}={f.Value}")));
     }
 
     [TestMethod]
@@ -254,6 +298,14 @@ public partial class DocsStructureTests
 
     [GeneratedRegex(@"href=""(/docs/[^""]+)"">Learn more")]
     private static partial Regex PillarLinkRegex();
+
+    /// <summary>Markdown form of the published point: <c>**38,559** requests per second</c>.</summary>
+    [GeneratedRegex(@"\*\*(\d{1,3}(?:,\d{3})+)\*\* requests per second")]
+    private static partial Regex MarkdownRpsFigureRegex();
+
+    /// <summary>Vue form of the published point: <c>&lt;strong&gt;38,559&lt;/strong&gt; requests/second</c>.</summary>
+    [GeneratedRegex(@"<strong>(\d{1,3}(?:,\d{3})+)</strong> requests/second")]
+    private static partial Regex VueRpsFigureRegex();
 
     [GeneratedRegex(@"YARP|nginx|HAProxy|Envoy|Traefik|Caddy|Squid|Fiddler|Charles|mitmproxy", RegexOptions.IgnoreCase)]
     private static partial Regex PeerProxyNameRegex();
