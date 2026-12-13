@@ -16,7 +16,7 @@ namespace Titanium.Tls;
 /// <summary>
 /// AES-GCM with a 96-bit nonce and a 128-bit tag, for a 16-byte key (AES-128, 10 rounds) or a 32-byte key (AES-256, 14 rounds). Written on the hardware
 /// instructions: AES-NI and PCLMULQDQ on x86, and the AES and PMULL instructions on Arm64. There is no call into a platform library, so a record pays no
-/// per-call entry cost. The counter mode runs eight blocks at a time, and the eight GHASH products share one reduction.
+/// per-call entry cost. On x86 the counter mode runs eight blocks at a time and the eight GHASH products share one reduction; on Arm64 it runs four.
 /// </summary>
 /// <remarks>
 /// Constant-time review. Every instruction that touches the key, the keystream, the hash key or the data is AESENC, AESENCLAST, AESKEYGENASSIST (x86),
@@ -78,6 +78,12 @@ internal sealed class ManagedAesGcm : IDisposable
     internal static bool IsSupported =>
         (X86Aes.IsSupported && X86Pclmulqdq.IsSupported && X86Sse2.IsSupported)
         || (ArmAes.IsSupported && ArmAdvSimd.IsSupported);
+
+    /// <summary>
+    /// True when this cipher runs the eight-block group rather than only the four-block one. The widening is measured on AES-NI, so it
+    /// is taken there; the Arm path keeps four blocks.
+    /// </summary>
+    private static bool EightBlockEligible => X86Aes.IsSupported;
 
     /// <summary>
     /// True when a new protector may use this class. The default is per platform: managed on Linux and on macOS, the platform <see cref="AesGcm"/> on
@@ -321,7 +327,7 @@ internal sealed class ManagedAesGcm : IDisposable
         ref readonly byte src = ref MemoryMarshal.GetReference(input);
         ref byte dst = ref MemoryMarshal.GetReference(output);
         uint counter = 2;
-        int at = BulkEight(encrypt, in src, ref dst, 0, length, iv, ref counter, ref y);
+        int at = EightBlockEligible ? BulkEight(encrypt, in src, ref dst, 0, length, iv, ref counter, ref y) : 0;
         at += Bulk(encrypt, in src, ref dst, at, length, iv, ref counter, ref y);
         while (length - at >= 16)
         {
@@ -392,7 +398,7 @@ internal sealed class ManagedAesGcm : IDisposable
         {
             ref readonly byte src = ref MemoryMarshal.GetReference(plaintext);
             ref byte dst = ref MemoryMarshal.GetReference(ciphertext);
-            at = BulkEight(encrypt: true, in src, ref dst, 0, aligned, iv, ref counter, ref y);
+            at = EightBlockEligible ? BulkEight(encrypt: true, in src, ref dst, 0, aligned, iv, ref counter, ref y) : 0;
             at += Bulk(encrypt: true, in src, ref dst, at, aligned, iv, ref counter, ref y);
             while (aligned - at >= 16)
             {
@@ -774,8 +780,10 @@ internal sealed class ManagedAesGcm : IDisposable
         d = ArmAes.Encrypt(s3, penultimate) ^ last;
     }
 
-    // Eight independent blocks through the rounds together. AESENC has a four-cycle latency and a half-cycle throughput, so four
-    // chains cannot fill the pipe; eight keep both AES units busy on every round, which is where the bulk of the AES time goes.
+    // Eight independent blocks through the rounds together. AESENC has a four-cycle latency and a half-cycle throughput, so four chains
+    // cannot fill the pipe and eight keep both AES units busy on every round. This is the x86 form only: the Arm path keeps
+    // EncryptBlocks at four blocks, because the eight-block gain has not been measured on Arm hardware and an unmeasured widening is
+    // extra code for an unproven win.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EncryptBlocks8(
         ref Vector128<byte> a,
@@ -796,65 +804,37 @@ internal sealed class ManagedAesGcm : IDisposable
         Vector128<byte> s5 = f;
         Vector128<byte> s6 = g;
         Vector128<byte> s7 = h;
-        if (X86Aes.IsSupported)
+        Vector128<byte> k = keys;
+        s0 ^= k;
+        s1 ^= k;
+        s2 ^= k;
+        s3 ^= k;
+        s4 ^= k;
+        s5 ^= k;
+        s6 ^= k;
+        s7 ^= k;
+        for (int i = 1; i < _rounds; i++)
         {
-            Vector128<byte> k = keys;
-            s0 ^= k;
-            s1 ^= k;
-            s2 ^= k;
-            s3 ^= k;
-            s4 ^= k;
-            s5 ^= k;
-            s6 ^= k;
-            s7 ^= k;
-            for (int i = 1; i < _rounds; i++)
-            {
-                k = Unsafe.Add(ref keys, i);
-                s0 = X86Aes.Encrypt(s0, k);
-                s1 = X86Aes.Encrypt(s1, k);
-                s2 = X86Aes.Encrypt(s2, k);
-                s3 = X86Aes.Encrypt(s3, k);
-                s4 = X86Aes.Encrypt(s4, k);
-                s5 = X86Aes.Encrypt(s5, k);
-                s6 = X86Aes.Encrypt(s6, k);
-                s7 = X86Aes.Encrypt(s7, k);
-            }
-
-            k = Unsafe.Add(ref keys, _rounds);
-            a = X86Aes.EncryptLast(s0, k);
-            b = X86Aes.EncryptLast(s1, k);
-            c = X86Aes.EncryptLast(s2, k);
-            d = X86Aes.EncryptLast(s3, k);
-            e = X86Aes.EncryptLast(s4, k);
-            f = X86Aes.EncryptLast(s5, k);
-            g = X86Aes.EncryptLast(s6, k);
-            h = X86Aes.EncryptLast(s7, k);
-            return;
+            k = Unsafe.Add(ref keys, i);
+            s0 = X86Aes.Encrypt(s0, k);
+            s1 = X86Aes.Encrypt(s1, k);
+            s2 = X86Aes.Encrypt(s2, k);
+            s3 = X86Aes.Encrypt(s3, k);
+            s4 = X86Aes.Encrypt(s4, k);
+            s5 = X86Aes.Encrypt(s5, k);
+            s6 = X86Aes.Encrypt(s6, k);
+            s7 = X86Aes.Encrypt(s7, k);
         }
 
-        for (int i = 0; i < _rounds - 1; i++)
-        {
-            Vector128<byte> k = Unsafe.Add(ref keys, i);
-            s0 = ArmAes.MixColumns(ArmAes.Encrypt(s0, k));
-            s1 = ArmAes.MixColumns(ArmAes.Encrypt(s1, k));
-            s2 = ArmAes.MixColumns(ArmAes.Encrypt(s2, k));
-            s3 = ArmAes.MixColumns(ArmAes.Encrypt(s3, k));
-            s4 = ArmAes.MixColumns(ArmAes.Encrypt(s4, k));
-            s5 = ArmAes.MixColumns(ArmAes.Encrypt(s5, k));
-            s6 = ArmAes.MixColumns(ArmAes.Encrypt(s6, k));
-            s7 = ArmAes.MixColumns(ArmAes.Encrypt(s7, k));
-        }
-
-        Vector128<byte> penultimate = Unsafe.Add(ref keys, _rounds - 1);
-        Vector128<byte> last = Unsafe.Add(ref keys, _rounds);
-        a = ArmAes.Encrypt(s0, penultimate) ^ last;
-        b = ArmAes.Encrypt(s1, penultimate) ^ last;
-        c = ArmAes.Encrypt(s2, penultimate) ^ last;
-        d = ArmAes.Encrypt(s3, penultimate) ^ last;
-        e = ArmAes.Encrypt(s4, penultimate) ^ last;
-        f = ArmAes.Encrypt(s5, penultimate) ^ last;
-        g = ArmAes.Encrypt(s6, penultimate) ^ last;
-        h = ArmAes.Encrypt(s7, penultimate) ^ last;
+        k = Unsafe.Add(ref keys, _rounds);
+        a = X86Aes.EncryptLast(s0, k);
+        b = X86Aes.EncryptLast(s1, k);
+        c = X86Aes.EncryptLast(s2, k);
+        d = X86Aes.EncryptLast(s3, k);
+        e = X86Aes.EncryptLast(s4, k);
+        f = X86Aes.EncryptLast(s5, k);
+        g = X86Aes.EncryptLast(s6, k);
+        h = X86Aes.EncryptLast(s7, k);
     }
 
     private void Expand(ReadOnlySpan<byte> key)
