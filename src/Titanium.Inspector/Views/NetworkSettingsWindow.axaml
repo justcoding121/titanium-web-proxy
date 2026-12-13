@@ -4,8 +4,8 @@
         x:Class="Titanium.Inspector.Views.NetworkSettingsWindow"
         AutomationProperties.AutomationId="NetworkSettingsWindow"
         Title="{loc:Loc window.network}"
-        Width="720"
-        MinWidth="640"
+        Width="760"
+        MinWidth="680"
         MinHeight="220"
         SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
@@ -49,10 +49,14 @@
           <Border Classes="settingsCard">
             <StackPanel Spacing="6">
               <TextBlock FontWeight="SemiBold" Text="{loc:Loc network.protocols}" />
-              <CheckBox x:Name="Http2Check" Content="{loc:Loc network.http2}"
-                        AutomationProperties.AutomationId="NetworkHttp2" />
-              <CheckBox x:Name="Http3Check" Content="{loc:Loc network.http3}"
-                        AutomationProperties.AutomationId="NetworkHttp3" />
+              <CheckBox x:Name="Http2Check" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        AutomationProperties.AutomationId="NetworkHttp2">
+                <TextBlock Text="{loc:Loc network.http2}" TextWrapping="Wrap" />
+              </CheckBox>
+              <CheckBox x:Name="Http3Check" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        AutomationProperties.AutomationId="NetworkHttp3">
+                <TextBlock Text="{loc:Loc network.http3}" TextWrapping="Wrap" />
+              </CheckBox>
               <TextBlock x:Name="Http3UnavailableText" Opacity="0.75" TextWrapping="Wrap"
                          Text="{loc:Loc network.http3Unavailable}"
                          AutomationProperties.AutomationId="NetworkHttp3Unavailable" />
@@ -62,8 +66,9 @@
             </StackPanel>
           </Border>
           <Expander Header="{loc:Loc network.advanced}" IsExpanded="False"
+                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                     AutomationProperties.AutomationId="NetworkAdvanced">
-            <StackPanel Spacing="8" Margin="0,8,0,0">
+            <StackPanel Spacing="8" Margin="0,8,0,0" HorizontalAlignment="Stretch">
               <TextBlock FontWeight="SemiBold" Text="{loc:Loc network.tls}" />
               <ComboBox x:Name="TlsCombo" HorizontalAlignment="Stretch" MinWidth="200"
                         AutomationProperties.AutomationId="NetworkTls">
@@ -74,18 +79,29 @@
               <TextBlock x:Name="TlsLegacyWarning" Opacity="0.75" TextWrapping="Wrap"
                          Text="{loc:Loc network.tlsLegacyWarning}"
                          AutomationProperties.AutomationId="NetworkTlsLegacyWarning" />
-              <CheckBox x:Name="ReuseCheck" Content="{loc:Loc network.reuse}"
-                        AutomationProperties.AutomationId="NetworkReuseConnections" />
+              <CheckBox x:Name="ReuseCheck" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        AutomationProperties.AutomationId="NetworkReuseConnections">
+                <TextBlock Text="{loc:Loc network.reuse}" TextWrapping="Wrap" />
+              </CheckBox>
               <TextBlock FontWeight="SemiBold" Text="{loc:Loc network.tlsStack}" />
-              <RadioButton x:Name="ManagedStackRadio" GroupName="TlsStack" Content="{loc:Loc network.stackManaged}"
-                           AutomationProperties.AutomationId="NetworkStackManaged" />
-              <RadioButton x:Name="PlatformStackRadio" GroupName="TlsStack" Content="{loc:Loc network.stackPlatform}"
-                           AutomationProperties.AutomationId="NetworkStackPlatform" />
+              <RadioButton x:Name="ManagedStackRadio" GroupName="TlsStack"
+                           HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                           AutomationProperties.AutomationId="NetworkStackManaged">
+                <TextBlock Text="{loc:Loc network.stackManaged}" TextWrapping="Wrap" />
+              </RadioButton>
+              <RadioButton x:Name="PlatformStackRadio" GroupName="TlsStack"
+                           HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                           AutomationProperties.AutomationId="NetworkStackPlatform">
+                <TextBlock Text="{loc:Loc network.stackPlatform}" TextWrapping="Wrap" />
+              </RadioButton>
               <TextBlock x:Name="StackForcedText" Opacity="0.75" TextWrapping="Wrap"
                          AutomationProperties.AutomationId="NetworkStackForced" />
-              <CheckBox x:Name="ExplicitHttp3Check" Content="{loc:Loc network.explicitHttp3}"
-                        AutomationProperties.AutomationId="NetworkExplicitHttp3" />
+              <CheckBox x:Name="ExplicitHttp3Check" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        AutomationProperties.AutomationId="NetworkExplicitHttp3">
+                <TextBlock Text="{loc:Loc network.explicitHttp3}" TextWrapping="Wrap" />
+              </CheckBox>
               <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.explicitHttp3Help}" />
+              <TextBlock Opacity="0.75" TextWrapping="Wrap" Text="{loc:Loc network.appliesNextStart}" />
             </StackPanel>
           </Expander>
         </StackPanel>
