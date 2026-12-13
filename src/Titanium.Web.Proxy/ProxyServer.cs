@@ -345,6 +345,141 @@ public partial class ProxyServer : IDisposable
     public Func<SessionEventArgs, Task<WinAuthCredentials?>>? WinAuthCredentialsProvider { get; set; }
 
     /// <summary>
+    ///     When <see langword="true" /> (the default), an origin NTLM/Negotiate re-authentication over TLS is
+    ///     bound to the origin's TLS endpoint with an RFC 5929 channel binding
+    ///     (<c>tls-server-end-point</c>), which is what extended protection (EPA / CBT) requires.
+    ///     <para>
+    ///         Capturing the binding happens on the origin handshake in
+    ///         <c>TcpConnectionFactory</c> and costs a platform handle per HTTPS origin connection, so an
+    ///         operator who knows no origin enforces extended protection can turn it off. Leave it on
+    ///         otherwise: an origin that enforces extended protection rejects any token without it.
+    ///     </para>
+    /// </summary>
+    public bool EnableWinAuthChannelBinding { get; set; } = true;
+
+    /// <summary>
+    ///     Hosts that are known to require connection-bound authentication (NTLM/Negotiate/Kerberos), or
+    ///     that reject client tokens which cannot be delegated. For these hosts the proxy offers only
+    ///     <c>http/1.1</c> in ALPN, so a connection-bound handshake never has to fail on an HTTP/2 stream
+    ///     and then be retried. Matching is case-insensitive on the request host, and a leading
+    ///     <c>*.</c> matches any subdomain (<c>*.corp.example</c>).
+    ///     <para>Empty by default.</para>
+    /// </summary>
+    public IReadOnlyCollection<string> WinAuthHosts
+    {
+        get => winAuthHosts.Hosts;
+        set => winAuthHosts.Hosts = value ?? Array.Empty<string>();
+    }
+
+    /// <summary>Per-server host allow-list for connection-bound authentication.</summary>
+    private readonly Network.WinAuth.WinAuthHostMatcher winAuthHosts = new();
+
+    /// <summary>
+    ///     True when <paramref name="host" /> is configured in <see cref="WinAuthHosts" />, so the origin TLS
+    ///     handshake for it must offer only <c>http/1.1</c>.
+    /// </summary>
+    internal bool IsWinAuthHost(string? host) => winAuthHosts.IsMatch(host);
+
+    /// <summary>
+    ///     When <see langword="true" /> (the default), an HTTP/2 stream whose origin answers a
+    ///     connection-bound <c>401</c>/<c>407</c> challenge (<c>NTLM</c>/<c>Negotiate</c>) is reset with
+    ///     <c>RST_STREAM(HTTP_1_1_REQUIRED)</c>, which tells the client to retry over HTTP/1.1. HTTP/2 has
+    ///     no way to carry such a handshake, so without the reset the stream would simply fail.
+    /// </summary>
+    public bool DowngradeHttp2OnConnectionBoundAuth { get; set; } = true;
+
+    /// <summary>
+    ///     Which Active Directory delegation the origin hop uses when the client authenticated at the proxy.
+    ///     Defaults to <see cref="KerberosDelegationMode.None" /> (origin calls use the proxy's own
+    ///     identity), which is the historical behavior.
+    /// </summary>
+    public KerberosDelegationMode KerberosDelegationMode { get; set; } = KerberosDelegationMode.None;
+
+    /// <summary>
+    ///     Provider that produces the origin token under the client's identity for
+    ///     <see cref="KerberosDelegationMode" />. When <see langword="null" /> and a delegation mode other
+    ///     than <see cref="KerberosDelegationMode.None" /> is selected, the built-in
+    ///     <see cref="WindowsKerberosDelegationProvider" /> is used on Windows; on other hosts delegation is
+    ///     reported unavailable so a custom provider can be plugged in instead.
+    /// </summary>
+    public IUpstreamImpersonationProvider? UpstreamImpersonationProvider { get; set; }
+
+    /// <summary>
+    ///     Resolves the client user principal name used for
+    ///     <see cref="KerberosDelegationMode.ProtocolTransition" /> when the session itself carries no usable
+    ///     name (mTLS certificate SAN, Basic user, or identity name). Return <see langword="null" /> when no
+    ///     UPN can be determined, which makes the proxy report
+    ///     <see cref="AuthDiagnosticKind.DelegationDenied" /> instead of attempting the handshake.
+    /// </summary>
+    public Func<SessionEventArgsBase, string?>? ClientUpnResolverFunc { get; set; }
+
+    /// <summary>
+    ///     Raised when an authentication condition needs operator attention and cannot be resolved by
+    ///     retrying: an origin rejected a pass-through token that carried the wrong channel binding, the
+    ///     directory refused to delegate the client identity, delegation is unavailable on this host, or an
+    ///     HTTP/2 stream had to be downgraded because a connection-bound challenge arrived on it.
+    ///     <para>Handlers must not block.</para>
+    /// </summary>
+    public event EventHandler<AuthDiagnosticEventArgs>? AuthDiagnostic;
+
+    /// <summary>
+    ///     Raises <see cref="AuthDiagnostic" />, swallowing (and reporting) a throwing subscriber so a
+    ///     diagnostic never fails the session it describes.
+    /// </summary>
+    internal void RaiseAuthDiagnostic(AuthDiagnosticEventArgs args)
+    {
+        var handler = AuthDiagnostic;
+        if (handler == null) return;
+
+        try
+        {
+            handler.Invoke(this, args);
+        }
+        catch (Exception ex)
+        {
+            ProxyDiagnostics.ReportCaught(logger,
+                "A ProxyServer.AuthDiagnostic subscriber threw", ex);
+        }
+    }
+
+    /// <summary>
+    ///     Resolves the delegation provider for this server: the configured one, or the built-in Windows
+    ///     provider when a delegation mode is selected.
+    /// </summary>
+    internal IUpstreamImpersonationProvider? ResolveUpstreamImpersonationProvider()
+    {
+        if (KerberosDelegationMode == KerberosDelegationMode.None) return null;
+
+        return UpstreamImpersonationProvider ?? BuiltInImpersonationProvider.Value;
+    }
+
+    /// <summary>
+    ///     Created lazily so a server that never delegates never constructs the platform provider.
+    /// </summary>
+    private Lazy<IUpstreamImpersonationProvider> BuiltInImpersonationProvider =>
+        builtInImpersonationProvider ??= new Lazy<IUpstreamImpersonationProvider>(
+            () => CreateBuiltInImpersonationProvider());
+
+    /// <summary>
+    ///     Builds the built-in provider with a resolver that reads the server's current
+    ///     <see cref="ClientUpnResolverFunc" />, so assigning the callback after the provider was created
+    ///     still takes effect. Separated out so the public surface can be exercised without a live directory.
+    /// </summary>
+    internal IUpstreamImpersonationProvider CreateBuiltInImpersonationProvider() =>
+        new Network.WinAuth.WindowsKerberosDelegationProvider(
+            session => ClientUpnResolverFunc?.Invoke(session), logger);
+
+    private Lazy<IUpstreamImpersonationProvider>? builtInImpersonationProvider;
+
+    /// <summary>
+    ///     Overrides origin 401 Windows-authentication token generation (the process-identity path).
+    ///     Intended for internal testing; production uses the process identity through the platform provider.
+    /// </summary>
+    internal Func<SessionEventArgs, string, string?, InternalDataStore,
+        System.Security.Authentication.ExtendedProtection.ChannelBinding?, string?>?
+        OriginWinAuthTokenGenerator { get; set; }
+
+    /// <summary>
     ///     Overrides upstream proxy Windows authentication token generation.
     ///     Intended for internal testing; production uses the current process identity through SSPI.
     /// </summary>

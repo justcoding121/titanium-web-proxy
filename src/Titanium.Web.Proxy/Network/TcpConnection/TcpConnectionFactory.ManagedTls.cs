@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Net.Security;
 using System.Security.Authentication;
+using System.Security.Authentication.ExtendedProtection;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -275,4 +276,59 @@ internal partial class TcpConnectionFactory
 
         internal long AddedAt { get; }
     }
+
+    /// <summary>
+    ///     Captures the origin TLS endpoint channel binding (<c>tls-server-end-point</c>, RFC 5929) from a
+    ///     completed client handshake, so a later NTLM/Negotiate re-authentication on this hop can bind
+    ///     its token to the exact origin endpoint (extended protection).
+    ///     <para>
+    ///         Returns <see langword="null" /> when capture is disabled, when the platform exposes no
+    ///         transport context, or when the provider reports an unusable binding. A failure here is
+    ///         never fatal: without a binding the handshake still works against an origin that does not
+    ///         require extended protection, and the origin itself rejects the token when it does.
+    ///     </para>
+    /// </summary>
+    internal static ChannelBinding? TryCaptureOriginChannelBinding(SslStream sslStream, ProxyServer proxyServer)
+    {
+        if (!proxyServer.EnableWinAuthChannelBinding) return null;
+        if (!sslStream.IsAuthenticated) return null;
+
+        ChannelBinding? binding = null;
+        try
+        {
+            binding = sslStream.TransportContext?.GetChannelBinding(ChannelBindingKind.Endpoint);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or PlatformNotSupportedException
+                                       or ObjectDisposedException or InvalidOperationException)
+        {
+            // The provider exposes no channel binding for this handshake; nothing to bind to.
+            return null;
+        }
+
+        return AcceptCapturedBinding(binding);
+    }
+
+    /// <summary>
+    ///     Decides whether a binding the provider handed back may be attached to the connection: a
+    ///     <see langword="null" /> or invalid handle is released (when owned) and reported as "no binding",
+    ///     so every caller sees one consistent rule instead of each re-checking validity.
+    /// </summary>
+    internal static ChannelBinding? AcceptCapturedBinding(ChannelBinding? binding)
+    {
+        if (binding == null) return null;
+
+        if (!binding.IsInvalid) return binding;
+
+        binding.Dispose();
+        return null;
+    }
+
+    /// <summary>
+    ///     True when the origin hop for <paramref name="remoteHostName" /> must offer only <c>http/1.1</c>,
+    ///     because the operator listed the host in <see cref="ProxyServer.WinAuthHosts" />. Such a host
+    ///     authenticates with NTLM/Negotiate, which cannot run on an HTTP/2 stream (RFC 7540 §9.1.2), so
+    ///     offering <c>h2</c> there would guarantee a reset per request instead of a working handshake.
+    /// </summary>
+    internal static bool TryForceHttp11ForWinAuthHost(ProxyServer proxyServer, string? remoteHostName,
+        bool isHttps) => isHttps && proxyServer.IsWinAuthHost(remoteHostName);
 }

@@ -253,7 +253,17 @@ public partial class ProxyServer
                     var clientOffersHttp2 = clientHelloInfo.GetAlpn()?.Contains(SslApplicationProtocol.Http2)
                                              == true;
 
-                    if (h3RouteAtConnect.UseH3)
+                    // A host that authenticates with NTLM/Negotiate cannot carry that handshake on an h2
+                    // stream, so it is never offered to the client in the first place and the client keeps
+                    // using HTTP/1.1 (no per-stream HTTP_1_1_REQUIRED downgrade needed).
+                    if (IsWinAuthHost(connectHostname))
+                    {
+                        clientOffersHttp2 = false;
+                        http2Supported = false;
+                        AbandonDeferredHttp2Negotiation(deferredHttp2Negotiation);
+                        deferredHttp2Negotiation = null;
+                    }
+                    else if (h3RouteAtConnect.UseH3)
                     {
                         // Offer h2 to the client (the bridge translates h2 streams onto QUIC).
                         http2Supported = clientOffersHttp2;

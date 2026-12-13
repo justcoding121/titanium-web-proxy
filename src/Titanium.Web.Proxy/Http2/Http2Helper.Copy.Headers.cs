@@ -1061,6 +1061,21 @@ namespace Titanium.Web.Proxy.Http2
                     response.StatusDescription = string.Empty;
                     response.Headers.TakeContentsFrom(collected);
 
+                    // A connection-bound NTLM/Negotiate challenge cannot be answered on an HTTP/2 stream
+                    // (RFC 7540 §9.1.2): the handshake binds every leg to one TCP connection, and nothing
+                    // on this stream can carry it. Tell the client to retry over HTTP/1.1 instead of
+                    // relaying a challenge that is guaranteed to fail here.
+                    if (sessionArgs.Server.ShouldDowngradeHttp2ForConnectionBoundAuth(response))
+                    {
+                        sessionArgs.HttpClient.Response = response;
+                        sessionArgs.Server.RaiseHttp11RequiredForConnectionBoundAuth(sessionArgs, response);
+                        sessionArgs.Timing?.MarkComplete();
+                        await LockedWriteAsync(ownLegWriteLock, cancellationToken, () => SendRstStreamAsync(
+                            new Http2FrameHeader(), new byte[9], hbStreamId, Http2ErrorCode.Http11Required, output));
+                        removeAndFinalizeStream(hbStreamId);
+                        return false;
+                    }
+
                     if (httpInterceptionEnabled && forceStaticHpackTable
                         && connectionState.Streams.TryGetValue(hbStreamId, out var respCapture))
                     {

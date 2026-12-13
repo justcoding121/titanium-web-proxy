@@ -139,6 +139,19 @@ internal static class WinAuthEndPoint
         NetworkCredential? credential, ChannelBinding? channelBinding,
         TokenImpersonationLevel allowedImpersonationLevel)
     {
+        return new NegotiateAuthentication(CreateClientOptions(targetName, authScheme, credential, channelBinding,
+            allowedImpersonationLevel));
+    }
+
+    /// <summary>
+    ///     Builds the client options for one negotiation leg. Separated from
+    ///     <see cref="CreateClient" /> so the extended-protection binding (and every other option) can be
+    ///     asserted directly, which <see cref="NegotiateAuthentication" /> itself does not expose.
+    /// </summary>
+    internal static NegotiateAuthenticationClientOptions CreateClientOptions(string targetName, string authScheme,
+        NetworkCredential? credential, ChannelBinding? channelBinding,
+        TokenImpersonationLevel allowedImpersonationLevel)
+    {
         var options = new NegotiateAuthenticationClientOptions
         {
             Package = NormalizePackage(authScheme),
@@ -152,7 +165,7 @@ internal static class WinAuthEndPoint
 
         if (channelBinding != null) options.Binding = channelBinding;
 
-        return new NegotiateAuthentication(options);
+        return options;
     }
 
     /// <summary>

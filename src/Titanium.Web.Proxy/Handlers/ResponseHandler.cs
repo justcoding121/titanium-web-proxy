@@ -147,6 +147,11 @@ public partial class ProxyServer
         // handshake. Pin it to the session before anything can return it to the shared pool.
         PinOriginConnectionForPassThroughAuth(args, response);
 
+        // A relayed token that the origin answered with another challenge is the extended-protection
+        // (channel binding) failure signature: the token was minted against a different TLS endpoint, so
+        // report it and flag the session instead of letting it look like a credential problem.
+        DetectMitmChannelBindingMismatch(args);
+
         // Validate wire framing (Content-Length/Transfer-Encoding ambiguity) before anything -
         // SetOriginalHeaders, BeforeResponse, body reads, forwarding, pooling - can observe
         // pre-normalization values. The proxy is the recipient of this origin response, so a

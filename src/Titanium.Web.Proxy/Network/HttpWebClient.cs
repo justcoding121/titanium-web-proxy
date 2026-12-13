@@ -109,6 +109,15 @@ public class HttpWebClient
     internal bool OriginSocketUnusableAfterAuthChallenge { get; set; }
 
     /// <summary>
+    ///     Set when a client-supplied NTLM/Negotiate token was rejected by an HTTPS origin with a fresh
+    ///     challenge while the proxy was relaying the handshake rather than terminating it. The usual cause
+    ///     is extended protection (EPA/CBT): the origin bound its challenge to its own TLS endpoint and the
+    ///     client's token carried a different binding, so no retry of the same token can succeed.
+    ///     <para>Exposed as <see cref="EventArguments.SessionEventArgsBase.SuspectedChannelBindingMismatch" />.</para>
+    /// </summary>
+    internal bool SuspectedChannelBindingMismatch { get; set; }
+
+    /// <summary>
     ///     Stores internal data for the session (lazy — most H2/H3 Lite streams never touch it).
     /// </summary>
     internal InternalDataStore Data => data ??= new();
@@ -614,6 +623,7 @@ public class HttpWebClient
         upstreamRemoteEndPoint = null;
         upstreamConnectionTiming = null;
         OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
 
         ConnectRequest?.FinishSession();
         Request?.FinishSession();
@@ -636,6 +646,7 @@ public class HttpWebClient
         originLegHttpVersion = 0;
         CloseServerConnection = false;
         OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request.ResetForKeepAlive();
         response?.ResetForKeepAlive();
         data?.Clear();
@@ -656,6 +667,7 @@ public class HttpWebClient
         originLegHttpVersion = 0;
         CloseServerConnection = false;
         OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request = request;
         if (response is not null)
             response.ResetForKeepAlive();

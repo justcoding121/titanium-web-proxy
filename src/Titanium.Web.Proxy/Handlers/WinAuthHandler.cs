@@ -136,6 +136,95 @@ public partial class ProxyServer
     }
 
     /// <summary>
+    ///     Detects the signature of an extended-protection (EPA/CBT) failure on a pass-through MITM
+    ///     exchange: with <see cref="ProxyServer.EnableWinAuth" /> off the proxy relays the client's
+    ///     NTLM/Negotiate token untouched, so an HTTPS origin that bound its challenge to its own TLS
+    ///     endpoint rejects a token carrying a different (or no) channel binding and simply challenges again.
+    ///     <para>
+    ///         Nothing here can fix the token — it was minted by the client against a different endpoint — so
+    ///         the exchange is flagged on <see cref="HttpWebClient.SuspectedChannelBindingMismatch" /> and
+    ///         reported through <see cref="ProxyServer.AuthDiagnostic" /> instead of being retried.
+    ///     </para>
+    ///     Only a token-bearing client Authorization header counts: a bare scheme name is the client's
+    ///     first probe, and a 401 for that is a normal start of a handshake rather than a rejection.
+    /// </summary>
+    /// <returns>True when the exchange matches the mismatch signature.</returns>
+    internal bool DetectMitmChannelBindingMismatch(SessionEventArgs args)
+    {
+        var httpClient = args.HttpClient;
+        if (httpClient.SuspectedChannelBindingMismatch) return true;
+
+        // Terminating the handshake ourselves means the token was minted with our own binding, so a
+        // rejection is a credential problem rather than a binding mismatch.
+        if (args.EnableWinAuth) return false;
+
+        // Only a TLS origin has an endpoint to bind to, and only a tunnel that we decrypted exposes both
+        // directions of the handshake to us.
+        if (!httpClient.Request.IsHttps) return false;
+
+        var response = httpClient.HasResponse ? httpClient.Response : null;
+        if (response is not { StatusCode: 401 }) return false;
+
+        if (!TryParseAuthChallenge(
+                httpClient.Request.Headers.GetHeaderValueOrNull(KnownHeaders.Authorization) ?? string.Empty,
+                out var requestScheme, out var clientToken))
+            return false;
+
+        // A token-less Authorization value is the initial probe, not a rejected token.
+        if (string.IsNullOrEmpty(clientToken)) return false;
+
+        var originScheme = FindConnectionBoundChallengeScheme(response);
+        if (originScheme == null) return false;
+
+        httpClient.SuspectedChannelBindingMismatch = true;
+
+        var host = httpClient.Request.Host ?? httpClient.Request.Authority.GetString();
+        RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.ChannelBindingMismatch, host,
+            $"The {requestScheme} token relayed to this HTTPS origin was rejected with a fresh " +
+            $"{originScheme} challenge. The origin most likely enforces extended protection: its challenge is " +
+            "bound to its own TLS endpoint, and a pass-through token cannot carry that binding. Terminate " +
+            "the handshake at the proxy (EnableWinAuth) with channel binding enabled, or exclude the host " +
+            "from decryption.")
+        {
+            Scheme = originScheme,
+            StatusCode = 401,
+            Session = args
+        });
+
+        return true;
+    }
+
+    /// <summary>
+    ///     Returns the first <c>NTLM</c>/<c>Negotiate</c>/<c>Kerberos</c> challenge scheme announced in the
+    ///     response, checking <c>WWW-Authenticate</c> and — for an upstream-proxy <c>407</c> —
+    ///     <c>Proxy-Authenticate</c>, or <see langword="null" /> when neither carries one.
+    /// </summary>
+    internal static string? FindConnectionBoundChallengeScheme(Response response)
+    {
+        var scheme = FindConnectionBoundChallengeScheme(response, authHeaderNames);
+        return scheme ?? FindConnectionBoundChallengeScheme(response, proxyAuthHeaderNames);
+    }
+
+    private static string? FindConnectionBoundChallengeScheme(Response response, HashSet<string> headerNames)
+    {
+        foreach (var headerName in headerNames)
+        {
+            foreach (var header in response.Headers.GetHeaders(headerName) ?? [])
+            {
+                foreach (var candidate in authSchemes)
+                {
+                    var value = header.Value.AsSpan().TrimStart();
+                    if (!value.StartsWith(candidate, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (value.Length > candidate.Length && value[candidate.Length] is not (' ' or '\t')) continue;
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     ///     Resolves the Kerberos/Negotiate target SPN for an origin (401) handshake: an explicit
     ///     <see cref="WinAuthCredentials.TargetSpn" /> wins, otherwise the service-class form
     ///     <c>HTTP/{host}</c> is used. The Host header carries the port for non-default ports, and a
@@ -237,13 +326,6 @@ public partial class ProxyServer
                 ? State.WinAuthState.Unauthorized
                 : State.WinAuthState.InitialToken;
 
-            if (!WinAuthEndPoint.ValidateContinuationState(args.HttpClient.Data, expectedAuthState))
-            {
-                // Invalid state, create proper error message to client
-                await RewriteUnauthorizedResponse(args);
-                return;
-            }
-
             ProxyMetrics.AuthRoundCompleted(scheme);
 
             var request = args.HttpClient.Request;
@@ -251,13 +333,39 @@ public partial class ProxyServer
             // clear any existing headers to avoid confusing bad servers
             request.Headers.RemoveHeader(KnownHeaders.Authorization);
 
-            WinAuthCredentials? credentials = null;
-            if (WinAuthCredentialsProvider != null)
-                credentials = await WinAuthCredentialsProvider(args);
+            // Active Directory delegation (S4U2Proxy / RBCD, or S4U2Self protocol transition) replaces the
+            // proxy's own identity with the client's on the origin hop, and keeps its own per-session
+            // negotiation context — so it neither needs nor may be gated by the process-identity state
+            // machine below. A delegation denial is terminal, so it is reported and the handshake is
+            // stopped instead of being retried.
+            if (KerberosDelegationMode != KerberosDelegationMode.None)
+            {
+                // Drop any process-identity context left on this session; the delegated provider owns the
+                // negotiation for this hop from here on.
+                WinAuthEndPoint.ResetAuthState(args.HttpClient.Data);
+
+                var delegatedTarget = ResolveOriginTargetSpn(request, await ResolveWinAuthCredentialsAsync(args));
+                await TryHandleDelegatedOriginAuthAsync(args, request, delegatedTarget, scheme, challengeToken,
+                    maxTokenBytes).ConfigureAwait(false);
+                return;
+            }
+
+            if (!WinAuthEndPoint.ValidateContinuationState(args.HttpClient.Data, expectedAuthState))
+            {
+                // Invalid state, create proper error message to client
+                await RewriteUnauthorizedResponse(args);
+                return;
+            }
+
+            WinAuthCredentials? credentials = await ResolveWinAuthCredentialsAsync(args);
 
             // Kerberos/Negotiate need the service-class SPN (HTTP/host), never the bare
             // "host:port" Host header value; an explicit TargetSpn overrides both.
             var targetName = ResolveOriginTargetSpn(request, credentials);
+
+            // Extended protection: when this hop is TLS, bind the token we mint to the origin's own
+            // endpoint. Without it an origin that enforces EPA/CBT rejects every token we produce.
+            var channelBinding = EnableWinAuthChannelBinding ? ResolveOriginChannelBinding(args) : null;
 
             // initial value will match exactly any of the schemes (no token): start the context.
             if (challengeToken == null)
@@ -268,8 +376,8 @@ public partial class ProxyServer
                 // instead of failing the session with an argument exception.
                 WinAuthEndPoint.ResetAuthState(args.HttpClient.Data);
 
-                var clientToken = WinAuthHandler.GetInitialAuthToken(targetName, scheme, args.HttpClient.Data,
-                    credentials, channelBinding: null);
+                var clientToken = GenerateOriginWinAuthToken(args, targetName, scheme, null, credentials,
+                    channelBinding);
 
                 EnforceTokenSize(clientToken, maxTokenBytes, args.HttpClient.Data);
 
@@ -283,8 +391,8 @@ public partial class ProxyServer
             }
             else
             {
-                var clientToken = WinAuthHandler.GetFinalAuthToken(targetName, challengeToken,
-                    args.HttpClient.Data);
+                var clientToken = GenerateOriginWinAuthToken(args, targetName, scheme, challengeToken,
+                    credentials, channelBinding);
 
                 EnforceTokenSize(clientToken, maxTokenBytes, args.HttpClient.Data);
 
@@ -313,6 +421,231 @@ public partial class ProxyServer
             // Let ResponseHandler send the updated request
             args.ReRequest = true;
         }
+    }
+
+    /// <summary>
+    ///     Produces the origin token for one process-identity negotiation leg, honoring the internal test
+    ///     override so the surrounding state machine (round cap, pinning, binding resolution) can be
+    ///     exercised without a live directory. The returned value carries its leading space, ready to be
+    ///     concatenated after the scheme name.
+    /// </summary>
+    private string GenerateOriginWinAuthToken(SessionEventArgs args, string targetName, string scheme,
+        string? challengeToken, WinAuthCredentials? credentials,
+        System.Security.Authentication.ExtendedProtection.ChannelBinding? channelBinding)
+    {
+        if (OriginWinAuthTokenGenerator != null)
+            return OriginWinAuthTokenGenerator(args, scheme, challengeToken, args.HttpClient.Data, channelBinding)!;
+
+        return challengeToken == null
+            ? WinAuthHandler.GetInitialAuthToken(targetName, scheme, args.HttpClient.Data, credentials, channelBinding)
+            : WinAuthHandler.GetFinalAuthToken(targetName, challengeToken, args.HttpClient.Data);
+    }
+
+    /// <summary>
+    ///     Returns the origin TLS endpoint channel binding for this session's hop, when the connection is
+    ///     TLS and the binding was captured at handshake time. A cleartext hop has nothing to bind to.
+    ///     <para>
+    ///         When the hop is TLS but no binding was captured, extended protection cannot work on it. That
+    ///         is reported once per connection through <see cref="AuthDiagnostic" /> — every further
+    ///         re-authentication on the same socket would raise the identical condition.
+    ///     </para>
+    /// </summary>
+    internal System.Security.Authentication.ExtendedProtection.ChannelBinding? ResolveOriginChannelBinding(
+        SessionEventArgs args)
+    {
+        if (!args.HttpClient.HasConnection) return null;
+
+        var connection = args.HttpClient.Connection;
+        if (!connection.IsHttps) return null;
+
+        if (connection.OriginChannelBinding is { } binding) return binding;
+
+        if (!connection.ChannelBindingUnavailableReported)
+        {
+            connection.ChannelBindingUnavailableReported = true;
+
+            var host = args.HttpClient.Request.Host ?? args.HttpClient.Request.Authority.GetString();
+            RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.ChannelBindingUnavailable, host,
+                "The origin TLS handshake exposed no endpoint channel binding, so this re-authentication " +
+                "cannot carry extended protection and an origin that enforces it will reject the token. " +
+                "This is expected for the managed TLS stack; disable EnableWinAuthChannelBinding to silence " +
+                "the diagnostic where nothing enforces EPA/CBT.")
+            {
+                StatusCode = 401,
+                Session = args
+            });
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Acquires the origin token under the client's identity when a Kerberos delegation mode is
+    ///     configured, writing the <c>Authorization</c> header and staging the re-request on success.
+    ///     <para>
+    ///         This owns the whole leg: on every path it either stages a re-request or answers with the
+    ///         authentication-failure page, because a delegated handshake has its own per-session context and
+    ///         must not fall through to the process-identity state machine.
+    ///     </para>
+    /// </summary>
+    private async Task TryHandleDelegatedOriginAuthAsync(SessionEventArgs args, Request request,
+        string targetName, string scheme, string? challengeToken, int maxTokenBytes)
+    {
+        // The caller only reaches here when KerberosDelegationMode is not None, and
+        // ResolveUpstreamImpersonationProvider always yields a provider in that case.
+        var provider = ResolveUpstreamImpersonationProvider()
+                       ?? throw new InvalidOperationException(
+                           "A Kerberos delegation mode is configured but no provider could be resolved.");
+
+        var originHost = request.Host ?? request.Authority.GetString();
+        var (_, originPort) = request.GetOriginHostPort(request.IsHttps ? 443 : 80);
+
+        if (!provider.IsAvailable)
+        {
+            // Nothing to retry: the host cannot perform the configured delegation. Reporting it and
+            // stopping is far clearer than emitting 401s that no client action can resolve.
+            RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.DelegationUnavailable, originHost,
+                $"Kerberos delegation mode '{KerberosDelegationMode}' is configured but the provider " +
+                $"'{provider.GetType().Name}' reports it is unavailable on this host. Configure a custom " +
+                "IUpstreamImpersonationProvider for this platform, or set KerberosDelegationMode to None.")
+            {
+                Scheme = scheme,
+                StatusCode = 401,
+                Session = args
+            });
+
+            await RewriteUnauthorizedResponse(args);
+            return;
+        }
+
+        var context = new UpstreamImpersonationContext
+        {
+            TargetSpn = targetName,
+            OriginHost = originHost,
+            OriginPort = originPort,
+            Scheme = scheme,
+            ChannelBinding = EnableWinAuthChannelBinding ? ResolveOriginChannelBinding(args) : null,
+            ClientIdentity = args.RemoteIdentity,
+            ClientUpn = ClientUpnResolverFunc?.Invoke(args),
+            Mode = KerberosDelegationMode,
+            Session = args
+        };
+
+        byte[]? serverChallenge = null;
+        if (challengeToken != null)
+        {
+            try
+            {
+                serverChallenge = Convert.FromBase64String(challengeToken);
+            }
+            catch (FormatException)
+            {
+                // A malformed challenge cannot be answered under any identity.
+                await RewriteUnauthorizedResponse(args);
+                return;
+            }
+        }
+
+        string? token;
+        try
+        {
+            token = await provider.AcquireAuthorizationTokenAsync(context, serverChallenge, args.CancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // A directory denial is terminal — no further leg, credential change, or retry can succeed — so
+            // the handshake stops here instead of looping on 401. Any other provider failure (unavailable
+            // platform, missing S4U2Self logon, no usable identity) is reported as unavailable for the same
+            // reason: retrying the same call cannot produce a token.
+            if (Network.WinAuth.KerberosDelegationFailure.IsDelegationDenial(ex)
+                || Network.WinAuth.KerberosDelegationFailure.LooksLikeDelegationDenialText(ex.Message))
+            {
+                ReportDelegationDenied(args, scheme, originHost, ex);
+            }
+            else
+            {
+                RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.DelegationUnavailable, originHost,
+                    $"The delegation provider '{provider.GetType().Name}' could not produce an origin token " +
+                    $"({ex.GetType().Name}: {ex.Message}). Kerberos delegation needs an authenticated " +
+                    "downstream identity (constrained delegation) or a resolvable client UPN (protocol " +
+                    "transition), plus a service account trusted for the origin SPN.")
+                {
+                    Scheme = scheme,
+                    StatusCode = 401,
+                    NativeStatus = Network.WinAuth.KerberosDelegationFailure.TryGetNativeStatus(ex),
+                    Session = args
+                });
+            }
+
+            await RewriteUnauthorizedResponse(args);
+            return;
+        }
+
+        if (string.IsNullOrEmpty(token))
+        {
+            // A provider that produces nothing has nothing to retry with; the standard failure page is
+            // what the client needs to see.
+            await RewriteUnauthorizedResponse(args);
+            return;
+        }
+
+        EnforceTokenSize(token!, maxTokenBytes, args.HttpClient.Data);
+
+        // The provider returns the bare token; the header carries the scheme followed by one space.
+        request.Headers.SetOrAddHeaderValue(KnownHeaders.Authorization, string.Concat(scheme, " ", token));
+
+        // Only the initial leg omits the body; a continuation replays it, exactly like the
+        // process-identity path above.
+        if (challengeToken == null)
+        {
+            if (request.HasBody) request.ContentLength = 0;
+        }
+        else if (request.OriginalHasBody)
+        {
+            request.ContentLength = request.Body.Length;
+        }
+
+        args.SetRemoteIdentity(WinAuthHandler.GetRemoteIdentity(args.HttpClient.Data) ?? args.RemoteIdentity);
+
+        // A delegated socket carries a per-client Kerberos context on the origin hop, so it must never be
+        // handed to another client: pin it and mark it authenticated, which is what keeps
+        // TcpConnectionFactory.Release from pooling it.
+        args.HttpClient.Connection.PinToClientConnection(args.ClientStream.Connection);
+
+        args.ReRequest = true;
+    }
+
+    /// <summary>
+    ///     Resolves the optional <see cref="WinAuthCredentialsProvider" /> result for this leg.
+    /// </summary>
+    private async Task<WinAuthCredentials?> ResolveWinAuthCredentialsAsync(SessionEventArgs args)
+    {
+        if (WinAuthCredentialsProvider == null) return null;
+        return await WinAuthCredentialsProvider(args).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Reports a refused delegation with the native status behind it, so an operator can map it onto the
+    ///     exact directory policy (missing <c>AllowedToDelegateTo</c>/RBCD, protocol-transition right,
+    ///     Protected Users, and so on).
+    /// </summary>
+    private void ReportDelegationDenied(SessionEventArgs args, string scheme, string? originHost, Exception ex)
+    {
+        var nativeStatus = Network.WinAuth.KerberosDelegationFailure.TryGetNativeStatus(ex);
+
+        RaiseAuthDiagnostic(new AuthDiagnosticEventArgs(AuthDiagnosticKind.DelegationDenied, originHost,
+            $"The directory refused to delegate the client identity to this origin under mode " +
+            $"'{KerberosDelegationMode}' ({ex.GetType().Name}: {ex.Message}). Check that the service account " +
+            "is trusted for delegation to the origin SPN (or that the origin grants RBCD), that protocol " +
+            "transition is permitted when required, and that the client account is not in Protected Users " +
+            "or flagged sensitive-and-cannot-be-delegated.")
+        {
+            Scheme = scheme,
+            StatusCode = 401,
+            NativeStatus = nativeStatus,
+            Session = args
+        });
     }
 
     /// <summary>

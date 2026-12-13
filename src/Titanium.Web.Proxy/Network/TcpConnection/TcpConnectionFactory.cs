@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Authentication.ExtendedProtection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -484,6 +485,16 @@ internal partial class TcpConnectionFactory : IDisposable
         // fail on macOS SecureTransport (no TLS 1.3 client). Inbound/outbound are independent
         // handshakes (H3→H1, H2→H1, etc.). CreateServerConnection resolves the mask below.
         var sslProtocol = SslProtocols.None;
+
+        // A host known to authenticate with NTLM/Negotiate cannot complete a connection-bound handshake on
+        // an HTTP/2 stream (RFC 7540 §9.1.2), so offer only http/1.1 up front instead of letting every
+        // request fail on an h2 stream first. Forcing the ALPN also invalidates a precomputed pool key,
+        // which was built from the unforced protocol list.
+        if (TryForceHttp11ForWinAuthHost(proxyServer, remoteHostName, isHttps))
+        {
+            applicationProtocols = SslExtensions.Http11ProtocolAsList;
+            precomputedCacheKey = null;
+        }
 
         IPEndPoint? resolvedV4 = upStreamEndPointIPv4;
         IPEndPoint? resolvedV6 = upStreamEndPointIPv6;
@@ -998,6 +1009,11 @@ internal partial class TcpConnectionFactory : IDisposable
         var upstreamProxyWinAuthenticated = false;
         var usedClientCertificate = false;
 
+        // Extended protection (EPA/CBT) needs the origin TLS endpoint binding. The handshake is remembered
+        // here and read once the connection is fully established, so a failed or retried attempt never
+        // holds a platform handle it would have to release on every exit path.
+        SslStream? originSslStream = null;
+
         var retry = true;
         var legacyCipherFallback = false;
         var enabledSslProtocols = sslProtocol;
@@ -1511,6 +1527,7 @@ internal partial class TcpConnectionFactory : IDisposable
                     ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                         negotiatedApplicationProtocol);
                     timing?.MarkTlsHandshakeCompleted();
+                    originSslStream = sslStream;
                     }
                 }
             }
@@ -1577,6 +1594,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                     negotiatedApplicationProtocol);
                 timing?.MarkTlsHandshakeCompleted();
+                originSslStream = sslStream;
                 }
             }
             else
@@ -1627,7 +1645,6 @@ internal partial class TcpConnectionFactory : IDisposable
                     proxyServer.TryRecordDecryptFailure(remoteHostName, ex);
                 throw;
             }
-
             retry = false;
             ProxyMetrics.PoolDowngraded();
             continue;
@@ -1660,11 +1677,18 @@ internal partial class TcpConnectionFactory : IDisposable
 
         timing?.MarkEstablished();
 
+        // Capture the endpoint binding once the socket is fully established: a failed or retried attempt
+        // never reached here, so nothing has to be released on those paths.
+        var originChannelBinding = originSslStream == null
+            ? null
+            : TryCaptureOriginChannelBinding(originSslStream, proxyServer);
+
         return new TcpServerConnection(proxyServer, tcpServerSocket, stream, remoteHostName, remotePort, isHttps,
             negotiatedApplicationProtocol, httpVersion, externalProxy, boundEndPoint ?? upStreamEndPoint, cacheKey)
         {
             IsWinAuthenticated = upstreamProxyWinAuthenticated,
             UsedClientCertificate = usedClientCertificate,
+            OriginChannelBinding = originChannelBinding,
             Timing = timing,
             PoolSizeLimit = sessionArgs?.UpstreamHttpClient?.MaxConnectionsPerServer
                             ?? sessionArgs?.ProxyEndPoint?.MaxCachedConnections

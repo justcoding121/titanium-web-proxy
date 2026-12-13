@@ -215,6 +215,18 @@ public abstract class SessionEventArgsBase : ProxyEventArgsBase, IDisposable
     }
 
     /// <summary>
+    ///     True when this exchange looks like a channel-binding (extended protection) failure: the client
+    ///     sent an <c>NTLM</c>/<c>Negotiate</c> token that is being relayed rather than terminated, and the
+    ///     HTTPS origin answered with a fresh <c>401</c> challenge instead of authenticating.
+    ///     <para>
+    ///         The proxy cannot fix this on the client's behalf — the token was minted against a different TLS
+    ///         endpoint — so it is surfaced as data (and through <see cref="ProxyServer.AuthDiagnostic" />)
+    ///         for an operator or policy to act on.
+    ///     </para>
+    /// </summary>
+    public bool SuspectedChannelBindingMismatch => HttpClient.SuspectedChannelBindingMismatch;
+
+    /// <summary>
     ///     Does this session uses SSL?
     /// </summary>
     public bool IsHttps => HttpClient.Request.IsHttps;

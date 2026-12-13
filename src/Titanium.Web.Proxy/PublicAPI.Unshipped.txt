@@ -808,3 +808,71 @@ Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.get -> System.Func
 Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthenticateFunc.set -> void
 Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.get -> Titanium.Web.Proxy.Models.ProxyNegotiateAuthenticationOptions!
 Titanium.Web.Proxy.ProxyServer.ProxyNegotiateAuthentication.set -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.ChannelBindingMismatch = 0 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.DelegationDenied = 1 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.DelegationUnavailable = 2 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.Http11Required = 3 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticKind.ChannelBindingUnavailable = 4 -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Kind.get -> Titanium.Web.Proxy.Models.AuthDiagnosticKind
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Host.get -> string?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Detail.get -> string!
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Scheme.get -> string?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Scheme.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.StatusCode.get -> int
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.StatusCode.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.NativeStatus.get -> int?
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.NativeStatus.init -> void
+Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.Session.get -> Titanium.Web.Proxy.EventArguments.SessionEventArgs?
+override Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs.ToString() -> string!
+Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.None = 0 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.ConstrainedDelegation = 1 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.KerberosDelegationMode.ProtocolTransition = 2 -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.UpstreamImpersonationContext() -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.TargetSpn.get -> string!
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.TargetSpn.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginHost.get -> string?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginHost.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginPort.get -> int
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.OriginPort.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Scheme.get -> string!
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Scheme.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ChannelBinding.get -> System.Security.Authentication.ExtendedProtection.ChannelBinding?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ChannelBinding.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientIdentity.get -> System.Security.Principal.IIdentity?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientIdentity.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientUpn.get -> string?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.ClientUpn.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Mode.get -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Mode.init -> void
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Session.get -> Titanium.Web.Proxy.EventArguments.SessionEventArgsBase?
+Titanium.Web.Proxy.Models.UpstreamImpersonationContext.Session.init -> void
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.DelegateUpstreamImpersonationProvider(System.Func<Titanium.Web.Proxy.Models.UpstreamImpersonationContext!, byte[]?, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<string?>>! acquire, System.Func<bool>? isAvailable = null) -> void
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Models.DelegateUpstreamImpersonationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.WindowsKerberosDelegationProvider(System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, string?>? clientUpnResolver = null, Microsoft.Extensions.Logging.ILogger? logger = null) -> void
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.IsAvailable.get -> bool
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.AcquireAuthorizationTokenAsync(Titanium.Web.Proxy.Models.UpstreamImpersonationContext! context, byte[]? serverChallenge, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<string?>
+Titanium.Web.Proxy.Network.WinAuth.WindowsKerberosDelegationProvider.Dispose() -> void
+Titanium.Web.Proxy.EventArguments.SessionEventArgsBase.SuspectedChannelBindingMismatch.get -> bool
+Titanium.Web.Proxy.ProxyServer.EnableWinAuthChannelBinding.get -> bool
+Titanium.Web.Proxy.ProxyServer.EnableWinAuthChannelBinding.set -> void
+Titanium.Web.Proxy.ProxyServer.WinAuthHosts.get -> System.Collections.Generic.IReadOnlyCollection<string!>!
+Titanium.Web.Proxy.ProxyServer.WinAuthHosts.set -> void
+Titanium.Web.Proxy.ProxyServer.DowngradeHttp2OnConnectionBoundAuth.get -> bool
+Titanium.Web.Proxy.ProxyServer.DowngradeHttp2OnConnectionBoundAuth.set -> void
+Titanium.Web.Proxy.ProxyServer.KerberosDelegationMode.get -> Titanium.Web.Proxy.Models.KerberosDelegationMode
+Titanium.Web.Proxy.ProxyServer.KerberosDelegationMode.set -> void
+Titanium.Web.Proxy.ProxyServer.UpstreamImpersonationProvider.get -> Titanium.Web.Proxy.Models.IUpstreamImpersonationProvider?
+Titanium.Web.Proxy.ProxyServer.UpstreamImpersonationProvider.set -> void
+Titanium.Web.Proxy.ProxyServer.ClientUpnResolverFunc.get -> System.Func<Titanium.Web.Proxy.EventArguments.SessionEventArgsBase!, string?>?
+Titanium.Web.Proxy.ProxyServer.ClientUpnResolverFunc.set -> void
+Titanium.Web.Proxy.ProxyServer.AuthDiagnostic -> System.EventHandler<Titanium.Web.Proxy.Models.AuthDiagnosticEventArgs!>?
