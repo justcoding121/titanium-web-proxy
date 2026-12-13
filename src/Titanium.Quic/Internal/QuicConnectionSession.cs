@@ -1655,28 +1655,11 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 return default;
             }
 
-            bool idle = false;
-            bool dirty = false;
-            bool lockTaken = false;
-            try
+            if (!TrySampleGateState(out bool idle, out bool dirty))
             {
-                Monitor.TryEnter(_gate, ref lockTaken);
-                if (!lockTaken)
-                {
-                    QueuedFlushes++;
-                    ScheduleActor();
-                    return default;
-                }
-
-                idle = Volatile.Read(ref _actorState) == ActorIdle;
-                dirty = HasDirty;
-            }
-            finally
-            {
-                if (lockTaken)
-                {
-                    Monitor.Exit(_gate);
-                }
+                QueuedFlushes++;
+                ScheduleActor();
+                return default;
             }
 
             // Dirty streams are already staged. An inline drain would seal one datagram per writer.
@@ -1693,6 +1676,27 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
         }
 
         return StartFlushExclusive(wait);
+    }
+
+    private bool TrySampleGateState(out bool idle, out bool dirty)
+    {
+        if (Monitor.TryEnter(_gate))
+        {
+            try
+            {
+                idle = Volatile.Read(ref _actorState) == ActorIdle;
+                dirty = HasDirty;
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+
+        idle = false;
+        dirty = false;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
