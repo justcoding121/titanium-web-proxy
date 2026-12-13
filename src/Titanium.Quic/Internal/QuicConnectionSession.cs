@@ -1655,25 +1655,28 @@ internal sealed class QuicConnectionSession : IDisposable, IThreadPoolWorkItem
                 return default;
             }
 
-            // A failed take returns before the try. A successful take always reaches Exit, including when
-            // the reads throw.
-            if (!Monitor.TryEnter(_gate))
-            {
-                QueuedFlushes++;
-                ScheduleActor();
-                return default;
-            }
-
             bool idle = false;
             bool dirty = false;
+            bool lockTaken = false;
             try
             {
+                Monitor.TryEnter(_gate, ref lockTaken);
+                if (!lockTaken)
+                {
+                    QueuedFlushes++;
+                    ScheduleActor();
+                    return default;
+                }
+
                 idle = Volatile.Read(ref _actorState) == ActorIdle;
                 dirty = HasDirty;
             }
             finally
             {
-                Monitor.Exit(_gate);
+                if (lockTaken)
+                {
+                    Monitor.Exit(_gate);
+                }
             }
 
             // Dirty streams are already staged. An inline drain would seal one datagram per writer.

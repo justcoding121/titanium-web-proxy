@@ -154,6 +154,12 @@ public sealed class LinuxIoUringTests
 
         // /proc/self/fd is process-wide. A sibling test's private ring is one io_uring fd plus one
         // eventfd, so the count is only compared after this probe's own sockets have closed.
+        //
+        // The runtime also creates its console self-pipe pair lazily, on the first console interaction
+        // (libSystem.Native SystemNative_Pipe <- System.Console). That is a one-time runtime cost, not a
+        // probe descriptor, but MSTest writes from another thread and the pair can otherwise land inside
+        // the measured window and read as a +2 probe leak. Warm it before the baseline.
+        WarmConsoleSelfPipe();
         int before = LinuxIoUringProbe.CountDescriptors();
         Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "probe errno");
         Wait.Until(
@@ -162,6 +168,11 @@ public sealed class LinuxIoUringTests
             () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
             TimeSpan.FromMilliseconds(500));
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "probe descriptor leak");
+
+        // The probe is idempotent: its ring and eventfd are closed before it returns, so a second run
+        // neither opens nor leaks a descriptor. This also proves the first run's count was stable.
+        Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "second probe errno");
+        Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "the probe leaked a descriptor");
         Assert.IsTrue(LinuxIoUringEngine.IsSelected);
     }
 
@@ -854,6 +865,21 @@ public sealed class LinuxIoUringTests
         Assert.IsTrue(added);
         Assert.IsTrue(shard.Adopt((int)socket.Handle.ToInt64(), handle, out LinuxIoUringEngine.Registration? registration));
         return registration!;
+    }
+
+    /// <summary>
+    ///     Creates the runtime's console self-pipe pair before a descriptor count is taken.
+    ///     .NET opens it lazily on the first console interaction (<c>SystemNative_Pipe</c> behind
+    ///     <c>System.Console</c>). It is process-wide state, so letting a concurrent MSTest write create it
+    ///     inside the measured window reads as a leaked pair.
+    /// </summary>
+    private static void WarmConsoleSelfPipe()
+    {
+        Console.Out.Flush();
+        Console.Error.Flush();
+        _ = Console.Out;
+        _ = Console.Error;
+        _ = Console.IsOutputRedirected;
     }
 
     private static string SocketLink(int descriptor)

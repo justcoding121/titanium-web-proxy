@@ -2039,13 +2039,18 @@ internal static class LinuxIoUringEngine
 
             int result = _readerStagedResult;
             _readerStaged = false;
+            // Off the reactor the continuation may run inline (it is a pool thread either way). On the
+            // reactor it must be posted: that thread is the single issuer and the only one that reaps the
+            // cancels releasing socket descriptors, so a consumer continuation that blocks there would
+            // stall the shard and leave the cancelled socket inode open past the close.
+            bool allowInline = !_shard.IsReactorThread;
             if (result < 0)
             {
-                _reads.TryFail(_error ?? new IOException("The receive failed."));
+                _reads.TryFail(_error ?? new IOException("The receive failed."), allowInline);
             }
             else
             {
-                _reads.TrySucceed(result);
+                _reads.TrySucceed(result, allowInline);
             }
         }
 
@@ -2352,9 +2357,20 @@ internal static class LinuxIoUringEngine
             return true;
         }
 
-        internal bool TrySucceed(int value) => Finish(value, null);
+        internal bool TrySucceed(int value) => Finish(value, null, allowInline: true);
 
-        internal bool TryFail(Exception error) => Finish(0, error);
+        internal bool TryFail(Exception error) => Finish(0, error, allowInline: true);
+
+        /// <summary>
+        ///     Completes the read, posting the consumer continuation unless <paramref name="allowInline" />
+        ///     permits it to run here and the inline depth allows it. The reactor passes
+        ///     <see langword="false" />: it is the single issuer and the only thread that reaps the cancels
+        ///     releasing socket descriptors, so a continuation that blocks there (a lock, a synchronous
+        ///     wait, <c>Dispose</c>) would stall the shard and leave the cancelled socket inode open.
+        /// </summary>
+        internal bool TrySucceed(int value, bool allowInline) => Finish(value, null, allowInline);
+
+        internal bool TryFail(Exception error, bool allowInline) => Finish(0, error, allowInline);
 
         public int GetResult(short token)
         {
@@ -2379,16 +2395,17 @@ internal static class LinuxIoUringEngine
         [ThreadStatic]
         private static int InlineDepth;
 
-        private bool Finish(int value, Exception? error)
+        private bool Finish(int value, Exception? error, bool allowInline)
         {
             if (Volatile.Read(ref _state) != 1 || Interlocked.Exchange(ref _gate, 1) != 0)
             {
                 return false;
             }
 
+            bool inline = allowInline && InlineDepth < 2;
+            _core.RunContinuationsAsynchronously = !inline;
             int previous = InlineDepth;
-            _core.RunContinuationsAsynchronously = previous >= 2;
-            if (previous < 2)
+            if (inline)
             {
                 InlineDepth = previous + 1;
             }
