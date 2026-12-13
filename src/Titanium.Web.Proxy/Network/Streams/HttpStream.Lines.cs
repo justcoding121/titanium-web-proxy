@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -28,6 +30,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return ReadLineAsyncSlow(lineVt, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<string?> ReadLineAsyncSlow(
         ValueTask<(string? Line, bool Cancelled)> lineVt, CancellationToken cancellationToken)
     {
@@ -80,6 +83,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             line = line[..^1];
 
         var consumed = lfIndex + 1;
+        RawHeaderCapture?.AppendRawHeader(window.Slice(0, consumed));
         bufferPos += consumed;
         Available -= consumed;
 
@@ -121,6 +125,8 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             line = line[..^1];
 
         var consumed = lfIndex + 1;
+        if (captureRequestStartLine)
+            RememberStartLine(window.Slice(0, consumed));
         bufferPos += consumed;
         Available -= consumed;
 
@@ -161,6 +167,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             line = line[..^1];
 
         var consumed = lfIndex + 1;
+        RawHeaderCapture?.AppendRawHeader(window.Slice(0, consumed));
         bufferPos += consumed;
         Available -= consumed;
 
@@ -172,6 +179,79 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
         lineBytes = line;
         return true;
+    }
+
+    internal void PrepareRequestCapture()
+    {
+        RawHeaderCapture = null;
+        pendingStartLineLength = 0;
+        startLineCaptureFailed = false;
+        captureRequestStartLine = server.HasBeforeRequestSubscriber;
+    }
+
+    internal void AttachHeaderCapture(RequestResponseBase message)
+    {
+        if (!captureRequestStartLine && !startLineCaptureFailed)
+            return;
+
+        if (startLineCaptureFailed)
+            message.FailRawHeaderCapture();
+        else if (pendingStartLineLength > 0 && pendingStartLine != null)
+            message.AppendRawHeader(pendingStartLine.AsSpan(0, pendingStartLineLength));
+
+        pendingStartLineLength = 0;
+        captureRequestStartLine = false;
+        RawHeaderCapture = startLineCaptureFailed ? null : message;
+    }
+
+    internal void PrepareResponseCapture(RequestResponseBase message)
+    {
+        RawHeaderCapture = null;
+        if (!server.HasBeforeResponseSubscriber)
+            return;
+
+        message.ClearRawHeaderForCapture();
+        RawHeaderCapture = message;
+    }
+
+    internal void EndHeaderCapture()
+    {
+        RawHeaderCapture = null;
+        captureRequestStartLine = false;
+    }
+
+    internal void FailRawHeaderCapture()
+    {
+        RawHeaderCapture?.FailRawHeaderCapture();
+        startLineCaptureFailed = true;
+        RawHeaderCapture = null;
+    }
+
+    private void RememberStartLine(ReadOnlySpan<byte> bytes)
+    {
+        if (!captureRequestStartLine || startLineCaptureFailed || bytes.Length == 0)
+            return;
+
+        if (pendingStartLineLength + bytes.Length > 8192)
+        {
+            startLineCaptureFailed = true;
+            return;
+        }
+
+        if (pendingStartLine == null || pendingStartLine.Length < pendingStartLineLength + bytes.Length)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(Math.Max(pendingStartLineLength + bytes.Length, 256));
+            if (pendingStartLine != null)
+            {
+                pendingStartLine.AsSpan(0, pendingStartLineLength).CopyTo(rented);
+                ArrayPool<byte>.Shared.Return(pendingStartLine);
+            }
+
+            pendingStartLine = rented;
+        }
+
+        bytes.CopyTo(pendingStartLine.AsSpan(pendingStartLineLength));
+        pendingStartLineLength += bytes.Length;
     }
 
     /// <summary>
@@ -205,6 +285,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     ///     Scans <see cref="streamBuffer" /> with <c>IndexOf('\n')</c> instead of copying one byte at a
     ///     time into a scratch array. A scratch buffer is only rented when a line spans multiple fills.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(string? Line, bool Cancelled)> ReadLineFromStreamBufferAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         CancellationToken cancellationToken)
     {
@@ -296,6 +377,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     ///     Exceeding the cap throws <see cref="ProxyHttpException" /> rather than growing without bound.
     /// </param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<string?> ReadLineInternalAsync(ILineStream reader, IBufferPool bufferPool,
         CancellationToken cancellationToken = default, long maxLineBytes = -1)
     {

@@ -56,19 +56,18 @@ public class Http3RequestPseudoHeaderValidationTests
     [TestMethod]
     public void WellFormedSection_StillParses_WithRegularFieldsInOrder()
     {
-        var result = ((string?, string?, string?, string?, string?, List<(string, string)>))Extract.Invoke(
-            null,
-            [new List<(string Name, string Value)>
-            {
-                (":method", "GET"), (":scheme", "https"), (":authority", "a.example"), (":path", "/p"),
-                ("accept", "*/*"), ("x-dup", "1"), ("x-dup", "2"),
-            }])!;
+        var fields = new List<(string Name, string Value)>
+        {
+            (":method", "GET"), (":scheme", "https"), (":authority", "a.example"), (":path", "/p"),
+            ("accept", "*/*"), ("x-dup", "1"), ("x-dup", "2"),
+        };
+        var result = ((string?, string?, string?, string?, string?))Extract.Invoke(null, [fields])!;
 
         Assert.AreEqual("GET", result.Item1);
         Assert.AreEqual("/p", result.Item4);
         CollectionAssert.AreEqual(
             new[] { ("accept", "*/*"), ("x-dup", "1"), ("x-dup", "2") },
-            result.Item6.ToArray(), "repeated regular fields are legal and must be preserved in order");
+            fields.ToArray(), "repeated regular fields are legal and must be preserved in order");
     }
 }
 #pragma warning restore CA1416

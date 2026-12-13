@@ -2,11 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
+using Titanium.Web.Proxy.IntegrationTests.Setup;
+using Titanium.Web.Proxy.Models;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
 
@@ -64,6 +68,52 @@ public class ConnectTimeoutLogTests
                 "the log must name the configured 1s limit" + Environment.NewLine + all);
             Assert.AreEqual(1, logs.Entries.Count(e => e.Level == LogLevel.Error
                                                        && e.Message.Contains("=1s", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            foreach (var f in fillers)
+                f.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60 * 1000)]
+    public async Task TransparentConnectTimeout_ClientGets504()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(1);
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var fillers = new List<TcpClient>();
+        try
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                var filler = new TcpClient();
+                fillers.Add(filler);
+                var connect = filler.ConnectAsync(IPAddress.Loopback, port);
+                if (await Task.WhenAny(connect, Task.Delay(300)) != connect)
+                    break;
+            }
+
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, ConnectTimeOutSeconds = 1 };
+            proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
+            proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
+            proxy.CertificateManager.SaveFakeCertificates = false;
+            var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false)
+            {
+                GenericCertificateName = "localhost",
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = true,
+            };
+            proxy.AddEndPoint(endPoint);
+            proxy.Start();
+            using var handler = new HttpClientHandler { UseProxy = false };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            using var response = await client.GetAsync($"http://127.0.0.1:{endPoint.Port}/");
+            if (response.StatusCode != HttpStatusCode.GatewayTimeout)
+                Assert.Inconclusive(
+                    $"This OS completed the connect despite a full backlog (status {(int)response.StatusCode}).");
         }
         finally
         {

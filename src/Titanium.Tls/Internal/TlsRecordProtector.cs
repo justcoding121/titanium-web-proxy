@@ -49,6 +49,8 @@ internal sealed class TlsRecordProtector : IDisposable
     internal const int Tls12ExplicitNonceLength = 8;
     internal const int Tls12MaxRecordLength = HeaderLength + Tls12ExplicitNonceLength + MaxPlaintext + TagLength;
 
+    private readonly ManagedAesGcm? _managed;
+    private readonly ManagedAesGcm? _trailer;
     private readonly AesGcm? _aes;
     private readonly ChaCha20Poly1305? _chacha;
     private readonly byte[] _iv;
@@ -79,7 +81,9 @@ internal sealed class TlsRecordProtector : IDisposable
         }
         else
         {
-            _aes = new AesGcm(key, TagLength);
+            (_managed, _aes) = OpenAes(key);
+            if (_managed is null && ManagedAesGcm.IsSupported && !FipsEnvironment.IsEnabled())
+                _trailer = ManagedAesGcm.Create(key);
         }
     }
 
@@ -95,7 +99,7 @@ internal sealed class TlsRecordProtector : IDisposable
         }
         else
         {
-            _aes = new AesGcm(key, TagLength);
+            (_managed, _aes) = OpenAes(key);
         }
     }
 
@@ -160,17 +164,24 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         EnsureSequence();
-        plaintext.CopyTo(destination.Slice(HeaderLength, plaintext.Length));
-        destination[HeaderLength + plaintext.Length] = contentType;
-        destination.Slice(HeaderLength + plaintext.Length + 1, padding).Clear();
-
         Span<byte> nonce = stackalloc byte[12];
         Span<byte> aad = stackalloc byte[HeaderLength];
         WriteNonce(nonce);
         WriteAad(aad, cipherLength);
         Span<byte> inner = destination.Slice(HeaderLength, innerLength);
         Span<byte> tag = destination.Slice(HeaderLength + innerLength, TagLength);
-        Encrypt(nonce, inner, inner, tag, aad);
+        ManagedAesGcm? direct = _managed ?? _trailer;
+        if (direct is not null && (plaintext.IsEmpty || !plaintext.Overlaps(inner)))
+        {
+            direct.EncryptWithTrailer(nonce, plaintext, contentType, padding, inner, tag, aad);
+        }
+        else
+        {
+            plaintext.CopyTo(destination.Slice(HeaderLength, plaintext.Length));
+            destination[HeaderLength + plaintext.Length] = contentType;
+            destination.Slice(HeaderLength + plaintext.Length + 1, padding).Clear();
+            Encrypt(nonce, inner, inner, tag, aad);
+        }
         destination[0] = 23;
         destination[1] = 3;
         destination[2] = 3;
@@ -261,7 +272,7 @@ internal sealed class TlsRecordProtector : IDisposable
             throw new ArgumentOutOfRangeException(nameof(contentType));
         }
 
-        if (_aes != null)
+        if (UsesAes)
         {
             int payloadLength = Tls12ExplicitNonceLength + plaintext.Length + TagLength;
             if (destination.Length < HeaderLength + payloadLength)
@@ -275,10 +286,18 @@ internal sealed class TlsRecordProtector : IDisposable
             BinaryPrimitives.WriteUInt64BigEndian(nonce[4..], _sequence);
             WriteTls12Aad(aad, contentType, plaintext.Length);
             Span<byte> body = destination.Slice(HeaderLength + Tls12ExplicitNonceLength, plaintext.Length);
-            CopyPlaintext(plaintext, body);
-            nonce.Slice(4, Tls12ExplicitNonceLength).CopyTo(destination.Slice(HeaderLength, Tls12ExplicitNonceLength));
             Span<byte> tag = destination.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintext.Length, TagLength);
-            _aes.Encrypt(nonce, body, body, tag, aad);
+            // The explicit nonce sits in front of the body. Write it after the plaintext has been read:
+            // a caller can place the plaintext over that prefix.
+            if (plaintext.IsEmpty || !plaintext.Overlaps(body))
+                Encrypt(nonce, plaintext, body, tag, aad);
+            else
+            {
+                CopyPlaintext(plaintext, body);
+                Encrypt(nonce, body, body, tag, aad);
+            }
+
+            nonce.Slice(4, Tls12ExplicitNonceLength).CopyTo(destination.Slice(HeaderLength, Tls12ExplicitNonceLength));
             WriteTls12Header(destination, contentType, payloadLength);
             _sequence++;
             return HeaderLength + payloadLength;
@@ -295,9 +314,14 @@ internal sealed class TlsRecordProtector : IDisposable
         WriteNonce(chachaNonce);
         WriteTls12Aad(chachaAad, contentType, plaintext.Length);
         Span<byte> chachaBody = destination.Slice(HeaderLength, plaintext.Length);
-        CopyPlaintext(plaintext, chachaBody);
         Span<byte> chachaTag = destination.Slice(HeaderLength + plaintext.Length, TagLength);
-        _chacha!.Encrypt(chachaNonce, chachaBody, chachaBody, chachaTag, chachaAad);
+        if (plaintext.IsEmpty || !plaintext.Overlaps(chachaBody))
+            _chacha!.Encrypt(chachaNonce, plaintext, chachaBody, chachaTag, chachaAad);
+        else
+        {
+            CopyPlaintext(plaintext, chachaBody);
+            _chacha!.Encrypt(chachaNonce, chachaBody, chachaBody, chachaTag, chachaAad);
+        }
         WriteTls12Header(destination, contentType, chachaPayload);
         _sequence++;
         return HeaderLength + chachaPayload;
@@ -328,7 +352,7 @@ internal sealed class TlsRecordProtector : IDisposable
             return Fail(TlsRecordAlert.RecordOverflow);
         }
 
-        if (_aes != null)
+        if (UsesAes)
         {
             return Unprotect12Aes(record, outerType, payloadLength);
         }
@@ -358,7 +382,7 @@ internal sealed class TlsRecordProtector : IDisposable
         Span<byte> tag = record.Slice(HeaderLength + Tls12ExplicitNonceLength + plaintextLength, TagLength);
         try
         {
-            _aes!.Decrypt(nonce, body, tag, body, aad);
+            Decrypt(nonce, body, tag, aad, body);
         }
         catch (AuthenticationTagMismatchException)
         {
@@ -498,6 +522,8 @@ internal sealed class TlsRecordProtector : IDisposable
         }
 
         _disposed = true;
+        _managed?.Dispose();
+        _trailer?.Dispose();
         _aes?.Dispose();
         _chacha?.Dispose();
         CryptographicOperations.ZeroMemory(_iv);
@@ -531,9 +557,23 @@ internal sealed class TlsRecordProtector : IDisposable
         aad[4] = (byte)cipherLength;
     }
 
+    private bool UsesAes => _managed is not null || _aes is not null;
+
+    private static (ManagedAesGcm? Managed, AesGcm? Platform) OpenAes(ReadOnlySpan<byte> key)
+    {
+        ManagedAesGcm? managed = ManagedAesGcm.TryCreate(key);
+        return managed is not null ? (managed, null) : (null, new AesGcm(key, TagLength));
+    }
+
     private void Encrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> plaintext, Span<byte> ciphertext, Span<byte> tag, ReadOnlySpan<byte> aad)
     {
-        if (_aes != null)
+        if (_managed is not null)
+        {
+            _managed.Encrypt(nonce, plaintext, ciphertext, tag, aad);
+            return;
+        }
+
+        if (_aes is not null)
         {
             _aes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
             return;
@@ -544,7 +584,17 @@ internal sealed class TlsRecordProtector : IDisposable
 
     private void Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, ReadOnlySpan<byte> aad, Span<byte> plaintext)
     {
-        if (_aes != null)
+        if (_managed is not null)
+        {
+            if (!_managed.Decrypt(nonce, ciphertext, tag, plaintext, aad))
+            {
+                throw new AuthenticationTagMismatchException();
+            }
+
+            return;
+        }
+
+        if (_aes is not null)
         {
             _aes.Decrypt(nonce, ciphertext, tag, plaintext, aad);
             return;

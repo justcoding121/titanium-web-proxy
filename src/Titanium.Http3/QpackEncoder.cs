@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -120,6 +121,12 @@ internal static class QpackEncoder
         {
             ObjectDisposedException.ThrowIf(returned, nameof(ResponseBlockBuilder));
             return FinishBlock(body, maxRequiredInsertCount, outboundTable, context);
+        }
+
+        internal PooledBlock FinishPooled()
+        {
+            ObjectDisposedException.ThrowIf(returned, nameof(ResponseBlockBuilder));
+            return FinishBlockPooled(body, maxRequiredInsertCount, outboundTable, context);
         }
 
         public void Dispose() => Return(this);
@@ -256,10 +263,56 @@ internal static class QpackEncoder
         }
 
         var result = new byte[2 + body.Length];
+        WriteBlockPrefix(body, ricByte, sByte, result);
+        return result;
+    }
+
+    internal readonly struct PooledBlock
+    {
+        internal PooledBlock(byte[] buffer, int length)
+        {
+            Buffer = buffer;
+            Length = length;
+        }
+
+        internal byte[] Buffer { get; }
+
+        internal int Length { get; }
+    }
+
+    /// <summary>Same bytes as <see cref="FinishBlock"/>, rented from the shared pool. The caller returns <see cref="PooledBlock.Buffer"/>.</summary>
+    internal static PooledBlock FinishBlockPooled(MemoryStream body, ulong maxRequiredInsertCount,
+        QpackDynamicTable? outboundTable, QpackContext? context)
+    {
+        byte ricByte, sByte;
+        PrefixBytes(maxRequiredInsertCount, outboundTable, context, out ricByte, out sByte);
+        int length = 2 + (int)body.Length;
+        byte[] result = ArrayPool<byte>.Shared.Rent(length);
+        WriteBlockPrefix(body, ricByte, sByte, result);
+        return new PooledBlock(result, length);
+    }
+
+    private static void PrefixBytes(ulong maxRequiredInsertCount, QpackDynamicTable? outboundTable, QpackContext? context,
+        out byte ricByte, out byte sByte)
+    {
+        if (maxRequiredInsertCount == 0 || outboundTable == null)
+        {
+            ricByte = 0x00;
+            sByte = 0x00;
+            return;
+        }
+
+        var encodedRic = EncodeRequiredInsertCount(maxRequiredInsertCount, context!.MaxTableCapacityFromPeer);
+        ricByte = (byte)(encodedRic & 0xFF);
+        var deltaBase = maxRequiredInsertCount - 1;
+        sByte = (byte)(0x80 | (deltaBase & 0x7F));
+    }
+
+    private static void WriteBlockPrefix(MemoryStream body, byte ricByte, byte sByte, byte[] result)
+    {
         result[0] = ricByte;
         result[1] = sByte;
         body.GetBuffer().AsSpan(0, (int)body.Length).CopyTo(result.AsSpan(2));
-        return result;
     }
 
     /// <summary>

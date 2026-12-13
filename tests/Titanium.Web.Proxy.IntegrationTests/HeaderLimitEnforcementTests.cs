@@ -1,10 +1,14 @@
+using System;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 using Titanium.Web.Proxy;
+using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Options;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
@@ -93,6 +97,96 @@ public class HeaderLimitEnforcementTests
         using var second = await client.GetAsync(server.ListeningHttpUrl);
         Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Transparent_TooManyRequestHeaders_Returns431()
+    {
+        using var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+        var accepted = false;
+        var accept = Task.Run(async () =>
+        {
+            var client = await origin.AcceptTcpClientAsync();
+            accepted = true;
+            client.Dispose();
+        });
+
+        using var proxy = StartCleartextForward(originPort, out var port);
+        SetHeaderBounds(proxy, maxCount: 4, maxAggregate: 256 * 1024);
+        using var handler = new HttpClientHandler { UseProxy = false };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/");
+        for (var i = 0; i < 12; i++)
+            request.Headers.TryAddWithoutValidation("X-Extra-" + i, "v");
+
+        using var response = await client.SendAsync(request);
+        Assert.AreEqual(HttpStatusCode.RequestHeaderFieldsTooLarge, response.StatusCode);
+        await Task.WhenAny(accept, Task.Delay(300));
+        Assert.IsFalse(accepted, "an over-limit request must not reach the origin");
+        origin.Stop();
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task Transparent_TooManyOriginResponseHeaders_Returns502()
+    {
+        using var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+        var served = Task.Run(async () =>
+        {
+            using var tcp = await origin.AcceptTcpClientAsync();
+            await using var stream = tcp.GetStream();
+            var buf = new byte[4096];
+            var got = 0;
+            while (got < 4 || buf[got - 4] != '\r' || buf[got - 3] != '\n' || buf[got - 2] != '\r' || buf[got - 1] != '\n')
+            {
+                var n = await stream.ReadAsync(buf.AsMemory(got));
+                if (n == 0)
+                    return;
+                got += n;
+            }
+
+            var headers = new StringBuilder("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
+            for (var i = 0; i < 12; i++)
+                headers.Append("X-Origin-").Append(i).Append(": v\r\n");
+            headers.Append("\r\nok");
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(headers.ToString()));
+        });
+
+        using var proxy = StartCleartextForward(originPort, out var port);
+        SetHeaderBounds(proxy, maxCount: 6, maxAggregate: 256 * 1024);
+        using var handler = new HttpClientHandler { UseProxy = false };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        using var response = await client.GetAsync($"http://127.0.0.1:{port}/");
+        Assert.AreEqual(HttpStatusCode.BadGateway, response.StatusCode);
+        await served;
+        origin.Stop();
+    }
+
+    private static ProxyServer StartCleartextForward(int originPort, out int port)
+    {
+        var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+        };
+        proxy.CertificateManager.RootCertificateName = TestCertificateAuthority.RootCertificateName;
+        proxy.CertificateManager.RootCertificate = TestCertificateAuthority.RootCertificate;
+        proxy.CertificateManager.SaveFakeCertificates = false;
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false)
+        {
+            GenericCertificateName = "localhost",
+            ForwardHost = "127.0.0.1",
+            ForwardPort = originPort,
+            ForwardCleartext = true,
+        };
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        port = endPoint.Port;
+        return proxy;
     }
 
     private static void SetHeaderBounds(ProxyServer proxy, int maxCount, long maxAggregate)

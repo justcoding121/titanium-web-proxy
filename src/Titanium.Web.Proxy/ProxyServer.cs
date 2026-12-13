@@ -1689,10 +1689,16 @@ public partial class ProxyServer : IDisposable
     /// </summary>
     public event AsyncEventHandler<CertificateSelectionEventArgs>? ClientCertificateSelectionCallback; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
 
+    internal bool HasServerCertificateValidationCallback => ServerCertificateValidationCallback != null;
+
+    internal bool HasClientCertificateSelectionCallback => ClientCertificateSelectionCallback != null;
+
     /// <summary>
     ///     Intercept request event to server.
     /// </summary>
     public event AsyncEventHandler<SessionEventArgs>? BeforeRequest; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
+
+    internal bool HasBeforeRequestSubscriber => BeforeRequest != null;
 
     /// <summary>
     ///     Intercept request body send event to server.
@@ -1705,6 +1711,8 @@ public partial class ProxyServer : IDisposable
     ///     Intercept response event from server.
     /// </summary>
     public event AsyncEventHandler<SessionEventArgs>? BeforeResponse; // NOSONAR S3264 -- Public extension event invoked through internal delegate plumbing.
+
+    internal bool HasBeforeResponseSubscriber => BeforeResponse != null;
 
     /// <summary>
     ///     Intercept response body send event to client.
@@ -1788,6 +1796,16 @@ public partial class ProxyServer : IDisposable
     /// <summary>Null leaves forwarded headers untouched and keeps terminate-lite eligible.</summary>
     public Abstractions.Routing.ForwardedHeadersConfig? ForwardedHeaders { get; set; }
 
+    /// <summary>
+    ///     Access log for flat relays and for session completion. Null (the default) records nothing
+    ///     and adds no per-request work. Subscribing <see cref="AfterResponse"/> is not required and
+    ///     would turn <see cref="NeedsHttpInterception"/> on.
+    /// </summary>
+    public Network.ILiteAccessLogSink? LiteAccessLogSink { get; set; }
+
+    /// <summary>Session-less H2→H1 round trips completed on this server. Tests use it to tell the fast path from fallback.</summary>
+    internal long SessionlessH2H1Requests;
+
     private Abstractions.Routing.ResponseCompressionConfig? responseCompression;
 
     /// <summary>
@@ -1843,7 +1861,6 @@ public partial class ProxyServer : IDisposable
         || EnableDecryptFailureBypass
         || TracingEnabled
         || RequestIdHeader is not null
-        || ForwardedHeaders is not null
         || CompressionPolicy is not null
         || ReverseProxy is { HasGrpcWebRoutes: true }
         || ReverseProxy is { HasHandledPolicies: true }

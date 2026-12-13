@@ -150,10 +150,89 @@ public sealed class ManagedQuicStream : Stream
     }
 
     /// <summary>Gets the stream identifier.</summary>
-    public long Id { get; }
+    public long Id { get; private set; }
 
     /// <summary>Gets the stream type.</summary>
-    public QuicStreamType Type { get; }
+    public QuicStreamType Type { get; private set; }
+
+    internal static bool IsClientBidirectional(long id, QuicStreamType type) =>
+        type == QuicStreamType.Bidirectional && (id & 3) == 0;
+
+    /// <summary>True when this stream has copied every byte and the peer already finished it.</summary>
+    internal bool IsAtReadEnd()
+    {
+        if (_readAheadEnd > _readAheadStart || Volatile.Read(ref _peerReset) != 0)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _readAheadClosed) != 0)
+        {
+            return true;
+        }
+
+        return _session.IsStreamReadClosed((ulong)Id, _offset);
+    }
+
+    /// <summary>True when a completed client bidirectional shell can return to the connection pool.</summary>
+    internal bool TryScrubForPool()
+    {
+        if (_parked is not null || _parkedMore is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (_writeWait is { IsBusy: true } || Volatile.Read(ref _largeState) != 0 || Volatile.Read(ref _writeRegistered) != 0)
+        {
+            return false;
+        }
+
+        ReleaseReadAhead();
+        _stageLen = 0;
+        _stageFin = 0;
+        Volatile.Write(ref _stageGate, 0);
+        _large = default;
+        _largeFin = 0;
+        return true;
+    }
+
+    /// <summary>Binds a pooled shell to a new stream id. Every flag and buffer from the previous lease is cleared.</summary>
+    internal void Rebind(long id, QuicStreamType type)
+    {
+        ReleaseReadAhead();
+        _stageLen = 0;
+        _stageFin = 0;
+        Volatile.Write(ref _stageGate, 0);
+        _large = default;
+        _largeFin = 0;
+        Volatile.Write(ref _largeState, 0);
+        Id = id;
+        Type = type;
+        _generation = 0;
+        _drainedGeneration = 0;
+        _offset = 0;
+        Volatile.Write(ref _readAheadClosed, 0);
+        Volatile.Write(ref _peerReset, 0);
+        _peerResetError = 0;
+        Volatile.Write(ref _connClosed, 0);
+        Volatile.Write(ref _hasParkedSmall, 0);
+        Volatile.Write(ref _hasParkedBulk, 0);
+        Volatile.Write(ref _bulkDeferred, 0);
+        _sawSmallRead = false;
+        Volatile.Write(ref _pulling, 0);
+        _notedOffset = 0;
+        _knownReceiveLimit = (long)QuicFlow.ReceiveWindowBytes;
+        _written = 0;
+        _writesCompleted = false;
+        Volatile.Write(ref _sendClosed, 0);
+        Volatile.Write(ref _readAborted, 0);
+        Volatile.Write(ref _writeAborted, 0);
+        _abortError = 0;
+        _disposed = false;
+        ActorNext = null;
+        SessionListIndex = -1;
+        Volatile.Write(ref _actorQueued, 0);
+    }
 
     /// <inheritdoc />
     public override bool CanRead => true;
@@ -272,30 +351,11 @@ public sealed class ManagedQuicStream : Stream
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteBegin, _session.LocalEndPoint.Port, buffer.Length);
 #endif
-        if (completeWrites)
-        {
-            _session.Send((ulong)Id, buffer.Span, completeWrites: true);
-        }
-        else
-        {
-            _session.Send((ulong)Id, buffer.Span);
-        }
-
-        _written += (ulong)buffer.Length;
-        if (completeWrites)
-        {
-            // Only after the queue call, so a send that threw leaves the stream writable and reports the error again.
-            _writesCompleted = true;
-        }
-
+        // Queue and start the send under one gate. The written counters move inside that call, after the bytes are accepted
+        // and before the flush runs, so a flush that throws still leaves the send side finished.
+        _session.SendAndScheduleFlush((ulong)Id, buffer.Span, completeWrites, ref _writesCompleted, ref _written);
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteStaged, _session.LocalEndPoint.Port, buffer.Length);
-#endif
-        // The bytes are in the send buffer. A flush already in flight only asks for another pass, so concurrent writers on one
-        // connection share one datagram instead of each sealing their own. A socket send that finishes immediately has finished
-        // before this returns; CloseAsync still waits until its datagram has gone out.
-        _session.ScheduleFlush();
-#if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.WriteEnd, _session.LocalEndPoint.Port, buffer.Length);
 #endif
         return default;
@@ -443,7 +503,13 @@ public sealed class ManagedQuicStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
-            FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            // FailPending only signals a large write that is still parked. Building the exception
+            // when nothing is parked allocated a QuicException on every completed request dispose.
+            if (Volatile.Read(ref _largeState) != 0)
+            {
+                FailPending(new QuicException(QuicError.OperationAborted, _abortError, StreamAborted));
+            }
+
             ReleaseReadAhead();
             // QuicStream.DisposeAsync ends a send side the app did not abort with FIN. RESET is Abort. A reader
             // waiting on that FIN must see end-of-stream. Abort and Dispose share one terminal frame: sending both
@@ -468,6 +534,7 @@ public sealed class ManagedQuicStream : Stream
             // The stream is done. It leaves the connection's notify list so a long-lived connection does not walk every
             // stream it has ever carried on each datagram.
             _session.RetireStream(this);
+            _session.OfferStreamShell(this);
         }
 
         base.Dispose(disposing);
@@ -1066,7 +1133,7 @@ public sealed class ManagedQuicStream : Stream
     internal bool StreamCreditTight(long offset)
     {
         long limit = Volatile.Read(ref _knownReceiveLimit);
-        return limit <= offset || limit - offset < QuicFlow.ReceiveWindowHalfBytes;
+        return limit <= offset || limit - offset < QuicFlow.ReceiveCreditRefreshAt;
     }
 
     internal void PublishReceiveLimit(long limit)
@@ -1252,6 +1319,7 @@ public sealed class ManagedQuicStream : Stream
         return dirty;
     }
 
+    [SkipLocalsInit]
     internal bool AcceptPending(QuicConnectionSession session)
     {
         Span<byte> copy = stackalloc byte[SmallWriteBytes];
@@ -1367,6 +1435,8 @@ public sealed class ManagedQuicStream : Stream
         private int _busy;
 
         internal WriteWait(ManagedQuicStream owner) => _owner = owner;
+
+        internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
         internal bool TryBegin(out ValueTask pending)
         {

@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-
 namespace Titanium.Tls;
 
 /// <summary>How closely a ClientHello can follow a captured browser when a primitive is missing.</summary>
@@ -17,6 +15,7 @@ public enum TlsFingerprintFidelity
 
 internal static class TlsFingerprint
 {
-    internal static TlsFingerprintFidelity Current =>
-        MLKem.IsSupported ? TlsFingerprintFidelity.Full : TlsFingerprintFidelity.ReducedNoPostQuantum;
+    // Managed ML-KEM is always available. Asking the platform whether it is supported loads a native
+    // key provider that stays in the process working set after the handshake.
+    internal static TlsFingerprintFidelity Current => TlsFingerprintFidelity.Full;
 }

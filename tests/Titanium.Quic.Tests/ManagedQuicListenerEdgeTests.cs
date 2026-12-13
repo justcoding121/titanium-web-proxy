@@ -73,6 +73,10 @@ public sealed class ManagedQuicListenerEdgeTests
         Assert.IsTrue(
             client.ReceiveBufferBytesForTest >= allowed,
             $"The client socket holds {client.ReceiveBufferBytesForTest} bytes, the host allows {allowed}.");
+        Assert.IsTrue(
+            client.SendBufferBytesForTest >= allowed,
+            $"The client socket send buffer holds {client.SendBufferBytesForTest} bytes, the host allows {allowed}.");
+        Assert.IsTrue(listener.SendBufferBytes >= allowed);
 
         await client.CloseAsync(0, cancel.Token);
         await server.CloseAsync(0, cancel.Token);

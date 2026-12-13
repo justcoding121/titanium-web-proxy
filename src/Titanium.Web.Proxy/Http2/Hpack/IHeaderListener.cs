@@ -31,6 +31,13 @@ internal interface IHeaderListener
     void AddHeader(ByteString name, ByteString value, bool sensitive);
 
     /// <summary>
+    ///     <see langword="false"/> when <see cref="AddHeader(ByteString, ByteString, bool)"/> finishes
+    ///     reading the name and value before it returns. The decoder may then reuse those buffers.
+    ///     Listeners that keep a <see cref="ByteString"/> stay on the default <see langword="true"/>.
+    /// </summary>
+    bool RetainsHeaderBuffers => true;
+
+    /// <summary>
     ///     Prefer when the decoder already holds an <see cref="HttpHeader"/> (static-table index).
     ///     Default copies name/value bytes into a new header via <see cref="AddHeader(ByteString, ByteString, bool)"/>.
     /// </summary>

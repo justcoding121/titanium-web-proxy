@@ -2,12 +2,18 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Helpers;
+using ProxyServer = Titanium.Web.Proxy.ProxyServer;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
-using Titanium.Tls;
+using Titanium.TestKit.Shared;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.UnitTests;
@@ -91,7 +97,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
-    [Timeout(60000)]
+    [Timeout(180000)]
     public void Factory_FallsBackWhenSeccompIsSimulated()
     {
         if (!OperatingSystem.IsLinux())
@@ -102,6 +108,8 @@ public sealed class LinuxIoUringTests
 
         AssertChild(LinuxIoUringNative.Eperm);
         AssertChild(LinuxIoUringNative.Enosys);
+        AssertChild(LinuxIoUringNative.Einval);
+        AssertChild(LinuxIoUringNative.Enomem);
     }
 
     [TestMethod]
@@ -114,7 +122,7 @@ public sealed class LinuxIoUringTests
         }
 
         string? raw = Environment.GetEnvironmentVariable("TITANIUM_IO_URING_SIMULATE");
-        if (raw != "1" && raw != "38")
+        if (raw != "1" && raw != "38" && raw != "22" && raw != "12")
         {
             Assert.Inconclusive("Started by Factory_FallsBackWhenSeccompIsSimulated.");
             return;
@@ -134,6 +142,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [Timeout(60000)]
     public void Probe_AcceptsTheKernelWhenEnabled()
     {
@@ -143,9 +152,27 @@ public sealed class LinuxIoUringTests
             return;
         }
 
+        // /proc/self/fd is process-wide. A sibling test's private ring is one io_uring fd plus one
+        // eventfd, so the count is only compared after this probe's own sockets have closed.
+        //
+        // The runtime also creates its console self-pipe pair lazily, on the first console interaction
+        // (libSystem.Native SystemNative_Pipe <- System.Console). That is a one-time runtime cost, not a
+        // probe descriptor, but MSTest writes from another thread and the pair can otherwise land inside
+        // the measured window and read as a +2 probe leak. Warm it before the baseline.
+        WarmConsoleSelfPipe();
         int before = LinuxIoUringProbe.CountDescriptors();
         Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "probe errno");
+        Wait.Until(
+            () => LinuxIoUringProbe.CountDescriptors() == before,
+            "probe descriptor leak",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before,
+            TimeSpan.FromMilliseconds(500));
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "probe descriptor leak");
+
+        // The probe is idempotent: its ring and eventfd are closed before it returns, so a second run
+        // neither opens nor leaks a descriptor. This also proves the first run's count was stable.
+        Assert.AreEqual(0, LinuxIoUringProbe.RunIsolated(0), "second probe errno");
+        Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors(), "the probe leaked a descriptor");
         Assert.IsTrue(LinuxIoUringEngine.IsSelected);
     }
 
@@ -351,6 +378,7 @@ public sealed class LinuxIoUringTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [Timeout(30000)]
     public async Task Dispose_ReleasesTheSocketDescriptor()
     {
@@ -360,22 +388,55 @@ public sealed class LinuxIoUringTests
             return;
         }
 
+        // One private shard, started before the baseline, so a later connection cannot open a
+        // second ring and eventfd in the shared engine during the measured window.
+        using LinuxIoUringEngine.Shard? shard = LinuxIoUringEngine.StartPrivate(8, 4096);
+        Assert.IsNotNull(shard);
         (Socket warmClient, Socket warmServer) = Pair();
-        await using (var warm = new LinuxIoUringStream(warmClient, ownsSocket: true))
+        await using (var warm = new LinuxIoUringStream(warmClient, ownsSocket: true, shard!.Register))
         {
-            await using var peer = new LinuxIoUringStream(warmServer, ownsSocket: true);
+            await using var peer = new LinuxIoUringStream(warmServer, ownsSocket: true, shard.Register);
             await warm.WriteAsync(new byte[] { 9 });
             _ = await ReadExactAsync(peer, 1);
         }
 
-        int before = LinuxIoUringProbe.CountDescriptors();
+        // Dispose returns before the reactor reaps the cancel completion, so a
+        // warm-up socket can still be in /proc/self/fd for a few microseconds.
+        // The first sample always fails; the next one, after a short sleep, is the baseline.
+        int? observed = null;
+        Wait.Until(
+            () =>
+            {
+                int current = LinuxIoUringProbe.CountDescriptors();
+                bool stable = observed == current;
+                observed = current;
+                return stable;
+            },
+            "warm-up socket descriptors have finished closing",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors(),
+            TimeSpan.FromMilliseconds(500));
+        int before = observed ?? LinuxIoUringProbe.CountDescriptors();
         (Socket clientSocket, Socket serverSocket) = Pair();
-        var client = new LinuxIoUringStream(clientSocket, ownsSocket: true);
-        var server = new LinuxIoUringStream(serverSocket, ownsSocket: true);
+        int clientFd = (int)clientSocket.Handle.ToInt64();
+        int serverFd = (int)serverSocket.Handle.ToInt64();
+        string clientInode = SocketLink(clientFd);
+        string serverInode = SocketLink(serverFd);
+        var client = new LinuxIoUringStream(clientSocket, ownsSocket: true, shard.Register);
+        var server = new LinuxIoUringStream(serverSocket, ownsSocket: true, shard.Register);
         await client.WriteAsync(new byte[] { 4, 5 });
         _ = await ReadExactAsync(server, 2);
         await client.DisposeAsync();
         server.Dispose();
+        Wait.Until(
+            () => !DescriptorShows(clientFd, clientInode)
+                && !DescriptorShows(serverFd, serverInode)
+                && LinuxIoUringProbe.CountDescriptors() == before,
+            "dispose released both socket descriptors",
+            () => "descriptors=" + LinuxIoUringProbe.CountDescriptors() + " baseline=" + before
+                + " client=" + SocketLink(clientFd) + " server=" + SocketLink(serverFd),
+            TimeSpan.FromMilliseconds(500));
+        Assert.IsFalse(DescriptorShows(clientFd, clientInode), "client socket inode still open");
+        Assert.IsFalse(DescriptorShows(serverFd, serverInode), "server socket inode still open");
         Assert.AreEqual(before, LinuxIoUringProbe.CountDescriptors());
     }
 
@@ -500,6 +561,353 @@ public sealed class LinuxIoUringTests
         Assert.ThrowsExactly<ArgumentNullException>(() => stream.Read(null!, 0, 0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => stream.Read(new byte[1], -1, 0));
         Assert.Throws<ArgumentException>(() => stream.Read(new byte[1], 0, 2));
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void Dispose_HandsAnOwnedSocketToTheRegistrationAndKeepsABorrowedOne()
+    {
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket ownedClient, Socket ownedServer) = Pair();
+        using (ownedServer)
+        {
+            LinuxIoUringEngine.Registration ownedRegistration = Adopt(shard, ownedClient);
+            ownedRegistration.SendProbeForTests = static buffer => buffer.Length;
+            using (var stream = new LinuxIoUringStream(ownedClient, ownsSocket: true, _ => ownedRegistration))
+            {
+                stream.Write(new byte[] { 1, 2 }, 0, 2);
+                Assert.IsFalse(ownedClient.SafeHandle.IsClosed);
+            }
+
+            Assert.IsTrue(ownedClient.SafeHandle.IsClosed);
+            Assert.AreEqual(1, ownedRegistration.FinalizedForTests);
+        }
+
+        (Socket borrowedClient, Socket borrowedServer) = Pair();
+        using (borrowedServer)
+        using (borrowedClient)
+        {
+            LinuxIoUringEngine.Registration borrowed = Adopt(shard, borrowedClient);
+            borrowed.SendProbeForTests = static buffer => buffer.Length;
+            using (var stream = new LinuxIoUringStream(borrowedClient, ownsSocket: false, _ => borrowed))
+            {
+                stream.Write(new byte[] { 3 }, 0, 1);
+            }
+
+            Assert.IsFalse(borrowedClient.SafeHandle.IsClosed);
+        }
+
+        (Socket unbound, Socket unboundPeer) = Pair();
+        using (unboundPeer)
+        using (var stream = new LinuxIoUringStream(unbound, ownsSocket: true, _ => null))
+        {
+            Assert.IsFalse(unbound.SafeHandle.IsClosed);
+        }
+
+        Assert.IsTrue(unbound.SafeHandle.IsClosed);
+
+        (Socket borrowedUnbound, Socket borrowedUnboundPeer) = Pair();
+        using (borrowedUnboundPeer)
+        using (borrowedUnbound)
+        using (var stream = new LinuxIoUringStream(borrowedUnbound, ownsSocket: false, _ => null))
+        {
+            stream.Dispose();
+            Assert.IsFalse(borrowedUnbound.SafeHandle.IsClosed);
+        }
+    }
+
+    [TestMethod]
+    public void RingSetup_WakesABlockedReactorWithoutCooperativeTaskRun()
+    {
+        Assert.AreEqual(LinuxIoUringNative.SetupSingleIssuer, IoUringRing.RingSetupFlags);
+        Assert.AreEqual(0u, IoUringRing.RingSetupFlags & LinuxIoUringNative.SetupCoopTaskrun);
+        (long seconds, long nanoseconds) = IoUringRing.IdleEnterTimeout();
+        Assert.AreEqual(0L, seconds);
+        Assert.IsTrue(nanoseconds > 0 && nanoseconds <= 100_000_000);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void CloseClientSocket_DefersWhileTheRegistrationHoldsTheHandle()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket peer, Socket owned) = Pair();
+        using (peer)
+        {
+            LinuxIoUringEngine.Registration registration = Adopt(shard, owned);
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            var stream = new LinuxIoUringStream(owned, ownsSocket: true, _ => registration);
+            stream.Write(new byte[] { 1 }, 0, 1);
+            shard.RequestArm(registration);
+            Assert.IsTrue(shard.DrainForTests());
+            Assert.AreEqual(1, registration.InFlightForTests);
+            int release = 0;
+            int dispose = 0;
+            registration.ObserveCloseForTests(step =>
+            {
+                if (step == 1)
+                {
+                    Volatile.Write(ref release, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref dispose, release == 1 ? 2 : -1);
+                }
+            });
+
+            var connection = new TcpClientConnection(proxy, owned);
+            typeof(TcpClientConnection).GetField("_transport", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(connection, stream);
+            var started = Stopwatch.StartNew();
+            connection.Dispose();
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            Assert.AreEqual(0, Volatile.Read(ref release));
+            registration.Dispose(owned);
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+
+            shard.DeliverForTests(registration.ArmedRecvUserDataForTests, -LinuxIoUringNative.Ecanceled, 0);
+            Assert.IsTrue(SpinWait.SpinUntil(() => owned.SafeHandle.IsClosed && Volatile.Read(ref dispose) == 2, TimeSpan.FromSeconds(2)));
+            Assert.AreEqual(1, Volatile.Read(ref release));
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void CloseWithoutAStream_ClosesTheSocketImmediately()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        (Socket peer, Socket owned) = Pair();
+        using (peer)
+        {
+            var connection = new TcpClientConnection(proxy, owned);
+            var started = Stopwatch.StartNew();
+            connection.Dispose();
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsTrue(owned.SafeHandle.IsClosed);
+            connection.CloseGracefully();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void CloseGracefully_LeavesTheSocketWithTheRegistration()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket peer, Socket owned) = Pair();
+        using (peer)
+        {
+            LinuxIoUringEngine.Registration registration = Adopt(shard, owned);
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            var stream = new LinuxIoUringStream(owned, ownsSocket: false, _ => registration);
+            stream.Write(new byte[] { 1 }, 0, 1);
+            shard.RequestArm(registration);
+            Assert.IsTrue(shard.DrainForTests());
+            stream.Dispose();
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            var connection = new TcpClientConnection(proxy, owned);
+            typeof(TcpClientConnection).GetField("_transport", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(connection, stream);
+            var started = Stopwatch.StartNew();
+            connection.CloseGracefully();
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+            Assert.IsFalse(owned.SafeHandle.IsClosed);
+            shard.DeliverForTests(registration.ArmedRecvUserDataForTests, -LinuxIoUringNative.Ecanceled, 0);
+            Assert.IsTrue(SpinWait.SpinUntil(() => owned.SafeHandle.IsClosed, TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void ServerCloseAndTlsWalk_SkipSocketDisposeWhileTheHandleIsHeld()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        using var shard = new LinuxIoUringEngine.Shard(0, 8, 4096, true);
+        using IoUringRing ring = IoUringRing.CreateLocalForTests();
+        shard.AttachRingForTests(ring);
+        (Socket peer, Socket owned) = Pair();
+        using (peer)
+        {
+            LinuxIoUringEngine.Registration registration = Adopt(shard, owned);
+            int release = 0;
+            int dispose = 0;
+            registration.ObserveCloseForTests(step =>
+            {
+                if (step == 1)
+                {
+                    Volatile.Write(ref release, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref dispose, release == 1 ? 2 : -1);
+                }
+            });
+            registration.SendProbeForTests = static buffer => buffer.Length;
+            var stream = new LinuxIoUringStream(owned, ownsSocket: true, _ => registration);
+            stream.Write(new byte[] { 1 }, 0, 1);
+            using var tls = new SslStream(stream, leaveInnerStreamOpen: true);
+            Assert.IsFalse(LinuxIoUringStream.TryTakeSocketClose(new MemoryStream()));
+            Assert.IsTrue(LinuxIoUringStream.TryTakeSocketClose(tls));
+            Assert.IsTrue(owned.SafeHandle.IsClosed);
+            Assert.AreEqual(2, Volatile.Read(ref dispose));
+            registration.Dispose(owned);
+
+            (Socket managedPeer, Socket managedOwned) = Pair();
+            using (managedPeer)
+            {
+                LinuxIoUringEngine.Registration managedRegistration = Adopt(shard, managedOwned);
+                managedRegistration.SendProbeForTests = static buffer => buffer.Length;
+                var managedTransport = new LinuxIoUringStream(managedOwned, ownsSocket: true, _ => managedRegistration);
+                managedTransport.Write(new byte[] { 1 }, 0, 1);
+                using var managedTls = new TlsStream(managedTransport, leaveInnerStreamOpen: true);
+                Assert.IsTrue(LinuxIoUringStream.TryTakeSocketClose(managedTls));
+                Assert.IsTrue(managedOwned.SafeHandle.IsClosed);
+            }
+
+            (Socket serverPeer, Socket serverOwned) = Pair();
+            using (serverPeer)
+            {
+                LinuxIoUringEngine.Registration serverRegistration = Adopt(shard, serverOwned);
+                serverRegistration.SendProbeForTests = static buffer => buffer.Length;
+                var serverStream = new LinuxIoUringStream(serverOwned, ownsSocket: true, _ => serverRegistration);
+                serverStream.Write(new byte[] { 1 }, 0, 1);
+                shard.RequestArm(serverRegistration);
+                Assert.IsTrue(shard.DrainForTests());
+                var http = new HttpServerStream(proxy, serverStream, proxy.BufferPool, CancellationToken.None);
+                var server = new TcpServerConnection(proxy, serverOwned, http, "origin.test", 80, false, default, new Version(1, 1), null, null, "uring");
+                var started = Stopwatch.StartNew();
+                server.CloseTransport();
+                Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+                Assert.IsFalse(serverOwned.SafeHandle.IsClosed);
+                shard.DeliverForTests(serverRegistration.ArmedRecvUserDataForTests, -LinuxIoUringNative.Ecanceled, 0);
+                Assert.IsTrue(SpinWait.SpinUntil(() => serverOwned.SafeHandle.IsClosed, TimeSpan.FromSeconds(2)));
+                server.Dispose();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void LateHandoff_ClosesASocketTheDisposedStreamNeverOwned()
+    {
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var stream = new LinuxIoUringStream(socket, ownsSocket: false, _ => null);
+        stream.Dispose();
+        Assert.IsFalse(socket.SafeHandle.IsClosed);
+        Assert.IsTrue(stream.TryTakeSocketClose());
+        Assert.IsTrue(socket.SafeHandle.IsClosed);
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void CloseAfterTheSocketIsGone_ReturnsImmediately()
+    {
+        using var proxy = new ProxyServer(false, false, false);
+        (Socket peer, Socket owned) = Pair();
+        using (peer)
+        {
+            var connection = new TcpClientConnection(proxy, owned);
+            owned.Close();
+            var started = Stopwatch.StartNew();
+            connection.Dispose();
+            Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1));
+        }
+
+        using var datagram = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        var datagramConnection = new TcpClientConnection(proxy, datagram);
+        var datagramStarted = Stopwatch.StartNew();
+        datagramConnection.Dispose();
+        Assert.IsTrue(datagramStarted.Elapsed < TimeSpan.FromSeconds(1));
+        Assert.IsTrue(datagram.SafeHandle.IsClosed);
+
+        using var failing = new CloseThrowsSocket();
+        var http = new HttpServerStream(proxy, Stream.Null, proxy.BufferPool, CancellationToken.None);
+        var server = new TcpServerConnection(proxy, failing, http, "origin.test", 80, false, default, new Version(1, 1), null, null, "plain");
+        var serverStarted = Stopwatch.StartNew();
+        server.CloseTransport();
+        Assert.IsTrue(serverStarted.Elapsed < TimeSpan.FromSeconds(1));
+        Assert.IsTrue(failing.SafeHandle.IsClosed);
+        server.Dispose();
+    }
+
+    private sealed class CloseThrowsSocket : Socket
+    {
+        private int _threw;
+
+        public CloseThrowsSocket()
+            : base(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing && Interlocked.Exchange(ref _threw, 1) == 0)
+            {
+                throw new SocketException((int)SocketError.Shutdown);
+            }
+        }
+    }
+
+    private static LinuxIoUringEngine.Registration Adopt(LinuxIoUringEngine.Shard shard, Socket socket)
+    {
+        bool added = false;
+        SafeSocketHandle handle = socket.SafeHandle;
+        handle.DangerousAddRef(ref added);
+        Assert.IsTrue(added);
+        Assert.IsTrue(shard.Adopt((int)socket.Handle.ToInt64(), handle, out LinuxIoUringEngine.Registration? registration));
+        return registration!;
+    }
+
+    /// <summary>
+    ///     Creates the runtime's console self-pipe pair before a descriptor count is taken.
+    ///     .NET opens it lazily on the first console interaction (<c>SystemNative_Pipe</c> behind
+    ///     <c>System.Console</c>). It is process-wide state, so letting a concurrent MSTest write create it
+    ///     inside the measured window reads as a leaked pair.
+    /// </summary>
+    private static void WarmConsoleSelfPipe()
+    {
+        Console.Out.Flush();
+        Console.Error.Flush();
+        _ = Console.Out;
+        _ = Console.Error;
+        _ = Console.IsOutputRedirected;
+    }
+
+    private static string SocketLink(int descriptor)
+    {
+        string path = "/proc/self/fd/" + descriptor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: false)?.ToString() ?? string.Empty;
+        }
+        catch (IOException)
+        {
+            return string.Empty;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>True while <paramref name="descriptor"/> still names the same socket inode.</summary>
+    private static bool DescriptorShows(int descriptor, string inode)
+    {
+        if (inode.Length == 0)
+        {
+            return false;
+        }
+
+        return string.Equals(SocketLink(descriptor), inode, StringComparison.Ordinal);
     }
 
     private static (Socket Client, Socket Server) Pair()

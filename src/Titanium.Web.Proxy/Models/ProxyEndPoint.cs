@@ -204,6 +204,9 @@ public abstract class ProxyEndPoint
     /// <summary>Single-slot forward-host equivalence cache for this listener.</summary>
     internal Routing.ForwardHostEquivalenceCache? ForwardHostEquivalence;
 
+    /// <summary>Wrap-safe counter for the session-less weighted round-robin picker. Unused when the cluster has one destination.</summary>
+    internal int FlatRoundRobin;
+
     /// <summary>
     /// Endpoint-level override for <see cref="ProxyServer.EnableHttpInterception"/>.
     /// <see langword="null"/> inherits the server-level value.

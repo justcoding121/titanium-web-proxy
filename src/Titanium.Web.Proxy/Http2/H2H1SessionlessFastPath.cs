@@ -1,0 +1,2320 @@
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Buffers.Text;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Titanium.Web.Proxy.Abstractions.Routing;
+using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.EventArguments;
+using Titanium.Web.Proxy.Exceptions;
+using Titanium.Web.Proxy.Extensions;
+using Titanium.Web.Proxy.Helpers;
+using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Logging;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Options;
+using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.Routing;
+using Titanium.Web.Proxy.Transforms;
+using Decoder = Titanium.Web.Proxy.Http2.Hpack.Decoder;
+
+namespace Titanium.Web.Proxy.Http2;
+
+/// <summary>
+///     H2→H1 reverse exchanges that never allocate a session, a response, or a header collection.
+///     The frame loop calls <see cref="TryStart"/> and continues. A true result hands back a non-null task
+///     that owns origin I/O.
+/// </summary>
+internal static partial class H2H1SessionlessFastPath
+{
+    internal static long FastRequests;
+    internal static long FallbackRequests;
+
+    internal static bool AllowsStaleRetry(string method) =>
+        method is "GET" or "HEAD" or "DELETE" or "OPTIONS";
+
+    internal static bool ConnectionEligible(ProxyServer server, ProxyEndPoint endPoint)
+    {
+        if (endPoint is not TransparentBaseProxyEndPoint)
+            return false;
+        if (server.NeedsHttpInterception(endPoint))
+            return false;
+        if (server.Enable100ContinueBehaviour || server.EnableWinAuth || server.GetCustomUpStreamProxyFunc != null)
+            return false;
+        if (server.CompressionPolicy != null || server.RequestDecompressionPolicy != null ||
+            server.ResponseHeaderContributor != null)
+            return false;
+
+        var reverse = server.ReverseProxy;
+        if (reverse != null)
+        {
+            if (reverse.HasSessionOnlyMiddleware || reverse.HasScriptHooks)
+                return false;
+            if (reverse.Middleware is { Count: > 0 })
+                return false;
+            if (RoutePolicies.RequiresSessionPath(reverse))
+                return false;
+            if (reverse.Policies is { Count: > 0 } &&
+                (RoutePolicies.HoldsConnectionSlot(reverse) || RoutePolicies.AnyRouteUsesPolicies(reverse)))
+                return false;
+            if (ReverseProxyFastPath.IsFlatDispatchable(reverse))
+                return true;
+        }
+
+        return endPoint is TransparentBaseProxyEndPoint { ForwardHost.Length: > 0 } transparent
+               && !ReverseProxyFastPath.RequiresPerRequestDispatch(reverse, transparent);
+    }
+
+    internal static H2H1BridgeContext CreateContext(
+        ProxyServer server,
+        ProxyEndPoint endPoint,
+        HttpClientStream clientStream,
+        string remoteHostName,
+        int remotePort,
+        string? connectHost,
+        int? connectPort)
+    {
+        var context = new H2H1BridgeContext
+        {
+            Server = server,
+            EndPoint = endPoint,
+            ClientStream = clientStream,
+            ClientRemote = clientStream.Connection.RemoteEndPoint as IPEndPoint,
+            ClientHttps = !clientStream.Connection.Http2CleartextClient,
+            RemoteHostName = remoteHostName,
+            RemotePort = remotePort,
+            ConnectHost = connectHost,
+            ConnectPort = connectPort,
+            Eligible = ConnectionEligible(server, endPoint),
+        };
+        if (context.Eligible)
+            HoistStaticDestination(context);
+        return context;
+    }
+
+    private static void HoistStaticDestination(H2H1BridgeContext context)
+    {
+        var reverse = context.Server.ReverseProxy;
+        if (reverse != null && ReverseProxyFastPath.IsFlatDispatchable(reverse))
+            return;
+        if (!TrySelectDestination(context, out var target) || target.DestinationId != null)
+            return;
+
+        context.DestinationHoisted = true;
+        context.HoistedHost = target.Host;
+        context.HoistedPort = target.Port;
+        context.HoistedHttps = target.Https;
+        context.HoistedUseDestinationHost = target.UseDestinationHost;
+        context.HoistedRouteId = target.RouteId;
+        context.HoistedClusterId = target.ClusterId;
+        context.HoistedTransforms = target.Transforms;
+    }
+
+    internal static bool TryStart(
+        Http2ConnectionState connectionState,
+        Stream input,
+        Stream output,
+        bool isClient,
+        CancellationToken cancellationToken,
+        Decoder decoder,
+        ILogger logger,
+        ConcurrentDictionary<int, byte> syntheticStreams,
+        Func<SessionEventArgs> sessionFactory,
+        Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequest,
+        bool enableRfc8441,
+        int streamId,
+        ReadOnlySpan<byte> block,
+        bool endStream,
+        Http2StreamState? existing,
+        out Task task)
+    {
+        _ = input;
+        _ = output;
+        _ = enableRfc8441;
+        var context = connectionState.SessionlessH2H1;
+        if (!isClient || context is not { Eligible: true } || existing != null || output is not NullOriginStream)
+        {
+            task = Task.CompletedTask;
+            return false;
+        }
+
+        var decoded = context.Decoded;
+        decoded.Reset();
+        try
+        {
+            decoder.Decode(block, decoded);
+            if (decoder.EndHeaderBlock())
+                throw new Http2HeaderListTooLargeException("Decoded header list exceeded the configured limit.");
+        }
+        catch (Http2HeaderListTooLargeException ex)
+        {
+            ProxyDiagnostics.ReportException(logger, "HTTP/2 header list too large", ex);
+            Rst(connectionState, streamId, Http2ErrorCode.EnhanceYourCalm);
+            task = Task.CompletedTask;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ProxyDiagnostics.ReportException(logger, "Failed to decode HTTP/2 headers", ex);
+            GoAway(connectionState, Http2ErrorCode.CompressionError);
+            throw;
+        }
+
+        if (!decoded.HasMethod)
+        {
+            Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        if (streamId % 2 == 0 || streamId <= connectionState.LastClientStreamId)
+        {
+            ProxyDiagnostics.ReportException(logger, "HTTP/2 protocol error: invalid client-initiated stream id",
+                new ProxyHttpException("Invalid client stream id " + streamId, null, null));
+            GoAway(connectionState, Http2ErrorCode.ProtocolError);
+            throw new InvalidDataException("Invalid client stream id " + streamId);
+        }
+
+        connectionState.LastClientStreamId = streamId;
+        if (connectionState.ServerGoingAway && streamId > connectionState.ServerLastStreamId)
+        {
+            Rst(connectionState, streamId, Http2ErrorCode.RefusedStream);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        var enforce = connectionState.Http2RelayValidation != PolicyMode.Observe;
+        if (decoded.RstReason != null && enforce)
+        {
+            ProxyDiagnostics.ReportException(logger, decoded.RstReason,
+                new ProxyHttpException(decoded.RstReason, null, null));
+            Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        if (decoded.Method is "POST" or "PUT" && endStream && decoded.ContentLength > 0)
+        {
+            Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        if (decoded.RstReason != null || !decoded.IsFast(endStream))
+        {
+            Interlocked.Increment(ref FallbackRequests);
+            task = Fallback(connectionState, cancellationToken, syntheticStreams, sessionFactory, onBeforeRequest,
+                streamId, decoded, endStream);
+            return true;
+        }
+
+        Http2StreamState state;
+        if (endStream)
+        {
+            state = connectionState.StreamStatePool.RentSessionless(streamId);
+            state.SessionlessUntracked = true;
+            if (!connectionState.TrackBodiless(state))
+            {
+                connectionState.ReturnStreamState(state);
+                Rst(connectionState, streamId, Http2ErrorCode.ProtocolError);
+                task = Task.CompletedTask;
+                return true;
+            }
+        }
+        else
+        {
+            state = connectionState.RegisterSessionless(streamId);
+            state.SessionlessBody = decoded.ContentLength < 0
+                ? H2H1InboundBody.OpenStream()
+                : new H2H1InboundBody((int)decoded.ContentLength);
+        }
+        // Bodiless END_STREAM requests never receive another frame. POST/PUT bodies are routed from
+        // the stream registry (IsSessionlessH2H1), so this id is not inserted into syntheticStreams.
+        var work = default(FastWork);
+        if (TrySelectDestination(context, out var target))
+        {
+            var streaming = !endStream && decoded.ContentLength < 0;
+            var reserve = !endStream && decoded.ContentLength > 0 ? (int)decoded.ContentLength : 0;
+            var wired = BuildWire(decoded, ReadOnlySpan<byte>.Empty, target, context, reserve, streaming);
+            string? pathLog = context.Server.LiteAccessLogSink == null
+                ? null
+                : decoded.PathLength == 0 ? "/" : decoded.Path;
+            work = new FastWork(wired.Buffer, wired.Length, !endStream && !streaming, wired.ResponsePatch, decoded.Method,
+                AllowsStaleRetry(decoded.Method), target, pathLog, true, streaming);
+        }
+
+        // The reader loop only needs the connection drain. Enter before the state machine starts and
+        // Exit in its finally so a pooled ValueTask is not boxed into a Task.
+        connectionState.PendingSynthetics.Enter();
+        if (endStream && work.HasTarget && work.Idempotent && work.Wire != null
+            && BodilessFastRunner.TryTake(out var runner))
+        {
+            runner.Begin(context, connectionState, logger, syntheticStreams, state, work, cancellationToken);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        var started = RunAsync(context, connectionState, logger, syntheticStreams, streamId, state, work, cancellationToken);
+        connectionState.PendingSynthetics.Consume(started);
+        task = Task.CompletedTask;
+        return true;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask RunAsync(
+        H2H1BridgeContext context,
+        Http2ConnectionState connectionState,
+        ILogger logger,
+        ConcurrentDictionary<int, byte> syntheticStreams,
+        int streamId,
+        Http2StreamState state,
+        FastWork work,
+        CancellationToken connectionToken,
+        TcpServerConnection? resumeOrigin = null,
+        bool resumeBuffered = false)
+    {
+        Interlocked.Increment(ref FastRequests);
+        Interlocked.Increment(ref context.Server.SessionlessH2H1Requests);
+        var started = context.Server.LiteAccessLogSink == null && !ProxyMetrics.RequestMetricsEnabled
+            ? 0L
+            : System.Diagnostics.Stopwatch.GetTimestamp();
+        var wire = work.Wire;
+        var wireLen = work.Length;
+        TcpServerConnection? origin = null;
+        var closeOrigin = true;
+        var responseStarted = false;
+        var status = 502;
+        long bytesIn = 0;
+        long bytesOut = 0;
+        var error = "None";
+        var routeId = work.HasTarget ? work.Target.RouteId : null;
+        var clusterId = work.HasTarget ? work.Target.ClusterId : null;
+        var destId = work.HasTarget ? work.Target.DestinationId : null;
+        try
+        {
+            if (Stopped(state, connectionToken))
+            {
+                error = "canceled";
+                return;
+            }
+
+            if (work.BodyPending)
+            {
+                await state.SessionlessBody!.WaitAsync(connectionToken).ConfigureAwait(false);
+                if (Stopped(state, connectionToken))
+                {
+                    error = "canceled";
+                    return;
+                }
+
+                var body = state.SessionlessBody.Payload.Span;
+                if (wire == null)
+                    throw new IOException("HTTP/1 origin request was not encoded.");
+                if (wire.Length < wireLen + body.Length)
+                {
+                    var bigger = ArrayPool<byte>.Shared.Rent(wireLen + body.Length);
+                    wire.AsSpan(0, wireLen).CopyTo(bigger);
+                    ArrayPool<byte>.Shared.Return(wire);
+                    wire = bigger;
+                }
+
+                body.CopyTo(wire.AsSpan(wireLen));
+                wireLen += body.Length;
+            }
+
+            if (!work.HasTarget || wire == null)
+            {
+                await EmitStatusAsync(connectionState, streamId, 502, connectionToken).ConfigureAwait(false);
+                error = "no_destination";
+                status = 502;
+                responseStarted = true;
+                return;
+            }
+
+            if (destId != null)
+                context.InFlight.AddOrUpdate(destId, 1, static (_, n) => n + 1);
+
+            bytesIn = wireLen;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (Stopped(state, connectionToken))
+                {
+                    error = "canceled";
+                    return;
+                }
+
+                var skipWrite = false;
+                var skipRead = false;
+                if (resumeOrigin != null)
+                {
+                    origin = resumeOrigin;
+                    skipWrite = true;
+                    skipRead = resumeBuffered;
+                    resumeOrigin = null;
+                    resumeBuffered = false;
+                }
+                else
+                {
+                    origin = TryRent(context, work.Target, attempt > 0);
+                    if (origin == null)
+                    {
+                        origin = await DialAsync(context, work.Target, ResolvePoolKey(context, work.Target), attempt > 0,
+                                connectionToken).ConfigureAwait(false)
+                            ?? throw new IOException("HTTP/1 origin connection was not established.");
+                        RememberPoolKey(context, work.Target, origin);
+                    }
+                }
+
+                var stale = false;
+                if (!skipWrite && work.Chunked)
+                {
+                    try
+                    {
+                        await origin.Stream.Transport.WriteAsync(wire.AsMemory(0, wireLen), connectionToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (CanRetry(ex, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                    {
+                        stale = true;
+                    }
+
+                    if (!stale)
+                    {
+                        // One writer pumps the request body. One reader relays the origin response.
+                        // Both directions of the origin stream stay in flight together.
+                        using var linked = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
+                        var body = state.SessionlessBody!;
+                        var pumpTask = body.WriteChunksAsync(origin.Stream.Transport, linked.Token);
+                        var responseTask = ReadAndEmitAsync(
+                            origin, connectionState, streamId, work.Method, work.ResponsePatch, state, linked.Token);
+                        _ = pumpTask.ContinueWith(
+                            static (task, gate) =>
+                            {
+                                if (task.IsFaulted || task.IsCanceled)
+                                    CancelQuiet((CancellationTokenSource)gate!);
+                            },
+                            linked,
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                        _ = responseTask.ContinueWith(
+                            static (task, gate) =>
+                            {
+                                if (task.IsFaulted || task.IsCanceled
+                                    || (task.IsCompletedSuccessfully && task.Result.Error != null))
+                                    CancelQuiet((CancellationTokenSource)gate!);
+                            },
+                            linked,
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+
+                        long pumped;
+                        ColdResult coldChunk;
+                        try
+                        {
+                            await Task.WhenAll(pumpTask, responseTask).ConfigureAwait(false);
+                            pumped = await pumpTask.ConfigureAwait(false);
+                            coldChunk = await responseTask.ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException
+                            or OperationCanceledException or AggregateException)
+                        {
+                            CancelQuiet(linked);
+                            body.Cancel();
+                            pumped = pumpTask.IsCompletedSuccessfully ? pumpTask.Result : 0;
+                            coldChunk = responseTask.IsCompletedSuccessfully
+                                ? responseTask.Result
+                                : new ColdResult
+                                {
+                                    Error = ex is AggregateException aggregate ? aggregate.GetBaseException() : ex,
+                                };
+                        }
+
+                        bytesIn = wireLen + pumped;
+                        if (coldChunk.Started)
+                        {
+                            responseStarted = true;
+                            status = coldChunk.Status;
+                            bytesOut = coldChunk.BytesOut;
+                        }
+
+                        if (coldChunk.Error != null)
+                        {
+                            if (CanRetry(coldChunk.Error, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                            {
+                                closeOrigin = true;
+                                await context.Server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
+                                origin = null;
+                                continue;
+                            }
+
+                            throw coldChunk.Error;
+                        }
+
+                        ArrayPool<byte>.Shared.Return(wire);
+                        wire = null;
+                        closeOrigin = !pumpTask.IsCompletedSuccessfully
+                            || !coldChunk.CanPool
+                            || origin.Stream.IsClosed
+                            || origin.Stream.IsWriteClosed
+                            || origin.Stream.UnreadCount != 0;
+                        break;
+                    }
+                }
+                else if (!skipWrite)
+                {
+                    try
+                    {
+                        await origin.Stream.Transport.WriteAsync(wire.AsMemory(0, wireLen), connectionToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (CanRetry(ex, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                    {
+                        stale = true;
+                    }
+                }
+
+                if (!stale && !skipRead)
+                {
+                    var read = origin.Stream.UnreadCount;
+                    if (read == 0)
+                    {
+                        if (origin.Stream.HasPendingHeaders)
+                            await origin.Stream.FlushHeldHeadersAsync(connectionToken).ConfigureAwait(false);
+                        if (!origin.Stream.TryPrepareFill(out var originMem))
+                        {
+                            read = -1;
+                        }
+                        else
+                        {
+                            try
+                            {
+                                read = await origin.Stream.Transport.ReadAsync(originMem, connectionToken)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (IsStale(ex) && !connectionToken.IsCancellationRequested)
+                            {
+                                read = -1;
+                            }
+
+                            if (read > 0)
+                                origin.Stream.CommitDirectFill(read);
+                            else
+                                origin.Stream.MarkTransportClosed();
+                        }
+                    }
+
+                    if (read <= 0 && CanRetry(new IOException("HTTP/1 origin closed before the response status line."),
+                            work.Idempotent, attempt, false, state, connectionToken))
+                        stale = true;
+                    else if (read <= 0)
+                        throw new IOException("HTTP/1 origin closed before the response status line.");
+                }
+
+                if (stale)
+                {
+                    closeOrigin = true;
+                    await context.Server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
+                    origin = null;
+                    if (attempt == 0)
+                        continue;
+                    throw new IOException("HTTP/1 origin closed before the response status line.");
+                }
+
+                // Peers treat any non-SETTINGS first frame as a connection error. The origin
+                // round trip can finish before the relayed preface is on the wire.
+                await EnsureClientSettingsAsync(connectionState, connectionToken).ConfigureAwait(false);
+                if (Stopped(state, connectionToken))
+                {
+                    error = "canceled";
+                    closeOrigin = true;
+                    return;
+                }
+
+                if (TryEmitCoalesced(origin, connectionState, state, work.Method, work.ResponsePatch,
+                        out status, out var sentBytes, out var canPool))
+                {
+                    bytesOut = sentBytes;
+                    responseStarted = true;
+                    ArrayPool<byte>.Shared.Return(wire);
+                    wire = null;
+                    closeOrigin = !canPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
+                    _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
+                    origin = null;
+                    return;
+                }
+
+                var cold = await ReadAndEmitAsync(origin, connectionState, streamId, work.Method, work.ResponsePatch,
+                    state, connectionToken).ConfigureAwait(false);
+                if (cold.Started)
+                {
+                    responseStarted = true;
+                    status = cold.Status;
+                    bytesOut = cold.BytesOut;
+                }
+
+                if (cold.Error != null)
+                {
+                    if (CanRetry(cold.Error, work.Idempotent, attempt, responseStarted, state, connectionToken))
+                    {
+                        closeOrigin = true;
+                        await context.Server.TcpConnectionFactory.Release(origin, true).ConfigureAwait(false);
+                        origin = null;
+                        continue;
+                    }
+
+                    throw cold.Error;
+                }
+
+                ArrayPool<byte>.Shared.Return(wire);
+                wire = null;
+                closeOrigin = !cold.CanPool || origin.Stream.IsClosed || origin.Stream.IsWriteClosed || origin.Stream.UnreadCount != 0;
+                break;
+            }
+        }
+        catch (Exception ex) when (state.IsReset || state.Cancellation.IsCancellationRequested || connectionToken.IsCancellationRequested)
+        {
+            error = "canceled";
+            closeOrigin = true;
+            _ = ex;
+        }
+        catch (Exception ex)
+        {
+            error = "origin";
+            closeOrigin = true;
+            ProxyDiagnostics.ReportException(logger, "HTTP/2-to-HTTP/1.1 fast round trip failed for stream " + streamId, ex);
+            if (!responseStarted && !state.Cancellation.IsCancellationRequested && !state.IsReset)
+            {
+                try
+                {
+                    await EmitStatusAsync(connectionState, streamId, 502, CancellationToken.None).ConfigureAwait(false);
+                    status = 502;
+                }
+                catch (Exception emitEx)
+                {
+                    ProxyDiagnostics.ReportCaught(logger, "H2H1 fast path client error frame failed", emitEx);
+                }
+            }
+            else if (!state.Cancellation.IsCancellationRequested && !state.IsReset)
+            {
+                Rst(connectionState, streamId, Http2ErrorCode.InternalError);
+            }
+        }
+        finally
+        {
+            FinishExchange(context, connectionState, syntheticStreams, state, wire, origin, closeOrigin, destId, work,
+                status, error, started, bytesIn, bytesOut, routeId, clusterId);
+        }
+    }
+
+    private static void FinishExchange(
+        H2H1BridgeContext context,
+        Http2ConnectionState connectionState,
+        ConcurrentDictionary<int, byte> syntheticStreams,
+        Http2StreamState state,
+        byte[]? wire,
+        TcpServerConnection? origin,
+        bool closeOrigin,
+        string? destId,
+        FastWork work,
+        int status,
+        string error,
+        long started,
+        long bytesIn,
+        long bytesOut,
+        string? routeId,
+        string? clusterId)
+    {
+        try
+        {
+            state.SessionlessBody?.Return();
+            state.SessionlessBody = null;
+            if (wire != null)
+                ArrayPool<byte>.Shared.Return(wire);
+            if (origin != null)
+                _ = context.Server.TcpConnectionFactory.Release(origin, closeOrigin);
+            if (destId != null)
+                context.InFlight.AddOrUpdate(destId, 0, static (_, n) => n > 0 ? n - 1 : 0);
+            Record(context, work.Method, work.Path, status, error, started, bytesIn, bytesOut, routeId, clusterId, destId);
+            FinishStream(connectionState, state, syntheticStreams);
+        }
+        finally
+        {
+            connectionState.PendingSynthetics.Exit();
+        }
+    }
+
+    private readonly struct FastWork
+    {
+        public FastWork(byte[] wire, int length, bool bodyPending, HeaderWirePatch responsePatch, string method,
+            bool idempotent, Target target, string? path, bool hasTarget, bool chunked = false)
+        {
+            Wire = wire;
+            Length = length;
+            BodyPending = bodyPending;
+            ResponsePatch = responsePatch;
+            Method = method.Length == 0 ? "GET" : method;
+            Idempotent = idempotent;
+            Target = target;
+            Path = path;
+            HasTarget = hasTarget;
+            Chunked = chunked;
+        }
+
+        public byte[]? Wire { get; }
+        public int Length { get; }
+        public bool BodyPending { get; }
+        public HeaderWirePatch ResponsePatch { get; }
+        public string Method { get; }
+        public bool Idempotent { get; }
+        public Target Target { get; }
+        public string? Path { get; }
+        public bool HasTarget { get; }
+        public bool Chunked { get; }
+    }
+
+    private readonly struct ColdResult
+    {
+        public bool CanPool { get; init; }
+        public int Status { get; init; }
+        public int BytesOut { get; init; }
+        public bool Started { get; init; }
+        public Exception? Error { get; init; }
+    }
+
+    private static bool Stopped(Http2StreamState state, CancellationToken connectionToken) =>
+        state.IsReset || state.Cancellation.IsCancellationRequested || connectionToken.IsCancellationRequested;
+
+    private static bool CanRetry(Exception ex, bool idempotent, int attempt, bool responseStarted, Http2StreamState state,
+        CancellationToken connectionToken) =>
+        idempotent && attempt == 0 && !responseStarted && !Stopped(state, connectionToken) && IsStale(ex);
+
+    private static ValueTask EnsureClientSettingsAsync(Http2ConnectionState connectionState, CancellationToken cancellationToken)
+    {
+        var settingsTask = connectionState.ServerSettingsRelayed.Task;
+        if (settingsTask.IsCompletedSuccessfully)
+            return default;
+        return new ValueTask(settingsTask.WaitAsync(cancellationToken));
+    }
+
+    private static void CancelQuiet(CancellationTokenSource source)
+    {
+        try
+        {
+            source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static async Task<ColdResult> ReadAndEmitAsync(
+        TcpServerConnection origin,
+        Http2ConnectionState connectionState,
+        int streamId,
+        string method,
+        HeaderWirePatch responsePatch,
+        Http2StreamState state,
+        CancellationToken cancellationToken)
+    {
+        var canPool = true;
+        var started = false;
+        var status = 0;
+        var bytesOut = 0;
+        try
+        {
+        await EnsureClientSettingsAsync(connectionState, cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            var headers = await H2H1HpackResponseReader.ReadHeadersAsync(origin.Stream, responsePatch, cancellationToken)
+                .ConfigureAwait(false);
+            if (headers.Cancelled)
+                throw new OperationCanceledException(cancellationToken);
+            if (!headers.Ok || headers.StatusCode == 101)
+            {
+                H2H1HpackResponseReader.ReturnHpack(headers);
+                throw new IOException(headers.Error ?? "HTTP/1 origin response was not usable.");
+            }
+
+            started = true;
+            status = headers.StatusCode;
+            if (headers.ConnectionClose)
+                canPool = false;
+            var block = headers.Hpack ?? Array.Empty<byte>();
+            var hpackLength = headers.HpackLength;
+            block = WithClientAltSvc(connectionState, block, ref hpackLength, out var grownAltSvc);
+            var noBody = method == "HEAD" || headers.StatusCode is 204 or 304 || headers.ContentLength == 0;
+            if (headers.IsInterim)
+            {
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+                ReturnAltSvc(grownAltSvc);
+                H2H1HpackResponseReader.ReturnHpack(headers);
+                continue;
+            }
+
+            if (noBody && (headers.IsChunked || headers.ContentLength > 0) && method != "HEAD")
+            {
+                origin.Stream.MarkWriteClosed();
+                canPool = false;
+            }
+
+            if (method == "HEAD" && (headers.IsChunked || headers.ContentLength > 0))
+            {
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: true);
+                ReturnAltSvc(grownAltSvc);
+                H2H1HpackResponseReader.ReturnHpack(headers);
+                await DrainOriginAsync(origin, connectionState, headers, cancellationToken).ConfigureAwait(false);
+                return new ColdResult
+                {
+                    CanPool = canPool && !origin.Stream.IsClosed && !origin.Stream.IsWriteClosed && origin.Stream.UnreadCount == 0,
+                    Status = status,
+                    BytesOut = bytesOut,
+                    Started = true,
+                };
+            }
+
+            if (noBody || headers.ContentLength == 0)
+            {
+                EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: true);
+                ReturnAltSvc(grownAltSvc);
+                H2H1HpackResponseReader.ReturnHpack(headers);
+                return new ColdResult { CanPool = canPool, Status = status, BytesOut = bytesOut, Started = true };
+            }
+
+            if (!headers.IsChunked && headers.ContentLength is >= 0 and <= CoalescedResponseBytes)
+            {
+                var captured = await H2H1HpackResponseReader.CaptureKnownBodyAsync(
+                    origin.Stream, (int)headers.ContentLength, cancellationToken).ConfigureAwait(false);
+                if (!captured.Complete)
+                {
+                    ReturnAltSvc(grownAltSvc);
+                    H2H1HpackResponseReader.ReturnHpack(headers);
+                    H2H1HpackResponseReader.ReturnBody(captured);
+                    throw new IOException("HTTP/1 origin response body ended early.");
+                }
+
+                EnsureResponseFlow(connectionState, state);
+                await EnqueueHeadersAndBody(connectionState, streamId, state, block, hpackLength,
+                    captured.Buffer!, captured.Length, cancellationToken).ConfigureAwait(false);
+                bytesOut += captured.Length;
+                ReturnAltSvc(grownAltSvc);
+                H2H1HpackResponseReader.ReturnHpack(headers);
+                H2H1HpackResponseReader.ReturnBody(captured);
+                return new ColdResult { CanPool = canPool, Status = status, BytesOut = bytesOut, Started = true };
+            }
+
+            EnsureResponseFlow(connectionState, state);
+            EnqueueBlock(connectionState, streamId, block.AsSpan(0, hpackLength), endStream: false);
+            ReturnAltSvc(grownAltSvc);
+            H2H1HpackResponseReader.ReturnHpack(headers);
+            var sent = await StreamRemainderAsync(origin, connectionState, streamId, state, headers, cancellationToken)
+                .ConfigureAwait(false);
+            bytesOut += sent;
+            if (headers.IsChunked)
+            {
+                return new ColdResult
+                {
+                    CanPool = canPool && !origin.Stream.IsClosed && origin.Stream.UnreadCount == 0,
+                    Status = status,
+                    BytesOut = bytesOut,
+                    Started = true,
+                };
+            }
+
+            // A fully read keep-alive body can go back to the origin pool. Closing it
+            // after every 64 KiB response exhausts ephemeral ports and the next dial fails.
+            var complete = headers.ContentLength < 0 || sent == headers.ContentLength;
+            return new ColdResult
+            {
+                CanPool = complete && !origin.Stream.IsClosed && !origin.Stream.IsWriteClosed && origin.Stream.UnreadCount == 0,
+                Status = status,
+                BytesOut = bytesOut,
+                Started = true,
+            };
+        }
+        }
+        catch (Exception ex)
+        {
+            return new ColdResult { CanPool = false, Status = status, BytesOut = bytesOut, Started = started, Error = ex };
+        }
+    }
+
+    private static async Task DrainOriginAsync(
+        TcpServerConnection origin,
+        Http2ConnectionState connectionState,
+        H2H1HpackResponseReader.HeaderRead headers,
+        CancellationToken cancellationToken)
+    {
+        using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
+            headers.IsChunked, headers.ContentLength);
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (await limited.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false) > 0)
+            {
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        await limited.Finish().ConfigureAwait(false);
+    }
+
+    private static bool ResponseAborted(Http2StreamState state) =>
+        state.IsReset || state.Cancellation.IsCancellationRequested;
+
+    private static async Task<int> StreamRemainderAsync(
+        TcpServerConnection origin,
+        Http2ConnectionState connectionState,
+        int streamId,
+        Http2StreamState state,
+        H2H1HpackResponseReader.HeaderRead headers,
+        CancellationToken cancellationToken)
+    {
+        var sent = 0;
+        if (headers.IsChunked || headers.ContentLength < 0)
+        {
+            using var limited = new LimitedStream(origin.Stream, connectionState.SessionlessH2H1!.Server.BufferPool,
+                headers.IsChunked, headers.ContentLength < 0 ? -1 : headers.ContentLength);
+            var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            try
+            {
+                var filled = 0;
+                while (true)
+                {
+                    if (ResponseAborted(state))
+                        return sent;
+                    var n = await limited.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (n == 0)
+                    {
+                        if (filled > 0)
+                            sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), true, cancellationToken)
+                                .ConfigureAwait(false);
+                        else
+                            sent += await EmitDataAsync(connectionState, streamId, state, Memory<byte>.Empty, true, cancellationToken)
+                                .ConfigureAwait(false);
+                        break;
+                    }
+
+                    filled += n;
+                    if (filled == buffer.Length)
+                    {
+                        sent += await EmitDataAsync(connectionState, streamId, state, buffer.AsMemory(0, filled), false, cancellationToken)
+                            .ConfigureAwait(false);
+                        filled = 0;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            await limited.Finish().ConfigureAwait(false);
+            return sent;
+        }
+
+        var remaining = headers.ContentLength;
+        var chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (remaining > 0)
+            {
+                if (ResponseAborted(state))
+                    return sent;
+                var toRead = (int)Math.Min(chunk.Length, remaining);
+                var filled = 0;
+                while (filled < toRead)
+                {
+                    var n = await origin.Stream.ReadAsync(chunk.AsMemory(filled, toRead - filled), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (n == 0)
+                        throw new IOException("HTTP/1 origin response body ended early.");
+                    filled += n;
+                }
+
+                remaining -= filled;
+                sent += await EmitDataAsync(connectionState, streamId, state, chunk.AsMemory(0, filled), remaining == 0, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+
+        return sent;
+    }
+
+    private static void EnsureResponseFlow(Http2ConnectionState connectionState, Http2StreamState state)
+    {
+        if (!state.SessionlessUntracked || state.SessionlessFlowRegistered)
+            return;
+
+        connectionState.ClientSendFlow.RegisterStream(state.StreamId);
+        state.SessionlessFlowRegistered = true;
+    }
+
+    internal static bool CancelBodiless(Http2ConnectionState connectionState, int streamId, out Http2StreamState? state)
+    {
+        if (!connectionState.TryRemoveBodiless(streamId, out state) || state == null)
+            return false;
+
+        state.IsReset = true;
+        state.CompleteAndDrainRequestBodyChannel();
+        state.Cancellation.Cancel();
+        return true;
+    }
+
+    private static void FinishStream(Http2ConnectionState connectionState, Http2StreamState state,
+        ConcurrentDictionary<int, byte> syntheticStreams)
+    {
+        syntheticStreams.TryRemove(state.StreamId, out _);
+        if (state.SessionlessUntracked)
+        {
+            connectionState.ReleaseBodiless(state.StreamId);
+            if (state.SessionlessFlowRegistered)
+                connectionState.ClientSendFlow.RemoveStream(state.StreamId);
+            state.RequestClosed = true;
+            state.ResponseClosed = true;
+            if (System.Threading.Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) == 0)
+                connectionState.ReturnStreamState(state);
+            return;
+        }
+
+        connectionState.TryTakeStream(state.StreamId, out _);
+        connectionState.ClientSendFlow.RemoveStream(state.StreamId);
+        connectionState.ServerSendFlow.RemoveStream(state.StreamId);
+        state.RequestClosed = true;
+        state.ResponseClosed = true;
+        if (System.Threading.Interlocked.CompareExchange(ref state.FinalizedFlag, 1, 0) == 0)
+            connectionState.ReturnStreamState(state);
+    }
+
+    private static Task Fallback(
+        Http2ConnectionState connectionState,
+        CancellationToken cancellationToken,
+        ConcurrentDictionary<int, byte> syntheticStreams,
+        Func<SessionEventArgs> sessionFactory,
+        Func<SessionEventArgs, Http2StreamContext, Task> onBeforeRequest,
+        int streamId,
+        H2H1DecodedRequest decoded,
+        bool endStream)
+    {
+        var args = sessionFactory();
+        args.IsFastPath = !args.Server.NeedsHttpInterception(args.ProxyEndPoint);
+        var request = args.HttpClient.Request;
+        request.HttpVersion = HttpVersion.Version20;
+        request.Method = decoded.Method;
+        request.IsHttps = string.Equals(decoded.Scheme, "https", StringComparison.Ordinal);
+        request.Authority = (ByteString)decoded.Authority;
+        request.RequestUriString8 = (ByteString)(decoded.Path.Length == 0 ? "/" : decoded.Path);
+        request.OriginalHasBody = !endStream;
+        decoded.CopyHeaders(request.Headers);
+        if (decoded.Protocol != null)
+            request.ExtendedConnectProtocol = decoded.Protocol;
+
+        var state = connectionState.RegisterStream(streamId, args);
+        if (decoded.Protocol != null)
+        {
+            state.IsExtendedConnect = true;
+            state.ExtendedConnectProtocol = decoded.Protocol;
+        }
+
+        syntheticStreams.TryAdd(streamId, 0);
+        var ctx = new Http2StreamContext(streamId, connectionState, connectionState.SessionlessH2H1!.ClientStream, cancellationToken);
+        var task = onBeforeRequest(args, ctx);
+        request.Http2BeforeHandlerTask = task;
+        state.SyntheticTask = task;
+        return task;
+    }
+
+    private readonly struct Target
+    {
+        public string Host { get; init; }
+        public int Port { get; init; }
+        public bool Https { get; init; }
+        public bool UseDestinationHost { get; init; }
+        public string? RouteId { get; init; }
+        public string? ClusterId { get; init; }
+        public string? DestinationId { get; init; }
+        public IReadOnlyList<TransformConfig>? Transforms { get; init; }
+    }
+
+    private static bool TrySelectDestination(H2H1BridgeContext context, out Target target)
+    {
+        if (context.DestinationHoisted && context.HoistedHost != null)
+        {
+            target = new Target
+            {
+                Host = context.HoistedHost,
+                Port = context.HoistedPort,
+                Https = context.HoistedHttps,
+                UseDestinationHost = context.HoistedUseDestinationHost,
+                RouteId = context.HoistedRouteId,
+                ClusterId = context.HoistedClusterId,
+                Transforms = context.HoistedTransforms,
+            };
+            return true;
+        }
+
+        var server = context.Server;
+        var reverse = server.ReverseProxy;
+        if (reverse != null && ReverseProxyFastPath.TryGetFlatCluster(reverse, out var route, out var cluster))
+        {
+            var snapshot = reverse.ClusterManager?.Snapshot;
+            if (snapshot != null)
+            {
+                var picked = ReverseProxyFastPath.SelectFlatInFlight(cluster, snapshot,
+                    context.InFlight, ref context.RoundRobin);
+                if (picked != null)
+                {
+                    target = new Target
+                    {
+                        Host = picked.Address,
+                        Port = picked.Port,
+                        Https = picked.UseHttps,
+                        UseDestinationHost = picked.UseDestinationHost,
+                        RouteId = route.Id,
+                        ClusterId = cluster.Id,
+                        DestinationId = picked.Id,
+                        Transforms = route.Transforms,
+                    };
+                    return true;
+                }
+            }
+        }
+
+        if (context.EndPoint is TransparentBaseProxyEndPoint transparent && transparent.ForwardHost is { Length: > 0 } forward)
+        {
+            target = new Target
+            {
+                Host = context.ConnectHost ?? forward,
+                Port = context.ConnectPort ?? transparent.ForwardPort ?? context.RemotePort,
+                Https = !transparent.ForwardCleartext,
+                RouteId = reverse?.Routes is { Count: > 0 } routes ? routes[0].Id : null,
+                ClusterId = reverse?.Routes is { Count: > 0 } routed ? routed[0].ClusterId : null,
+            };
+            return target.Port > 0;
+        }
+
+        if (context.ConnectHost is { Length: > 0 } connect)
+        {
+            target = new Target
+            {
+                Host = connect,
+                Port = context.ConnectPort ?? context.RemotePort,
+                Https = false,
+            };
+            return target.Port > 0;
+        }
+
+        target = default;
+        return false;
+    }
+
+    private static TcpServerConnection? TryRent(H2H1BridgeContext context, in Target target, bool noCache)
+    {
+        if (noCache)
+            return null;
+
+        var server = context.Server;
+        if (!server.TcpConnectionFactory.TryRentPooled(server, ResolvePoolKey(context, target), SslExtensions.Http11ProtocolAsList,
+                out var rented) || rented == null)
+            return null;
+
+        if (!rented.Stream.IsClosed && !rented.Stream.IsWriteClosed && rented.Stream.UnreadCount == 0)
+            return rented;
+
+        _ = server.TcpConnectionFactory.Release(rented, true);
+        return null;
+    }
+
+    private static string ResolvePoolKey(H2H1BridgeContext context, in Target target)
+    {
+        if (context.DestinationHoisted)
+        {
+            var hoisted = context.HoistedPoolKey;
+            if (hoisted != null)
+                return hoisted;
+        }
+
+        var key = PoolKey(context, target);
+        if (context.DestinationHoisted)
+            Interlocked.CompareExchange(ref context.HoistedPoolKey, key, null);
+        return context.HoistedPoolKey ?? key;
+    }
+
+    private static void RememberPoolKey(H2H1BridgeContext context, in Target target, TcpServerConnection origin)
+    {
+        if (target.DestinationId != null)
+            return;
+
+        if (context.EndPoint is TransparentBaseProxyEndPoint transparent)
+        {
+            transparent.CachedHttp11PoolKey = origin.CacheKey;
+            transparent.CachedHttp11PoolIsHttps = target.Https;
+        }
+
+        if (context.DestinationHoisted)
+            context.HoistedPoolKey = origin.CacheKey;
+    }
+
+    private static string PoolKey(H2H1BridgeContext context, Target target)
+    {
+        if (target.DestinationId == null &&
+            context.EndPoint is TransparentBaseProxyEndPoint { CachedHttp11PoolKey: { } key } transparent &&
+            transparent.CachedHttp11PoolIsHttps == target.Https)
+            return key;
+
+        var server = context.Server;
+        return TcpConnectionFactory.GetConnectionCacheKey(target.Host, target.Port, target.Https,
+            SslExtensions.Http11ProtocolAsList, server.UpStreamEndPoint, null, null, null,
+            server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6);
+    }
+
+    private static async Task<TcpServerConnection?> DialAsync(
+        H2H1BridgeContext context,
+        Target target,
+        string poolKey,
+        bool noCache,
+        CancellationToken cancellationToken)
+    {
+        var server = context.Server;
+        var stub = new CancellationTokenSource();
+        var placeholder = new HttpClientStream(server, context.ClientStream.Connection, Stream.Null, server.BufferPool,
+            CancellationToken.None, rentReadBuffer: false);
+        var session = new SessionEventArgs(server, context.EndPoint, placeholder, null, stub) { IsFastPath = true };
+        try
+        {
+            return await server.TcpConnectionFactory.GetServerConnection(server, target.Host, target.Port,
+                HttpHeader.Version11, target.Https, SslExtensions.Http11ProtocolAsList, false, session,
+                server.UpStreamEndPoint, target.Https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy,
+                noCache, false, cancellationToken, null, null,
+                server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6, null, poolKey).ConfigureAwait(false);
+        }
+        finally
+        {
+            session.Dispose();
+            stub.Dispose();
+            await placeholder.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private readonly struct Wired
+    {
+        public byte[] Buffer { get; init; }
+        public int Length { get; init; }
+        public HeaderWirePatch ResponsePatch { get; init; }
+    }
+
+    private static Wired BuildWire(H2H1DecodedRequest decoded, ReadOnlySpan<byte> body, Target target, H2H1BridgeContext context,
+        int reserveTail = 0, bool chunked = false)
+    {
+        var method = decoded.Method.Length == 0 ? "GET" : decoded.Method;
+        var path = decoded.PathSpan;
+        var authority = decoded.AuthoritySpan;
+        var cap = method.Length + path.Length + authority.Length + decoded.LineLength + body.Length + reserveTail + 96;
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(cap, 128));
+        var written = 0;
+        written += Encoding.ASCII.GetBytes(method, buffer.AsSpan(written));
+        buffer[written++] = (byte)' ';
+        var targetOffset = written;
+        path.CopyTo(buffer.AsSpan(written));
+        written += path.Length;
+        var targetLength = written - targetOffset;
+        written += Encoding.ASCII.GetBytes(" HTTP/1.1\r\n", buffer.AsSpan(written));
+        var hostOffset = -1;
+        var hostLength = 0;
+        if (!decoded.SawHost && authority.Length > 0)
+        {
+            written += Encoding.ASCII.GetBytes("Host: ", buffer.AsSpan(written));
+            hostOffset = written;
+            authority.CopyTo(buffer.AsSpan(written));
+            written += authority.Length;
+            hostLength = written - hostOffset;
+            buffer[written++] = (byte)'\r';
+            buffer[written++] = (byte)'\n';
+        }
+
+        decoded.Lines.AsSpan(0, decoded.LineLength).CopyTo(buffer.AsSpan(written));
+        written += decoded.LineLength;
+        if (chunked)
+            written += Encoding.ASCII.GetBytes("Transfer-Encoding: chunked\r\n", buffer.AsSpan(written));
+        buffer[written++] = (byte)'\r';
+        buffer[written++] = (byte)'\n';
+        var headLength = written;
+
+        var requestPatch = default(HeaderWirePatch);
+        var responsePatch = default(HeaderWirePatch);
+        var forwarded = context.Server.ForwardedHeaders;
+        var transforms = target.Transforms;
+        if (transforms is { Count: > 0 } || FlatWirePlan.ForwardedIsActive(forwarded) || target.UseDestinationHost)
+        {
+            var head = new H1FlatRequestHead
+            {
+                Kind = H1FlatHeadKind.Ready,
+                HeadLength = headLength,
+                MethodOffset = 0,
+                MethodLength = method.Length,
+                TargetOffset = targetOffset,
+                TargetLength = targetLength,
+                ContentLength = decoded.ContentLength,
+                HostValueOffset = hostOffset,
+                HostValueLength = hostLength,
+                IsHead = method == "HEAD",
+                IsIdempotent = AllowsStaleRetry(method),
+            };
+            var client = context.ClientRemote?.Address;
+            string? clientIp = null;
+            bool? trusted = null;
+            if (client != null)
+            {
+                clientIp = client.IsIPv4MappedToIPv6 ? client.MapToIPv4().ToString() : client.ToString();
+                if (FlatWirePlan.ForwardedIsActive(forwarded))
+                    trusted = ForwardedHeadersApplier.IsTrusted(client, forwarded!.TrustedProxies);
+            }
+
+            var destHost = HttpHostHeader.Format(target.Host, target.Port, target.Https ? 443 : 80);
+            FlatWirePlan.Build(transforms, forwarded, buffer.AsSpan(0, headLength), head, destHost,
+                target.UseDestinationHost, client, context.ClientHttps, ref requestPatch, ref responsePatch,
+                clientIp, trusted, decoded.Authority, authority.Length > 0);
+            if (!requestPatch.IsEmpty)
+            {
+                var dest = ArrayPool<byte>.Shared.Rent(headLength + requestPatch.EstimateExtra() + body.Length + 32);
+                var spliced = requestPatch.Write(dest, buffer.AsSpan(0, headLength), headLength, body, body.Length, 0);
+                if (spliced >= 0)
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    return new Wired { Buffer = dest, Length = spliced, ResponsePatch = responsePatch };
+                }
+
+                ArrayPool<byte>.Shared.Return(dest);
+            }
+        }
+
+        if (body.Length > 0)
+        {
+            if (buffer.Length < written + body.Length)
+            {
+                var bigger = ArrayPool<byte>.Shared.Rent(written + body.Length);
+                buffer.AsSpan(0, written).CopyTo(bigger);
+                ArrayPool<byte>.Shared.Return(buffer);
+                buffer = bigger;
+            }
+
+            body.CopyTo(buffer.AsSpan(written));
+            written += body.Length;
+        }
+
+        return new Wired { Buffer = buffer, Length = written, ResponsePatch = responsePatch };
+    }
+
+    internal static bool TryReserveResponse(Http2ConnectionState connectionState, Http2StreamState state, int bytes)
+    {
+        if (bytes <= 0)
+            return true;
+        if (!state.SessionlessUntracked)
+            return connectionState.ClientSendFlow.TryReserve(state.StreamId, bytes);
+        if (connectionState.ClientSendFlow.TryReserveEphemeral(bytes))
+            return true;
+        if (!state.SessionlessFlowRegistered)
+        {
+            connectionState.ClientSendFlow.RegisterStream(state.StreamId);
+            state.SessionlessFlowRegistered = true;
+        }
+
+        return connectionState.ClientSendFlow.TryReserve(state.StreamId, bytes);
+    }
+
+    /// <summary>
+    ///     Dual-listen HTTP/3 advertises Alt-Svc on the HTTP/2 response. The session path does that in
+    ///     the client handler; this path never builds a session, so the header is appended to the HPACK block.
+    /// </summary>
+    private static byte[] WithClientAltSvc(Http2ConnectionState connectionState, byte[] block, ref int length, out byte[]? grown)
+    {
+        grown = null;
+        if (TryAppendClientAltSvc(connectionState, block, ref length))
+            return block;
+
+        var start = length;
+        grown = ArrayPool<byte>.Shared.Rent(length + 96);
+        if (length > 0)
+            block.AsSpan(0, length).CopyTo(grown);
+        if (!TryAppendClientAltSvc(connectionState, grown, ref length))
+            length = start;
+        return grown;
+    }
+
+    private static void ReturnAltSvc(byte[]? grown)
+    {
+        if (grown != null)
+            ArrayPool<byte>.Shared.Return(grown);
+    }
+
+    private static bool TryAppendClientAltSvc(Http2ConnectionState connectionState, Span<byte> hpackRoom, ref int length)
+    {
+        if ((uint)length > (uint)hpackRoom.Length)
+            return true;
+        if (connectionState.SessionlessH2H1?.EndPoint is not TransparentProxyEndPoint { EnableHttp3: true } endpoint)
+            return true;
+        if (endpoint.AltSvc is { Enabled: false })
+            return true;
+        if (length > 0 && hpackRoom.Slice(0, length).IndexOf("alt-svc"u8) >= 0)
+            return true;
+
+        var value = endpoint.ClientAltSvcValue;
+        var valueLength = Encoding.ASCII.GetByteCount(value);
+        if (valueLength is <= 0 or > 96)
+            return true;
+
+        Span<byte> valueBytes = stackalloc byte[96];
+        Encoding.ASCII.GetBytes(value, valueBytes);
+        var encodedValue = valueBytes.Slice(0, valueLength);
+        // Literal header without indexing, new name: 0x00, raw "alt-svc", raw value.
+        var need = 2 + 7 + 1 + encodedValue.Length;
+        if (length > hpackRoom.Length - need)
+            return false;
+
+        var dest = hpackRoom.Slice(length);
+        dest[0] = 0x00;
+        dest[1] = 7;
+        "alt-svc"u8.CopyTo(dest.Slice(2));
+        dest[9] = (byte)encodedValue.Length;
+        encodedValue.CopyTo(dest.Slice(10));
+        length += need;
+        return true;
+    }
+
+    private static bool TryEmitCoalesced(
+        TcpServerConnection origin,
+        Http2ConnectionState connectionState,
+        Http2StreamState state,
+        string method,
+        HeaderWirePatch responsePatch,
+        out int status,
+        out int bytesOut,
+        out bool canPool)
+    {
+        status = 0;
+        bytesOut = 0;
+        canPool = false;
+        var streamId = state.StreamId;
+        var unread = origin.Stream.UnreadCount;
+        if (unread <= 0)
+            return false;
+
+        var buf = ArrayPool<byte>.Shared.Rent(18 + (unread * 2) + 64);
+        var hpackCap = Math.Min(buf.Length - 18 - unread, unread + 64);
+        if (hpackCap < 16)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        var head = H2H1HpackResponseReader.TryParseInline(origin.Stream.UnreadSpan, responsePatch, buf, 9, hpackCap);
+        if (head.Kind != H2H1HpackResponseReader.InlineKind.Ok)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        var headOnly = method == "HEAD" || head.StatusCode is 204 or 304 || head.ContentLength == 0;
+        if (head.IsInterim || head.IsChunked || head.ContentLength < 0 || head.HpackLength > MaxFrame(connectionState)
+            || (method == "HEAD" && head.ContentLength > 0)
+            || (headOnly && head.ContentLength > 0 && method != "HEAD"))
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        var hpackLen = head.HpackLength;
+        if (!TryAppendClientAltSvc(connectionState, buf.AsSpan(9, hpackCap), ref hpackLen)
+            || hpackLen > MaxFrame(connectionState))
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        var bodyLen = headOnly ? 0 : (int)head.ContentLength;
+        if (bodyLen > CoalescedResponseBytes || bodyLen > MaxFrame(connectionState)
+            || unread - head.Consumed < bodyLen)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        var total = bodyLen == 0 ? 9 + hpackLen : 18 + hpackLen + bodyLen;
+        if (total > buf.Length)
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        if (bodyLen > 0 && !TryReserveResponse(connectionState, state, bodyLen))
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+            return false;
+        }
+
+        if (bodyLen == 0)
+        {
+            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers,
+                (byte)(Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream), streamId);
+        }
+        else
+        {
+            WriteFrame(buf, hpackLen, (byte)Http2FrameType.Headers, (byte)Http2FrameFlag.EndHeaders, streamId);
+            var dataAt = 9 + hpackLen;
+            WriteFrame(buf.AsSpan(dataAt), bodyLen, (byte)Http2FrameType.Data, (byte)Http2FrameFlag.EndStream, streamId);
+            origin.Stream.UnreadSpan.Slice(head.Consumed, bodyLen).CopyTo(buf.AsSpan(dataAt + 9));
+        }
+
+        origin.Stream.ConsumeUnread(head.Consumed + bodyLen);
+        Writer(connectionState).EnqueueRented(buf, total, flushImmediately: true);
+        status = head.StatusCode;
+        bytesOut = bodyLen;
+        canPool = !head.ConnectionClose;
+        return true;
+    }
+
+    private static void WriteFrame(Span<byte> dest, int length, byte type, byte flags, int streamId)
+    {
+        dest[0] = (byte)((length >> 16) & 0xff);
+        dest[1] = (byte)((length >> 8) & 0xff);
+        dest[2] = (byte)(length & 0xff);
+        dest[3] = type;
+        dest[4] = flags;
+        dest[5] = (byte)((streamId >> 24) & 0x7f);
+        dest[6] = (byte)((streamId >> 16) & 0xff);
+        dest[7] = (byte)((streamId >> 8) & 0xff);
+        dest[8] = (byte)streamId;
+    }
+
+    private static async Task EnqueueHeadersAndBody(
+        Http2ConnectionState connectionState,
+        int streamId,
+        Http2StreamState state,
+        byte[] hpack,
+        int hpackLength,
+        byte[] body,
+        int bodyLength,
+        CancellationToken cancellationToken)
+    {
+        var flow = connectionState.ClientSendFlow;
+        var reserved = bodyLength > 0 && flow.TryReserve(streamId, bodyLength);
+        if (!reserved)
+        {
+            EnqueueBlock(connectionState, streamId, hpack.AsSpan(0, hpackLength), endStream: bodyLength == 0);
+            if (bodyLength > 0)
+            {
+                var copy = new byte[bodyLength];
+                body.AsSpan(0, bodyLength).CopyTo(copy);
+                await EmitDataAsync(connectionState, streamId, state, copy, true, cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        var headers = FrameBlock(streamId, hpack.AsSpan(0, hpackLength), endStream: false, MaxFrame(connectionState), out var headerLength);
+        var data = FrameData(streamId, body.AsSpan(0, bodyLength), true, MaxFrame(connectionState), out var dataLength);
+        var writer = Writer(connectionState);
+        writer.EnqueueCopiedPair(headers.AsSpan(0, headerLength), data.AsSpan(0, dataLength), flushImmediately: true);
+        ArrayPool<byte>.Shared.Return(headers);
+        ArrayPool<byte>.Shared.Return(data);
+    }
+
+    private static async Task<int> EmitDataAsync(
+        Http2ConnectionState connectionState,
+        int streamId,
+        Http2StreamState state,
+        ReadOnlyMemory<byte> body,
+        bool endStream,
+        CancellationToken cancellationToken)
+    {
+        if (ResponseAborted(state))
+            return 0;
+        var flow = connectionState.ClientSendFlow;
+        var max = MaxFrame(connectionState);
+        var offset = 0;
+        if (body.Length == 0)
+        {
+            if (endStream && !ResponseAborted(state))
+                Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, ReadOnlyMemory<byte>.Empty, true, max);
+            return 0;
+        }
+
+        while (offset < body.Length)
+        {
+            if (ResponseAborted(state))
+                return offset;
+            var want = Math.Min(max, body.Length - offset);
+            var reserved = flow.TryReservePartial(streamId, want);
+            if (reserved == 0)
+            {
+                var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
+                if (waitFor <= 0)
+                    waitFor = 1;
+                await flow.ReserveAsync(streamId, waitFor, cancellationToken).ConfigureAwait(false);
+                reserved = waitFor;
+            }
+
+            var last = endStream && offset + reserved >= body.Length;
+            Http2Helper.EnqueueDataFrames(Writer(connectionState), streamId, body.Slice(offset, reserved), last, max);
+            offset += reserved;
+        }
+
+        return body.Length;
+    }
+
+    private static async Task EmitStatusAsync(
+        Http2ConnectionState connectionState, int streamId, int status, CancellationToken cancellationToken)
+    {
+        await EnsureClientSettingsAsync(connectionState, cancellationToken).ConfigureAwait(false);
+        Span<byte> block = stackalloc byte[16];
+        var len = EncodeStatus(block, status);
+        EnqueueBlock(connectionState, streamId, block.Slice(0, len), endStream: true);
+        await Task.CompletedTask;
+    }
+
+    private static int EncodeStatus(Span<byte> dest, int status)
+    {
+        var indexed = status switch
+        {
+            200 => 8,
+            204 => 9,
+            400 => 12,
+            404 => 13,
+            500 => 14,
+            _ => 0,
+        };
+        if (indexed != 0)
+        {
+            dest[0] = (byte)(0x80 | indexed);
+            return 1;
+        }
+
+        dest[0] = 0x08;
+        dest[1] = 3;
+        dest[2] = (byte)('0' + status / 100);
+        dest[3] = (byte)('0' + status / 10 % 10);
+        dest[4] = (byte)('0' + status % 10);
+        return 5;
+    }
+
+    private static void EnqueueBlock(Http2ConnectionState connectionState, int streamId, ReadOnlySpan<byte> block, bool endStream)
+    {
+        var framed = FrameBlock(streamId, block, endStream, MaxFrame(connectionState), out var length);
+        Writer(connectionState).EnqueueRented(framed, length);
+    }
+
+    private static byte[] FrameBlock(int streamId, ReadOnlySpan<byte> block, bool endStream, int maxFrame, out int length)
+    {
+        if (maxFrame < 16384)
+            maxFrame = 16384;
+        var frames = Math.Max(1, (block.Length + maxFrame - 1) / maxFrame);
+        var total = block.Length + (9 * frames);
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(total, 9));
+        var offset = 0;
+        var cursor = 0;
+        for (var i = 0; i < frames; i++)
+        {
+            var chunk = Math.Min(maxFrame, block.Length - cursor);
+            var last = i == frames - 1;
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk,
+                i == 0 ? Http2FrameType.Headers : Http2FrameType.Continuation,
+                (last ? Http2FrameFlag.EndHeaders : (Http2FrameFlag)0) |
+                (last && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0),
+                streamId);
+            offset += 9;
+            if (chunk > 0)
+            {
+                block.Slice(cursor, chunk).CopyTo(buffer.AsSpan(offset));
+                offset += chunk;
+                cursor += chunk;
+            }
+        }
+
+        length = offset;
+        return buffer;
+    }
+
+    private static byte[] FrameData(int streamId, ReadOnlySpan<byte> body, bool endStream, int maxFrame, out int length)
+    {
+        if (maxFrame < 16384)
+            maxFrame = 16384;
+        var frames = Math.Max(1, (body.Length + maxFrame - 1) / maxFrame);
+        var buffer = ArrayPool<byte>.Shared.Rent(body.Length + (9 * frames));
+        var offset = 0;
+        var cursor = 0;
+        for (var i = 0; i < frames; i++)
+        {
+            var chunk = Math.Min(maxFrame, body.Length - cursor);
+            var last = i == frames - 1;
+            Http2FrameHeader.Write(buffer.AsSpan(offset), chunk, Http2FrameType.Data,
+                last && endStream ? Http2FrameFlag.EndStream : 0, streamId);
+            offset += 9;
+            body.Slice(cursor, chunk).CopyTo(buffer.AsSpan(offset));
+            offset += chunk;
+            cursor += chunk;
+        }
+
+        length = offset;
+        return buffer;
+    }
+
+    /// <summary>Responses at most this large stay one headers+data write. Larger bodies stream as DATA arrives.</summary>
+    internal const int CoalescedResponseBytes = 8 * 1024;
+
+    private static int MaxFrame(Http2ConnectionState connectionState)
+    {
+        var size = connectionState.ClientSettings.MaxFrameSize;
+        return size >= 16384 ? size : 16384;
+    }
+
+    private static Http2FrameWriter Writer(Http2ConnectionState connectionState) =>
+        connectionState.ClientFrameWriter ?? throw new InvalidOperationException("HTTP/2 client frame writer is not attached.");
+
+    private static void Rst(Http2ConnectionState connectionState, int streamId, Http2ErrorCode error)
+    {
+        if (connectionState.ClientFrameWriter != null)
+            Http2Helper.EnqueueRstStream(connectionState.ClientFrameWriter, streamId, error);
+    }
+
+    private static void GoAway(Http2ConnectionState connectionState, Http2ErrorCode error)
+    {
+        if (connectionState.ClientFrameWriter == null)
+            return;
+        Span<byte> payload = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(payload, connectionState.LastClientStreamId);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(payload.Slice(4), (int)error);
+        Http2Helper.EnqueueControlFrame(connectionState.ClientFrameWriter, Http2FrameType.GoAway, 0, 0, payload);
+    }
+
+    private static bool IsStale(Exception ex) =>
+        ex is RetryableServerConnectionException or IOException or SocketException or ObjectDisposedException ||
+        ex.InnerException is IOException or SocketException or ObjectDisposedException;
+
+    private static void Record(
+        H2H1BridgeContext context,
+        string method,
+        string? path,
+        int status,
+        string error,
+        long started,
+        long bytesIn,
+        long bytesOut,
+        string? routeId,
+        string? clusterId,
+        string? destId)
+    {
+        if (ProxyMetrics.RequestMetricsEnabled)
+        {
+            ProxyMetrics.AddActiveRequest(1);
+            ProxyMetrics.AddActiveRequest(-1);
+            var elapsed = started == 0
+                ? 1d / System.Diagnostics.Stopwatch.Frequency
+                : (System.Diagnostics.Stopwatch.GetTimestamp() - started) / (double)System.Diagnostics.Stopwatch.Frequency;
+            ProxyMetrics.RecordRequest(new ProxyMetrics.RequestSample
+            {
+                Route = routeId ?? "_none",
+                Cluster = clusterId ?? "_none",
+                Status = status,
+                Protocol = "h2",
+                Error = error,
+                DurationSeconds = elapsed,
+                BytesIn = bytesIn,
+                BytesOut = bytesOut,
+            });
+        }
+
+        var sink = context.Server.LiteAccessLogSink;
+        if (sink == null)
+            return;
+
+        var ms = started == 0
+            ? 0d
+            : (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000d / System.Diagnostics.Stopwatch.Frequency;
+        string? clientIp = null;
+        if (context.ClientRemote != null)
+        {
+            var address = context.ClientRemote.Address;
+            clientIp = address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString();
+        }
+
+        sink.Record(new LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            string.IsNullOrEmpty(method) ? "GET" : method,
+            string.IsNullOrEmpty(path) ? "/" : path,
+            "HTTP/2",
+            status,
+            ms,
+            bytesIn,
+            bytesOut,
+            clientIp,
+            routeId,
+            clusterId,
+            destId,
+            error == "None" ? null : error,
+            null,
+            null));
+    }
+}
+
+internal sealed class H2H1BridgeContext
+{
+    public required ProxyServer Server { get; init; }
+    public required ProxyEndPoint EndPoint { get; init; }
+    public required HttpClientStream ClientStream { get; init; }
+    public IPEndPoint? ClientRemote { get; init; }
+    public bool ClientHttps { get; init; }
+    public required string RemoteHostName { get; init; }
+    public int RemotePort { get; init; }
+    public string? ConnectHost { get; init; }
+    public int? ConnectPort { get; init; }
+    public bool Eligible { get; init; }
+    public int RoundRobin;
+    public ConcurrentDictionary<string, long> InFlight { get; } = new();
+    internal readonly H2H1DecodedRequest Decoded = new();
+    internal bool DestinationHoisted;
+    internal string? HoistedHost;
+    internal int HoistedPort;
+    internal bool HoistedHttps;
+    internal bool HoistedUseDestinationHost;
+    internal string? HoistedRouteId;
+    internal string? HoistedClusterId;
+    internal IReadOnlyList<TransformConfig>? HoistedTransforms;
+    internal string? HoistedPoolKey;
+}
+
+internal sealed class H2H1InboundBody
+{
+    private readonly struct InChunk
+    {
+        public InChunk(byte[] buffer, int length, bool end)
+        {
+            Buffer = buffer;
+            Length = length;
+            End = end;
+        }
+
+        public byte[] Buffer { get; }
+        public int Length { get; }
+        public bool End { get; }
+    }
+
+    private static readonly byte[] FinalChunk = "0\r\n\r\n"u8.ToArray();
+
+    private readonly byte[] _buffer;
+    private readonly int _declared;
+    private readonly bool _streaming;
+    private readonly Channel<InChunk>? _chunks;
+    private readonly object _releaseGate = new();
+    private int _length;
+    private int _readers;
+    private int _declaredReturned;
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private const int OriginFlushBytes = 8 * 1024;
+
+    public H2H1InboundBody(int declared)
+        : this(declared, streaming: false)
+    {
+    }
+
+    private H2H1InboundBody(int declared, bool streaming)
+    {
+        _streaming = streaming;
+        if (streaming)
+        {
+            _declared = 0;
+            _buffer = Array.Empty<byte>();
+            // Unbounded so the connection reader can enqueue eight 8 KiB DATA frames plus the
+            // empty END_STREAM frame without dropping the ninth item. The origin pump drains it.
+            _chunks = Channel.CreateUnbounded<InChunk>(new UnboundedChannelOptions
+            {
+                SingleReader = false,
+                SingleWriter = false,
+                AllowSynchronousContinuations = false,
+            });
+            _ready.TrySetResult(true);
+            return;
+        }
+
+        _declared = declared < 0 ? 0 : declared;
+        _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(_declared, 1));
+    }
+
+    internal static H2H1InboundBody OpenStream() => new(0, streaming: true);
+
+    internal bool IsStreaming => _streaming;
+
+    /// <summary>Stream id for <see cref="DeferredStreamCredit"/>.</summary>
+    internal int CreditStreamId;
+
+    /// <summary>
+    /// Grants stream WINDOW_UPDATE after a chunk is written to the origin.
+    /// Arguments are stream id, byte count, and whether this is the final chunk.
+    /// </summary>
+    internal Func<int, int, bool, ValueTask>? DeferredStreamCredit;
+
+    public ReadOnlyMemory<byte> Payload => _buffer.AsMemory(0, _length);
+
+    public Task WaitAsync(CancellationToken cancellationToken) => _ready.Task.WaitAsync(cancellationToken);
+
+    public bool TryAppend(ReadOnlySpan<byte> data, bool endStream)
+    {
+        if (_streaming)
+            return TryEnqueue(data, endStream);
+
+        if ((uint)(_length + data.Length) > (uint)_declared)
+            return false;
+        data.CopyTo(_buffer.AsSpan(_length));
+        _length += data.Length;
+        if (!endStream)
+            return true;
+        if (_length != _declared)
+            return false;
+        _ready.TrySetResult(true);
+        return true;
+    }
+
+    public void Cancel()
+    {
+        _ready.TrySetCanceled();
+        _chunks?.Writer.TryComplete();
+        // An active pump returns each chunk it takes. Drain here only when nobody is reading,
+        // so a cancel before the pump starts still returns every rented buffer.
+        if (Volatile.Read(ref _readers) == 0)
+            ReleaseUnread();
+    }
+
+    public void Return()
+    {
+        _chunks?.Writer.TryComplete();
+        ReleaseUnread();
+    }
+
+    private void ReleaseUnread()
+    {
+        if (_streaming)
+        {
+            DrainQueued();
+            return;
+        }
+
+        if (_buffer.Length > 0 && Interlocked.Exchange(ref _declaredReturned, 1) == 0)
+            ArrayPool<byte>.Shared.Return(_buffer);
+    }
+
+    private void DrainQueued()
+    {
+        if (_chunks == null)
+            return;
+        lock (_releaseGate)
+        {
+            var reader = _chunks.Reader;
+            while (reader.TryRead(out var chunk))
+                ReturnChunk(chunk);
+        }
+    }
+
+    private bool TryTake(out InChunk chunk)
+    {
+        lock (_releaseGate)
+            return _chunks!.Reader.TryRead(out chunk);
+    }
+
+    private static void ReturnChunk(in InChunk chunk)
+    {
+        if (chunk.Buffer.Length > 0)
+            ArrayPool<byte>.Shared.Return(chunk.Buffer);
+    }
+
+    /// <summary>Writes chunks already queued. Does not wait for the HTTP/2 stream to end.</summary>
+    internal async Task<(long Bytes, bool Ended)> WriteQueuedAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        long total = 0;
+        Interlocked.Increment(ref _readers);
+        try
+        {
+            while (TryTake(out var chunk))
+            {
+                try
+                {
+                    if (chunk.Length > 0)
+                    {
+                        await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                            .ConfigureAwait(false);
+                        total += chunk.Length;
+                    }
+                }
+                finally
+                {
+                    ReturnChunk(chunk);
+                }
+
+                if (chunk.End)
+                {
+                    await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                    return (total, true);
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _readers);
+        }
+
+        return (total, false);
+    }
+
+    /// <summary>Writes each queued HTTP/2 DATA payload as one HTTP/1.1 chunk, then the terminator.</summary>
+    internal async Task<long> WriteChunksAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        long total = 0;
+        var sinceFlush = 0;
+        var reader = _chunks!.Reader;
+        Interlocked.Increment(ref _readers);
+        try
+        {
+            while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (TryTake(out var chunk))
+                {
+                    try
+                    {
+                        if (chunk.Length > 0)
+                        {
+                            await WriteOneChunkAsync(destination, chunk.Buffer.AsMemory(0, chunk.Length), cancellationToken)
+                                .ConfigureAwait(false);
+                            total += chunk.Length;
+                            sinceFlush += chunk.Length;
+                        }
+
+                        if (DeferredStreamCredit != null)
+                            await DeferredStreamCredit(CreditStreamId, chunk.Length, chunk.End).ConfigureAwait(false);
+
+                        if (chunk.End || sinceFlush >= OriginFlushBytes)
+                        {
+                            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                            sinceFlush = 0;
+                        }
+                    }
+                    finally
+                    {
+                        ReturnChunk(chunk);
+                    }
+
+                    if (chunk.End)
+                    {
+                        await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+                        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        return total;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            DrainQueued();
+            throw;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _readers);
+        }
+
+        await destination.WriteAsync(FinalChunk, cancellationToken).ConfigureAwait(false);
+        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (DeferredStreamCredit != null)
+            await DeferredStreamCredit(CreditStreamId, 0, true).ConfigureAwait(false);
+        return total;
+    }
+
+    private bool TryEnqueue(ReadOnlySpan<byte> data, bool endStream)
+    {
+        byte[] rented = Array.Empty<byte>();
+        if (data.Length > 0)
+        {
+            rented = ArrayPool<byte>.Shared.Rent(data.Length);
+            data.CopyTo(rented);
+        }
+
+        if (!_chunks!.Writer.TryWrite(new InChunk(rented, data.Length, endStream)))
+        {
+            if (data.Length > 0)
+                ArrayPool<byte>.Shared.Return(rented);
+            return false;
+        }
+
+        if (endStream)
+            _chunks.Writer.TryComplete();
+        return true;
+    }
+
+    private static async Task WriteOneChunkAsync(Stream destination, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var scratch = ArrayPool<byte>.Shared.Rent(24 + payload.Length);
+        try
+        {
+            if (!Utf8Formatter.TryFormat(payload.Length, scratch, out var n, new StandardFormat('x')))
+                n = Encoding.ASCII.GetBytes(payload.Length.ToString("x"), scratch);
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            payload.Span.CopyTo(scratch.AsSpan(n));
+            n += payload.Length;
+            scratch[n++] = (byte)'\r';
+            scratch[n++] = (byte)'\n';
+            await destination.WriteAsync(scratch.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+}
+
+internal sealed class H2H1DecodedRequest : IHeaderListener
+{
+    /// <inheritdoc />
+    public bool RetainsHeaderBuffers => false;
+    private byte[] _lines = ArrayPool<byte>.Shared.Rent(256);
+    private byte[] _pseudo = ArrayPool<byte>.Shared.Rent(128);
+    private int _pseudoLength;
+    public string Method { get; private set; } = string.Empty;
+    public string Path => PathLength == 0 ? string.Empty : Encoding.UTF8.GetString(_pseudo, PathOffset, PathLength);
+    public string Authority => AuthorityLength == 0 ? string.Empty : Encoding.UTF8.GetString(_pseudo, AuthorityOffset, AuthorityLength);
+    public ReadOnlySpan<byte> PathSpan => PathLength == 0 ? "/"u8 : _pseudo.AsSpan(PathOffset, PathLength);
+    public ReadOnlySpan<byte> AuthoritySpan => _pseudo.AsSpan(AuthorityOffset, AuthorityLength);
+    public int PathOffset { get; private set; }
+    public int PathLength { get; private set; }
+    public int AuthorityOffset { get; private set; }
+    public int AuthorityLength { get; private set; }
+    public bool IsHttps { get; private set; }
+    public string Scheme { get; private set; } = string.Empty;
+    public string? Protocol { get; private set; }
+    public long ContentLength { get; private set; } = -1;
+    public bool SawHost { get; private set; }
+    public string? RstReason { get; private set; }
+    public bool HasMethod => Method.Length > 0;
+    public int LineLength { get; private set; }
+    public byte[] Lines => _lines;
+
+    public void Reset()
+    {
+        Method = string.Empty;
+        Scheme = string.Empty;
+        Protocol = null;
+        ContentLength = -1;
+        SawHost = false;
+        RstReason = null;
+        LineLength = 0;
+        PathOffset = 0;
+        PathLength = 0;
+        AuthorityOffset = 0;
+        AuthorityLength = 0;
+        IsHttps = false;
+        _pseudoLength = 0;
+    }
+
+    public bool IsFast(bool endStream)
+    {
+        if (RstReason != null || Protocol != null)
+            return false;
+        if (Method is "GET" or "HEAD" or "DELETE" or "OPTIONS")
+            return endStream;
+        if (Method is not ("POST" or "PUT"))
+            return false;
+        if (endStream)
+            return ContentLength <= 0;
+        if (ContentLength < 0)
+            return true;
+        return ContentLength <= H2H1HpackResponseReader.MaxCoalescedBody;
+    }
+
+    public void AddHeader(ByteString name, ByteString value, bool sensitive) => Add(name.Span, value.Span);
+
+    public void AddHeader(HttpHeader header, bool sensitive) => Add(header.NameData.Span, header.ValueData.Span);
+
+    public void CopyHeaders(HeaderCollection headers)
+    {
+        var span = _lines.AsSpan(0, LineLength);
+        while (!span.IsEmpty)
+        {
+            var end = span.IndexOf((byte)'\n');
+            if (end < 0)
+                break;
+            var line = span.Slice(0, end > 0 && span[end - 1] == (byte)'\r' ? end - 1 : end);
+            span = span.Slice(end + 1);
+            var colon = line.IndexOf((byte)':');
+            if (colon <= 0)
+                continue;
+            var name = Encoding.ASCII.GetString(line.Slice(0, colon));
+            var valueStart = colon + 1;
+            if (valueStart < line.Length && line[valueStart] == (byte)' ')
+                valueStart++;
+            headers.AddHeader(name, Encoding.UTF8.GetString(line.Slice(valueStart)));
+        }
+    }
+
+    private void Add(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
+    {
+        if (RstReason != null)
+            return;
+        if (name.IsEmpty || HasUpper(name))
+        {
+            RstReason = "HTTP/2 header name is empty or not lowercase.";
+            return;
+        }
+
+        if (name[0] == (byte)':')
+        {
+            if (LineLength > 0)
+            {
+                RstReason = "HTTP/2 pseudo-header followed a regular header.";
+                return;
+            }
+
+            AssignPseudo(name, value);
+            return;
+        }
+
+        if (IsForbidden(name))
+        {
+            RstReason = "HTTP/2 connection-specific header is forbidden.";
+            return;
+        }
+
+        if (name.SequenceEqual("te"u8) && !value.SequenceEqual("trailers"u8))
+        {
+            RstReason = "HTTP/2 TE header must be trailers.";
+            return;
+        }
+
+        if (name.SequenceEqual("content-length"u8))
+        {
+            if (ContentLength >= 0 || !Utf8Parser.TryParse(value, out long parsed, out var used) || used != value.Length || parsed < 0)
+            {
+                RstReason = "HTTP/2 content-length is duplicated or invalid.";
+                return;
+            }
+
+            ContentLength = parsed;
+        }
+
+        if (name.SequenceEqual("host"u8))
+            SawHost = true;
+        Append(name, value);
+    }
+
+    private void AssignPseudo(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
+    {
+        if (name.SequenceEqual(":method"u8))
+            Method = InternMethod(value);
+        else if (name.SequenceEqual(":path"u8))
+        {
+            var (offset, length) = CopyPseudo(value);
+            PathOffset = offset;
+            PathLength = length;
+        }
+        else if (name.SequenceEqual(":authority"u8))
+        {
+            var (offset, length) = CopyPseudo(value);
+            AuthorityOffset = offset;
+            AuthorityLength = length;
+        }
+        else if (name.SequenceEqual(":scheme"u8))
+        {
+            IsHttps = value.SequenceEqual("https"u8);
+            Scheme = value.SequenceEqual("https"u8) ? "https"
+                : value.SequenceEqual("http"u8) ? "http"
+                : Encoding.UTF8.GetString(value);
+        }
+        else if (name.SequenceEqual(":protocol"u8))
+            Protocol = Encoding.UTF8.GetString(value);
+        else
+            RstReason = "HTTP/2 pseudo-header is not recognized.";
+    }
+
+    private (int Offset, int Length) CopyPseudo(ReadOnlySpan<byte> value)
+    {
+        if (_pseudo.Length - _pseudoLength < value.Length)
+        {
+            var next = ArrayPool<byte>.Shared.Rent(Math.Max(_pseudo.Length * 2, _pseudoLength + value.Length));
+            _pseudo.AsSpan(0, _pseudoLength).CopyTo(next);
+            ArrayPool<byte>.Shared.Return(_pseudo);
+            _pseudo = next;
+        }
+
+        var offset = _pseudoLength;
+        value.CopyTo(_pseudo.AsSpan(_pseudoLength));
+        _pseudoLength += value.Length;
+        return (offset, value.Length);
+    }
+
+    private static string InternMethod(ReadOnlySpan<byte> value)
+    {
+        if (value.SequenceEqual("GET"u8)) return "GET";
+        if (value.SequenceEqual("HEAD"u8)) return "HEAD";
+        if (value.SequenceEqual("POST"u8)) return "POST";
+        if (value.SequenceEqual("PUT"u8)) return "PUT";
+        if (value.SequenceEqual("DELETE"u8)) return "DELETE";
+        if (value.SequenceEqual("OPTIONS"u8)) return "OPTIONS";
+        if (value.SequenceEqual("CONNECT"u8)) return "CONNECT";
+        if (value.SequenceEqual("PATCH"u8)) return "PATCH";
+        return Encoding.UTF8.GetString(value);
+    }
+
+    private void Append(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
+    {
+        var need = name.Length + value.Length + 4;
+        if (_lines.Length - LineLength < need)
+        {
+            var next = ArrayPool<byte>.Shared.Rent(Math.Max(_lines.Length * 2, LineLength + need));
+            _lines.AsSpan(0, LineLength).CopyTo(next);
+            ArrayPool<byte>.Shared.Return(_lines);
+            _lines = next;
+        }
+
+        name.CopyTo(_lines.AsSpan(LineLength));
+        LineLength += name.Length;
+        _lines[LineLength++] = (byte)':';
+        _lines[LineLength++] = (byte)' ';
+        value.CopyTo(_lines.AsSpan(LineLength));
+        LineLength += value.Length;
+        _lines[LineLength++] = (byte)'\r';
+        _lines[LineLength++] = (byte)'\n';
+    }
+
+    private static bool HasUpper(ReadOnlySpan<byte> name)
+    {
+        foreach (var b in name)
+        {
+            if (b is >= (byte)'A' and <= (byte)'Z')
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsForbidden(ReadOnlySpan<byte> name) =>
+        name.SequenceEqual("connection"u8) || name.SequenceEqual("keep-alive"u8) ||
+        name.SequenceEqual("proxy-connection"u8) || name.SequenceEqual("transfer-encoding"u8) ||
+        name.SequenceEqual("upgrade"u8);
+}

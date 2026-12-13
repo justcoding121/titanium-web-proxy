@@ -24,10 +24,9 @@ namespace Titanium.Web.Proxy.Http2
         bool endStreamFlag, byte[]? appendSuffix, Http2FrameWriter? dedicatedWriter,
         SemaphoreSlim writeLock, Stream writeStream)
         {
-            var relayFrameHeader = new Http2FrameHeader { StreamId = wireStreamId };
             var appendMemory = appendSuffix == null ? ReadOnlyMemory<byte>.Empty : appendSuffix.AsMemory();
             // Header bytes are written straight into the rented frame; no shared 9-byte scratch.
-            var framed = RentFramedHeaderBlock(relayFrameHeader, Array.Empty<byte>(), wireStreamId,
+            var framed = RentFramedHeaderBlock(null, Array.Empty<byte>(), wireStreamId,
                 Http2FrameType.Headers, endStreamFlag, hasPriority: false, blockToRelay, appendMemory,
                 remoteSettings.MaxFrameSize);
             if (dedicatedWriter != null)
@@ -35,6 +34,46 @@ namespace Titanium.Web.Proxy.Http2
             else
                 connectionState.EnqueueWriteRented(isClient, writeLock, writeStream,
                     framed.Array!, framed.Count);
+            if (!isClient && connectionState.Streams.TryGetValue(wireStreamId, out var responseState))
+                responseState.NoteResponseHeadersQueued();
+        }
+
+        /// <summary>
+        ///     Forwards one unchanged HEADERS frame already packed at offset 9 of <paramref name="framed"/>.
+        ///     Returns false when a warm origin leg is not available so the caller can use the cold relay.
+        /// </summary>
+        internal static bool TryEnqueueUnchangedHeaderFrame(
+            Http2ConnectionState connectionState,
+            bool isClient,
+            int streamId,
+            byte[] framed,
+            int payloadLength,
+            Http2FrameFlag flags,
+            SemaphoreSlim outputWriteLock,
+            Stream output)
+        {
+            var wireId = streamId;
+            Http2FrameWriter? writer = null;
+            var gate = outputWriteLock;
+            var target = output;
+            if (isClient && connectionState.OriginRelayPool != null)
+            {
+                if (!connectionState.OriginRelayPool.TryAssignStreamWithoutOpen(streamId, out var assignment))
+                    return false;
+
+                wireId = assignment.OriginStreamId;
+                writer = assignment.Leg.Writer;
+                gate = assignment.Leg.WriteLock;
+                target = assignment.Leg.Stream;
+            }
+
+            Http2UnchangedHeaderFrame.Stamp(framed, payloadLength, flags, wireId);
+            var wireLength = Http2FrameIntake.FrameHeaderPrefix + payloadLength;
+            if (writer != null)
+                writer.EnqueueRented(framed, wireLength);
+            else
+                connectionState.EnqueueWriteRented(isClient, gate, target, framed, wireLength);
+            return true;
         }
 
         private static Task RelayCompressedHeaderBlockAsync( // NOSONAR S107 -- Relay collaborators stay explicit to avoid allocating a context on the compressed-relay path.
@@ -53,20 +92,21 @@ namespace Titanium.Web.Proxy.Http2
         ILogger logger,
         Action<int> removeAndFinalizeStream,
         int hbStreamId, byte[] compressed, bool endStreamFlag,
-        byte[]? appendSuffix = null)
+        byte[]? appendSuffix = null, int compressedLength = -1)
         {
             // Mixed-transport: prefer a structural HPACK walk that only rewrites Indexed
             // :scheme (0x86↔0x87) — no Decoder, no HeaderCollection. .NET HttpClient and most
             // browsers emit static-indexed :scheme; decode+re-encode is the rare fallback.
             // Same-transport relay stays verbatim (no override).
-            ReadOnlyMemory<byte> blockToRelay = compressed;
+            var count = (uint)compressedLength > (uint)compressed.Length ? compressed.Length : compressedLength;
+            ReadOnlyMemory<byte> blockToRelay = compressed.AsMemory(0, count);
             if (compressedRelaySchemeOverride.Length > 0)
             {
                 switch (TryApplyStaticIndexedSchemeOverride(compressed, compressedRelaySchemeOverride,
-                            out var patchedFast))
+                            out var patchedFast, count))
                 {
                     case StaticSchemeOverrideResult.Patched:
-                        blockToRelay = patchedFast;
+                        blockToRelay = patchedFast.AsMemory(0, count);
                         break;
                     case StaticSchemeOverrideResult.AlreadyMatching:
                         break;
@@ -75,7 +115,7 @@ namespace Titanium.Web.Proxy.Http2
         connectionState, input, output, outputWriteLock, ownLegWriteLock, originReceiveLeg,
         compressedRelaySchemeOverride, isClient, cancellationToken, hpack, remoteSettings,
         maxDecodedHeaderListBytes, logger, removeAndFinalizeStream,
-                            hbStreamId, compressed, endStreamFlag, appendSuffix);
+                            hbStreamId, compressed, endStreamFlag, appendSuffix, count);
                 }
             }
 
@@ -164,8 +204,9 @@ namespace Titanium.Web.Proxy.Http2
         ILogger logger,
         Action<int> removeAndFinalizeStream,
         int hbStreamId, byte[] compressed, bool endStreamFlag,
-        byte[]? appendSuffix)
+        byte[]? appendSuffix, int compressedLength)
         {
+            var count = (uint)compressedLength > (uint)compressed.Length ? compressed.Length : compressedLength;
             var overrideHeaders = new HeaderCollection();
             var overrideListener = new MyHeaderListener(
                 (name, value) => overrideHeaders.AddHeader(new HttpHeader(name, value)),
@@ -183,7 +224,7 @@ namespace Titanium.Web.Proxy.Http2
                     hpack.Decoder.SetMaxHeaderTableSize(hpack.HeaderTableSize);
                 }
 
-                hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), overrideListener);
+                hpack.Decoder.Decode(compressed.AsSpan(0, count), overrideListener);
                 if (hpack.Decoder.EndHeaderBlock())
                 {
                     ReportException(logger, new ProxyHttpException(
@@ -204,14 +245,14 @@ namespace Titanium.Web.Proxy.Http2
                 throw;
             }
 
-            ReadOnlyMemory<byte> blockToRelay = compressed;
+            ReadOnlyMemory<byte> blockToRelay = compressed.AsMemory(0, count);
             // Trailers / CONNECT (no :scheme) and already-matching schemes stay verbatim.
             if (!overrideListener.HasMalformedHeader
                 && overrideListener.RawScheme.Length > 0
                 && !overrideListener.RawScheme.Equals(compressedRelaySchemeOverride))
             {
                 if (TryPatchStaticIndexedScheme(compressed, overrideListener.RawScheme,
-                        compressedRelaySchemeOverride, out var patched))
+                        compressedRelaySchemeOverride, out var patched, count))
                     blockToRelay = patched;
                 else
                     blockToRelay = ReencodeCompressedRequestBlock(remoteSettings,

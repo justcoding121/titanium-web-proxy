@@ -85,10 +85,9 @@ public sealed class HybridKeyExchangeTests
     }
 
     [TestMethod]
-    public void FidelityFollowsMlKemSupport()
+    public void FidelityUsesTheManagedHybridGroup()
     {
-        TlsFingerprintFidelity expected = MLKem.IsSupported ? TlsFingerprintFidelity.Full : TlsFingerprintFidelity.ReducedNoPostQuantum;
-        Assert.AreEqual(expected, TlsFingerprint.Current);
+        Assert.AreEqual(TlsFingerprintFidelity.Full, TlsFingerprint.Current);
     }
 
     [TestMethod]

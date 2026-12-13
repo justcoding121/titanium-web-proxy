@@ -1,6 +1,8 @@
 #pragma warning disable CA1416 // QuicException is the BCL error type. These tests do not start the platform QUIC stack.
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -83,6 +85,45 @@ public sealed class QuicConnectionSessionTests
         session.RetireStream(last);
         Assert.AreEqual(0, session.NotifyStreamCount);
         session.Dispose();
+    }
+
+    [TestMethod]
+    public async Task RepeatedPeerAcceptsReuseOneCallerRegistrationAndCancellationStillFires()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        using var cts = new CancellationTokenSource();
+        Assert.IsFalse(session.CompletePeerAcceptForTest(99));
+
+        ValueTask<ulong> first = session.WaitPeerStreamAsync(cts.Token);
+        Assert.IsFalse(first.IsCompleted);
+        Assert.AreEqual(1, session.PeerStickyAdopts);
+        using var other = new CancellationTokenSource();
+        Assert.ThrowsException<InvalidOperationException>(() => session.WaitPeerStreamAsync(other.Token));
+        Assert.IsTrue(session.CompletePeerAcceptForTest(4));
+        Assert.AreEqual(4UL, await first);
+
+        ValueTask<ulong> second = session.WaitPeerStreamAsync(cts.Token);
+        Assert.AreEqual(1, session.PeerStickyAdopts);
+        Assert.IsFalse(second.IsCompleted);
+        cts.Cancel();
+        await Assert.ThrowsExceptionAsync<OperationCanceledException>(async () => await second);
+    }
+
+    [TestMethod]
+    public void PullExistingInboundNotifiesTheStreamWithoutAList()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        using var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        var stream = new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional);
+        session.PullExistingInbound(stream);
+        Assert.IsTrue(stream.Id >= 0);
     }
 
     [TestMethod]
@@ -284,6 +325,140 @@ public sealed class QuicConnectionSessionTests
         }
 
         return System.Text.Encoding.UTF8.GetString(chunk, 0, total);
+    }
+
+    [TestMethod]
+    public void ClientBidiShellsReuseAndAHeldGateQueuesTheFlush()
+    {
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        using var core = new QuicConnectionCore();
+        var transport = new FakeTransport();
+        var session = new QuicConnectionSession(core, transport, local, remote, ownsTransport: false);
+        byte[] localId = QuicConnectionSession.NewConnectionId();
+        core.StartClient(
+            QuicConnectionSession.PathOf(local, remote),
+            localId,
+            QuicConnectionSession.NewConnectionId(),
+            QuicConnectionSession.Parameters(client: true, localId));
+
+        var first = session.RentStream(0, QuicStreamType.Bidirectional);
+        session.AddStream(first);
+        first.Dispose();
+        Assert.AreEqual(1, session.PooledStreamShells);
+
+        var second = session.RentStream(4, QuicStreamType.Bidirectional);
+        Assert.AreSame(first, second);
+        Assert.AreEqual(4L, second.Id);
+        Assert.AreEqual(QuicStreamType.Bidirectional, second.Type);
+        Assert.IsTrue(second.CanWrite);
+        Assert.AreEqual(0, session.PooledStreamShells);
+
+        var serverBidi = session.RentStream(1, QuicStreamType.Bidirectional);
+        serverBidi.Dispose();
+        Assert.AreEqual(0, session.PooledStreamShells, "only client-initiated bidirectional shells are pooled");
+
+        var left = session.RentStream(8, QuicStreamType.Bidirectional);
+        var right = session.RentStream(12, QuicStreamType.Bidirectional);
+        session.AddStream(left);
+        session.AddStream(right);
+        session.EnableCoalesceForTest();
+        Assert.IsTrue(session.ActiveBidirectionalStreams > 1);
+        session.ScheduleFlush();
+        Assert.IsTrue(session.InlineFlushes >= 1, "an idle send gate seals on the calling thread");
+
+        int queued = session.QueuedFlushes;
+        session.RunWithGate(() => session.ScheduleFlush());
+        Assert.IsTrue(session.QueuedFlushes > queued, "a flush that already holds the gate must not re-enter");
+
+        int queuedWhileHeld = session.QueuedFlushes;
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        Task worker = Task.Run(() => session.RunWithGate(() =>
+        {
+            held.Set();
+            Assert.IsTrue(release.Wait(TimeSpan.FromSeconds(5)));
+        }));
+        Assert.IsTrue(held.Wait(TimeSpan.FromSeconds(5)));
+        session.ScheduleFlush();
+        Assert.IsTrue(session.QueuedFlushes > queuedWhileHeld, "a flush queues when another thread holds the gate");
+        release.Set();
+        Assert.IsTrue(worker.Wait(TimeSpan.FromSeconds(5)));
+        session.Dispose();
+    }
+
+    [TestMethod]
+    public void StageScratchFallsBackWhenBusyAndAFreshStreamIsNotAtReadEnd()
+    {
+        using var core = new QuicConnectionCore();
+        MethodInfo rent = typeof(QuicConnectionCore).GetMethod(
+            "RentStageScratch", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        MethodInfo back = typeof(QuicConnectionCore).GetMethod(
+            "ReturnStageScratch", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object[] firstArgs = [128, false];
+        byte[] shared = (byte[])rent.Invoke(core, firstArgs)!;
+        object[] secondArgs = [128, false];
+        byte[] fallback = (byte[])rent.Invoke(core, secondArgs)!;
+        back.Invoke(core, [fallback, false, 4]);
+        back.Invoke(core, [shared, true, 0]);
+        object[] wideArgs = [64 * 1024, false];
+        byte[] grown = (byte[])rent.Invoke(core, wideArgs)!;
+        back.Invoke(core, [grown, wideArgs[1], 0]);
+
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        var session = new QuicConnectionSession(core, new FakeTransport(), local, remote, ownsTransport: false);
+        var stream = session.RentStream(0, QuicStreamType.Bidirectional);
+        Assert.IsFalse(stream.IsAtReadEnd());
+        var connection = new ManagedQuicConnection(session);
+        Assert.AreEqual(0, connection.PooledStreamShells);
+        stream.Dispose();
+        Assert.AreEqual(1, connection.PooledStreamShells);
+        session.Dispose();
+    }
+
+    [TestMethod]
+    public void ACompletedStreamDisposeDoesNotThrowOrAllocateAQuicException()
+    {
+        using var core = new QuicConnectionCore();
+        var local = new IPEndPoint(IPAddress.Loopback, 9);
+        var remote = new IPEndPoint(IPAddress.Loopback, 10);
+        var session = new QuicConnectionSession(core, new FakeTransport(), local, remote, ownsTransport: false);
+        var warmup = session.RentStream(0, QuicStreamType.Bidirectional);
+        warmup.CompleteWrites();
+        warmup.Dispose();
+
+        var stream = session.RentStream(4, QuicStreamType.Bidirectional);
+        stream.CompleteWrites();
+        var thrown = 0;
+        void OnFirst(object? sender, FirstChanceExceptionEventArgs args)
+        {
+            if (args.Exception is QuicException)
+                thrown++;
+        }
+
+        AppDomain.CurrentDomain.FirstChanceException += OnFirst;
+        long delta;
+        try
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            stream.Dispose();
+            delta = GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= OnFirst;
+        }
+
+        Assert.AreEqual(0, thrown, "a completed stream dispose threw");
+        Assert.IsTrue(delta < 80, "completed dispose allocated {0} bytes", delta);
+
+        var aborted = session.RentStream(8, QuicStreamType.Bidirectional);
+        aborted.Abort(QuicAbortDirection.Write, 9);
+        Assert.ThrowsException<QuicException>(() =>
+            aborted.WriteAsync(new byte[] { 1 }, completeWrites: false).AsTask().GetAwaiter().GetResult());
+        aborted.Dispose();
+        session.Dispose();
     }
 
     private static X509Certificate2 Certificate()

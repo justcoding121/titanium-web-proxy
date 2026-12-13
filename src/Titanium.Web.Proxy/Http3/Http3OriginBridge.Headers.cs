@@ -21,7 +21,7 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal static partial class Http3OriginBridge
 {
-    private static bool ResponseMayHaveBody(
+    internal static bool ResponseMayHaveBody(
         int statusCode, string method, long contentLength, bool isChunked, bool connectionClose)
     {
         if (statusCode is >= 100 and < 200) return false;

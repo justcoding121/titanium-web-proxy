@@ -11,21 +11,20 @@ namespace Titanium.Web.Proxy.UnitTests;
 [TestClass]
 public class Http3RequestStreamCoverageTests
 {
-    private static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol,
-        List<(string Name, string Value)> Regular) Extract(List<(string Name, string Value)> fields)
+    private static (string? Method, string? Scheme, string? Authority, string? Path, string? Protocol) Extract(
+        List<(string Name, string Value)> fields)
     {
         var method = typeof(Http3RequestStream).GetMethod("ExtractPseudoHeaders",
             BindingFlags.NonPublic | BindingFlags.Static);
         Assert.IsNotNull(method);
-        return ((string?, string?, string?, string?, string?, List<(string, string)>))
-            method.Invoke(null, [fields])!;
+        return ((string?, string?, string?, string?, string?))method.Invoke(null, [fields])!;
     }
 
     [TestMethod]
     public void ExtractPseudoHeaders_SeparatesKnownPseudoAndRegularFields()
     {
-        var result = Extract(
-        [
+        var fields = new List<(string Name, string Value)>
+        {
             (":method", "POST"),
             (":scheme", "https"),
             (":authority", "example.com:443"),
@@ -33,7 +32,8 @@ public class Http3RequestStreamCoverageTests
             (":unknown", "ignored"),
             ("content-type", "text/plain"),
             ("x-test", "yes")
-        ]);
+        };
+        var result = Extract(fields);
 
         Assert.AreEqual("POST", result.Method);
         Assert.AreEqual("https", result.Scheme);
@@ -41,19 +41,20 @@ public class Http3RequestStreamCoverageTests
         Assert.AreEqual("/submit", result.Path);
         CollectionAssert.AreEqual(
             new[] { ("content-type", "text/plain"), ("x-test", "yes") },
-            result.Regular.ToArray());
+            fields.ToArray());
     }
 
     [TestMethod]
     public void ExtractPseudoHeaders_AllowsMissingOptionalFields()
     {
-        var result = Extract([(":method", "OPTIONS")]);
+        var fields = new List<(string Name, string Value)> { (":method", "OPTIONS") };
+        var result = Extract(fields);
 
         Assert.AreEqual("OPTIONS", result.Method);
         Assert.IsNull(result.Scheme);
         Assert.IsNull(result.Authority);
         Assert.IsNull(result.Path);
-        Assert.AreEqual(0, result.Regular.Count);
+        Assert.AreEqual(0, fields.Count);
     }
 
     [TestMethod]

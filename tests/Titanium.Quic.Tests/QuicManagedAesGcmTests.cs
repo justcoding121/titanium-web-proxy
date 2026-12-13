@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using QuicManagedAesGcm = Titanium.Tls.ManagedAesGcm;
 
 namespace Titanium.Quic.Tests;
 
@@ -227,8 +228,14 @@ public sealed class QuicManagedAesGcmTests
     public void TheCipherRefusesWrongSizesAndAfterDispose()
     {
         Skip();
-        Assert.ThrowsExactly<ArgumentException>(() => QuicManagedAesGcm.Create(new byte[32]));
-        Assert.IsNull(QuicManagedAesGcm.TryCreate(new byte[32]));
+        Assert.ThrowsExactly<ArgumentException>(() => QuicManagedAesGcm.Create(new byte[24]));
+        Assert.IsNull(QuicManagedAesGcm.TryCreate(new byte[24]));
+        Assert.IsNull(QuicManagedAesGcm.TryCreate(new byte[15]));
+        using (QuicManagedAesGcm aes256 = QuicManagedAesGcm.Create(new byte[32]))
+        {
+            aes256.Encrypt(new byte[12], new byte[4], new byte[4], new byte[16], []);
+        }
+
         QuicManagedAesGcm gcm = QuicManagedAesGcm.Create(new byte[16]);
         Assert.ThrowsExactly<ArgumentException>(() => gcm.Encrypt(new byte[8], new byte[4], new byte[4], new byte[16], []));
         Assert.ThrowsExactly<ArgumentException>(() => gcm.Encrypt(new byte[12], new byte[4], new byte[5], new byte[16], []));

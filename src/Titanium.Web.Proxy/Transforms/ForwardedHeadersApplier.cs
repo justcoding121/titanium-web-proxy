@@ -15,11 +15,16 @@ internal static class ForwardedHeadersApplier
 
     public static void Apply(SessionEventArgsBase session, ForwardedHeadersConfig config)
     {
-        var headers = session.HttpClient.Request.Headers;
-        var trusted = IsTrusted(session.ClientRemoteEndPoint.Address, config.TrustedProxies);
-        ApplyOne(headers, "X-Forwarded-For", config.XForwardedFor, ClientText(session.ClientRemoteEndPoint.Address), trusted);
-        ApplyOne(headers, "X-Forwarded-Proto", config.XForwardedProto, session.HttpClient.Request.IsHttps ? "https" : "http", trusted);
-        var host = session.HttpClient.Request.Host;
+        Apply(session.HttpClient.Request.Headers, config, session.ClientRemoteEndPoint.Address,
+            session.HttpClient.Request.IsHttps, session.HttpClient.Request.Host);
+    }
+
+    internal static void Apply(Titanium.Web.Proxy.Http.HeaderCollection headers, ForwardedHeadersConfig config,
+        IPAddress? client, bool clientHttps, string? host)
+    {
+        var trusted = client != null && IsTrusted(client, config.TrustedProxies);
+        ApplyOne(headers, "X-Forwarded-For", config.XForwardedFor, client == null ? null : ClientText(client), trusted);
+        ApplyOne(headers, "X-Forwarded-Proto", config.XForwardedProto, clientHttps ? "https" : "http", trusted);
         ApplyOne(headers, "X-Forwarded-Host", config.XForwardedHost, host, trusted);
     }
 

@@ -2,6 +2,8 @@
   <Import Project="..\Titanium.Managed.Common.props" />
   <PropertyGroup>
     <RootNamespace>Titanium.Quic</RootNamespace>
+    <!-- SkipLocalsInit on the packet hot path is an unsafe attribute. The methods do not use pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Managed QUIC v1 for .NET.</Description>
     <PackageId>Titanium.Quic</PackageId>
     <PackageTags>quic;http3;managed</PackageTags>

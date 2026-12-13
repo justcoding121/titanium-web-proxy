@@ -23,7 +23,7 @@ namespace Titanium.Web.Proxy.Http2;
 internal sealed class Http2ConnectionState
 {
     public Http2ConnectionState(long connectionId, CancellationTokenSource cancellationTokenSource,
-        int maxPooledStreamStates = 256, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0)
+        int maxPooledStreamStates = 64, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0)
     {
         ConnectionId = connectionId;
         CancellationTokenSource = cancellationTokenSource;
@@ -75,7 +75,7 @@ internal sealed class Http2ConnectionState
     public Http2DeferredOutboundData ServerOutboundDeferred { get; }
 
     /// <summary>All currently open (or draining) streams, keyed by the stream id used identically on both legs.</summary>
-    public ConcurrentDictionary<int, Http2StreamState> Streams { get; } = new();
+    public FastStreamTable<Http2StreamState> Streams { get; } = new();
 
     /// <summary>
     ///     Writes toward the client can originate from the server->client relay as well as a synthetic
@@ -98,6 +98,9 @@ internal sealed class Http2ConnectionState
     public Http2FrameWriter? ClientFrameWriter { get; set; }
 
     public Http2FrameWriter? ServerFrameWriter { get; set; }
+
+    /// <summary>Set for an H2→H1 reverse bridge that may serve eligible streams without a session.</summary>
+    internal H2H1BridgeContext? SessionlessH2H1 { get; set; }
 
     /// <summary>
     ///     Optional multi-origin pool for gate-off same-protocol H2↔H2. When set, compressed-relay
@@ -216,9 +219,16 @@ internal sealed class Http2ConnectionState
     /// <summary>
     ///     Snapshot of <see cref="PolicyFamily.Http2RelayValidation" /> for this connection.
     ///     <see cref="PolicyMode.Disabled"/> keeps H2↔H2 compressed relay (verbatim HPACK).
-    ///     Observe/Enforce decode header blocks on the no-interception path.
+    ///     <see cref="PolicyMode.Observe"/> keeps compressed relay and validates stream 1 plus every
+    ///     <see cref="Http2RelayValidationSampleStride"/>-th stream.
+    ///     <see cref="PolicyMode.Enforce"/> decodes every header block on the no-interception path.
     /// </summary>
     public PolicyMode Http2RelayValidation;
+
+    /// <summary>
+    ///     Observe-mode sample period. Stream 1 is always validated. The default checks every 64th stream.
+    /// </summary>
+    internal int Http2RelayValidationSampleStride = Http2RelayValidationSampling.DefaultStride;
 
     /// <summary>
     ///     Per-stream multipart observers for h2 multipart/form-data boundary-aware streaming.
@@ -441,12 +451,33 @@ internal sealed class Http2ConnectionState
         return state;
     }
 
+    /// <summary>Registers a session-less H2→H1 stream and both send windows.</summary>
+    public Http2StreamState RegisterSessionless(int streamId)
+    {
+        var state = StreamStatePool.RentSessionless(streamId);
+        if (!Streams.TryAdd(streamId, state))
+        {
+            StreamStatePool.Return(state);
+            return Streams[streamId];
+        }
+
+        ClientSendFlow.RegisterStream(streamId);
+        ServerSendFlow.RegisterStream(streamId);
+        return state;
+    }
+
     /// <summary>
     ///     Client→origin relay: stream ids answered synthetically / by an external bridge.
     ///     Cleared when the stream leaves <see cref="Streams" /> so keep-alive multiplex cannot grow
     ///     this unboundedly (saturation dump: ~225k nodes / ~14 MiB on one H2→H1 connection).
     /// </summary>
     internal ConcurrentDictionary<int, byte>? ClientSyntheticStreams { get; set; }
+
+    /// <summary>
+    /// Stream-only WINDOW_UPDATE grant for a session-less upload. Set by the client frame loop
+    /// so the origin pump can return credit when a chunk is written, without capturing the frame loop.
+    /// </summary>
+    internal Func<int, int, bool, ValueTask>? DeferredStreamCredit;
 
     /// <summary>
     ///     Removes stream registry entries (Streams, MultipartObservers, ClientSyntheticStreams).
@@ -461,6 +492,33 @@ internal sealed class Http2ConnectionState
     }
 
     /// <summary>Removes a stream from the registry and both flow-control send windows once fully closed/reset.</summary>
+    private readonly int[] _clientResetIds = new int[256];
+    private int _clientResetSlot;
+
+    /// <summary>Records a client <c>RST_STREAM</c> so trailing DATA on that id is not reset again.</summary>
+    internal void NoteClientReset(int streamId)
+    {
+        if (streamId <= 0)
+            return;
+        var slot = Interlocked.Increment(ref _clientResetSlot);
+        Volatile.Write(ref _clientResetIds[(slot - 1) & 255], streamId);
+    }
+
+    /// <summary>True when <paramref name="streamId"/> was reset by the client and has not wrapped out of the ring.</summary>
+    internal bool WasClientReset(int streamId)
+    {
+        if (streamId <= 0)
+            return false;
+        var ids = _clientResetIds;
+        for (var i = 0; i < ids.Length; i++)
+        {
+            if (Volatile.Read(ref ids[i]) == streamId)
+                return true;
+        }
+
+        return false;
+    }
+
     public void RemoveStream(int streamId)
     {
         TryTakeStream(streamId, out _);
@@ -472,4 +530,113 @@ internal sealed class Http2ConnectionState
 
     /// <summary>Returns a stream state shell to the connection pool after finalization.</summary>
     public void ReturnStreamState(Http2StreamState state) => StreamStatePool.Return(state);
+
+    private readonly Lock bodilessGate = new();
+    private (int Id, Http2StreamState? State)[] bodilessSlots = new (int, Http2StreamState?)[32];
+    private int bodilessActive;
+
+    /// <summary>Bodiless H2→H1 streams that skipped the stream dictionary and both flow maps.</summary>
+    internal int BodilessActive => Volatile.Read(ref bodilessActive);
+
+    /// <summary>
+    ///     Tracks a bodiless stream for RST and completion without inserting it into <see cref="Streams"/>
+    ///     or either send-flow map. Returns false when the id is already tracked.
+    ///     The slot array grows only when every slot is live, and a removal clears the reference.
+    /// </summary>
+    internal bool TrackBodiless(Http2StreamState state)
+    {
+        lock (bodilessGate)
+        {
+            var slots = bodilessSlots;
+            var id = state.StreamId;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State != null && slots[i].Id == id)
+                    return false;
+            }
+
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null)
+                {
+                    slots[i] = (id, state);
+                    bodilessActive++;
+                    return true;
+                }
+            }
+
+            var grown = new (int Id, Http2StreamState? State)[slots.Length * 2];
+            Array.Copy(slots, grown, slots.Length);
+            grown[slots.Length] = (id, state);
+            bodilessSlots = grown;
+            bodilessActive++;
+            return true;
+        }
+    }
+
+    internal bool TryRemoveBodiless(int streamId, out Http2StreamState? state)
+    {
+        lock (bodilessGate)
+        {
+            var slots = bodilessSlots;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null || slots[i].Id != streamId)
+                    continue;
+                state = slots[i].State;
+                slots[i] = default;
+                bodilessActive--;
+                return true;
+            }
+        }
+
+        state = null;
+        return false;
+    }
+
+    internal void ReleaseBodiless(int streamId) => TryRemoveBodiless(streamId, out _);
+
+    /// <summary>
+    ///     Cancels every bodiless stream and drops the slot references. Connection teardown calls this
+    ///     so a reset shell is not retained after the socket is gone. Each stream's round-trip still
+    ///     returns its shell to the pool.
+    /// </summary>
+    internal int CancelAllBodiless()
+    {
+        Http2StreamState[] taken;
+        lock (bodilessGate)
+        {
+            if (bodilessActive == 0)
+                return 0;
+            taken = new Http2StreamState[bodilessActive];
+            var write = 0;
+            var slots = bodilessSlots;
+            for (var i = 0; i < slots.Length; i++)
+            {
+                if (slots[i].State == null)
+                    continue;
+                taken[write++] = slots[i].State!;
+                slots[i] = default;
+            }
+
+            bodilessActive = 0;
+        }
+
+        for (var i = 0; i < taken.Length; i++)
+        {
+            var state = taken[i];
+            state.IsReset = true;
+            state.CompleteAndDrainRequestBodyChannel();
+            try
+            {
+                state.Cancellation.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The shell was already returned to the pool.
+            }
+        }
+
+        return taken.Length;
+    }
 }

@@ -1,6 +1,8 @@
 using System;
 using System.IO;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
@@ -24,9 +26,15 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
 
     private LinuxIoUringEngine.Registration? _registration;
 
+    private LinuxIoUringEngine.Registration? _armed;
+
     private Stream? _fallback;
 
     private int _mode;
+
+    private int _handoff;
+
+    private int _gaveSocket;
 
     internal LinuxIoUringStream(Socket socket, bool ownsSocket)
         : this(socket, ownsSocket, static socket => LinuxIoUringEngine.TryRegister(socket, out LinuxIoUringEngine.Registration? registration) ? registration : null)
@@ -296,6 +304,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
             if (created != null)
             {
                 _registration = created;
+                _armed = created;
                 Volatile.Write(ref _mode, 2);
                 registration = created;
                 fallback = null;
@@ -330,16 +339,120 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport
             Volatile.Write(ref _mode, 3);
         }
 
-        registration?.Dispose();
+        bool closeSocket = _ownsSocket || Volatile.Read(ref _handoff) != 0;
+        if (registration != null)
+        {
+            registration.Dispose(closeSocket ? ClaimSocket() : null);
+        }
+
         fallback?.Dispose();
-        if (!_ownsSocket)
+        if (registration != null || !closeSocket)
+        {
+            return;
+        }
+
+        DisposeClaimedSocket(ClaimSocket());
+    }
+
+    /// <summary>
+    /// Takes socket disposal away from the connection. Returns <see langword="true"/> when this stream
+    /// (or its registration) will close the socket after <c>DangerousRelease</c>, so the caller must not
+    /// call <see cref="Socket.Dispose"/>. A caller that gets <see langword="false"/> closes the socket itself.
+    /// </summary>
+    internal bool TryTakeSocketClose()
+    {
+        Volatile.Write(ref _handoff, 1);
+        if (Volatile.Read(ref _mode) != 3)
+        {
+            DisposeCore();
+            return true;
+        }
+
+        if (Volatile.Read(ref _gaveSocket) != 0)
+        {
+            return true;
+        }
+
+        Socket? socket = ClaimSocket();
+        if (socket == null)
+        {
+            return true;
+        }
+
+        LinuxIoUringEngine.Registration? armed = _armed;
+        if (armed != null)
+        {
+            armed.Dispose(socket);
+            return true;
+        }
+
+        DisposeClaimedSocket(socket);
+        return true;
+    }
+
+    /// <summary>
+    /// Walks a transport, including a TLS stream wrapped around it. Returns <see langword="false"/> when
+    /// no io_uring stream holds the socket, so the caller closes it immediately.
+    /// </summary>
+    internal static bool TryTakeSocketClose(Stream? stream)
+    {
+        for (int depth = 0; depth < 4 && stream != null; depth++)
+        {
+            if (stream is LinuxIoUringStream uring)
+            {
+                return uring.TryTakeSocketClose();
+            }
+
+            Stream? inner = UnwrapTransport(stream);
+            if (inner == null)
+            {
+                return false;
+            }
+
+            stream = inner;
+        }
+
+        return false;
+    }
+
+    private static Stream? UnwrapTransport(Stream stream)
+    {
+        if (stream is AuthenticatedStream)
+        {
+            return AuthenticatedInner?.GetValue(stream) as Stream;
+        }
+
+        if (stream is TlsStream)
+        {
+            return TlsInner?.GetValue(stream) as Stream;
+        }
+
+        return null;
+    }
+
+    private static readonly PropertyInfo? AuthenticatedInner = typeof(AuthenticatedStream).GetProperty(
+        "InnerStream",
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? TlsInner = typeof(TlsStream).GetField(
+        "_inner",
+        BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private Socket? ClaimSocket()
+    {
+        return Interlocked.Exchange(ref _gaveSocket, 1) == 0 ? _socket : null;
+    }
+
+    private static void DisposeClaimedSocket(Socket? socket)
+    {
+        if (socket == null)
         {
             return;
         }
 
         try
         {
-            _socket.Dispose();
+            socket.Dispose();
         }
         catch (ObjectDisposedException)
         {

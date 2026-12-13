@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -52,6 +53,22 @@ public class Http2StreamStatePoolTests
         var reused = pool.RentCompressed(3);
         Assert.AreSame(state, reused);
         Assert.IsFalse(reused.Cancellation.Token.IsCancellationRequested);
+    }
+
+    [TestMethod]
+    public void Connection_RetainsAtMost64StreamStates()
+    {
+        using var cts = new CancellationTokenSource();
+        var connection = new Http2ConnectionState(1, cts);
+        var rented = new List<Http2StreamState>(80);
+        for (var i = 0; i < 80; i++)
+            rented.Add(connection.StreamStatePool.RentSessionless(i + 1));
+        foreach (var shell in rented)
+            connection.ReturnStreamState(shell);
+
+        Assert.IsTrue(connection.StreamStatePool.Retained > 0);
+        Assert.IsTrue(connection.StreamStatePool.Retained <= 64,
+            $"retained {connection.StreamStatePool.Retained}");
     }
 
     [TestMethod]

@@ -142,8 +142,9 @@ Each is now a documented `FormatException` / `ProxyHttpException`.
 
 ## Known gaps (documented, not fixed here)
 
-- **Malformed origin header line in the transparent/reverse path** (no colon) raises `FormatException`. The client
-  connection closes without a 502 because the origin-failure answer only covers socket-level errors.
+- **Malformed origin header line in the transparent/reverse path** (no colon, or a header line cut off by FIN)
+  is an origin failure. The proxy answers **502** before the client is left waiting. A short epoll read that
+  already saw peer shutdown must recv the queued EOF immediately; parking for another edge hangs the client.
 - **EOF inside a header block** is treated as the end of the headers, so a request cut off mid-headers parses as a
   complete (shorter) request. `no-terminating-blank-line` pins the current behavior. A body cut short is covered
   separately (`invalid-chunk-truncated-body`, `invalid-chunk-missing-last-chunk`) and is never relayed as complete.

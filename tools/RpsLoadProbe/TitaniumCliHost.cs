@@ -33,6 +33,30 @@ internal sealed class TitaniumCliHost : IDisposable
     public static bool PlatformStackRequested =>
         string.Equals(Environment.GetEnvironmentVariable(ManagedStackEnvironmentVariable), "0", StringComparison.Ordinal);
 
+    /// <summary>
+    ///     <c>Auto</c>, <c>Epoll</c>, <c>IoUring</c>, or <c>NetworkStream</c> from <c>--linux-transport</c>.
+    ///     Library arms assign <c>ProxyServer.LinuxTransport</c>. CLI arms pass <c>--linux-transport</c>.
+    ///     Unset leaves <c>Auto</c>.
+    /// </summary>
+    public const string LinuxTransportEnvironmentVariable = "TWP_RPS_LINUX_TRANSPORT";
+
+    /// <summary>
+    ///     The probe's Linux transport override, or <see langword="null"/> when the product default applies.
+    /// </summary>
+    public static LinuxTransportMode? ResolveLinuxTransport()
+    {
+        var raw = Environment.GetEnvironmentVariable(LinuxTransportEnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (!Enum.TryParse(raw.Trim(), ignoreCase: true, out LinuxTransportMode mode))
+        {
+            throw new InvalidOperationException(
+                LinuxTransportEnvironmentVariable + " must be Auto, Epoll, IoUring, or NetworkStream.");
+        }
+
+        return mode;
+    }
+
     /// <summary>Set to <c>1</c> by <c>--tls12</c>. The proxy and the load generator then use TLS 1.2.</summary>
     public const string Tls12EnvironmentVariable = "TWP_RPS_TLS12";
 
@@ -40,9 +64,16 @@ internal sealed class TitaniumCliHost : IDisposable
     public static bool Tls12Requested =>
         string.Equals(Environment.GetEnvironmentVariable(Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
 
-    /// <summary>TLS 1.2 when requested, otherwise the probe's TLS 1.3 default.</summary>
+    /// <summary>
+    ///     TLS 1.2 when requested. macOS Secure Transport cannot complete a TLS 1.3-only handshake for this
+    ///     probe, so macOS offers TLS 1.2 and TLS 1.3. Linux and Windows stay on TLS 1.3.
+    /// </summary>
     public static SslProtocols ProbeSslProtocol =>
-        Tls12Requested ? SslProtocols.Tls12 : SslProtocols.Tls13;
+        Tls12Requested
+            ? SslProtocols.Tls12
+            : OperatingSystem.IsMacOS()
+                ? SslProtocols.Tls12 | SslProtocols.Tls13
+                : SslProtocols.Tls13;
 
     private readonly Process process;
     private readonly string workDir;
@@ -170,6 +201,12 @@ internal sealed class TitaniumCliHost : IDisposable
         or CliArmKind.PlusResilience
         or CliArmKind.PlusDiscoveryFile or CliArmKind.PlusMetricsScrape or CliArmKind.PlusCacheHit
         or CliArmKind.PlusCors or CliArmKind.PlusCircuit or CliArmKind.PlusRetry;
+
+    private static void SetCliDefault(ProcessStartInfo psi, string name, string value)
+    {
+        if (!psi.Environment.TryGetValue(name, out var existing) || string.IsNullOrEmpty(existing))
+            psi.Environment[name] = value;
+    }
 
     public static bool NeedsControlPlane(CliArmKind kind) => NeedsPlusDll(kind);
 
@@ -356,8 +393,19 @@ internal sealed class TitaniumCliHost : IDisposable
             psi.ArgumentList.Add("--managed-stack=false");
         else if (ManagedStackRequested)
             psi.ArgumentList.Add("--managed-stack");
+        if (ResolveLinuxTransport() is { } linuxTransport)
+        {
+            psi.ArgumentList.Add("--linux-transport");
+            psi.ArgumentList.Add(linuxTransport.ToString());
+        }
         if (NeedsPlusDll(kind))
             psi.Environment["TITANIUM_PLUS_ALLOW_DEV_SECRET"] = "1";
+        if (OperatingSystem.IsMacOS())
+        {
+            SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
+            SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
+            SetCliDefault(psi, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+        }
 
         var process = Process.Start(psi)
                       ?? throw new InvalidOperationException("Failed to start titanium CLI.");

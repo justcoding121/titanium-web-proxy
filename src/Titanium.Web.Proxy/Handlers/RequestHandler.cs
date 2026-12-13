@@ -69,6 +69,15 @@ public partial class ProxyServer
             {
                 if (clientStream.IsClosed) return;
 
+                var flatUpstream = upstreamHttpProtocol ?? connectArgs?.UpstreamHttpProtocol;
+                if (Network.H1FlatWireRelay.IsConnectionEligible(this, endPoint, connectRequest, flatUpstream))
+                {
+                    var flatResult = await Network.H1FlatWireRelay.RunAsync(
+                        this, endPoint, clientStream, connectRequest, isHttps, cancellationToken);
+                    if (flatResult == Network.H1FlatLoopResult.Closed)
+                        return;
+                }
+
                 allowMitmUnchangedRecycle = false;
 
                 // Bounds the request line and header read together as one continuous window - not
@@ -87,6 +96,7 @@ public partial class ProxyServer
                     try
                     {
                         // read the request line (cancel returns a value; deadline timeout still throws)
+                        clientStream.PrepareRequestCapture();
                         var requestLineRead =
                             await clientStream.ReadRequestLineWithResultAsync(headerDeadline.Token);
                         if (requestLineRead.Cancelled)
@@ -133,6 +143,7 @@ public partial class ProxyServer
                             if (isHttps)
                                 preparedRequest.IsHttps = true;
 
+                            clientStream.AttachHeaderCapture(preparedRequest);
                             if (!await HeaderParser.TryReadHeadersAsync(clientStream, preparedRequest.Headers,
                                     headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
                             {
@@ -140,6 +151,7 @@ public partial class ProxyServer
                                 return;
                             }
 
+                            clientStream.EndHeaderCapture();
                             headersAlreadyRead = true;
 
                             if (CanUseH1TerminateLite(endPoint, preparedRequest, Enable100ContinueBehaviour,
@@ -218,14 +230,19 @@ public partial class ProxyServer
 
                         // Read the request headers in to unique and non-unique header collections
                         // (skipped when preparedRequest already filled them above).
-                        if (!headersAlreadyRead
-                            && !await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
-                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
+                        if (!headersAlreadyRead)
                         {
-                            args.Dispose();
-                            args = null;
-                            ThrowIfHeaderDeadlineTimedOut(headerDeadline);
-                            return;
+                            clientStream.AttachHeaderCapture(args.HttpClient.Request);
+                            var headersOk = await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
+                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true));
+                            clientStream.EndHeaderCapture();
+                            if (!headersOk)
+                            {
+                                args.Dispose();
+                                args = null;
+                                ThrowIfHeaderDeadlineTimedOut(headerDeadline);
+                                return;
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is HeaderLimitsExceededException
@@ -744,6 +761,16 @@ public partial class ProxyServer
                             await HandleProxyTimeoutAsync(args, timeoutEx, cancellationToken);
                             closeServerConnection = true;
                             return;
+                        }
+                        catch (FormatException headerEx) when (!args.IsClientResponseCommitted
+                                                               && !args.HttpClient.Response.Locked
+                                                               && !cancellationTokenSource.IsCancellationRequested)
+                        {
+                            // A truncated origin header block (no colon, then FIN) is a failed response,
+                            // not a line the client should wait on. Answer 502 before the socket is torn down.
+                            closeServerConnection = true;
+                            await TryWriteOriginFailureResponseAsync(args, headerEx, cancellationToken);
+                            throw;
                         }
                         catch (Exception originEx) when (ShouldAnswerOriginFailure(args, originEx,
                                                              cancellationTokenSource))

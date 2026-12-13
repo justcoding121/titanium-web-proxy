@@ -194,7 +194,7 @@ internal sealed class QuicServerConnection : IAsyncDisposable
             {
                 ManagedQuicStream stream = await _managed.OpenOutboundStreamAsync(
                     QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
-                return new Http3QuicStream(stream);
+                return Http3QuicStream.Rent(stream);
             }
 
             if (Connection is null)

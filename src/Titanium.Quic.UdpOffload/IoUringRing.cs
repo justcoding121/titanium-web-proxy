@@ -44,6 +44,8 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private int _wakePollsQueued;
 
+    private int _pokes;
+
     private byte* _timeoutSpec;
 
     private byte* _enterTimeout;
@@ -52,7 +54,25 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private readonly int _extArg = 1;
 
+    /// <summary>
+    /// Backstop when an eventfd poke does not interrupt <c>io_uring_enter</c>.
+    /// A multishot recv stays in the kernel until that enter returns and the cancel is reaped, so the
+    /// owned socket descriptor stays visible until then. 100ms is inside the descriptor-close budget.
+    /// </summary>
+    internal const long IdleEnterTimeoutNanoseconds = 100_000_000;
+
+    /// <summary>
+    /// Single issuer, without cooperative task-run. Cooperative task-run does not signal a reactor
+    /// blocked in <c>io_uring_enter</c>, so a cross-thread eventfd poke never reaps a dispose cancel
+    /// until the idle timeout.
+    /// </summary>
+    internal static uint RingSetupFlags => LinuxIoUringNative.SetupSingleIssuer;
+
+    internal static (long Seconds, long Nanoseconds) IdleEnterTimeout() => (0, IdleEnterTimeoutNanoseconds);
+
     private int _pollUnsupported;
+
+    private int _localPages;
 
     private IoUringRing(int descriptor, uint sqEntries, uint cqMask, int bufferCount, int bufferLength, ushort group)
     {
@@ -99,7 +119,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         sqEntries = NextPower(sqEntries);
         bufferCount = NextPower(bufferCount);
         byte* parameters = stackalloc byte[LinuxIoUringNative.ParamsBytes];
-        LinuxIoUringNative.WriteParams(parameters, LinuxIoUringNative.SetupSingleIssuer | LinuxIoUringNative.SetupCoopTaskrun);
+        LinuxIoUringNative.WriteParams(parameters, RingSetupFlags);
         int simulated = LinuxIoUringProbe.SimulatedSetupErrno;
         nint setup;
         if (simulated != 0)
@@ -128,6 +148,47 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         }
 
         return ring;
+    }
+
+    /// <summary>
+    /// In-process submission queue for dispose tests. No kernel ring is created, so <see cref="Prepare" /> can run on Windows.
+    /// </summary>
+    internal static IoUringRing CreateLocalForTests()
+    {
+        const int entries = 8;
+        var ring = new IoUringRing(-1, entries, entries - 1, entries, 4096, 1);
+        ring._sq = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128);
+        ring._sqes = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(entries * LinuxIoUringNative.SqeBytes));
+        ring._localPages = 1;
+        return ring;
+    }
+
+    internal void ReadPendingSqeForTests(int index, out byte opcode, out ulong address, out uint word28, out ulong userData)
+    {
+        uint slot = (_publishedTail + (uint)index) & _sqMask;
+        byte* sqe = _sqes + (slot * LinuxIoUringNative.SqeBytes);
+        opcode = sqe[0];
+        address = *(ulong*)(sqe + 16);
+        word28 = *(uint*)(sqe + 28);
+        userData = *(ulong*)(sqe + 32);
+    }
+
+    internal void PostCompletionForTests(ulong userData, int result, uint flags)
+    {
+        if (_cq == null)
+        {
+            _cq = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(512);
+            _cqTailOffset = 0;
+            _cqHeadOffset = 4;
+            _cqesOffset = 64;
+        }
+
+        uint tail = Volatile.Read(ref Unsafe.AsRef<uint>(_cq + _cqTailOffset));
+        byte* cqe = _cq + _cqesOffset + ((tail & _cqMask) * LinuxIoUringNative.CqeBytes);
+        *(ulong*)cqe = userData;
+        *(int*)(cqe + 8) = result;
+        *(uint*)(cqe + 12) = flags;
+        Volatile.Write(ref Unsafe.AsRef<uint>(_cq + _cqTailOffset), tail + 1);
     }
 
     internal byte* Prepare()
@@ -162,9 +223,10 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         nint argSize = 0;
         if (wait && _extArg != 0 && _enterTimeout != null)
         {
-            // A lost eventfd poke must not sit in io_uring_enter until a datagram arrives. One second is the same bound the timeout SQE used.
-            *(long*)_enterTimeout = 1;
-            *(long*)(_enterTimeout + 8) = 0;
+            // A lost eventfd poke must not sit in io_uring_enter until a datagram arrives.
+            (long seconds, long nanoseconds) = IdleEnterTimeout();
+            *(long*)_enterTimeout = seconds;
+            *(long*)(_enterTimeout + 8) = nanoseconds;
             *(ulong*)arg = 0;
             *(uint*)(arg + 8) = 0;
             *(uint*)(arg + 12) = 0;
@@ -236,7 +298,7 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     internal void Recycle(ushort bid)
     {
-        if (bid >= _bufferCount)
+        if (_buffers == null || bid >= _bufferCount)
         {
             return;
         }
@@ -331,8 +393,11 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
         }
     }
 
+    internal int PokesForTests => Volatile.Read(ref _pokes);
+
     internal void Poke()
     {
+        Interlocked.Increment(ref _pokes);
         if (_eventDescriptor < 0)
         {
             return;
@@ -538,6 +603,29 @@ internal sealed unsafe class IoUringRing : IDisposable // NOSONAR S6640 -- mmap 
 
     private void Unmap()
     {
+        if (_localPages != 0)
+        {
+            if (_sq != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_sq);
+                _sq = null;
+            }
+
+            if (_sqes != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_sqes);
+                _sqes = null;
+            }
+
+            if (_cq != null)
+            {
+                System.Runtime.InteropServices.NativeMemory.Free(_cq);
+                _cq = null;
+            }
+
+            return;
+        }
+
         if (_sq != null)
         {
             _ = LinuxIoUringNative.Unmap(_sq, _sqBytes);
